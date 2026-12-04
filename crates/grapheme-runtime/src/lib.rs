@@ -16,7 +16,9 @@ pub mod runtime;
 #[cfg(feature = "stage-b")]
 pub mod stage_b;
 pub mod state;
+mod store_exec;
 pub mod store_session;
+mod store_value;
 #[cfg(feature = "wasix-runtime")]
 pub mod wasix_backend;
 

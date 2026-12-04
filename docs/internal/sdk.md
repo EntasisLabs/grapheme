@@ -368,6 +368,8 @@ assert_eq!(session.snapshot("Counter")?["double"], json!(6));
 
 `query(name, args)` (args are `Option<JsonValue>`, as for `invoke`) runs a store query read-only; `revisions()` (a `Vec` of every committed revision), `revision(store)` and `store_names()` inspect the session. `grapheme_runtime::StoreSession` is the same session without the SDK's module bindings.
 
+Store field values are a typed tree (interned strings, shared lists and records). `snapshot`, revision diffs, action arguments, and `ir` stay JSON, converted at those edges. A `for` row borrows its item, so evaluating a view does not copy the list.
+
 `set_commit_observer` installs a callback for task commits. It runs on the invoking thread after each `apply` (and each mutation the task commits), once `snapshot` and `app_snapshot` see that revision, and before the task continues. The callback may read the session and must not invoke, query, or mount. A top-level mutation does not notify: `invoke` still returns its single revision.
 
 Programs that declare `view`s can render them headlessly. `render(view)` returns a `ViewSnapshot` (`revision`, the evaluated tree in `tree`, its JSON export in `ir`, and `actions`). `ir_json()` is that same `{ "$ir": "grapheme-ui/1", "root": … }` document. `set_export_ir(false)` skips building `ir` inside `render`, `mount`, and `app_snapshot` (the field is JSON null) so a host that reads `tree` does not pay for the export. `ir_json()` still builds the document from `tree`. The default is `true`, which keeps `ir` populated. `invoke_action(id, payload)` runs the action's mutation as one transaction (merging `payload` over `payload_params`, e.g. TextField `change` → `{ "value": "…" }`) and fails with `stale_action` if the id's binding epoch is no longer current:

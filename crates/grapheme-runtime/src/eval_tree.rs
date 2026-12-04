@@ -5,8 +5,9 @@
 //! [`crate::AppSnapshot::ir`] and [`crate::AppSnapshot::ir_json`] expose.
 //! Keys, action ids, and that JSON document stay as they are today.
 //!
-//! Store field values are still JSON. A typed store, so a `for` row would not
-//! touch JSON maps, is a follow-up. Row scopes already borrow the parent snapshot.
+//! Store field values are [`crate::store_value::StoreValue`]. View evaluation
+//! reads them directly. JSON is produced when a snapshot or `ir` export asks
+//! for it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
