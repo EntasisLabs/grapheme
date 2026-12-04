@@ -131,6 +131,7 @@ fn nested_for_scopes_do_not_shadow_store_fields_and_keep_action_ids() {
         expected.trim_end_matches('\n'),
         "snapshot JSON or action ids changed"
     );
+    assert_eq!(snap.ir, snap.ir_json());
 
     let found = texts(&snap.ir["root"]);
     assert_eq!(

@@ -1,0 +1,72 @@
+{
+  "$ir": "grapheme-ui/1",
+  "root": {
+    "$prim": "Column",
+    "children": [
+      {
+        "$prim": "Text",
+        "key": "CounterView/0",
+        "props": {
+          "content": "0",
+          "style": {
+            "color": {
+              "$role": "text_secondary"
+            },
+            "size": 13.5
+          }
+        },
+        "role": "text"
+      },
+      {
+        "$prim": "Button",
+        "events": {
+          "click": {
+            "$action": "Increment",
+            "args": {},
+            "id": "CounterView/1#click@1"
+          }
+        },
+        "key": "CounterView/1",
+        "props": {
+          "enabled": true,
+          "label": "Go"
+        },
+        "role": "button"
+      },
+      {
+        "$prim": "Text",
+        "key": "CounterView/footer",
+        "props": {
+          "content": "footer"
+        },
+        "role": "text",
+        "view": "Box"
+      }
+    ],
+    "key": "CounterView",
+    "props": {
+      "style": {
+        "align": "center",
+        "color": "#abc",
+        "fill": {
+          "$role": "bg"
+        },
+        "gap": 4,
+        "hover": {
+          "color": {
+            "$role": "text"
+          }
+        },
+        "padding": {
+          "bottom": 3,
+          "left": 4,
+          "right": 2,
+          "top": 1
+        },
+        "weight": "bold",
+        "width": "fill"
+      }
+    },
+    "role": "group"
+  }
+}

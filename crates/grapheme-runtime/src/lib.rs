@@ -4,6 +4,7 @@
 //! enforces runtime policy, and tracks module lifecycle events.
 
 pub mod error;
+pub mod eval_tree;
 pub mod host;
 pub mod module_discovery;
 pub mod module_hotload;
@@ -20,6 +21,10 @@ pub mod store_session;
 pub mod wasix_backend;
 
 pub use error::RuntimeError;
+pub use eval_tree::{
+    Color, EvalNode, EvalTree, EventBinding, FieldSet, Interned, NodeId, PropMap, PropValue, Rgba,
+    StringInterner, StyleEdges, StyleNumber, StylePadding, StyleSize, StyleSlots, StyleWeight,
+};
 pub use host::{CapabilityCall, CapabilityHost, HostCallError};
 pub use module_discovery::{
     DiscoveredWasmModule, MANIFEST_SCHEMA, WasmDiscoveryReport, WasmModuleManifest,

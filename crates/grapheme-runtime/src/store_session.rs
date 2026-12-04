@@ -9,19 +9,23 @@
 //! transaction.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use grapheme_artifact::expr::{evaluate, expr_parts, first_error, select_path};
 use grapheme_artifact::{
     ArtifactEnvelope, ExecutionOutcome, MirFunctionKind, MirStore, MirStoreField,
-    MirStoreFieldKind, MirUiGlyph, MirView, MirViewNode, VIEW_IR_VERSION,
+    MirStoreFieldKind, MirUiGlyph, MirView, MirViewNode,
 };
 use grapheme_signatures::{SignatureEffect, find_op_spec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
 
 use crate::error::RuntimeError;
+use crate::eval_tree::{
+    self, EvalNode, EvalTree, Interned, NodeId, PropMap, StringInterner, TreeBuilder,
+    classify_value, collect_store_reads, field_set,
+};
 use crate::host::{CapabilityCall, CapabilityHost, HostCallError};
 use crate::runtime::{RuntimeEngine, RuntimeOptions};
 
@@ -156,6 +160,9 @@ pub struct StoreCommit {
 #[derive(Debug, Clone)]
 struct StoreInstance {
     schema: MirStore,
+    /// Field values stay JSON. Typed store values, so a `for` row would not
+    /// touch JSON maps at all, are a follow-up. Row scopes already borrow the
+    /// parent snapshot (see [`Scope`]).
     fields: Map<String, JsonValue>,
     revision: u64,
 }
@@ -184,9 +191,28 @@ pub struct ViewSnapshot {
     pub store: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u64>,
-    /// The evaluated tree: `{ "$ir": "grapheme-ui/1", "root": node }`.
+    /// Typed evaluated tree. [`Self::ir`] is its JSON export.
+    #[serde(skip)]
+    pub tree: EvalTree,
+    /// The evaluated tree as `{ "$ir": "grapheme-ui/1", "root": node }`.
+    /// Same bytes as [`Self::ir_json`].
     pub ir: JsonValue,
     pub actions: Vec<ViewAction>,
+}
+
+impl ViewSnapshot {
+    /// JSON export of [`Self::tree`]: `{ "$ir": "grapheme-ui/1", "root": node }`.
+    ///
+    /// Equal to [`Self::ir`] for a snapshot this session built. A deserialized
+    /// snapshot restores `ir` and leaves `tree` empty, and this method returns
+    /// `ir` in that case.
+    pub fn ir_json(&self) -> JsonValue {
+        if self.tree.is_evaluated() {
+            self.tree.to_json()
+        } else {
+            self.ir.clone()
+        }
+    }
 }
 
 /// A UI glyph evaluated as an app session snapshot (RFC-0007 I.2 / Part H).
@@ -195,10 +221,30 @@ pub struct AppSnapshot {
     pub glyph: String,
     pub store: String,
     pub revision: u64,
-    /// The evaluated tree: `{ "$ir": "grapheme-ui/1", "root": node }`.
+    /// Typed evaluated tree. [`Self::ir`] is its JSON export.
+    #[serde(skip)]
+    pub tree: EvalTree,
+    /// The evaluated tree as `{ "$ir": "grapheme-ui/1", "root": node }`.
+    /// Same bytes as [`Self::ir_json`]. Existing readers, including grapheme-ui,
+    /// keep using this field.
     pub ir: JsonValue,
     /// Event bindings in the tree, plus `expose`d mutations as `expose:<Name>` actions.
     pub actions: Vec<ViewAction>,
+}
+
+impl AppSnapshot {
+    /// JSON export of [`Self::tree`]: `{ "$ir": "grapheme-ui/1", "root": node }`.
+    ///
+    /// Equal to [`Self::ir`] for a snapshot this session built. A deserialized
+    /// snapshot restores `ir` and leaves `tree` empty, and this method returns
+    /// `ir` in that case.
+    pub fn ir_json(&self) -> JsonValue {
+        if self.tree.is_evaluated() {
+            self.tree.to_json()
+        } else {
+            self.ir.clone()
+        }
+    }
 }
 
 /// A node event binding and its epoch (RFC-0007 I.3).
@@ -266,6 +312,9 @@ pub struct StoreSession {
     /// its pre-invoke re-render while the stamp still matches: that render
     /// would not move epochs, and the caller snapshots again after the commit.
     snapshot_stamp: RefCell<Option<SnapshotStamp>>,
+    /// Interned prim names, keys, and repeated strings. Shared with each
+    /// snapshot until a later evaluation needs a new string.
+    interner: RefCell<Arc<StringInterner>>,
 }
 
 /// Inputs of the last successful app snapshot. Compared, not reused: the tree
@@ -360,6 +409,7 @@ impl StoreSession {
             inflight: RefCell::new(None),
             bind_generation: Cell::new(0),
             snapshot_stamp: RefCell::new(None),
+            interner: RefCell::new(Arc::new(StringInterner::default())),
         })
     }
 
@@ -627,11 +677,10 @@ impl StoreSession {
     /// tree plus its action list. Rendering is read-only for stores; it only
     /// advances binding epochs whose node was remounted or rebound.
     pub fn render(&self, view: &str) -> Result<ViewSnapshot, RuntimeError> {
-        let (mut snapshot, events) = self.evaluate_view(view)?;
+        let (built, events) = self.evaluate_view(view)?;
         self.rendered.borrow_mut().insert(view.to_string());
-        snapshot.actions = self.bind(view, events);
-        attach_action_ids(&mut snapshot.ir["root"], &snapshot.actions);
-        Ok(snapshot)
+        let actions = self.bind(view, events);
+        Ok(self.seal(built, actions))
     }
 
     /// Mounts a UI glyph and returns its app snapshot (RFC-0007 Part H / I.2).
@@ -665,6 +714,7 @@ impl StoreSession {
             glyph: glyph.name,
             store: glyph.store,
             revision,
+            tree: view.tree,
             ir: view.ir,
             actions,
         };
@@ -861,7 +911,7 @@ impl StoreSession {
         Ok(actions)
     }
 
-    fn evaluate_view(&self, name: &str) -> Result<(ViewSnapshot, Vec<BoundEvent>), RuntimeError> {
+    fn evaluate_view(&self, name: &str) -> Result<(BuiltView, Vec<BoundEvent>), RuntimeError> {
         let view = self.find_view(name)?;
         let (scope, revision) = match &view.store {
             Some(store) => (self.snapshot(store)?, self.revision(store)),
@@ -869,6 +919,13 @@ impl StoreSession {
         };
         let root_scope = Scope::root(&scope);
         let mut events = Vec::new();
+        let mut builder = TreeBuilder::default();
+        let mut slot = self.interner.borrow_mut();
+        if Arc::strong_count(&slot) > 1 {
+            let owned = (**slot).clone();
+            *slot = Arc::new(owned);
+        }
+        let intern = Arc::get_mut(&mut slot).expect("string interner");
         let root = self.evaluate_node(
             &view,
             &view.root,
@@ -878,18 +935,57 @@ impl StoreSession {
                 depth: 0,
             },
             &mut events,
+            intern,
+            &mut builder,
         )?;
-        let ir = serde_json::json!({ "$ir": VIEW_IR_VERSION, "root": root });
         Ok((
-            ViewSnapshot {
+            BuiltView {
                 view: name.to_string(),
                 store: view.store.clone(),
                 revision,
-                ir,
-                actions: Vec::new(),
+                builder,
+                root,
             },
             events,
         ))
+    }
+
+    /// Intern action ids, write them onto the tree, and export `ir`.
+    fn seal(&self, built: BuiltView, actions: Vec<ViewAction>) -> ViewSnapshot {
+        for action in &actions {
+            self.intern(&action.id);
+        }
+        let mut tree = built
+            .builder
+            .finish(built.root, Arc::clone(&self.interner.borrow()));
+        eval_tree::attach_action_ids(&mut tree, &actions);
+        let ir = tree.to_json();
+        ViewSnapshot {
+            view: built.view,
+            store: built.store,
+            revision: built.revision,
+            tree,
+            ir,
+            actions,
+        }
+    }
+
+    fn intern(&self, value: &str) -> Interned {
+        if let Some(id) = self.interner.borrow().lookup(value) {
+            return id;
+        }
+        self.with_interner(|interner| interner.intern(value))
+    }
+
+    fn with_interner<T>(&self, body: impl FnOnce(&mut StringInterner) -> T) -> T {
+        let mut slot = self.interner.borrow_mut();
+        if Arc::strong_count(&slot) > 1 {
+            let mut owned = (**slot).clone();
+            let out = body(&mut owned);
+            *slot = Arc::new(owned);
+            return out;
+        }
+        body(Arc::get_mut(&mut slot).expect("string interner"))
     }
 
     fn find_view(&self, name: &str) -> Result<MirView, RuntimeError> {
@@ -910,13 +1006,12 @@ impl StoreSession {
         view: &MirView,
         node: &MirViewNode,
         place: &Place<'_>,
-        events: &mut Vec<BoundEvent>,
-        out: &mut Vec<JsonValue>,
+        sink: &mut ChildSink<'_>,
     ) -> Result<(), RuntimeError> {
-        self.expand_list(view, &node.key, &node.children, place, events, out)
+        self.expand_list(view, &node.key, &node.children, place, sink)
     }
 
-    /// Splices `nodes` into `out`. `struct_key` is the compiler key of their
+    /// Splices `nodes` into `sink.out`. `struct_key` is the compiler key of their
     /// parent; `place.key` is that parent's key in this render.
     fn expand_list(
         &self,
@@ -924,27 +1019,29 @@ impl StoreSession {
         struct_key: &str,
         nodes: &[MirViewNode],
         place: &Place<'_>,
-        events: &mut Vec<BoundEvent>,
-        out: &mut Vec<JsonValue>,
+        sink: &mut ChildSink<'_>,
     ) -> Result<(), RuntimeError> {
         for child in nodes {
             let suffix = child.key.strip_prefix(struct_key).unwrap_or(&child.key);
             let child_key = format!("{}{suffix}", place.key);
-            if child.when.is_some() {
+            if let Some(when) = &child.when {
+                collect_store_reads(when, sink.reads);
                 let branch = self.if_branch(view, child, &child_key, place.scope)?;
                 let branch_place = Place {
                     key: &child_key,
                     scope: place.scope,
                     depth: place.depth,
                 };
-                self.expand_list(view, &child.key, branch, &branch_place, events, out)?;
+                self.expand_list(view, &child.key, branch, &branch_place, sink)?;
                 continue;
             }
-            if child.repeat.is_some() {
-                self.expand_for(view, child, &child_key, place, events, out)?;
+            if let Some(repeat) = &child.repeat {
+                collect_store_reads(&repeat.source, sink.reads);
+                collect_store_reads(&repeat.key, sink.reads);
+                self.expand_for(view, child, &child_key, place, sink)?;
                 continue;
             }
-            out.push(self.evaluate_node(
+            sink.out.push(self.evaluate_node(
                 view,
                 child,
                 &Place {
@@ -952,7 +1049,9 @@ impl StoreSession {
                     scope: place.scope,
                     depth: place.depth,
                 },
-                events,
+                sink.events,
+                sink.intern,
+                sink.builder,
             )?);
         }
         Ok(())
@@ -964,8 +1063,7 @@ impl StoreSession {
         node: &MirViewNode,
         child_key: &str,
         place: &Place<'_>,
-        events: &mut Vec<BoundEvent>,
-        out: &mut Vec<JsonValue>,
+        sink: &mut ChildSink<'_>,
     ) -> Result<(), RuntimeError> {
         let Some(repeat) = &node.repeat else {
             return Ok(());
@@ -1019,7 +1117,7 @@ impl StoreSession {
                 scope: &row_scope,
                 depth: place.depth,
             };
-            self.evaluate_children(view, node, &row, events, out)?;
+            self.evaluate_children(view, node, &row, sink)?;
         }
         Ok(())
     }
@@ -1058,7 +1156,9 @@ impl StoreSession {
         node: &MirViewNode,
         place: &Place<'_>,
         events: &mut Vec<BoundEvent>,
-    ) -> Result<JsonValue, RuntimeError> {
+        intern: &mut StringInterner,
+        builder: &mut TreeBuilder,
+    ) -> Result<NodeId, RuntimeError> {
         let fail = |message: String| {
             session_error(format!(
                 "view '{}', element '{}': {message}",
@@ -1077,53 +1177,72 @@ impl StoreSession {
                 scope: place.scope,
                 depth: place.depth + 1,
             };
-            let mut out = self.evaluate_node(&referenced, &referenced.root, &nested, events)?;
-            out["view"] = JsonValue::from(name.clone());
-            return Ok(out);
+            let id = self.evaluate_node(
+                &referenced,
+                &referenced.root,
+                &nested,
+                events,
+                intern,
+                builder,
+            )?;
+            builder.set_view(id, intern.intern(name));
+            return Ok(id);
         }
 
-        let mut out = Map::new();
-        if let Some(prim) = &node.prim {
-            out.insert("$prim".to_string(), JsonValue::from(prim.clone()));
-        }
-        out.insert("key".to_string(), JsonValue::from(place.key));
-        if let Some(role) = &node.role {
-            out.insert("role".to_string(), JsonValue::from(role.clone()));
-        }
-        let mut props = Map::new();
+        let mut reads = BTreeSet::new();
+        let mut prop_entries = Vec::new();
+        let mut label = None;
         for (name, value) in &node.props {
+            collect_store_reads(value, &mut reads);
             let value = eval_view_value(value, place.scope)
                 .map_err(|e| fail(format!("prop '{name}': {e}")))?;
-            props.insert(name.clone(), value);
+            if name == "label" {
+                label = Some(display(&value));
+            }
+            prop_entries.push((intern.intern(name), classify_value(&value, intern)));
         }
         let mut children = Vec::new();
-        self.evaluate_children(view, node, place, events, &mut children)?;
-        let label = props
-            .get("label")
-            .and_then(JsonValue::as_str)
-            .map(str::to_string)
-            .or_else(|| first_text(&children));
-        let mut bound = Map::new();
+        self.evaluate_children(
+            view,
+            node,
+            place,
+            &mut ChildSink {
+                events,
+                reads: &mut reads,
+                builder,
+                out: &mut children,
+                intern,
+            },
+        )?;
+        if label.is_none() {
+            label = first_text_in(builder, intern, &children);
+        }
+        let mut event_entries = Vec::new();
         for (event, binding) in &node.events {
             let mut args = Map::new();
+            let mut arg_entries = Vec::new();
             for (name, value) in &binding.args {
+                collect_store_reads(value, &mut reads);
                 let value = eval_view_value(value, place.scope)
                     .map_err(|e| fail(format!("argument '{name}' of '{}': {e}", binding.target)))?;
+                arg_entries.push((intern.intern(name), classify_value(&value, intern)));
                 args.insert(name.clone(), value);
             }
-            let mut event_ir = serde_json::Map::new();
-            event_ir.insert(
-                "$action".to_string(),
-                JsonValue::from(binding.target.clone()),
-            );
-            event_ir.insert("args".to_string(), JsonValue::Object(args.clone()));
-            if !binding.payload_params.is_empty() {
-                event_ir.insert(
-                    "payload_params".to_string(),
-                    JsonValue::from(binding.payload_params.clone()),
-                );
-            }
-            bound.insert(event.clone(), JsonValue::Object(event_ir));
+            event_entries.push((
+                intern.intern(event),
+                crate::eval_tree::EventBinding {
+                    target: intern.intern(&binding.target),
+                    args: PropMap {
+                        entries: arg_entries,
+                    },
+                    payload_params: binding
+                        .payload_params
+                        .iter()
+                        .map(|param| intern.intern(param))
+                        .collect(),
+                    id: None,
+                },
+            ));
             events.push(BoundEvent {
                 key: place.key.to_string(),
                 event: event.clone(),
@@ -1134,16 +1253,21 @@ impl StoreSession {
                 label: label.clone(),
             });
         }
-        if !bound.is_empty() {
-            out.insert("events".to_string(), JsonValue::Object(bound));
-        }
-        if !props.is_empty() {
-            out.insert("props".to_string(), JsonValue::Object(props));
-        }
-        if !children.is_empty() {
-            out.insert("children".to_string(), JsonValue::Array(children));
-        }
-        Ok(JsonValue::Object(out))
+        let read_set = field_set(&reads, intern);
+        Ok(builder.push(EvalNode {
+            prim: node.prim.as_deref().map(|prim| intern.intern(prim)),
+            key: intern.intern(place.key),
+            role: node.role.as_deref().map(|role| intern.intern(role)),
+            view: None,
+            props: PropMap {
+                entries: prop_entries,
+            },
+            events: crate::eval_tree::EventMap {
+                entries: event_entries,
+            },
+            children,
+            reads: read_set,
+        }))
     }
 
     /// Assigns epochs: a binding keeps its epoch while its node stays mounted
@@ -1867,41 +1991,6 @@ fn check_lifecycle(
     Ok(())
 }
 
-/// Writes each action's id into its node's `events.<event>.id`.
-///
-/// The index keeps the last action for each `(key, event)`, matching
-/// `actions.iter().rev().find`.
-fn attach_action_ids(node: &mut JsonValue, actions: &[ViewAction]) {
-    let mut index: HashMap<(&str, &str), &str> = HashMap::with_capacity(actions.len());
-    for action in actions {
-        index.insert(
-            (action.key.as_str(), action.event.as_str()),
-            action.id.as_str(),
-        );
-    }
-    attach_action_ids_indexed(node, &index);
-}
-
-fn attach_action_ids_indexed(node: &mut JsonValue, index: &HashMap<(&str, &str), &str>) {
-    let key = node
-        .get("key")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-    if let Some(events) = node.get_mut("events").and_then(JsonValue::as_object_mut) {
-        for (event, binding) in events.iter_mut() {
-            if let Some(id) = index.get(&(key.as_str(), event.as_str())) {
-                binding["id"] = JsonValue::from(*id);
-            }
-        }
-    }
-    if let Some(children) = node.get_mut("children").and_then(JsonValue::as_array_mut) {
-        for child in children {
-            attach_action_ids_indexed(child, index);
-        }
-    }
-}
-
 fn action_id(key: &str, event: &str, epoch: u64) -> String {
     format!("{key}#{event}@{epoch}")
 }
@@ -1998,17 +2087,21 @@ fn json_type_name(value: &JsonValue) -> &'static str {
     }
 }
 
-/// The content of the first `Text` in `nodes`, depth first: a node's accessible name
+/// The content of the first `Text` in `ids`, depth first: a node's accessible name
 /// when it has no `label`.
-fn first_text(nodes: &[JsonValue]) -> Option<String> {
-    nodes.iter().find_map(|node| {
-        if node.get("$prim").and_then(JsonValue::as_str) == Some("Text")
-            && let Some(content) = node.pointer("/props/content")
+fn first_text_in(builder: &TreeBuilder, intern: &StringInterner, ids: &[NodeId]) -> Option<String> {
+    for id in ids {
+        let node = builder.node(*id);
+        if node.prim.is_some_and(|prim| intern.resolve(prim) == "Text")
+            && let Some(content) = node.props.get(intern, "content")
         {
-            return Some(display(content));
+            return Some(content.display(intern));
         }
-        first_text(node.get("children")?.as_array()?)
-    })
+        if let Some(found) = first_text_in(builder, intern, &node.children) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn display(value: &JsonValue) -> String {
@@ -2119,6 +2212,24 @@ fn type_name(value: &JsonValue) -> &'static str {
         JsonValue::Array(_) => "List",
         JsonValue::Object(_) => "Object",
     }
+}
+
+/// Outputs of expanding one element's children.
+struct ChildSink<'a> {
+    events: &'a mut Vec<BoundEvent>,
+    reads: &'a mut BTreeSet<String>,
+    builder: &'a mut TreeBuilder,
+    out: &'a mut Vec<NodeId>,
+    intern: &'a mut StringInterner,
+}
+
+/// A view evaluated into a builder, before action ids are attached.
+struct BuiltView {
+    view: String,
+    store: Option<String>,
+    revision: Option<u64>,
+    builder: TreeBuilder,
+    root: NodeId,
 }
 
 /// Where a node is being evaluated: its runtime key, the scope, and the view depth.
@@ -2297,19 +2408,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn action(key: &str, event: &str, id: &str) -> ViewAction {
-        ViewAction {
-            id: id.to_string(),
-            key: key.to_string(),
-            event: event.to_string(),
-            target: "T".into(),
-            bound_args: Map::new(),
-            payload_params: Vec::new(),
-            role: None,
-            label: None,
-        }
-    }
-
     #[test]
     fn scope_chain_inner_name_wins_and_outer_names_remain() {
         let store = json!({
@@ -2344,42 +2442,5 @@ mod tests {
         assert!(select_scope(&inner, "post.missing").is_none());
         assert!(select_scope(&inner, "").is_none());
         assert!(select_scope(&inner, ".post").is_none());
-    }
-
-    #[test]
-    fn attach_action_ids_keeps_the_last_match() {
-        let mut node = json!({
-            "key": "row",
-            "events": { "click": { "$action": "Like", "args": {} } },
-            "children": [
-                {
-                    "key": "row",
-                    "events": {
-                        "click": { "$action": "Like" },
-                        "change": { "$action": "Edit" }
-                    }
-                },
-                {
-                    "key": "other",
-                    "events": { "click": { "$action": "Nope" } }
-                }
-            ]
-        });
-        let actions = vec![
-            action("row", "click", "first"),
-            action("other", "click", "other-id"),
-            action("row", "click", "second"),
-            action("row", "change", "edit-id"),
-        ];
-        attach_action_ids(&mut node, &actions);
-        assert_eq!(node["events"]["click"]["id"], "second");
-        assert_eq!(node["children"][0]["events"]["click"]["id"], "second");
-        assert_eq!(node["children"][0]["events"]["change"]["id"], "edit-id");
-        assert_eq!(node["children"][1]["events"]["click"]["id"], "other-id");
-        assert!(
-            node["children"][1]["events"]["click"]
-                .get("missing")
-                .is_none()
-        );
     }
 }
