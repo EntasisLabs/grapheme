@@ -107,16 +107,6 @@ fn texts(node: &JsonValue) -> Vec<String> {
     out
 }
 
-fn count_nodes(node: &JsonValue) -> usize {
-    let mut n = 1;
-    if let Some(children) = node.get("children").and_then(JsonValue::as_array) {
-        for child in children {
-            n += count_nodes(child);
-        }
-    }
-    n
-}
-
 #[test]
 fn nested_for_scopes_do_not_shadow_store_fields_and_keep_action_ids() {
     let mut session = GraphemeEngine::builder()
@@ -322,14 +312,16 @@ fn median(mut samples: Vec<f64>) -> f64 {
     samples[samples.len() / 2]
 }
 
-fn time_feed(rows: usize) -> (f64, f64, f64, usize) {
+fn time_feed(rows: usize, export_ir: bool) -> (f64, f64, f64, usize) {
     let source = feed_source(rows);
     let mut session = GraphemeEngine::builder()
         .build()
         .store_session(&source)
         .unwrap_or_else(|err| panic!("compile {rows} rows: {err}"));
+    session.set_export_ir(export_ir);
     let mounted = session.mount(Some("FeedApp")).unwrap();
-    let nodes = count_nodes(&mounted.ir["root"]);
+    let nodes = mounted.tree.len();
+    drop(mounted);
     // Warm the allocator and the mounted snapshot stamp.
     std::hint::black_box(session.app_snapshot().unwrap());
 
@@ -338,7 +330,7 @@ fn time_feed(rows: usize) -> (f64, f64, f64, usize) {
         let start = Instant::now();
         let snap = session.app_snapshot().unwrap();
         let elapsed = start.elapsed().as_secs_f64() * 1_000.0;
-        assert_eq!(count_nodes(&snap.ir["root"]), nodes);
+        assert_eq!(snap.tree.len(), nodes);
         std::hint::black_box(snap);
         snapshots.push(elapsed);
     }
@@ -359,7 +351,7 @@ fn time_feed(rows: usize) -> (f64, f64, f64, usize) {
         let invoke_ms = start.elapsed().as_secs_f64() * 1_000.0;
         let after = session.app_snapshot().unwrap();
         let elapsed = start.elapsed().as_secs_f64() * 1_000.0;
-        assert_eq!(count_nodes(&after.ir["root"]), nodes);
+        assert_eq!(after.tree.len(), nodes);
         std::hint::black_box(after);
         invokes.push(invoke_ms);
         clicks.push(elapsed);
@@ -372,12 +364,16 @@ fn time_feed(rows: usize) -> (f64, f64, f64, usize) {
 #[ignore = "release bench: cargo test -p grapheme-sdk --test view_eval_perf --release -- --ignored --nocapture"]
 fn bench_feed_rows() {
     let mut samples = Vec::new();
-    for rows in [100, 500, 1_000] {
-        let (snapshot_ms, click_ms, invoke_ms, nodes) = time_feed(rows);
-        eprintln!(
-            "feed rows={rows} nodes={nodes} snapshot_ms={snapshot_ms:.3} click_ms={click_ms:.3} invoke_ms={invoke_ms:.3}"
-        );
-        samples.push((rows, snapshot_ms, click_ms));
+    for export_ir in [true, false] {
+        for rows in [100, 500, 1_000] {
+            let (snapshot_ms, click_ms, invoke_ms, nodes) = time_feed(rows, export_ir);
+            eprintln!(
+                "feed rows={rows} export_ir={export_ir} nodes={nodes} snapshot_ms={snapshot_ms:.3} click_ms={click_ms:.3} invoke_ms={invoke_ms:.3}"
+            );
+            if export_ir {
+                samples.push((rows, snapshot_ms, click_ms));
+            }
+        }
     }
     if cfg!(debug_assertions) {
         return;
