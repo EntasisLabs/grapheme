@@ -1,0 +1,1383 @@
+//! Evaluated view tree (grapheme-ui design, phase P1).
+//!
+//! [`crate::StoreSession`] builds an [`EvalTree`] instead of a `serde_json::Value`
+//! per node. [`EvalTree::to_json`] is the `grapheme-ui/1` document that
+//! [`crate::AppSnapshot::ir`] and [`crate::AppSnapshot::ir_json`] expose.
+//! Keys, action ids, and that JSON document stay as they are today.
+//!
+//! Store field values are still JSON. A typed store, so a `for` row would not
+//! touch JSON maps, is a follow-up. Row scopes already borrow the parent snapshot.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use grapheme_artifact::VIEW_IR_VERSION;
+use serde_json::{Map, Number, Value as JsonValue};
+
+use crate::store_session::ViewAction;
+
+/// Index of a string in a [`StringInterner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Interned(pub u32);
+
+/// Index of an [`EvalNode`] in an [`EvalTree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeId(pub u32);
+
+/// Session-owned string table. Snapshots share it until the next intern that
+/// happens while an older snapshot is still alive, which copies the table.
+#[derive(Debug, Clone, Default)]
+pub struct StringInterner {
+    strings: Vec<String>,
+    index: HashMap<String, u32>,
+}
+
+impl StringInterner {
+    /// The id of `value`, inserting it when it is new.
+    pub fn intern(&mut self, value: &str) -> Interned {
+        if let Some(&id) = self.index.get(value) {
+            return Interned(id);
+        }
+        let id = u32::try_from(self.strings.len()).expect("string interner overflow");
+        self.strings.push(value.to_string());
+        self.index.insert(value.to_string(), id);
+        Interned(id)
+    }
+
+    /// The id of `value` when it is already in the table.
+    pub fn lookup(&self, value: &str) -> Option<Interned> {
+        self.index.get(value).copied().map(Interned)
+    }
+
+    /// The string for `id`.
+    pub fn resolve(&self, id: Interned) -> &str {
+        self.strings
+            .get(id.0 as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+}
+
+/// One evaluated view. `nodes` is an arena; [`Self::root`] indexes it.
+///
+/// `evaluated` is false only for the placeholder left by deserialization or
+/// [`Default`]. Session snapshots set it, and [`crate::AppSnapshot::ir_json`]
+/// then exports [`Self::to_json`].
+#[derive(Debug, Clone)]
+pub struct EvalTree {
+    pub root: NodeId,
+    nodes: Vec<EvalNode>,
+    intern: Arc<StringInterner>,
+    evaluated: bool,
+}
+
+impl Default for EvalTree {
+    fn default() -> Self {
+        let mut intern = StringInterner::default();
+        let key = intern.intern("");
+        Self {
+            root: NodeId(0),
+            nodes: vec![EvalNode {
+                prim: None,
+                key,
+                role: None,
+                view: None,
+                props: PropMap::default(),
+                events: EventMap::default(),
+                children: Vec::new(),
+                reads: FieldSet::default(),
+            }],
+            intern: Arc::new(intern),
+            evaluated: false,
+        }
+    }
+}
+
+impl PartialEq for EvalTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_json() == other.to_json() && self.read_names() == other.read_names()
+    }
+}
+
+impl EvalTree {
+    /// This tree was produced by evaluation or [`Self::from_json`], not [`Default`].
+    pub fn is_evaluated(&self) -> bool {
+        self.evaluated
+    }
+
+    /// Node count, including the root.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// No nodes. The placeholder from [`Default`] has one blank node.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// The root node.
+    pub fn root(&self) -> &EvalNode {
+        self.node(self.root)
+    }
+
+    /// The node at `id`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `id` was not issued by this tree.
+    pub fn node(&self, id: NodeId) -> &EvalNode {
+        &self.nodes[id.0 as usize]
+    }
+
+    /// Every node, in arena order. Children are stored earlier than their parent.
+    pub fn nodes(&self) -> &[EvalNode] {
+        &self.nodes
+    }
+
+    /// The string for `id`.
+    pub fn resolve(&self, id: Interned) -> &str {
+        self.intern.resolve(id)
+    }
+
+    /// `{ "$ir": "grapheme-ui/1", "root": node }`, the same document as `AppSnapshot::ir`.
+    pub fn to_json(&self) -> JsonValue {
+        serde_json::json!({
+            "$ir": VIEW_IR_VERSION,
+            "root": self.node_json(self.root),
+        })
+    }
+
+    /// Parse a document from [`Self::to_json`]. Reads are empty: the JSON export
+    /// does not carry them.
+    pub fn from_json(value: &JsonValue) -> Result<Self, String> {
+        let root = value
+            .get("root")
+            .ok_or_else(|| "view document is missing root".to_string())?;
+        let mut intern = StringInterner::default();
+        let mut builder = TreeBuilder::default();
+        let root = node_from_json(root, &mut builder, &mut intern)?;
+        Ok(builder.finish(root, Arc::new(intern)))
+    }
+
+    fn read_names(&self) -> Vec<Vec<String>> {
+        self.nodes
+            .iter()
+            .map(|node| {
+                node.reads
+                    .fields
+                    .iter()
+                    .map(|id| self.resolve(*id).to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn node_json(&self, id: NodeId) -> JsonValue {
+        let node = self.node(id);
+        let mut map = Map::new();
+        if let Some(prim) = node.prim {
+            map.insert("$prim".to_string(), JsonValue::from(self.resolve(prim)));
+        }
+        if !node.children.is_empty() {
+            let children = node
+                .children
+                .iter()
+                .map(|child| self.node_json(*child))
+                .collect();
+            map.insert("children".to_string(), JsonValue::Array(children));
+        }
+        if !node.events.is_empty() {
+            map.insert("events".to_string(), node.events.to_json(&self.intern));
+        }
+        map.insert("key".to_string(), JsonValue::from(self.resolve(node.key)));
+        if !node.props.is_empty() {
+            map.insert("props".to_string(), node.props.to_json(&self.intern));
+        }
+        if let Some(role) = node.role {
+            map.insert("role".to_string(), JsonValue::from(self.resolve(role)));
+        }
+        if let Some(view) = node.view {
+            map.insert("view".to_string(), JsonValue::from(self.resolve(view)));
+        }
+        JsonValue::Object(map)
+    }
+
+    pub(crate) fn intern_mut(&mut self) -> &mut StringInterner {
+        Arc::make_mut(&mut self.intern)
+    }
+}
+
+/// A realized element. `if` and `for` are already expanded.
+#[derive(Debug, Clone)]
+pub struct EvalNode {
+    /// Element name (`Button`, `Text`, …). Absent only on a placeholder node.
+    pub prim: Option<Interned>,
+    /// Runtime identity: parent key + child name, `for` item key, or ordinal.
+    pub key: Interned,
+    pub role: Option<Interned>,
+    /// Set when this node was produced by a `$view` reference.
+    pub view: Option<Interned>,
+    pub props: PropMap,
+    pub events: EventMap,
+    pub children: Vec<NodeId>,
+    /// Store fields read while evaluating this node's props, events, and the
+    /// `if` / `for` controls it expanded. Unused until incremental eval.
+    pub reads: FieldSet,
+}
+
+impl EvalNode {
+    /// Element name, when this node has one.
+    pub fn prim<'a>(&self, tree: &'a EvalTree) -> Option<&'a str> {
+        self.prim.map(|id| tree.resolve(id))
+    }
+
+    /// Runtime key.
+    pub fn key<'a>(&self, tree: &'a EvalTree) -> &'a str {
+        tree.resolve(self.key)
+    }
+
+    /// Accessibility role from the catalog, when the element has one.
+    pub fn role<'a>(&self, tree: &'a EvalTree) -> Option<&'a str> {
+        self.role.map(|id| tree.resolve(id))
+    }
+
+    /// View name, when a `$view` reference produced this node.
+    pub fn view_name<'a>(&self, tree: &'a EvalTree) -> Option<&'a str> {
+        self.view.map(|id| tree.resolve(id))
+    }
+
+    /// Child node ids, in source order.
+    pub fn children(&self) -> &[NodeId] {
+        &self.children
+    }
+
+    /// Prop `name`, when the element set it.
+    pub fn prop<'a>(&'a self, tree: &EvalTree, name: &str) -> Option<&'a PropValue> {
+        self.props.get(&tree.intern, name)
+    }
+
+    /// String prop, when the value is a string.
+    pub fn prop_str<'a>(&self, tree: &'a EvalTree, name: &str) -> Option<&'a str> {
+        self.prop(tree, name).and_then(|value| value.as_str(tree))
+    }
+
+    /// Bool prop.
+    pub fn prop_bool(&self, tree: &EvalTree, name: &str) -> Option<bool> {
+        self.prop(tree, name).and_then(PropValue::as_bool)
+    }
+
+    /// Numeric prop as `f64`. Integers convert exactly when they fit.
+    pub fn prop_f64(&self, tree: &EvalTree, name: &str) -> Option<f64> {
+        self.prop(tree, name).and_then(PropValue::as_f64)
+    }
+
+    /// The text a label would show for this prop: strings unquoted, everything
+    /// else in compact JSON.
+    pub fn prop_display(&self, tree: &EvalTree, name: &str) -> Option<String> {
+        self.prop(tree, name)
+            .map(|value| value.display(&tree.intern))
+    }
+
+    /// Binding for `event` (`click`, `change`, …).
+    pub fn event<'a>(&'a self, tree: &EvalTree, event: &str) -> Option<&'a EventBinding> {
+        self.events.get(&tree.intern, event)
+    }
+
+    /// Action id written onto `event`, after binding epochs are assigned.
+    pub fn event_id<'a>(&self, tree: &'a EvalTree, event: &str) -> Option<&'a str> {
+        self.event(tree, event)
+            .and_then(|binding| binding.id)
+            .map(|id| tree.resolve(id))
+    }
+
+    /// Store fields recorded in [`Self::reads`].
+    pub fn read_fields<'a>(&self, tree: &'a EvalTree) -> Vec<&'a str> {
+        self.reads
+            .fields
+            .iter()
+            .map(|id| tree.resolve(*id))
+            .collect()
+    }
+}
+
+/// Props keyed by interned name. Lookup is by the name string.
+#[derive(Debug, Clone, Default)]
+pub struct PropMap {
+    pub(crate) entries: Vec<(Interned, PropValue)>,
+}
+
+impl PropMap {
+    /// No props.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// `(name, value)` in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = (Interned, &PropValue)> {
+        self.entries.iter().map(|(name, value)| (*name, value))
+    }
+
+    pub(crate) fn get<'a>(&'a self, intern: &StringInterner, name: &str) -> Option<&'a PropValue> {
+        self.entries
+            .iter()
+            .find(|(id, _)| intern.resolve(*id) == name)
+            .map(|(_, value)| value)
+    }
+
+    fn to_json(&self, intern: &StringInterner) -> JsonValue {
+        let mut map = Map::new();
+        for (name, value) in &self.entries {
+            map.insert(intern.resolve(*name).to_string(), value.to_json(intern));
+        }
+        JsonValue::Object(map)
+    }
+
+    fn from_object(map: &Map<String, JsonValue>, intern: &mut StringInterner) -> Self {
+        let mut entries = Vec::with_capacity(map.len());
+        for (name, value) in map {
+            entries.push((intern.intern(name), classify_value(value, intern)));
+        }
+        Self { entries }
+    }
+}
+
+/// One bound event. `id` is filled when epochs are assigned
+/// (`nodeKey#event@epoch`).
+#[derive(Debug, Clone)]
+pub struct EventBinding {
+    pub target: Interned,
+    pub args: PropMap,
+    pub payload_params: Vec<Interned>,
+    pub id: Option<Interned>,
+}
+
+impl EventBinding {
+    /// Mutation or task this event calls.
+    pub fn target<'a>(&self, tree: &'a EvalTree) -> &'a str {
+        tree.resolve(self.target)
+    }
+
+    /// Action id, once the snapshot has been bound.
+    pub fn action_id<'a>(&self, tree: &'a EvalTree) -> Option<&'a str> {
+        self.id.map(|id| tree.resolve(id))
+    }
+
+    /// Payload parameter names the event expects at invoke time.
+    pub fn payload_params<'a>(&self, tree: &'a EvalTree) -> Vec<&'a str> {
+        self.payload_params
+            .iter()
+            .map(|id| tree.resolve(*id))
+            .collect()
+    }
+}
+
+/// Events keyed by interned event name.
+#[derive(Debug, Clone, Default)]
+pub struct EventMap {
+    pub(crate) entries: Vec<(Interned, EventBinding)>,
+}
+
+impl EventMap {
+    /// No events.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// `(event, binding)` in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = (Interned, &EventBinding)> {
+        self.entries.iter().map(|(name, binding)| (*name, binding))
+    }
+
+    pub(crate) fn get<'a>(
+        &'a self,
+        intern: &StringInterner,
+        name: &str,
+    ) -> Option<&'a EventBinding> {
+        self.entries
+            .iter()
+            .find(|(id, _)| intern.resolve(*id) == name)
+            .map(|(_, binding)| binding)
+    }
+
+    fn to_json(&self, intern: &StringInterner) -> JsonValue {
+        let mut map = Map::new();
+        for (name, binding) in &self.entries {
+            let mut event = Map::new();
+            event.insert(
+                "$action".to_string(),
+                JsonValue::from(intern.resolve(binding.target)),
+            );
+            event.insert("args".to_string(), binding.args.to_json(intern));
+            if let Some(id) = binding.id {
+                event.insert("id".to_string(), JsonValue::from(intern.resolve(id)));
+            }
+            if !binding.payload_params.is_empty() {
+                let params = binding
+                    .payload_params
+                    .iter()
+                    .map(|id| JsonValue::from(intern.resolve(*id)))
+                    .collect();
+                event.insert("payload_params".to_string(), JsonValue::Array(params));
+            }
+            map.insert(intern.resolve(*name).to_string(), JsonValue::Object(event));
+        }
+        JsonValue::Object(map)
+    }
+
+    fn from_object(
+        map: &Map<String, JsonValue>,
+        intern: &mut StringInterner,
+    ) -> Result<Self, String> {
+        let mut entries = Vec::with_capacity(map.len());
+        for (name, value) in map {
+            let binding = value
+                .as_object()
+                .ok_or_else(|| format!("event '{name}' is not an object"))?;
+            let target = binding
+                .get("$action")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| format!("event '{name}' is missing $action"))?;
+            let args = match binding.get("args").and_then(JsonValue::as_object) {
+                Some(args) => PropMap::from_object(args, intern),
+                None => PropMap::default(),
+            };
+            let payload_params = match binding.get("payload_params").and_then(JsonValue::as_array) {
+                Some(params) => params
+                    .iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(|param| intern.intern(param))
+                    .collect(),
+                None => Vec::new(),
+            };
+            let id = binding
+                .get("id")
+                .and_then(JsonValue::as_str)
+                .map(|text| intern.intern(text));
+            entries.push((
+                intern.intern(name),
+                EventBinding {
+                    target: intern.intern(target),
+                    args,
+                    payload_params,
+                    id,
+                },
+            ));
+        }
+        Ok(Self { entries })
+    }
+}
+
+/// Store fields a node read. Names are interned and sorted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldSet {
+    fields: Vec<Interned>,
+}
+
+impl FieldSet {
+    /// No recorded reads.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// Field names, in sorted order.
+    pub fn iter<'a>(&'a self, tree: &'a EvalTree) -> impl Iterator<Item = &'a str> {
+        self.fields.iter().map(|id| tree.resolve(*id))
+    }
+}
+
+/// A prop value. Style blocks and theme colours are slotted; other objects
+/// are [`Self::Record`] so the JSON export stays byte-identical.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PropValue {
+    /// JSON null.
+    Unit,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(Interned),
+    Color(Color),
+    /// A one-key tagged object whose key starts with `$` (`{"$expr_error": …}`).
+    /// Theme roles use [`Self::Color`] instead.
+    Enum(Interned, Interned),
+    List(Vec<PropValue>),
+    Style(Box<StyleSlots>),
+    /// A JSON object that is not a style block or a tagged colour.
+    Record(Vec<(Interned, PropValue)>),
+}
+
+impl PropValue {
+    /// Bool, when this value is one.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Integer, when this value is one.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Number as `f64`.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(value) => Some(*value as f64),
+            Self::Float(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// String contents, when this value is a string.
+    pub fn as_str<'a>(&self, tree: &'a EvalTree) -> Option<&'a str> {
+        match self {
+            Self::String(id) => Some(tree.resolve(*id)),
+            _ => None,
+        }
+    }
+
+    /// Style block, when this value is one.
+    pub fn as_style(&self) -> Option<&StyleSlots> {
+        match self {
+            Self::Style(style) => Some(style.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Colour, when this value is a theme role or a hex literal.
+    pub fn as_color(&self) -> Option<&Color> {
+        match self {
+            Self::Color(color) => Some(color),
+            _ => None,
+        }
+    }
+
+    /// Label text: a string is unquoted; every other value is compact JSON.
+    pub fn display(&self, intern: &StringInterner) -> String {
+        match self {
+            Self::String(id) => intern.resolve(*id).to_string(),
+            other => other.to_json(intern).to_string(),
+        }
+    }
+
+    fn to_json(&self, intern: &StringInterner) -> JsonValue {
+        match self {
+            Self::Unit => JsonValue::Null,
+            Self::Bool(value) => JsonValue::from(*value),
+            Self::Int(value) => JsonValue::from(*value),
+            Self::Float(value) => JsonValue::from(*value),
+            Self::String(id) => JsonValue::from(intern.resolve(*id)),
+            Self::Color(color) => color.to_json(intern),
+            Self::Enum(tag, variant) => {
+                let mut map = Map::new();
+                map.insert(
+                    intern.resolve(*tag).to_string(),
+                    JsonValue::from(intern.resolve(*variant)),
+                );
+                JsonValue::Object(map)
+            }
+            Self::List(items) => {
+                JsonValue::Array(items.iter().map(|item| item.to_json(intern)).collect())
+            }
+            Self::Style(style) => style.to_json(intern),
+            Self::Record(fields) => {
+                let mut map = Map::new();
+                for (name, value) in fields {
+                    map.insert(intern.resolve(*name).to_string(), value.to_json(intern));
+                }
+                JsonValue::Object(map)
+            }
+        }
+    }
+}
+
+/// A theme role or an authored hex colour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Color {
+    /// `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa`. `literal` is the source text.
+    Rgba(Rgba),
+    /// `{ "$role": name }`.
+    Role(Interned),
+}
+
+impl Color {
+    /// Theme role name.
+    pub fn role<'a>(&self, tree: &'a EvalTree) -> Option<&'a str> {
+        match self {
+            Self::Role(id) => Some(tree.resolve(*id)),
+            Self::Rgba(_) => None,
+        }
+    }
+
+    fn to_json(&self, intern: &StringInterner) -> JsonValue {
+        match self {
+            Self::Rgba(rgba) => JsonValue::from(intern.resolve(rgba.literal)),
+            Self::Role(role) => {
+                let mut map = Map::new();
+                map.insert("$role".to_string(), JsonValue::from(intern.resolve(*role)));
+                JsonValue::Object(map)
+            }
+        }
+    }
+}
+
+/// sRGB channels from a hex literal. `literal` keeps the original spelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+    pub literal: Interned,
+}
+
+/// An integer or a float, so `4` and `4.0` export as different JSON.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StyleNumber {
+    Int(i64),
+    Float(f64),
+}
+
+impl StyleNumber {
+    /// The number as `f64`.
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(value) => value as f64,
+            Self::Float(value) => value,
+        }
+    }
+
+    fn to_json(self) -> JsonValue {
+        match self {
+            Self::Int(value) => JsonValue::from(value),
+            Self::Float(value) => JsonValue::from(value),
+        }
+    }
+
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        let number = value.as_number()?;
+        if let Some(int) = number.as_i64() {
+            Some(Self::Int(int))
+        } else {
+            number.as_f64().map(Self::Float)
+        }
+    }
+}
+
+/// `width` or `height`: `fill`, `hug`, or a length in px.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StyleSize {
+    Fill,
+    Hug,
+    Px(StyleNumber),
+}
+
+impl StyleSize {
+    fn to_json(self) -> JsonValue {
+        match self {
+            Self::Fill => JsonValue::from("fill"),
+            Self::Hug => JsonValue::from("hug"),
+            Self::Px(length) => length.to_json(),
+        }
+    }
+}
+
+/// `min` or `max`: optional width and height in px.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StyleEdges {
+    pub width: Option<StyleNumber>,
+    pub height: Option<StyleNumber>,
+}
+
+impl StyleEdges {
+    fn to_json(self) -> JsonValue {
+        let mut map = Map::new();
+        if let Some(width) = self.width {
+            map.insert("width".to_string(), width.to_json());
+        }
+        if let Some(height) = self.height {
+            map.insert("height".to_string(), height.to_json());
+        }
+        JsonValue::Object(map)
+    }
+}
+
+/// `padding`: one length, or per-edge insets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StylePadding {
+    Uniform(StyleNumber),
+    Edges {
+        top: Option<StyleNumber>,
+        right: Option<StyleNumber>,
+        bottom: Option<StyleNumber>,
+        left: Option<StyleNumber>,
+    },
+}
+
+impl StylePadding {
+    fn to_json(self) -> JsonValue {
+        match self {
+            Self::Uniform(length) => length.to_json(),
+            Self::Edges {
+                top,
+                right,
+                bottom,
+                left,
+            } => {
+                let mut map = Map::new();
+                if let Some(top) = top {
+                    map.insert("top".to_string(), top.to_json());
+                }
+                if let Some(right) = right {
+                    map.insert("right".to_string(), right.to_json());
+                }
+                if let Some(bottom) = bottom {
+                    map.insert("bottom".to_string(), bottom.to_json());
+                }
+                if let Some(left) = left {
+                    map.insert("left".to_string(), left.to_json());
+                }
+                JsonValue::Object(map)
+            }
+        }
+    }
+}
+
+/// Font weight: a name (`regular`, `bold`, …) or a step from 100 to 900.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleWeight {
+    Named(Interned),
+    Steps(i64),
+}
+
+impl StyleWeight {
+    fn to_json(self, intern: &StringInterner) -> JsonValue {
+        match self {
+            Self::Named(name) => JsonValue::from(intern.resolve(name)),
+            Self::Steps(steps) => JsonValue::from(steps),
+        }
+    }
+}
+
+/// A `style { }` block after evaluation. Absent fields were not set.
+/// Interaction states are nested blocks with the same slots.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StyleSlots {
+    pub width: Option<StyleSize>,
+    pub height: Option<StyleSize>,
+    pub min: Option<StyleEdges>,
+    pub max: Option<StyleEdges>,
+    pub padding: Option<StylePadding>,
+    pub gap: Option<StyleNumber>,
+    pub align: Option<Interned>,
+    pub justify: Option<Interned>,
+    pub fill: Option<Color>,
+    pub color: Option<Color>,
+    pub size: Option<StyleNumber>,
+    pub weight: Option<StyleWeight>,
+    pub hover: Option<Box<StyleSlots>>,
+    pub pressed: Option<Box<StyleSlots>>,
+    pub focused: Option<Box<StyleSlots>>,
+    pub disabled: Option<Box<StyleSlots>>,
+}
+
+impl StyleSlots {
+    fn to_json(&self, intern: &StringInterner) -> JsonValue {
+        let mut map = Map::new();
+        if let Some(align) = self.align {
+            map.insert("align".to_string(), JsonValue::from(intern.resolve(align)));
+        }
+        if let Some(color) = &self.color {
+            map.insert("color".to_string(), color.to_json(intern));
+        }
+        if let Some(disabled) = &self.disabled {
+            map.insert("disabled".to_string(), disabled.to_json(intern));
+        }
+        if let Some(fill) = &self.fill {
+            map.insert("fill".to_string(), fill.to_json(intern));
+        }
+        if let Some(focused) = &self.focused {
+            map.insert("focused".to_string(), focused.to_json(intern));
+        }
+        if let Some(gap) = self.gap {
+            map.insert("gap".to_string(), gap.to_json());
+        }
+        if let Some(height) = self.height {
+            map.insert("height".to_string(), height.to_json());
+        }
+        if let Some(hover) = &self.hover {
+            map.insert("hover".to_string(), hover.to_json(intern));
+        }
+        if let Some(justify) = self.justify {
+            map.insert(
+                "justify".to_string(),
+                JsonValue::from(intern.resolve(justify)),
+            );
+        }
+        if let Some(max) = self.max {
+            map.insert("max".to_string(), max.to_json());
+        }
+        if let Some(min) = self.min {
+            map.insert("min".to_string(), min.to_json());
+        }
+        if let Some(padding) = self.padding {
+            map.insert("padding".to_string(), padding.to_json());
+        }
+        if let Some(pressed) = &self.pressed {
+            map.insert("pressed".to_string(), pressed.to_json(intern));
+        }
+        if let Some(size) = self.size {
+            map.insert("size".to_string(), size.to_json());
+        }
+        if let Some(weight) = self.weight {
+            map.insert("weight".to_string(), weight.to_json(intern));
+        }
+        if let Some(width) = self.width {
+            map.insert("width".to_string(), width.to_json());
+        }
+        JsonValue::Object(map)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TreeBuilder {
+    nodes: Vec<EvalNode>,
+}
+
+impl TreeBuilder {
+    pub(crate) fn push(&mut self, node: EvalNode) -> NodeId {
+        let id = NodeId(u32::try_from(self.nodes.len()).expect("view tree overflow"));
+        self.nodes.push(node);
+        id
+    }
+
+    pub(crate) fn node(&self, id: NodeId) -> &EvalNode {
+        &self.nodes[id.0 as usize]
+    }
+
+    pub(crate) fn set_view(&mut self, id: NodeId, view: Interned) {
+        self.nodes[id.0 as usize].view = Some(view);
+    }
+
+    pub(crate) fn finish(self, root: NodeId, intern: Arc<StringInterner>) -> EvalTree {
+        EvalTree {
+            root,
+            nodes: self.nodes,
+            intern,
+            evaluated: true,
+        }
+    }
+}
+
+/// Classify an evaluated JSON value. Style-shaped objects become [`PropValue::Style`].
+pub(crate) fn classify_value(value: &JsonValue, intern: &mut StringInterner) -> PropValue {
+    match value {
+        JsonValue::Null => PropValue::Unit,
+        JsonValue::Bool(value) => PropValue::Bool(*value),
+        JsonValue::Number(number) => classify_number(number),
+        JsonValue::String(text) => PropValue::String(intern.intern(text)),
+        JsonValue::Array(items) => PropValue::List(
+            items
+                .iter()
+                .map(|item| classify_value(item, intern))
+                .collect(),
+        ),
+        JsonValue::Object(map) => classify_object(map, intern),
+    }
+}
+
+fn classify_number(number: &Number) -> PropValue {
+    if let Some(int) = number.as_i64() {
+        PropValue::Int(int)
+    } else if let Some(float) = number.as_f64() {
+        PropValue::Float(float)
+    } else {
+        PropValue::Unit
+    }
+}
+
+fn classify_object(map: &Map<String, JsonValue>, intern: &mut StringInterner) -> PropValue {
+    if let Some(color) = tagged_color(map, intern) {
+        return PropValue::Color(color);
+    }
+    if let Some(tagged) = tagged_enum(map, intern) {
+        return PropValue::Enum(tagged.0, tagged.1);
+    }
+    if let Some(style) = try_style(map, intern) {
+        return PropValue::Style(Box::new(style));
+    }
+    let mut fields = Vec::with_capacity(map.len());
+    for (name, value) in map {
+        fields.push((intern.intern(name), classify_value(value, intern)));
+    }
+    PropValue::Record(fields)
+}
+
+fn tagged_color(map: &Map<String, JsonValue>, intern: &mut StringInterner) -> Option<Color> {
+    if map.len() != 1 {
+        return None;
+    }
+    let role = map.get("$role")?.as_str()?;
+    Some(Color::Role(intern.intern(role)))
+}
+
+fn tagged_enum(
+    map: &Map<String, JsonValue>,
+    intern: &mut StringInterner,
+) -> Option<(Interned, Interned)> {
+    if map.len() != 1 {
+        return None;
+    }
+    let (key, value) = map.iter().next()?;
+    if !key.starts_with('$') || key == "$role" {
+        return None;
+    }
+    let variant = value.as_str()?;
+    Some((intern.intern(key), intern.intern(variant)))
+}
+
+fn try_style(map: &Map<String, JsonValue>, intern: &mut StringInterner) -> Option<StyleSlots> {
+    let mut style = StyleSlots::default();
+    for (key, value) in map {
+        match key.as_str() {
+            "width" => style.width = Some(parse_size(value)?),
+            "height" => style.height = Some(parse_size(value)?),
+            "min" => style.min = Some(parse_edges(value)?),
+            "max" => style.max = Some(parse_edges(value)?),
+            "padding" => style.padding = Some(parse_padding(value)?),
+            "gap" => style.gap = Some(StyleNumber::from_json(value)?),
+            "align" => style.align = Some(intern.intern(value.as_str()?)),
+            "justify" => style.justify = Some(intern.intern(value.as_str()?)),
+            "fill" => style.fill = Some(parse_color(value, intern)?),
+            "color" => style.color = Some(parse_color(value, intern)?),
+            "size" => style.size = Some(StyleNumber::from_json(value)?),
+            "weight" => style.weight = Some(parse_weight(value, intern)?),
+            "hover" => style.hover = Some(Box::new(try_style(value.as_object()?, intern)?)),
+            "pressed" => style.pressed = Some(Box::new(try_style(value.as_object()?, intern)?)),
+            "focused" => style.focused = Some(Box::new(try_style(value.as_object()?, intern)?)),
+            "disabled" => style.disabled = Some(Box::new(try_style(value.as_object()?, intern)?)),
+            _ => return None,
+        }
+    }
+    Some(style)
+}
+
+fn parse_size(value: &JsonValue) -> Option<StyleSize> {
+    match value {
+        JsonValue::String(text) if text == "fill" => Some(StyleSize::Fill),
+        JsonValue::String(text) if text == "hug" => Some(StyleSize::Hug),
+        JsonValue::Number(_) => Some(StyleSize::Px(StyleNumber::from_json(value)?)),
+        _ => None,
+    }
+}
+
+fn parse_edges(value: &JsonValue) -> Option<StyleEdges> {
+    let map = value.as_object()?;
+    let mut edges = StyleEdges::default();
+    for (key, value) in map {
+        match key.as_str() {
+            "width" => edges.width = Some(StyleNumber::from_json(value)?),
+            "height" => edges.height = Some(StyleNumber::from_json(value)?),
+            _ => return None,
+        }
+    }
+    if edges.width.is_none() && edges.height.is_none() {
+        return None;
+    }
+    Some(edges)
+}
+
+fn parse_padding(value: &JsonValue) -> Option<StylePadding> {
+    if let Some(length) = StyleNumber::from_json(value) {
+        return Some(StylePadding::Uniform(length));
+    }
+    let map = value.as_object()?;
+    let mut top = None;
+    let mut right = None;
+    let mut bottom = None;
+    let mut left = None;
+    for (key, value) in map {
+        let length = StyleNumber::from_json(value)?;
+        match key.as_str() {
+            "top" => top = Some(length),
+            "right" => right = Some(length),
+            "bottom" => bottom = Some(length),
+            "left" => left = Some(length),
+            _ => return None,
+        }
+    }
+    Some(StylePadding::Edges {
+        top,
+        right,
+        bottom,
+        left,
+    })
+}
+
+fn parse_color(value: &JsonValue, intern: &mut StringInterner) -> Option<Color> {
+    if let Some(map) = value.as_object() {
+        return tagged_color(map, intern);
+    }
+    let text = value.as_str()?;
+    let (r, g, b, a) = parse_hex(text)?;
+    Some(Color::Rgba(Rgba {
+        r,
+        g,
+        b,
+        a,
+        literal: intern.intern(text),
+    }))
+}
+
+fn parse_weight(value: &JsonValue, intern: &mut StringInterner) -> Option<StyleWeight> {
+    match value {
+        JsonValue::String(text) => Some(StyleWeight::Named(intern.intern(text))),
+        JsonValue::Number(number) => number.as_i64().map(StyleWeight::Steps),
+        _ => None,
+    }
+}
+
+fn parse_hex(text: &str) -> Option<(u8, u8, u8, u8)> {
+    let hex = text.strip_prefix('#')?;
+    if !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    let channel = |slice: &str| u8::from_str_radix(slice, 16).ok();
+    match hex.len() {
+        3 | 4 => {
+            let chars: Vec<char> = hex.chars().collect();
+            let nibble = |index: usize| {
+                let value = chars.get(index)?.to_digit(16)?;
+                Some((value * 17) as u8)
+            };
+            Some((
+                nibble(0)?,
+                nibble(1)?,
+                nibble(2)?,
+                if chars.len() == 4 { nibble(3)? } else { 255 },
+            ))
+        }
+        6 | 8 => Some((
+            channel(&hex[0..2])?,
+            channel(&hex[2..4])?,
+            channel(&hex[4..6])?,
+            if hex.len() == 8 {
+                channel(&hex[6..8])?
+            } else {
+                255
+            },
+        )),
+        _ => None,
+    }
+}
+
+fn node_from_json(
+    value: &JsonValue,
+    builder: &mut TreeBuilder,
+    intern: &mut StringInterner,
+) -> Result<NodeId, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "view node is not an object".to_string())?;
+    let prim = obj
+        .get("$prim")
+        .and_then(JsonValue::as_str)
+        .map(|text| intern.intern(text));
+    let key = intern.intern(obj.get("key").and_then(JsonValue::as_str).unwrap_or(""));
+    let role = obj
+        .get("role")
+        .and_then(JsonValue::as_str)
+        .map(|text| intern.intern(text));
+    let view = obj
+        .get("view")
+        .and_then(JsonValue::as_str)
+        .map(|text| intern.intern(text));
+    let props = match obj.get("props").and_then(JsonValue::as_object) {
+        Some(map) => PropMap::from_object(map, intern),
+        None => PropMap::default(),
+    };
+    let events = match obj.get("events").and_then(JsonValue::as_object) {
+        Some(map) => EventMap::from_object(map, intern)?,
+        None => EventMap::default(),
+    };
+    let mut children = Vec::new();
+    if let Some(list) = obj.get("children").and_then(JsonValue::as_array) {
+        for child in list {
+            children.push(node_from_json(child, builder, intern)?);
+        }
+    }
+    Ok(builder.push(EvalNode {
+        prim,
+        key,
+        role,
+        view,
+        props,
+        events,
+        children,
+        reads: FieldSet::default(),
+    }))
+}
+
+/// Store fields named by `$var` paths and `{$state.field}` interpolations in
+/// an unevaluated expression. Loop bindings (no `state.` prefix) are skipped.
+pub(crate) fn collect_store_reads(value: &JsonValue, out: &mut BTreeSet<String>) {
+    match value {
+        JsonValue::Array(items) => {
+            for item in items {
+                collect_store_reads(item, out);
+            }
+        }
+        JsonValue::Object(map) => {
+            if map.len() == 1
+                && let Some(path) = map.get("$var").and_then(JsonValue::as_str)
+                && let Some(field) = store_field(path)
+            {
+                out.insert(field);
+            }
+            for child in map.values() {
+                collect_store_reads(child, out);
+            }
+        }
+        JsonValue::String(text) => collect_interpolation_reads(text, out),
+        _ => {}
+    }
+}
+
+fn store_field(path: &str) -> Option<String> {
+    let path = path.strip_prefix("state.")?;
+    let head = path.split('.').next().unwrap_or("");
+    if head.is_empty() {
+        None
+    } else {
+        Some(head.to_string())
+    }
+}
+
+fn collect_interpolation_reads(text: &str, out: &mut BTreeSet<String>) {
+    let mut rest = text;
+    while let Some(pos) = rest.find("{$") {
+        rest = &rest[pos + 2..];
+        let end = rest.find('}').unwrap_or(rest.len());
+        if let Some(field) = store_field(&rest[..end]) {
+            out.insert(field);
+        }
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+}
+
+pub(crate) fn field_set(names: &BTreeSet<String>, intern: &mut StringInterner) -> FieldSet {
+    FieldSet {
+        fields: names.iter().map(|name| intern.intern(name)).collect(),
+    }
+}
+
+/// Write each action id onto the matching node's event. The last action for a
+/// `(key, event)` wins, matching the previous scan from the end of the list.
+pub(crate) fn attach_action_ids(tree: &mut EvalTree, actions: &[ViewAction]) {
+    let mut index: HashMap<(&str, &str), Interned> = HashMap::with_capacity(actions.len());
+    for action in actions {
+        let id = if let Some(id) = tree.intern.lookup(&action.id) {
+            id
+        } else {
+            tree.intern_mut().intern(&action.id)
+        };
+        index.insert((action.key.as_str(), action.event.as_str()), id);
+    }
+    let mut updates = Vec::new();
+    {
+        let intern = &tree.intern;
+        for (node_index, node) in tree.nodes.iter().enumerate() {
+            let key = intern.resolve(node.key);
+            for (event_index, (event, _)) in node.events.entries.iter().enumerate() {
+                let event = intern.resolve(*event);
+                if let Some(id) = index.get(&(key, event)) {
+                    updates.push((node_index, event_index, *id));
+                }
+            }
+        }
+    }
+    for (node_index, event_index, id) in updates {
+        tree.nodes[node_index].events.entries[event_index].1.id = Some(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn round_trip(value: &JsonValue) -> JsonValue {
+        let mut intern = StringInterner::default();
+        classify_value(value, &mut intern).to_json(&intern)
+    }
+
+    #[test]
+    fn style_color_and_records_round_trip() {
+        let style = json!({
+            "width": "fill",
+            "height": 12.5,
+            "min": { "width": 10 },
+            "padding": { "top": 1, "right": 2, "bottom": 3, "left": 4 },
+            "gap": 4,
+            "align": "center",
+            "justify": "space_between",
+            "fill": { "$role": "bg" },
+            "color": "#abc",
+            "size": 13,
+            "weight": "bold",
+            "hover": { "color": { "$role": "text" }, "weight": 600 }
+        });
+        assert_eq!(round_trip(&style), style);
+        assert_eq!(round_trip(&json!(null)), JsonValue::Null);
+        assert_eq!(round_trip(&json!(true)), json!(true));
+        assert_eq!(round_trip(&json!("#abc")), json!("#abc"));
+        assert_eq!(round_trip(&json!([1, "a", false])), json!([1, "a", false]));
+        assert_eq!(
+            round_trip(&json!({"label": "Like", "gap": 4})),
+            json!({"label": "Like", "gap": 4})
+        );
+        assert_eq!(round_trip(&json!({"$role": "bg"})), json!({"$role": "bg"}));
+        assert_eq!(round_trip(&json!({"padding": 4})), json!({"padding": 4}));
+
+        let mut intern = StringInterner::default();
+        let color = classify_value(&json!("#abc"), &mut intern);
+        // A bare string stays a string. Hex is a colour only inside a style slot.
+        assert!(matches!(color, PropValue::String(_)));
+        let styled = classify_value(&json!({"color": "#abc"}), &mut intern);
+        let PropValue::Style(slots) = styled else {
+            panic!("style");
+        };
+        let Color::Rgba(rgba) = slots.color.clone().unwrap() else {
+            panic!("rgba");
+        };
+        assert_eq!((rgba.r, rgba.g, rgba.b, rgba.a), (0xaa, 0xbb, 0xcc, 255));
+        assert_eq!(intern.resolve(rgba.literal), "#abc");
+    }
+
+    #[test]
+    fn document_round_trip_keeps_events_children_and_view() {
+        let doc = json!({
+            "$ir": "grapheme-ui/1",
+            "root": {
+                "$prim": "Column",
+                "children": [
+                    {
+                        "$prim": "Row",
+                        "key": "CounterView/footer",
+                        "view": "Footer",
+                        "children": [
+                            {
+                                "$prim": "Text",
+                                "key": "CounterView/footer/0",
+                                "props": { "content": "footer" },
+                                "role": "text"
+                            }
+                        ],
+                        "role": "group"
+                    }
+                ],
+                "events": {
+                    "click": {
+                        "$action": "Increment",
+                        "args": { "by": 1 },
+                        "id": "CounterView/add#click@1"
+                    }
+                },
+                "key": "CounterView",
+                "props": { "gap": 4 },
+                "role": "group"
+            }
+        });
+        let tree = EvalTree::from_json(&doc).unwrap();
+        assert_eq!(tree.to_json(), doc);
+        assert_eq!(tree.root().key(&tree), "CounterView");
+        assert_eq!(
+            tree.root().event_id(&tree, "click"),
+            Some("CounterView/add#click@1")
+        );
+        let footer = tree.node(tree.root().children()[0]);
+        assert_eq!(footer.view_name(&tree), Some("Footer"));
+    }
+
+    #[test]
+    fn attach_action_ids_keeps_the_last_match() {
+        let doc = json!({
+            "$ir": "grapheme-ui/1",
+            "root": {
+                "key": "row",
+                "events": { "click": { "$action": "Like", "args": {} } },
+                "children": [
+                    {
+                        "key": "row",
+                        "events": {
+                            "click": { "$action": "Like" },
+                            "change": { "$action": "Edit" }
+                        }
+                    },
+                    {
+                        "key": "other",
+                        "events": { "click": { "$action": "Nope" } }
+                    }
+                ]
+            }
+        });
+        let mut tree = EvalTree::from_json(&doc).unwrap();
+        let actions = [
+            action("row", "click", "first"),
+            action("other", "click", "other-id"),
+            action("row", "click", "second"),
+            action("row", "change", "edit-id"),
+        ];
+        attach_action_ids(&mut tree, &actions);
+        let json = tree.to_json();
+        assert_eq!(json["root"]["events"]["click"]["id"], "second");
+        assert_eq!(
+            json["root"]["children"][0]["events"]["click"]["id"],
+            "second"
+        );
+        assert_eq!(
+            json["root"]["children"][0]["events"]["change"]["id"],
+            "edit-id"
+        );
+        assert_eq!(
+            json["root"]["children"][1]["events"]["click"]["id"],
+            "other-id"
+        );
+    }
+
+    fn action(key: &str, event: &str, id: &str) -> ViewAction {
+        ViewAction {
+            id: id.to_string(),
+            key: key.to_string(),
+            event: event.to_string(),
+            target: "T".into(),
+            bound_args: Map::new(),
+            payload_params: Vec::new(),
+            role: None,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn store_reads_skip_loop_bindings() {
+        let expr = json!({
+            "$expr": {
+                "op": "+",
+                "args": [
+                    { "$var": "state.count" },
+                    { "$var": "item.likes" },
+                    "{$state.name}-{$item.id}"
+                ]
+            }
+        });
+        let mut reads = BTreeSet::new();
+        collect_store_reads(&expr, &mut reads);
+        assert_eq!(
+            reads.into_iter().collect::<Vec<_>>(),
+            vec!["count".to_string(), "name".to_string()]
+        );
+    }
+}
