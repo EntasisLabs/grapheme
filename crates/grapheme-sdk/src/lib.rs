@@ -614,6 +614,18 @@ impl GraphemeStoreSession {
         Ok(self.session.app_snapshot()?)
     }
 
+    /// When `export` is false, [`Self::render`] and [`Self::app_snapshot`] skip
+    /// the JSON export and leave `ir` as JSON null. `ir_json()` still builds
+    /// it from the typed tree. The default is `true`.
+    pub fn set_export_ir(&mut self, export: bool) {
+        self.session.set_export_ir(export);
+    }
+
+    /// Whether snapshots materialize `ir`. See [`Self::set_export_ir`].
+    pub fn export_ir(&self) -> bool {
+        self.session.export_ir()
+    }
+
     /// Invokes an action id from a rendered view's current action list, or an
     /// `expose:<Name>` action from a mounted UI glyph. An id whose binding
     /// epoch is no longer current fails with `stale_action`.

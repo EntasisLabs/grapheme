@@ -491,3 +491,54 @@ view CounterView on Counter {
         json!({"$role": "text_secondary"})
     );
 }
+
+#[test]
+fn export_ir_off_leaves_ir_null_and_ir_json_matches() {
+    let mut exported = session();
+    let mut skipped = session();
+    skipped.set_export_ir(false);
+    assert!(!skipped.export_ir());
+
+    let full = exported.render("CounterView").unwrap();
+    let lean = skipped.render("CounterView").unwrap();
+    assert!(full.ir.is_object());
+    assert!(lean.ir.is_null());
+    assert!(lean.tree.is_evaluated());
+    assert_eq!(lean.ir_json(), full.ir);
+    assert_eq!(lean.tree, full.tree);
+
+    let mut mounted = GraphemeEngine::builder()
+        .build()
+        .store_session(
+            r#"
+state Counter { count: Int = 0 }
+mutation Increment on Counter { apply { count: $count + 1 } }
+view CounterView on Counter {
+  Button(label: "Increment") { on click: Increment }
+}
+glyph CounterApp on Counter {
+  expose Increment
+  CounterView
+}
+"#,
+        )
+        .unwrap();
+    mounted.set_export_ir(false);
+    let app = mounted.mount(Some("CounterApp")).unwrap();
+    assert!(app.ir.is_null());
+    assert!(app.tree.is_evaluated());
+    let id = app
+        .actions
+        .iter()
+        .find(|action| action.event == "click")
+        .unwrap()
+        .id
+        .clone();
+    mounted.invoke_action(&id, None).unwrap();
+    let after = mounted.app_snapshot().unwrap();
+    assert!(after.ir.is_null());
+    assert_eq!(after.revision, 1);
+    assert_eq!(after.ir_json()["$ir"], "grapheme-ui/1");
+    let tree = &after.tree;
+    assert_eq!(tree.root().prop_str(tree, "label"), Some("Increment"));
+}
