@@ -315,6 +315,10 @@ pub struct StoreSession {
     /// Interned prim names, keys, and repeated strings. Shared with each
     /// snapshot until a later evaluation needs a new string.
     interner: RefCell<Arc<StringInterner>>,
+    /// When false, [`Self::render`] and [`Self::app_snapshot`] leave `ir` as
+    /// JSON null. [`ViewSnapshot::ir_json`] and [`AppSnapshot::ir_json`] still
+    /// export the tree. Default is true, so `ir` stays populated.
+    export_ir: bool,
 }
 
 /// Inputs of the last successful app snapshot. Compared, not reused: the tree
@@ -410,7 +414,22 @@ impl StoreSession {
             bind_generation: Cell::new(0),
             snapshot_stamp: RefCell::new(None),
             interner: RefCell::new(Arc::new(StringInterner::default())),
+            export_ir: true,
         })
+    }
+
+    /// When `export` is false, [`Self::render`] and [`Self::app_snapshot`] skip
+    /// the `grapheme-ui/1` JSON export and leave `ir` as JSON null.
+    ///
+    /// [`ViewSnapshot::ir_json`] and [`AppSnapshot::ir_json`] still build that
+    /// document from the typed tree. The default is `true`.
+    pub fn set_export_ir(&mut self, export: bool) {
+        self.export_ir = export;
+    }
+
+    /// Whether snapshots materialize [`AppSnapshot::ir`] / [`ViewSnapshot::ir`].
+    pub fn export_ir(&self) -> bool {
+        self.export_ir
     }
 
     /// Migrate this session onto `artifact` (RFC-0007 A.9).
@@ -959,7 +978,12 @@ impl StoreSession {
             .builder
             .finish(built.root, Arc::clone(&self.interner.borrow()));
         eval_tree::attach_action_ids(&mut tree, &actions);
-        let ir = tree.to_json();
+        // Opted-out hosts read `tree`. `ir_json()` still exports on demand.
+        let ir = if self.export_ir {
+            tree.to_json()
+        } else {
+            JsonValue::Null
+        };
         ViewSnapshot {
             view: built.view,
             store: built.store,
