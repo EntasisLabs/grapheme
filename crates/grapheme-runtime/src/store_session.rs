@@ -9,7 +9,7 @@
 //! transaction.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use grapheme_artifact::expr::{evaluate, expr_parts, first_error, select_path};
@@ -259,6 +259,24 @@ pub struct StoreSession {
     generation: Cell<u64>,
     /// Name of the task inside [`StoreSession::invoke`], if any.
     inflight: RefCell<Option<String>>,
+    /// Bumped on every [`Self::bind`]. A mounted snapshot stamp is fresh only
+    /// while this still matches the value recorded with that snapshot.
+    bind_generation: Cell<u64>,
+    /// Last successful [`Self::app_snapshot`]. [`Self::invoke_action`] skips
+    /// its pre-invoke re-render while the stamp still matches: that render
+    /// would not move epochs, and the caller snapshots again after the commit.
+    snapshot_stamp: RefCell<Option<SnapshotStamp>>,
+}
+
+/// Inputs of the last successful app snapshot. Compared, not reused: the tree
+/// is evaluated again whenever the caller asks for one.
+#[derive(Debug, Clone)]
+struct SnapshotStamp {
+    glyph: String,
+    store: String,
+    revision: u64,
+    generation: u64,
+    bind_generation: u64,
 }
 
 #[derive(Clone)]
@@ -340,6 +358,8 @@ impl StoreSession {
             notifying: Cell::new(false),
             generation: Cell::new(0),
             inflight: RefCell::new(None),
+            bind_generation: Cell::new(0),
+            snapshot_stamp: RefCell::new(None),
         })
     }
 
@@ -559,23 +579,26 @@ impl StoreSession {
 
     /// The store's stored fields plus its derives, evaluated at the latest revision.
     pub fn snapshot(&self, store: &str) -> Result<JsonValue, RuntimeError> {
-        let instance = self
-            .stores
-            .borrow()
+        let stores = self.stores.borrow();
+        let instance = stores
             .get(store)
-            .cloned()
             .ok_or_else(|| session_error(format!("no state named '{store}'")))?;
         let mut out = instance.fields.clone();
-        let scope = JsonValue::Object(instance.fields.clone());
-        for field in instance
+        let derives: Vec<(&str, &JsonValue)> = instance
             .schema
             .fields
             .iter()
-            .filter(|f| f.kind == MirStoreFieldKind::Derive)
-        {
-            let value = eval_store_value(&field.value, scope.as_object().unwrap())
-                .map_err(|e| session_error(format!("derive '{}': {e}", field.name)))?;
-            out.insert(field.name.clone(), value);
+            .filter(|field| field.kind == MirStoreFieldKind::Derive)
+            .map(|field| (field.name.as_str(), &field.value))
+            .collect();
+        if !derives.is_empty() {
+            // Derives read the stored fields, not each other.
+            let fields = out.clone();
+            for (name, value) in derives {
+                let value = eval_store_value(value, &fields)
+                    .map_err(|e| session_error(format!("derive '{name}': {e}")))?;
+                out.insert(name.to_string(), value);
+            }
         }
         Ok(JsonValue::Object(out))
     }
@@ -622,35 +645,65 @@ impl StoreSession {
 
     /// Re-evaluates the mounted UI glyph: View IR, tree actions and `expose` actions.
     pub fn app_snapshot(&self) -> Result<AppSnapshot, RuntimeError> {
+        // Drop the stamp first so a failed render cannot look current.
+        self.snapshot_stamp.borrow_mut().take();
         let glyph_name = self
             .mounted
             .clone()
             .ok_or_else(|| session_error("no UI glyph is mounted; call mount first"))?;
         let glyph = self.find_ui_glyph(&glyph_name)?.clone();
         let mut view = self.render(&glyph.root)?;
-        let mut actions = view.actions;
+        let mut actions = std::mem::take(&mut view.actions);
         actions.extend(self.expose_actions(&glyph)?);
-        // Keep `view.actions` aligned for callers that read the ViewSnapshot fields.
-        view.actions = actions.clone();
         let revision = self.revision(&glyph.store).ok_or_else(|| {
             session_error(format!(
                 "glyph '{}': no state named '{}'",
                 glyph.name, glyph.store
             ))
         })?;
-        Ok(AppSnapshot {
+        let snap = AppSnapshot {
             glyph: glyph.name,
             store: glyph.store,
             revision,
             ir: view.ir,
             actions,
-        })
+        };
+        self.note_snapshot_stamp(&snap);
+        Ok(snap)
+    }
+
+    /// `true` when re-rendering the mounted glyph would bind the same epochs.
+    /// Store fields, the loaded program and the binding table are unchanged
+    /// since the last successful [`Self::app_snapshot`].
+    fn mounted_snapshot_is_fresh(&self) -> bool {
+        let Some(mounted) = &self.mounted else {
+            return false;
+        };
+        let stamp = self.snapshot_stamp.borrow();
+        let Some(stamp) = stamp.as_ref() else {
+            return false;
+        };
+        stamp.glyph == *mounted
+            && stamp.generation == self.generation.get()
+            && stamp.bind_generation == self.bind_generation.get()
+            && self.revision(&stamp.store) == Some(stamp.revision)
+    }
+
+    fn note_snapshot_stamp(&self, snap: &AppSnapshot) {
+        *self.snapshot_stamp.borrow_mut() = Some(SnapshotStamp {
+            glyph: snap.glyph.clone(),
+            store: snap.store.clone(),
+            revision: snap.revision,
+            generation: self.generation.get(),
+            bind_generation: self.bind_generation.get(),
+        });
     }
 
     /// Invokes the action `id` from a rendered view's current action list, or
-    /// an `expose:<Name>` action from a mounted UI glyph. The rendered views
-    /// (and the mounted glyph, if any) are re-evaluated first, so an id whose
+    /// an `expose:<Name>` action from a mounted UI glyph. Rendered views are
+    /// re-evaluated first when their bindings may have moved, so an id whose
     /// binding changed since it was handed out is rejected with `stale_action`.
+    /// A mounted snapshot that is still current is not evaluated again.
     ///
     /// `payload` supplies arguments listed in the action's `payload_params`
     /// (e.g. TextField `change` → `value`). Bound args from the view win only
@@ -664,7 +717,12 @@ impl StoreSession {
     ) -> Result<StoreCommit, RuntimeError> {
         self.ensure_not_notifying()?;
         if self.mounted.is_some() {
-            let _ = self.app_snapshot()?;
+            // The caller snapshots again after the commit. Re-render now only
+            // when that snapshot would bind different epochs than the one the
+            // action id came from.
+            if !self.mounted_snapshot_is_fresh() {
+                let _ = self.app_snapshot()?;
+            }
         } else {
             for view in self.rendered.borrow().clone() {
                 let (_, events) = self.evaluate_view(&view)?;
@@ -809,13 +867,14 @@ impl StoreSession {
             Some(store) => (self.snapshot(store)?, self.revision(store)),
             None => (JsonValue::Object(Map::new()), None),
         };
+        let root_scope = Scope::root(&scope);
         let mut events = Vec::new();
         let root = self.evaluate_node(
             &view,
             &view.root,
             &Place {
                 key: &view.root.key,
-                scope: &scope,
+                scope: &root_scope,
                 depth: 0,
             },
             &mut events,
@@ -917,23 +976,35 @@ impl StoreSession {
                 view.name
             ))
         };
-        let source = eval_view_value(&repeat.source, place.scope)
-            .map_err(|e| fail(format!("for source: {e}")))?;
-        let items = source.as_array().ok_or_else(|| {
+        // A plain `$path` aliases the list already in the store or an outer
+        // row. Anything computed (a filter, a concat) is materialized once.
+        let source_owned;
+        let source_ref = if let Some(path) = pure_var_path(&repeat.source)
+            && let Some(found) = borrow_path(place.scope, path)
+        {
+            found
+        } else {
+            source_owned = eval_view_value(&repeat.source, place.scope)
+                .map_err(|e| fail(format!("for source: {e}")))?;
+            &source_owned
+        };
+        let items = source_ref.as_array().ok_or_else(|| {
             fail(format!(
                 "for source must be a list, found {}",
-                type_name(&source)
+                type_name(source_ref)
             ))
         })?;
         let mut seen_keys = BTreeSet::new();
         for (index, item_value) in items.iter().enumerate() {
-            let mut item_scope = place.scope.as_object().cloned().unwrap_or_default();
-            item_scope.insert(repeat.item.clone(), item_value.clone());
-            if let Some(index_name) = &repeat.index {
-                item_scope.insert(index_name.clone(), JsonValue::from(index as u64));
-            }
-            let item_scope = JsonValue::Object(item_scope);
-            let item_key = eval_view_value(&repeat.key, &item_scope)
+            // `$item` borrows the row. `$index` is the only value this frame owns.
+            let mut borrowed = [None, None];
+            borrowed[0] = Some((repeat.item.as_str(), item_value));
+            let owned = repeat
+                .index
+                .as_ref()
+                .map(|index_name| (index_name.as_str(), JsonValue::from(index as u64)));
+            let row_scope = Scope::frame(place.scope, borrowed, owned);
+            let item_key = eval_view_value(&repeat.key, &row_scope)
                 .map_err(|e| fail(format!("for key: {e}")))?;
             let item_key = match row_key(&item_key) {
                 Ok(key) => key,
@@ -945,7 +1016,7 @@ impl StoreSession {
             let row_key = format!("{child_key}/{item_key}");
             let row = Place {
                 key: &row_key,
-                scope: &item_scope,
+                scope: &row_scope,
                 depth: place.depth,
             };
             self.evaluate_children(view, node, &row, events, out)?;
@@ -959,7 +1030,7 @@ impl StoreSession {
         view: &MirView,
         node: &'a MirViewNode,
         key: &str,
-        scope: &JsonValue,
+        scope: &Scope<'_>,
     ) -> Result<&'a [MirViewNode], RuntimeError> {
         let fail = |message: String| {
             session_error(format!("view '{}', element '{key}': {message}", view.name))
@@ -1079,6 +1150,8 @@ impl StoreSession {
     /// with the same target, arguments and payload params; otherwise the epoch
     /// advances.
     fn bind(&self, view: &str, events: Vec<BoundEvent>) -> Vec<ViewAction> {
+        self.bind_generation
+            .set(self.bind_generation.get().wrapping_add(1));
         let mut seen = BTreeSet::new();
         let mut actions = Vec::new();
         let mut bindings = self.bindings.borrow_mut();
@@ -1795,7 +1868,21 @@ fn check_lifecycle(
 }
 
 /// Writes each action's id into its node's `events.<event>.id`.
+///
+/// The index keeps the last action for each `(key, event)`, matching
+/// `actions.iter().rev().find`.
 fn attach_action_ids(node: &mut JsonValue, actions: &[ViewAction]) {
+    let mut index: HashMap<(&str, &str), &str> = HashMap::with_capacity(actions.len());
+    for action in actions {
+        index.insert(
+            (action.key.as_str(), action.event.as_str()),
+            action.id.as_str(),
+        );
+    }
+    attach_action_ids_indexed(node, &index);
+}
+
+fn attach_action_ids_indexed(node: &mut JsonValue, index: &HashMap<(&str, &str), &str>) {
     let key = node
         .get("key")
         .and_then(JsonValue::as_str)
@@ -1803,19 +1890,14 @@ fn attach_action_ids(node: &mut JsonValue, actions: &[ViewAction]) {
         .to_string();
     if let Some(events) = node.get_mut("events").and_then(JsonValue::as_object_mut) {
         for (event, binding) in events.iter_mut() {
-            // Last match: if two rows ever shared a key, the later epoch is the live id.
-            if let Some(action) = actions
-                .iter()
-                .rev()
-                .find(|a| a.key == key && &a.event == event)
-            {
-                binding["id"] = JsonValue::from(action.id.clone());
+            if let Some(id) = index.get(&(key.as_str(), event.as_str())) {
+                binding["id"] = JsonValue::from(*id);
             }
         }
     }
     if let Some(children) = node.get_mut("children").and_then(JsonValue::as_array_mut) {
         for child in children {
-            attach_action_ids(child, actions);
+            attach_action_ids_indexed(child, index);
         }
     }
 }
@@ -1936,9 +2018,9 @@ fn display(value: &JsonValue) -> String {
     }
 }
 
-/// Evaluates a view prop or binding argument against the store snapshot,
+/// Evaluates a view prop or binding argument against the view scope,
 /// including `{$state.path}` interpolation in strings.
-fn eval_view_value(value: &JsonValue, scope: &JsonValue) -> Result<JsonValue, String> {
+fn eval_view_value(value: &JsonValue, scope: &Scope<'_>) -> Result<JsonValue, String> {
     let resolved = interpolate(&resolve(value, scope), value, scope);
     match first_error(&resolved) {
         Some(message) => Err(message.to_string()),
@@ -1947,7 +2029,7 @@ fn eval_view_value(value: &JsonValue, scope: &JsonValue) -> Result<JsonValue, St
 }
 
 /// Interpolates the strings of `resolved` that were literal strings in `original`.
-fn interpolate(resolved: &JsonValue, original: &JsonValue, scope: &JsonValue) -> JsonValue {
+fn interpolate(resolved: &JsonValue, original: &JsonValue, scope: &impl LookupPath) -> JsonValue {
     match (resolved, original) {
         (JsonValue::String(s), JsonValue::String(_)) if s.contains("{$") => {
             let mut out = String::with_capacity(s.len());
@@ -1958,7 +2040,7 @@ fn interpolate(resolved: &JsonValue, original: &JsonValue, scope: &JsonValue) ->
                 let end = rest.find('}').unwrap_or(rest.len());
                 let path = rest[..end].strip_prefix("state.").unwrap_or(&rest[..end]);
                 out.push_str(&display(
-                    &select_path(scope, path).unwrap_or(JsonValue::Null),
+                    &scope.lookup_path(path).unwrap_or(JsonValue::Null),
                 ));
                 rest = rest.get(end + 1..).unwrap_or("");
             }
@@ -2000,13 +2082,13 @@ fn eval_store_value(
     }
 }
 
-fn resolve(value: &JsonValue, root: &JsonValue) -> JsonValue {
+fn resolve(value: &JsonValue, root: &impl LookupPath) -> JsonValue {
     match value {
         JsonValue::Object(map) => {
             if map.len() == 1 {
                 if let Some(path) = map.get("$var").and_then(JsonValue::as_str) {
                     let path = path.strip_prefix("state.").unwrap_or(path);
-                    return select_path(root, path).unwrap_or(JsonValue::Null);
+                    return root.lookup_path(path).unwrap_or(JsonValue::Null);
                 }
                 if let Some(symbol) = map.get("$symbol").and_then(JsonValue::as_str) {
                     return JsonValue::from(symbol);
@@ -2042,8 +2124,140 @@ fn type_name(value: &JsonValue) -> &'static str {
 /// Where a node is being evaluated: its runtime key, the scope, and the view depth.
 struct Place<'a> {
     key: &'a str,
-    scope: &'a JsonValue,
+    scope: &'a Scope<'a>,
     depth: usize,
+}
+
+/// A name resolved by walking a scope chain. Object safe so a row frame can
+/// borrow its parent without tying their lifetimes together.
+trait ReadScope {
+    fn read<'a>(&'a self, name: &str) -> Option<&'a JsonValue>;
+}
+
+/// View scope. The root borrows the store snapshot. Each `for` row borrows its
+/// item and owns only `$index` (when the loop writes one). An inner name
+/// shadows an outer one. Nothing here copies the list being iterated.
+struct Scope<'a> {
+    borrowed: [Option<(&'a str, &'a JsonValue)>; 2],
+    owned: Option<(&'a str, JsonValue)>,
+    parent: Option<&'a dyn ReadScope>,
+    root: Option<&'a JsonValue>,
+}
+
+impl<'a> Scope<'a> {
+    fn root(value: &'a JsonValue) -> Self {
+        Self {
+            borrowed: [None, None],
+            owned: None,
+            parent: None,
+            root: Some(value),
+        }
+    }
+
+    fn frame(
+        parent: &'a dyn ReadScope,
+        borrowed: [Option<(&'a str, &'a JsonValue)>; 2],
+        owned: Option<(&'a str, JsonValue)>,
+    ) -> Self {
+        Self {
+            borrowed,
+            owned,
+            parent: Some(parent),
+            root: None,
+        }
+    }
+}
+
+impl ReadScope for Scope<'_> {
+    fn read<'a>(&'a self, name: &str) -> Option<&'a JsonValue> {
+        // Owned wins over borrowed, matching the old clone-and-insert order
+        // (item first, then index).
+        if let Some((bound, value)) = &self.owned
+            && *bound == name
+        {
+            return Some(value);
+        }
+        for slot in &self.borrowed {
+            if let Some((bound, value)) = slot
+                && *bound == name
+            {
+                return Some(*value);
+            }
+        }
+        if let Some(parent) = self.parent
+            && let Some(value) = parent.read(name)
+        {
+            return Some(value);
+        }
+        self.root
+            .and_then(JsonValue::as_object)
+            .and_then(|map| map.get(name))
+    }
+}
+
+/// A dotted path read against a store object or a [`Scope`] chain.
+trait LookupPath {
+    fn lookup_path(&self, path: &str) -> Option<JsonValue>;
+}
+
+impl LookupPath for JsonValue {
+    fn lookup_path(&self, path: &str) -> Option<JsonValue> {
+        select_path(self, path)
+    }
+}
+
+impl LookupPath for Scope<'_> {
+    fn lookup_path(&self, path: &str) -> Option<JsonValue> {
+        select_scope(self, path)
+    }
+}
+
+/// `{"$var": "state.posts"}` with nothing else in the object.
+fn pure_var_path(value: &JsonValue) -> Option<&str> {
+    let map = value.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    let path = map.get("$var")?.as_str()?;
+    Some(path.strip_prefix("state.").unwrap_or(path))
+}
+
+/// Borrows `path` out of `scope`. A final `count` is computed, so it is not borrowed.
+fn borrow_path<'a>(scope: &'a Scope<'a>, path: &str) -> Option<&'a JsonValue> {
+    let (first, rest) = match path.split_once('.') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (path, None),
+    };
+    if first.is_empty() {
+        return None;
+    }
+    let mut current = scope.read(first)?;
+    if let Some(rest) = rest {
+        for segment in rest.split('.') {
+            if segment.is_empty() {
+                return None;
+            }
+            current = current.as_object().and_then(|map| map.get(segment))?;
+        }
+    }
+    Some(current)
+}
+
+/// First segment walks the scope chain (inner binders win). The rest is a
+/// normal path, including a final `count` on a list or string.
+fn select_scope(scope: &Scope<'_>, path: &str) -> Option<JsonValue> {
+    let (first, rest) = match path.split_once('.') {
+        Some((first, rest)) => (first, Some(rest)),
+        None => (path, None),
+    };
+    if first.is_empty() {
+        return None;
+    }
+    let found = scope.read(first)?;
+    match rest {
+        Some(rest) => select_path(found, rest),
+        None => Some(found.clone()),
+    }
 }
 
 /// A `for` row key. Empty strings, nulls, bools and objects are not identity.
@@ -2076,4 +2290,96 @@ fn escape_key_segment(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn action(key: &str, event: &str, id: &str) -> ViewAction {
+        ViewAction {
+            id: id.to_string(),
+            key: key.to_string(),
+            event: event.to_string(),
+            target: "T".into(),
+            bound_args: Map::new(),
+            payload_params: Vec::new(),
+            role: None,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn scope_chain_inner_name_wins_and_outer_names_remain() {
+        let store = json!({
+            "name": "store",
+            "title": "banner",
+            "posts": [1, 2]
+        });
+        let root = Scope::root(&store);
+        let group = json!({"name": "g", "posts": [{"id": "a"}]});
+        let post = json!({"name": "p", "title": "T"});
+        let outer = Scope::frame(
+            &root,
+            [Some(("group", &group)), None],
+            Some(("name", json!("outer-shadow"))),
+        );
+        let inner = Scope::frame(
+            &outer,
+            [Some(("post", &post)), None],
+            Some(("index", json!(3))),
+        );
+
+        assert_eq!(select_scope(&inner, "post.title").unwrap(), json!("T"));
+        assert_eq!(select_scope(&inner, "post.name").unwrap(), json!("p"));
+        assert_eq!(select_scope(&inner, "group.name").unwrap(), json!("g"));
+        assert_eq!(select_scope(&inner, "name").unwrap(), json!("outer-shadow"));
+        assert_eq!(select_scope(&inner, "title").unwrap(), json!("banner"));
+        assert_eq!(select_scope(&inner, "index").unwrap(), json!(3));
+        assert_eq!(select_scope(&inner, "posts.count").unwrap(), json!(2));
+        assert_eq!(select_scope(&inner, "group.posts.count").unwrap(), json!(1));
+        assert_eq!(select_scope(&root, "posts.count").unwrap(), json!(2));
+        assert!(select_scope(&inner, "missing").is_none());
+        assert!(select_scope(&inner, "post.missing").is_none());
+        assert!(select_scope(&inner, "").is_none());
+        assert!(select_scope(&inner, ".post").is_none());
+    }
+
+    #[test]
+    fn attach_action_ids_keeps_the_last_match() {
+        let mut node = json!({
+            "key": "row",
+            "events": { "click": { "$action": "Like", "args": {} } },
+            "children": [
+                {
+                    "key": "row",
+                    "events": {
+                        "click": { "$action": "Like" },
+                        "change": { "$action": "Edit" }
+                    }
+                },
+                {
+                    "key": "other",
+                    "events": { "click": { "$action": "Nope" } }
+                }
+            ]
+        });
+        let actions = vec![
+            action("row", "click", "first"),
+            action("other", "click", "other-id"),
+            action("row", "click", "second"),
+            action("row", "change", "edit-id"),
+        ];
+        attach_action_ids(&mut node, &actions);
+        assert_eq!(node["events"]["click"]["id"], "second");
+        assert_eq!(node["children"][0]["events"]["click"]["id"], "second");
+        assert_eq!(node["children"][0]["events"]["change"]["id"], "edit-id");
+        assert_eq!(node["children"][1]["events"]["click"]["id"], "other-id");
+        assert!(
+            node["children"][1]["events"]["click"]
+                .get("missing")
+                .is_none()
+        );
+    }
 }

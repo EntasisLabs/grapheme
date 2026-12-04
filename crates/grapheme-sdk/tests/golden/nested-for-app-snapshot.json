@@ -1,0 +1,221 @@
+{
+  "glyph": "FeedApp",
+  "store": "Feed",
+  "revision": 0,
+  "ir": {
+    "$ir": "grapheme-ui/1",
+    "root": {
+      "$prim": "Column",
+      "children": [
+        {
+          "$prim": "Text",
+          "key": "FeedView/header",
+          "props": {
+            "content": "Hello (store-name) 2"
+          },
+          "role": "text"
+        },
+        {
+          "$prim": "TextField",
+          "events": {
+            "change": {
+              "$action": "Search",
+              "args": {},
+              "id": "FeedView/search#change@1",
+              "payload_params": [
+                "value"
+              ]
+            }
+          },
+          "key": "FeedView/search",
+          "props": {
+            "label": "Search",
+            "placeholder": "Search",
+            "value": "Hello"
+          },
+          "role": "textbox"
+        },
+        {
+          "$prim": "Text",
+          "key": "FeedView/$for/group-a/0",
+          "props": {
+            "content": "0:group-a:1"
+          },
+          "role": "text"
+        },
+        {
+          "$prim": "Row",
+          "children": [
+            {
+              "$prim": "Text",
+              "key": "FeedView/$for/group-a/$for/p1/0/0",
+              "props": {
+                "content": "group-a/First/post-name/store-name/0"
+              },
+              "role": "text"
+            },
+            {
+              "$prim": "Button",
+              "events": {
+                "click": {
+                  "$action": "Like",
+                  "args": {
+                    "group": "group-a",
+                    "id": "p1"
+                  },
+                  "id": "FeedView/$for/group-a/$for/p1/0/$if/like#click@1"
+                }
+              },
+              "key": "FeedView/$for/group-a/$for/p1/0/$if/like",
+              "props": {
+                "label": "Like"
+              },
+              "role": "button"
+            },
+            {
+              "$prim": "Text",
+              "key": "FeedView/$for/group-a/$for/p1/0/$if1/0",
+              "props": {
+                "content": "2 likes"
+              },
+              "role": "text"
+            },
+            {
+              "$prim": "Text",
+              "key": "FeedView/$for/group-a/$for/p1/0/$for/c1/0",
+              "props": {
+                "content": "0:Nice"
+              },
+              "role": "text"
+            },
+            {
+              "$prim": "Text",
+              "key": "FeedView/$for/group-a/$for/p1/0/$for/c2/0",
+              "props": {
+                "content": "0:Also"
+              },
+              "role": "text"
+            }
+          ],
+          "key": "FeedView/$for/group-a/$for/p1/0",
+          "props": {
+            "gap": 4
+          },
+          "role": "group"
+        },
+        {
+          "$prim": "Text",
+          "key": "FeedView/$for/group-b/0",
+          "props": {
+            "content": "1:group-b:1"
+          },
+          "role": "text"
+        },
+        {
+          "$prim": "Row",
+          "children": [
+            {
+              "$prim": "Text",
+              "key": "FeedView/$for/group-b/$for/p2/0/0",
+              "props": {
+                "content": "group-b/Second/other-post/store-name/0"
+              },
+              "role": "text"
+            },
+            {
+              "$prim": "Button",
+              "events": {
+                "click": {
+                  "$action": "Like",
+                  "args": {
+                    "group": "group-b",
+                    "id": "p2"
+                  },
+                  "id": "FeedView/$for/group-b/$for/p2/0/$if/like#click@1"
+                }
+              },
+              "key": "FeedView/$for/group-b/$for/p2/0/$if/like",
+              "props": {
+                "label": "Like"
+              },
+              "role": "button"
+            }
+          ],
+          "key": "FeedView/$for/group-b/$for/p2/0",
+          "props": {
+            "gap": 4
+          },
+          "role": "group"
+        }
+      ],
+      "key": "FeedView",
+      "props": {
+        "gap": 8
+      },
+      "role": "group"
+    }
+  },
+  "actions": [
+    {
+      "id": "FeedView/search#change@1",
+      "key": "FeedView/search",
+      "event": "change",
+      "target": "Search",
+      "bound_args": {},
+      "payload_params": [
+        "value"
+      ],
+      "role": "textbox",
+      "label": "Search"
+    },
+    {
+      "id": "FeedView/$for/group-a/$for/p1/0/$if/like#click@1",
+      "key": "FeedView/$for/group-a/$for/p1/0/$if/like",
+      "event": "click",
+      "target": "Like",
+      "bound_args": {
+        "group": "group-a",
+        "id": "p1"
+      },
+      "payload_params": [],
+      "role": "button",
+      "label": "Like"
+    },
+    {
+      "id": "FeedView/$for/group-b/$for/p2/0/$if/like#click@1",
+      "key": "FeedView/$for/group-b/$for/p2/0/$if/like",
+      "event": "click",
+      "target": "Like",
+      "bound_args": {
+        "group": "group-b",
+        "id": "p2"
+      },
+      "payload_params": [],
+      "role": "button",
+      "label": "Like"
+    },
+    {
+      "id": "expose:Like",
+      "key": "expose/Like",
+      "event": "invoke",
+      "target": "Like",
+      "bound_args": {},
+      "payload_params": [
+        "id",
+        "group"
+      ],
+      "label": "Like"
+    },
+    {
+      "id": "expose:Search",
+      "key": "expose/Search",
+      "event": "invoke",
+      "target": "Search",
+      "bound_args": {},
+      "payload_params": [
+        "value"
+      ],
+      "label": "Search"
+    }
+  ]
+}
