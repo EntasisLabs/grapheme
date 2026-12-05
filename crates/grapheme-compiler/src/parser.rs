@@ -30,6 +30,7 @@ impl ParseState {
             },
             directives: vec![],
             pipelines: vec![Pipeline { steps }],
+            span: None,
         });
 
         name
@@ -596,6 +597,7 @@ fn parse_if_body(body: Pair<Rule>, which: &str) -> Result<Vec<ViewElement>, Grap
 fn parse_view_for(pair: Pair<Rule>) -> Result<ViewElement, GraphemeError> {
     let mut element = empty_view_element();
     element.kind = "for".to_string();
+    element.span = Some(source_pos(&pair));
     let mut names = Vec::new();
     let mut source = None;
     let mut key = None;
@@ -1152,7 +1154,9 @@ fn parse_task(
 
 fn parse_iterator(pair: Pair<Rule>, state: &mut ParseState) -> Result<IteratorDef, GraphemeError> {
     let mut inner = pair.into_inner();
-    let name = inner.next().unwrap().as_str().to_string();
+    let name_pair = inner.next().unwrap();
+    let span = Some(source_pos(&name_pair));
+    let name = name_pair.as_str().to_string();
     let (variables, signature, directives, pipelines) = parse_operation_body(inner, state)?;
     let signature = signature.ok_or_else(|| {
         GraphemeError::parse_error(format!("iterator '{}' is missing required signature", name))
@@ -1163,6 +1167,7 @@ fn parse_iterator(pair: Pair<Rule>, state: &mut ParseState) -> Result<IteratorDe
         signature,
         directives,
         pipelines,
+        span,
     })
 }
 

@@ -115,6 +115,9 @@ pub struct HirExecutable {
     /// The store this executable is bound to via `on Store`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
+    /// Position of the executable name. Not serialized; lowered onto MIR in memory.
+    #[serde(skip)]
+    pub span: Option<crate::ast::SourcePos>,
     pub pipelines: Vec<HirPipeline>,
 }
 
@@ -257,6 +260,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 timeout_args: None,
                 intent_args: None,
                 store: None,
+                span: None,
                 pipelines: lower_pipelines(
                     &g.name,
                     &g.pipelines,
@@ -288,6 +292,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    span: None,
                     pipelines: lower_pipelines(
                         &q.name,
                         &q.pipelines,
@@ -319,6 +324,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    span: None,
                     pipelines: lower_pipelines(
                         &m.name,
                         &m.pipelines,
@@ -350,6 +356,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    span: None,
                     pipelines: lower_pipelines(
                         &t.name,
                         &t.pipelines,
@@ -381,6 +388,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    span: None,
                     pipelines: lower_pipelines(
                         &s.name,
                         &s.pipelines,
@@ -412,6 +420,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    span: f.span,
                     pipelines: lower_pipelines(
                         &f.name,
                         &f.pipelines,

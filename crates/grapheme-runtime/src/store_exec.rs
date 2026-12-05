@@ -14,8 +14,22 @@ use grapheme_artifact::{Capability, CapabilityPolicy, MirFunction, MirFunctionKi
 use serde_json::Value as JsonValue;
 
 use crate::eval_tree::StringInterner;
+use crate::fuel::{FuelBudget, FuelExhausted, FuelMeter, FuelSpan};
 use crate::host::{CapabilityCall, CapabilityHost, HostCallError};
 use crate::store_value::{StoreFields, StoreValue, TemplateScope, resolve_template};
+
+/// Failure of a typed store run. Fuel stays a typed error so the session can
+/// surface it without parsing a message.
+pub(crate) enum ExecFailure {
+    Fuel(FuelExhausted),
+    Other(String),
+}
+
+impl From<String> for ExecFailure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
 
 /// `(field, old, new)` in JSON, for lifecycle checks and revision diffs.
 pub(crate) type FieldWrite = (String, JsonValue, JsonValue);
@@ -51,7 +65,8 @@ pub(crate) fn execute(
     mut on_commit: impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
     mut validate: impl FnMut(&[FieldWrite]) -> Result<(), String>,
     fenced: &dyn Fn() -> bool,
-) -> Result<ExecOutput, String> {
+    fuel: FuelBudget,
+) -> Result<ExecOutput, ExecFailure> {
     let index = function_index(functions);
     let entry_idx = index
         .get(entry)
@@ -78,6 +93,7 @@ pub(crate) fn execute(
         frames: Vec::new(),
         steps: 0,
         depth: 0,
+        fuel: FuelMeter::start(fuel),
     };
     vm.call_function(
         entry,
@@ -107,6 +123,7 @@ struct Vm<'a> {
     frames: Vec<Txn>,
     steps: usize,
     depth: usize,
+    fuel: FuelMeter,
 }
 
 impl<'a> Vm<'a> {
@@ -121,16 +138,20 @@ impl<'a> Vm<'a> {
         on_commit: &mut impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
         validate: &mut impl FnMut(&[FieldWrite]) -> Result<(), String>,
         fenced: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ExecFailure> {
+        let Some(idx) = self.index.get(name).copied() else {
+            return Err(format!("call target '{name}' not found in artifact MIR").into());
+        };
+        self.fuel
+            .charge(FuelSpan::from_mir(self.functions[idx].span))
+            .map_err(ExecFailure::Fuel)?;
         if self.depth + 1 > max_depth {
             return Err(format!(
                 "max call depth exceeded while invoking '{name}': depth {} > max_depth {max_depth}",
                 self.depth + 1
-            ));
+            )
+            .into());
         }
-        let Some(idx) = self.index.get(name).copied() else {
-            return Err(format!("call target '{name}' not found in artifact MIR"));
-        };
         let kind = self.functions[idx].kind.clone();
         let opening_mutation = self.is_task && matches!(kind, MirFunctionKind::Mutation);
         if opening_mutation {
@@ -154,7 +175,7 @@ impl<'a> Vm<'a> {
             }
             if self.frames.is_empty() {
                 if fenced() {
-                    return Err("cancelled".to_string());
+                    return Err("cancelled".to_string().into());
                 }
                 if !frame.writes.is_empty() {
                     on_commit(&self.lane, &frame.writes)?;
@@ -177,7 +198,7 @@ impl<'a> Vm<'a> {
         on_commit: &mut impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
         validate: &mut impl FnMut(&[FieldWrite]) -> Result<(), String>,
         fenced: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ExecFailure> {
         // Clone the instruction list so the function borrow ends before recursion.
         let blocks: Vec<Vec<MirInst>> = self.functions[idx]
             .blocks
@@ -188,7 +209,7 @@ impl<'a> Vm<'a> {
             for inst in block {
                 self.steps += 1;
                 if self.steps > 100_000 {
-                    return Err("runtime step budget exhausted".to_string());
+                    return Err("runtime step budget exhausted".to_string().into());
                 }
                 match inst {
                     MirInst::Call {
@@ -203,7 +224,7 @@ impl<'a> Vm<'a> {
                             let message =
                                 format!("capability '{}' denied by runtime policy", capability.0);
                             host.refuse_call(module.as_deref(), op, args, &message);
-                            return Err(message);
+                            return Err(message.into());
                         }
                         self.exec_call(
                             module.as_deref(),
@@ -289,7 +310,9 @@ impl<'a> Vm<'a> {
                         )?;
                     }
                     MirInst::UsingEnter { .. } | MirInst::UsingExit { .. } => {
-                        return Err("typed store execution does not run using-scopes".to_string());
+                        return Err("typed store execution does not run using-scopes"
+                            .to_string()
+                            .into());
                     }
                 }
             }
@@ -312,7 +335,7 @@ impl<'a> Vm<'a> {
         on_commit: &mut impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
         validate: &mut impl FnMut(&[FieldWrite]) -> Result<(), String>,
         fenced: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ExecFailure> {
         if module.is_some_and(|module| module.eq_ignore_ascii_case("call")) {
             let resolved = with_intern(intern, |intern| {
                 let scope = scope_of(&self.lane, &self.current, locals);
@@ -371,7 +394,7 @@ impl<'a> Vm<'a> {
         on_commit: &mut impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
         validate: &mut impl FnMut(&[FieldWrite]) -> Result<(), String>,
         fenced: &dyn Fn() -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), ExecFailure> {
         let writes = with_intern(intern, |intern| field_writes(&self.lane, args, intern));
         validate(&writes)?;
         with_intern(intern, |intern| {
@@ -390,7 +413,7 @@ impl<'a> Vm<'a> {
         }
         if self.is_task && !writes.is_empty() {
             if fenced() {
-                return Err("cancelled".to_string());
+                return Err("cancelled".to_string().into());
             }
             on_commit(&self.lane, &writes)?;
         }

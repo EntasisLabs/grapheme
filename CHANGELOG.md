@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Interpreter fuel.** `FuelBudget` on `RuntimeOptions`, `StoreSession`, `GraphemeEngineBuilder`, `GraphemeStoreSession`, and `GraphemeRuntimeSession` limits one evaluation by step count and an optional wall-clock deadline. The interpreter charges at loop iterations, calls, and recursive entries. Exhaustion is `RuntimeError::FuelExhausted` (also `GraphemeSdkError::fuel_exhausted`) and carries a source span when the compiler recorded one. The session stays usable for the next eval. Unset fuel does not count steps or read a clock. On `wasm32-unknown-unknown` the deadline is not enforced; the step limit still is.
+
 ## [0.11.0] - 2026-11-27
 
 Language crates, `grapheme-lsp` and `grapheme-cli` are **0.11.0**. `grapheme-artifact` stays **0.5.0** (no format change). `grapheme-cli`'s `ui` feature uses grapheme-ui **0.3.1**, which depends on grapheme 0.11. The VS Code extension is **0.11.0** (not published to a marketplace).

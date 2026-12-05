@@ -25,9 +25,10 @@ use crate::eval_tree::{
     self, EvalNode, EvalTree, Interned, NodeId, PropMap, StringInterner, TreeBuilder,
     collect_store_reads, field_set,
 };
+use crate::fuel::{FuelBudget, FuelMeter, FuelSpan};
 use crate::host::{CapabilityCall, CapabilityHost, HostCallError};
 use crate::runtime::{RuntimeEngine, RuntimeOptions};
-use crate::store_exec::{self, FieldWrite};
+use crate::store_exec::{self, ExecFailure, FieldWrite};
 use crate::store_value::{StoreFields, StoreValue, eval_view, view_type_name};
 
 /// Why a store revision was committed (RFC-0007 A.8 / A.9).
@@ -319,6 +320,8 @@ pub struct StoreSession {
     /// JSON null. [`ViewSnapshot::ir_json`] and [`AppSnapshot::ir_json`] still
     /// export the tree. Default is true, so `ir` stays populated.
     export_ir: bool,
+    /// Host fuel copied into each evaluation. Unset does not count or time.
+    fuel: FuelBudget,
 }
 
 /// Inputs of the last successful app snapshot. Compared, not reused: the tree
@@ -346,6 +349,15 @@ impl std::fmt::Debug for CommitObserverSlot {
 
 fn session_error(message: impl Into<String>) -> RuntimeError {
     RuntimeError::RuntimeError(message.into())
+}
+
+fn exec_error(name: &str, err: ExecFailure) -> RuntimeError {
+    match err {
+        ExecFailure::Fuel(fuel) => RuntimeError::FuelExhausted(fuel),
+        ExecFailure::Other(message) => {
+            session_error(format!("'{name}' failed; nothing committed: {message}"))
+        }
+    }
 }
 
 impl StoreSession {
@@ -419,7 +431,33 @@ impl StoreSession {
             snapshot_stamp: RefCell::new(None),
             interner: RefCell::new(Arc::new(intern)),
             export_ir: true,
+            fuel: FuelBudget::unset(),
         })
+    }
+
+    /// Set the fuel budget for later evaluations.
+    ///
+    /// Each [`Self::render`], [`Self::mount`], [`Self::app_snapshot`],
+    /// [`Self::invoke`], [`Self::invoke_action`], and [`Self::query`] starts a
+    /// fresh meter from this budget. Exhausting it returns
+    /// [`RuntimeError::FuelExhausted`] and leaves the session able to run the
+    /// next call. Unset (the default) does not count steps or read a clock.
+    /// A per-call [`RuntimeOptions::fuel`] that is set overrides this budget
+    /// for that invoke or query.
+    pub fn set_fuel(&mut self, budget: FuelBudget) {
+        self.fuel = budget;
+    }
+
+    /// The fuel budget later evaluations start from.
+    pub fn fuel(&self) -> FuelBudget {
+        self.fuel
+    }
+
+    fn with_session_fuel(&self, mut options: RuntimeOptions) -> RuntimeOptions {
+        if options.fuel.is_unset() {
+            options.fuel = self.fuel;
+        }
+        options
     }
 
     /// When `export` is false, [`Self::render`] and [`Self::app_snapshot`] skip
@@ -712,6 +750,7 @@ impl StoreSession {
         options: RuntimeOptions,
         host: &mut dyn CapabilityHost,
     ) -> Result<JsonValue, RuntimeError> {
+        let options = self.with_session_fuel(options);
         self.ensure_not_notifying()?;
         let (store, kind) = self.bound_store(query)?;
         if !matches!(kind, MirFunctionKind::Query) {
@@ -740,9 +779,7 @@ impl StoreSession {
                     |_writes| Ok(()),
                     &|| false,
                 )
-                .map_err(|message| {
-                    session_error(format!("'{query}' failed; nothing committed: {message}"))
-                })?;
+                .map_err(|err| exec_error(query, err))?;
             let intern = self.interner.borrow();
             return Ok(output.current.to_json(&intern));
         }
@@ -997,6 +1034,7 @@ impl StoreSession {
         let root_scope = Scope::root(&scope);
         let mut events = Vec::new();
         let mut builder = TreeBuilder::default();
+        let mut fuel = FuelMeter::start(self.fuel);
         let mut slot = self.interner.borrow_mut();
         if Arc::strong_count(&slot) > 1 {
             let owned = (**slot).clone();
@@ -1014,6 +1052,7 @@ impl StoreSession {
             &mut events,
             intern,
             &mut builder,
+            &mut fuel,
         )?;
         Ok((
             BuiltView {
@@ -1123,7 +1162,7 @@ impl StoreSession {
                 self.expand_for(view, child, &child_key, place, sink)?;
                 continue;
             }
-            sink.out.push(self.evaluate_node(
+            let child_id = self.evaluate_node(
                 view,
                 child,
                 &Place {
@@ -1134,7 +1173,9 @@ impl StoreSession {
                 sink.events,
                 sink.intern,
                 sink.builder,
-            )?);
+                sink.fuel,
+            )?;
+            sink.out.push(child_id);
         }
         Ok(())
     }
@@ -1176,6 +1217,9 @@ impl StoreSession {
         })?;
         let mut seen_keys = BTreeSet::new();
         for (index, item_value) in items.iter().enumerate() {
+            sink.fuel
+                .charge(FuelSpan::from_mir(node.span))
+                .map_err(RuntimeError::FuelExhausted)?;
             // `$item` borrows the row. `$index` is the only value this frame owns.
             let mut borrowed = [None, None];
             borrowed[0] = Some((repeat.item.as_str(), item_value));
@@ -1237,6 +1281,7 @@ impl StoreSession {
 
     /// Evaluates `node` with its key rebased from the view's root key onto `key`,
     /// expanding view references in place.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_node(
         &self,
         view: &MirView,
@@ -1245,6 +1290,7 @@ impl StoreSession {
         events: &mut Vec<BoundEvent>,
         intern: &mut StringInterner,
         builder: &mut TreeBuilder,
+        fuel: &mut FuelMeter,
     ) -> Result<NodeId, RuntimeError> {
         let fail = |message: String| {
             session_error(format!(
@@ -1253,6 +1299,8 @@ impl StoreSession {
             ))
         };
         if let Some(name) = &node.view {
+            fuel.charge(FuelSpan::from_mir(node.span))
+                .map_err(RuntimeError::FuelExhausted)?;
             if place.depth >= MAX_VIEW_DEPTH {
                 return Err(fail(format!(
                     "view references nest deeper than {MAX_VIEW_DEPTH}"
@@ -1271,6 +1319,7 @@ impl StoreSession {
                 events,
                 intern,
                 builder,
+                fuel,
             )?;
             builder.set_view(id, intern.intern(name));
             return Ok(id);
@@ -1299,6 +1348,7 @@ impl StoreSession {
                 builder,
                 out: &mut children,
                 intern,
+                fuel,
             },
         )?;
         if label.is_none() {
@@ -1478,6 +1528,7 @@ impl StoreSession {
         host: &mut dyn CapabilityHost,
         action: Option<&str>,
     ) -> Result<StoreCommit, RuntimeError> {
+        let options = self.with_session_fuel(options);
         self.ensure_not_notifying()?;
         let (store_name, kind) = self.bound_store(mutation)?;
         if matches!(kind, MirFunctionKind::Query) {
@@ -1514,9 +1565,7 @@ impl StoreSession {
                     |writes| validate_writes(&schema, mutation, writes),
                     &|| false,
                 )
-                .map_err(|message| {
-                    session_error(format!("'{mutation}' failed; nothing committed: {message}"))
-                })?;
+                .map_err(|err| exec_error(mutation, err))?;
             return self.commit_fields(
                 &store_name,
                 &RevisionCause::mutation(mutation),
@@ -1642,6 +1691,9 @@ impl StoreSession {
         }
 
         let failure = match executed {
+            Err(RuntimeError::FuelExhausted(fuel)) => {
+                return Err(RuntimeError::FuelExhausted(fuel));
+            }
             Ok((_, result)) if matches!(result.outcome, ExecutionOutcome::Succeeded) => None,
             Ok((_, result)) => Some(format!(
                 "'{task}' failed after {commits} commit(s): outcome={:?} message={} trace={:?}",
@@ -1680,7 +1732,7 @@ impl StoreSession {
         on_commit: impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
         validate: impl FnMut(&[FieldWrite]) -> Result<(), String>,
         fenced: &dyn Fn() -> bool,
-    ) -> Result<store_exec::ExecOutput, String> {
+    ) -> Result<store_exec::ExecOutput, ExecFailure> {
         store_exec::execute(
             functions,
             name,
@@ -1692,6 +1744,7 @@ impl StoreSession {
             on_commit,
             validate,
             fenced,
+            options.fuel,
         )
     }
 
@@ -1748,10 +1801,13 @@ impl StoreSession {
                 status: Some("cancelled".to_string()),
             });
         }
-        if let Err(message) = executed {
-            return Err(RuntimeError::TaskFailed {
-                message: format!("'{task}' failed after {commits} commit(s): {message}"),
-                effects: JsonValue::Array(Vec::new()),
+        if let Err(err) = executed {
+            return Err(match err {
+                ExecFailure::Fuel(fuel) => RuntimeError::FuelExhausted(fuel),
+                ExecFailure::Other(message) => RuntimeError::TaskFailed {
+                    message: format!("'{task}' failed after {commits} commit(s): {message}"),
+                    effects: JsonValue::Array(Vec::new()),
+                },
             });
         }
         Ok(StoreCommit {
@@ -2457,6 +2513,7 @@ struct ChildSink<'a> {
     builder: &'a mut TreeBuilder,
     out: &'a mut Vec<NodeId>,
     intern: &'a mut StringInterner,
+    fuel: &'a mut FuelMeter,
 }
 
 /// A view evaluated into a builder, before action ids are attached.

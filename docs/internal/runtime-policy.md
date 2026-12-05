@@ -18,6 +18,7 @@ During execution (per call):
 Global execution guard:
 
 5. Step budget enforcement (`max_steps`) aborts execution when exhausted.
+6. Optional host fuel (`FuelBudget` on `RuntimeOptions` or `StoreSession::set_fuel`). When set, loop iterations, calls, and recursive entries charge one step, and an optional deadline is checked there. Exhaustion returns `RuntimeError::FuelExhausted` and does not poison the session. Unset fuel does not count or read a clock. On `wasm32-unknown-unknown` the deadline is not enforced.
 
 ## PolicyGuard Rules
 

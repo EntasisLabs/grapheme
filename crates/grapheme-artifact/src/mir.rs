@@ -3,6 +3,18 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value as JsonValue};
 
+/// 1-based source position recorded by the compiler.
+///
+/// Absent on artifacts produced before spans were stored, and on nodes the
+/// parser did not locate. Not a language feature: hosts read it from errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirSpan {
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based column.
+    pub column: u32,
+}
+
 use super::capability::Capability;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +92,9 @@ pub struct MirViewNode {
     pub events: BTreeMap<String, MirViewBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<MirViewNode>,
+    /// Position of this element in the source, when the compiler recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<MirSpan>,
 }
 
 /// `for $item in source key key_expr { … }` lowered into View IR.
@@ -169,6 +184,9 @@ pub struct MirFunction {
     /// Store this function is declared `on`; its runs commit store revisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
+    /// Position of this function's name in the source, when the compiler recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<MirSpan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
