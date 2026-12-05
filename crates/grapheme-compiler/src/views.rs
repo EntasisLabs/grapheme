@@ -18,7 +18,14 @@ use crate::error::{GraphemeError, SpanGuard};
 use crate::hir::{HirExecutable, HirExecutableKind, HirStore, value_to_json};
 use crate::stores::{find_field, rewrite_strings, rewrite_vars, split_path};
 use crate::verifier::LintWarning;
-use grapheme_artifact::{MirUiGlyph, MirView, MirViewBinding, MirViewFor, MirViewNode};
+use grapheme_artifact::{MirSpan, MirUiGlyph, MirView, MirViewBinding, MirViewFor, MirViewNode};
+
+fn node_span(element: &ViewElement) -> Option<MirSpan> {
+    element.span.map(|pos| MirSpan {
+        line: pos.line,
+        column: pos.column,
+    })
+}
 
 /// Warns for every interactive node with no accessible name: no `label`
 /// prop and no `Text` content beneath it (RFC-0007 I.1 rule 4).
@@ -456,6 +463,7 @@ impl Ctx<'_> {
             props,
             events,
             children,
+            span: node_span(element),
         })
     }
 
@@ -497,6 +505,7 @@ impl Ctx<'_> {
             props: Map::new(),
             events: BTreeMap::new(),
             children,
+            span: node_span(element),
         })
     }
 
@@ -553,6 +562,7 @@ impl Ctx<'_> {
             props: Map::new(),
             events: BTreeMap::new(),
             children,
+            span: node_span(element),
         })
     }
 
@@ -685,6 +695,7 @@ impl Ctx<'_> {
             props: Map::new(),
             events: BTreeMap::new(),
             children: Vec::new(),
+            span: node_span(element),
         })
     }
 

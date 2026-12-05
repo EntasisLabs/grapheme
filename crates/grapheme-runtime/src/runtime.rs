@@ -7,9 +7,12 @@ use grapheme_artifact::{
 use grapheme_signatures::module_ops;
 use serde_json::{Map, Value as JsonValue, json};
 use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::Instant;
+
+use crate::fuel::{FuelBudget, FuelMeter, FuelSpan};
 
 use crate::error::RuntimeError as GraphemeError;
 use crate::host::{CapabilityCall, CapabilityHost, HostCallError};
@@ -62,6 +65,9 @@ pub struct RuntimeOptions {
     pub initial_state_lane: Option<JsonValue>,
     /// Optional entrypoint parameter bindings (`{ "priority": "high" }`).
     pub entrypoint_args: Option<JsonValue>,
+    /// Host fuel for this run. Unset (the default) does not count steps or
+    /// read a clock. See [`FuelBudget`].
+    pub fuel: FuelBudget,
 }
 
 impl Default for RuntimeOptions {
@@ -81,6 +87,7 @@ impl Default for RuntimeOptions {
             initial_state_current: None,
             initial_state_lane: None,
             entrypoint_args: None,
+            fuel: FuelBudget::unset(),
         }
     }
 }
@@ -305,6 +312,10 @@ impl<'a> LoopFrame<'a> {
 
 pub struct RuntimeEngine {
     options: RuntimeOptions,
+    /// Set for the duration of one eval when [`RuntimeOptions::fuel`] is set.
+    /// The charge below loads this cell and returns when it is false.
+    fuel_on: Cell<bool>,
+    fuel: RefCell<FuelMeter>,
     #[cfg(feature = "wasix-runtime")]
     wasix_backend: WasixBackend,
 }
@@ -314,9 +325,43 @@ impl RuntimeEngine {
     pub fn new(options: RuntimeOptions) -> Self {
         Self {
             options,
+            fuel_on: Cell::new(false),
+            fuel: RefCell::new(FuelMeter::off()),
             #[cfg(feature = "wasix-runtime")]
             wasix_backend: WasixBackend::new(),
         }
+    }
+
+    /// Replace the fuel budget used by the next evaluation.
+    ///
+    /// The current eval, if one is running, keeps the meter it started with.
+    pub fn set_fuel(&mut self, budget: FuelBudget) {
+        self.options.fuel = budget;
+    }
+
+    /// The fuel budget the next evaluation will use.
+    pub fn fuel(&self) -> FuelBudget {
+        self.options.fuel
+    }
+
+    fn arm_fuel(&self) {
+        let meter = FuelMeter::start(self.options.fuel);
+        self.fuel_on.set(meter.is_active());
+        *self.fuel.borrow_mut() = meter;
+    }
+
+    /// One loop iteration, call, or recursive entry.
+    ///
+    /// When fuel is unset this is a single cell load.
+    #[inline(always)]
+    fn charge_fuel(&self, span: Option<grapheme_artifact::MirSpan>) -> Result<(), GraphemeError> {
+        if !self.fuel_on.get() {
+            return Ok(());
+        }
+        self.fuel
+            .borrow_mut()
+            .charge(FuelSpan::from_mir(span))
+            .map_err(GraphemeError::FuelExhausted)
     }
 
     /// Activate a new module generation and switch registry bindings to it.
@@ -453,6 +498,7 @@ impl RuntimeEngine {
         let mut step_index = 0usize;
         let mut remaining_steps = self.options.max_steps;
         let max_call_depth = self.options.max_call_depth.unwrap_or(usize::MAX);
+        self.arm_fuel();
 
         let entrypoint_locals = build_locals(
             &functions[entrypoint_index].params,
@@ -819,6 +865,7 @@ impl RuntimeEngine {
         locals: Map<String, JsonValue>,
     ) -> Result<Option<ExecutionResult>, GraphemeError> {
         let function = &functions[function_idx];
+        self.charge_fuel(function.span)?;
         let intent_goal = function
             .intent_config
             .as_ref()
@@ -927,7 +974,11 @@ impl RuntimeEngine {
         let mut loop_frame = LoopFrame::new(function, state, locals);
         let timeout_clock = TimeoutClock::start();
 
+        let looping = function.loop_config.is_some();
         for iteration in 0..loop_frame.max_iterations {
+            if looping {
+                self.charge_fuel(function.span)?;
+            }
             loop_frame.apply_iteration_input(state, iteration);
             let iteration_index = loop_frame.iteration_index(iteration);
             for block in &function.blocks {
@@ -2372,6 +2423,7 @@ mod tests {
             }),
             loop_config: None,
             store: None,
+            span: None,
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -2439,6 +2491,7 @@ mod tests {
                 intent_config: None,
                 loop_config: None,
                 store: None,
+                span: None,
                 blocks: vec![MirBlock {
                     id: 0,
                     instructions: vec![],
@@ -3214,6 +3267,7 @@ mod tests {
             intent_config: None,
             loop_config: None,
             store: None,
+            span: None,
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -3347,6 +3401,7 @@ mod tests {
             intent_config: None,
             loop_config: None,
             store: None,
+            span: None,
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -3442,6 +3497,7 @@ mod tests {
                 merge,
             }),
             store: None,
+            span: None,
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],

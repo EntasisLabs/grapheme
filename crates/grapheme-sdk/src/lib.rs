@@ -19,6 +19,7 @@ use grapheme_runtime::{
     discover_wasm_modules, discovered_module_to_load_request, load_hotload_store,
     save_hotload_store,
 };
+pub use grapheme_runtime::{FuelBudget, FuelExhausted, FuelSpan, FuelStop};
 use grapheme_signatures::{
     ArgType, find_op_spec, op_output_object_fields, op_output_type, op_stability,
     op_stability_label,
@@ -78,6 +79,16 @@ impl GraphemeSdkError {
         match self {
             Self::Compiler(err) => err.diagnostics(),
             _ => Vec::new(),
+        }
+    }
+
+    /// The fuel error, when an evaluation stopped for a step budget or deadline.
+    ///
+    /// The session that returned this can run the next evaluation.
+    pub fn fuel_exhausted(&self) -> Option<&FuelExhausted> {
+        match self {
+            Self::Runtime(err) => err.fuel_exhausted(),
+            _ => None,
         }
     }
 
@@ -186,6 +197,18 @@ impl GraphemeEngineBuilder {
     /// Set optional maximum step count.
     pub fn with_max_steps(mut self, max_steps: Option<usize>) -> Self {
         self.runtime_options.max_steps = max_steps;
+        self
+    }
+
+    /// Set the fuel budget for later evaluations.
+    ///
+    /// Unset (the default, and [`FuelBudget::unset`]) does not count steps or
+    /// read a clock. A set budget stops a loop, call, or recursive entry with
+    /// [`GraphemeSdkError::fuel_exhausted`] and leaves the session usable.
+    /// This is separate from [`Self::with_max_steps`], which stays the
+    /// instruction backstop.
+    pub fn with_fuel(mut self, budget: FuelBudget) -> Self {
+        self.runtime_options.fuel = budget;
         self
     }
 
@@ -346,8 +369,10 @@ impl GraphemeEngine {
                 .module_registry
                 .set_wasm_path(module.as_str(), path.clone());
         }
+        let mut session = grapheme_runtime::StoreSession::new(artifact)?;
+        session.set_fuel(options.fuel);
         Ok(GraphemeStoreSession {
-            session: grapheme_runtime::StoreSession::new(artifact)?,
+            session,
             runtime_options: options,
             host_factory: self.host_factory.clone(),
             capability_observer: self.capability_observer.clone(),
@@ -626,6 +651,19 @@ impl GraphemeStoreSession {
         self.session.export_ir()
     }
 
+    /// Set the fuel budget for later renders, mounts, invokes, and queries.
+    ///
+    /// See [`grapheme_runtime::StoreSession::set_fuel`].
+    pub fn set_fuel(&mut self, budget: FuelBudget) {
+        self.runtime_options.fuel = budget;
+        self.session.set_fuel(budget);
+    }
+
+    /// The fuel budget later evaluations start from.
+    pub fn fuel(&self) -> FuelBudget {
+        self.session.fuel()
+    }
+
     /// Invokes an action id from a rendered view's current action list, or an
     /// `expose:<Name>` action from a mounted UI glyph. An id whose binding
     /// epoch is no longer current fails with `stale_action`.
@@ -765,6 +803,16 @@ impl GraphemeRuntimeSession {
         let activation = self.activate_module_generation(request)?;
         self.save_default_hotload_store()?;
         Ok(activation)
+    }
+
+    /// Set the fuel budget used by the next execution in this session.
+    pub fn set_fuel(&mut self, budget: FuelBudget) {
+        self.runtime.set_fuel(budget);
+    }
+
+    /// The fuel budget the next execution will use.
+    pub fn fuel(&self) -> FuelBudget {
+        self.runtime.fuel()
     }
 
     /// Roll back the active module generation for a module.

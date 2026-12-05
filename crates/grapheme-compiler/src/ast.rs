@@ -516,6 +516,9 @@ pub struct IteratorDef {
     pub signature: ExecutableSignature,
     pub directives: Vec<Directive>,
     pub pipelines: Vec<Pipeline>,
+    /// Position of the iterator name. Absent for synthetic iterators.
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
 }
 
 /// Fragment: a named, reusable inline pipeline (non-executable in Phase A).

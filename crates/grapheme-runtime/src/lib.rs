@@ -5,6 +5,7 @@
 
 pub mod error;
 pub mod eval_tree;
+pub mod fuel;
 pub mod host;
 pub mod module_discovery;
 pub mod module_hotload;
@@ -27,6 +28,7 @@ pub use eval_tree::{
     Color, EvalNode, EvalTree, EventBinding, FieldSet, Interned, NodeId, PropMap, PropValue, Rgba,
     StringInterner, StyleEdges, StyleNumber, StylePadding, StyleSize, StyleSlots, StyleWeight,
 };
+pub use fuel::{FuelBudget, FuelExhausted, FuelSpan, FuelStop};
 pub use host::{CapabilityCall, CapabilityHost, HostCallError};
 pub use module_discovery::{
     DiscoveredWasmModule, MANIFEST_SCHEMA, WasmDiscoveryReport, WasmModuleManifest,

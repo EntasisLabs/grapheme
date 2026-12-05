@@ -2,7 +2,8 @@ use grapheme_artifact::mir::MirCompareOp;
 use grapheme_artifact::{
     MirBlock, MirFunction, MirFunctionKind, MirInst, MirIntentConfig, MirLifecycle, MirLoopConfig,
     MirLoopMergeMode, MirLoopUntil, MirMatchCase, MirMatchTarget, MirParam, MirProgram,
-    MirRetryConfig, MirStore, MirStoreField, MirStoreFieldKind, MirTerminator, MirTimeoutConfig,
+    MirRetryConfig, MirSpan, MirStore, MirStoreField, MirStoreFieldKind, MirTerminator,
+    MirTimeoutConfig,
 };
 use serde_json::Value as JsonValue;
 
@@ -60,6 +61,10 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
                 loop_config: lower_loop_config(def.loop_args.as_ref()),
                 blocks: vec![block],
                 store: def.store.clone(),
+                span: def.span.map(|pos| MirSpan {
+                    line: pos.line,
+                    column: pos.column,
+                }),
             }
         })
         .collect();
