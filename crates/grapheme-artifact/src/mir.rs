@@ -93,7 +93,8 @@ pub struct MirViewNode {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<MirViewNode>,
     /// Position of this element in the source, when the compiler recorded one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Not part of the serialized view IR. A JSON round trip leaves it unset.
+    #[serde(skip)]
     pub span: Option<MirSpan>,
 }
 
@@ -185,7 +186,8 @@ pub struct MirFunction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
     /// Position of this function's name in the source, when the compiler recorded one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Not part of the serialized MIR. A JSON round trip leaves it unset.
+    #[serde(skip)]
     pub span: Option<MirSpan>,
 }
 
