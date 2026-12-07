@@ -125,7 +125,17 @@ pub struct StoreCheckpoint {
 struct CheckpointField {
     name: String,
     type_name: String,
+    /// The field's state machine, so a value is not put back into a machine
+    /// that no longer has it.
+    lifecycle: Option<JsonValue>,
     value: StoreValue,
+}
+
+fn lifecycle_of(field: &MirStoreField) -> Option<JsonValue> {
+    field
+        .lifecycle
+        .as_ref()
+        .and_then(|lifecycle| serde_json::to_value(lifecycle).ok())
 }
 
 /// Why a task made a capability call (RFC-0007 F.4). `generation` is unset in
@@ -543,6 +553,7 @@ impl StoreSession {
                         Some(CheckpointField {
                             name: field.name.clone(),
                             type_name: field.type_name.clone(),
+                            lifecycle: lifecycle_of(field),
                             value: instance.fields.get(&field.name)?.clone(),
                         })
                     })
@@ -556,7 +567,8 @@ impl StoreSession {
     /// Put back the field values of `checkpoint`.
     ///
     /// A field is restored when the current program still has it as a stored
-    /// field of the same type. Other fields keep their current value. No
+    /// field of the same type and, for a lifecycle field, the same state
+    /// machine. Other fields keep their current value. No
     /// lifecycle check runs: the values were already valid when taken. Each
     /// store that changed commits one revision with `cause.kind` `"restore"`,
     /// and the revision counter continues. Unlike a commit, it does not call
@@ -573,10 +585,12 @@ impl StoreSession {
             let mut diff = Map::new();
             let mut history_diff = Map::new();
             for field in stored_fields(&instance.schema) {
-                let Some(saved) = saved
-                    .iter()
-                    .find(|s| s.name == field.name && s.type_name == field.type_name)
-                else {
+                let lifecycle = lifecycle_of(field);
+                let Some(saved) = saved.iter().find(|s| {
+                    s.name == field.name
+                        && s.type_name == field.type_name
+                        && s.lifecycle == lifecycle
+                }) else {
                     continue;
                 };
                 let current = instance.fields.get(&field.name);

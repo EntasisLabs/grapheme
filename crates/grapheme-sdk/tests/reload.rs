@@ -235,3 +235,32 @@ fn restore_skips_a_field_whose_type_changed() {
     assert_eq!(snap["pulse"], json!(4));
     assert_eq!(snap["extra"], json!(7), "not in the checkpoint");
 }
+
+#[test]
+fn restore_skips_a_lifecycle_field_whose_state_machine_changed() {
+    let engine = GraphemeEngine::builder().build();
+    let mut session = engine.store_session(LIFECYCLE).unwrap();
+    session.invoke("Phase", None).unwrap();
+    let checkpoint = session.checkpoint();
+
+    let without_pulsing = LIFECYCLE.replace("pulsing", "done");
+    session
+        .reload(engine.compile_artifact(&without_pulsing).unwrap())
+        .unwrap();
+    assert_eq!(session.snapshot("Panel").unwrap()["phase"], json!("idle"));
+    session.restore(&checkpoint);
+    assert_eq!(
+        session.snapshot("Panel").unwrap()["phase"],
+        json!("idle"),
+        "the new machine has no 'pulsing'"
+    );
+
+    session
+        .reload(engine.compile_artifact(LIFECYCLE).unwrap())
+        .unwrap();
+    session.restore(&checkpoint);
+    assert_eq!(
+        session.snapshot("Panel").unwrap()["phase"],
+        json!("pulsing")
+    );
+}
