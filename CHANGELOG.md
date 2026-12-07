@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Store checkpoints.** `StoreSession::checkpoint` (and `GraphemeStoreSession::checkpoint`) takes every store's stored field values with their types; `restore` puts them back, for example after a host rolls a reload back to the previous artifact, which would otherwise leave transient and type-changed fields at their defaults. A field is restored only if the current program still stores it with the same type. Each changed store commits one revision with `cause.kind` `"restore"` (`RevisionCause::restore`). No lifecycle check runs and the commit observer is not called.
 - **Interpreter fuel.** `FuelBudget` on `RuntimeOptions`, `StoreSession`, `GraphemeEngineBuilder`, `GraphemeStoreSession`, and `GraphemeRuntimeSession` limits one evaluation by step count and an optional wall-clock deadline. The interpreter charges at loop iterations, calls, and recursive entries. Exhaustion is `RuntimeError::FuelExhausted` (also `GraphemeSdkError::fuel_exhausted`) and carries a source span when the compiler recorded one. The session stays usable for the next eval. Unset fuel does not count steps or read a clock. On `wasm32-unknown-unknown` the deadline is not enforced; the step limit still is.
 
 ## [0.11.0] - 2026-11-27

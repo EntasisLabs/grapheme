@@ -169,3 +169,104 @@ fn reload_resets_transient_lifecycle_and_keeps_plain_lifecycle() {
     assert_eq!(snap["mode"], json!("pulsing"), "plain lifecycle kept");
     assert_eq!(snap["phase"], json!("idle"), "transient lifecycle reset");
 }
+
+#[test]
+fn restore_after_rolling_a_reload_back_puts_every_field_back() {
+    let engine = GraphemeEngine::builder().build();
+    let session = {
+        let mut session = engine.store_session(BEFORE).unwrap();
+        session.invoke("Edit", None).unwrap();
+        session
+    };
+    let checkpoint = session.checkpoint();
+
+    session
+        .reload(engine.compile_artifact(AFTER).unwrap())
+        .unwrap();
+    session
+        .reload(engine.compile_artifact(BEFORE).unwrap())
+        .unwrap();
+    let rolled_back = session.snapshot("Panel").unwrap();
+    assert_eq!(rolled_back["label"], json!("keep"), "type change reset it");
+    assert_eq!(rolled_back["pulse"], json!(0), "transient reset");
+
+    let revisions = session.restore(&checkpoint);
+    assert_eq!(revisions.len(), 1, "{revisions:?}");
+    let revision = &revisions[0];
+    assert_eq!(revision.cause.kind, "restore");
+    assert_eq!(revision.revision, 4, "revision counter continues");
+    assert_eq!(revision.diff["label"], json!(["keep", "edited"]));
+    assert_eq!(revision.diff["pulse"], json!([0, 4]));
+    assert!(!revision.history_diff.contains_key("pulse"));
+    assert!(!revision.diff.contains_key("count"), "unchanged");
+    assert_eq!(session.revisions().last(), Some(revision));
+
+    let snap = session.snapshot("Panel").unwrap();
+    assert_eq!(snap["count"], json!(1));
+    assert_eq!(snap["label"], json!("edited"));
+    assert_eq!(snap["pulse"], json!(4));
+    assert_eq!(snap["step"], json!(2));
+    assert_eq!(snap["shown"], json!(5), "derive reads the restored fields");
+    assert!(snap.get("extra").is_none());
+
+    assert!(
+        session.restore(&checkpoint).is_empty(),
+        "nothing left to put back"
+    );
+}
+
+#[test]
+fn restore_skips_a_field_whose_type_changed() {
+    let engine = GraphemeEngine::builder().build();
+    let mut session = engine.store_session(BEFORE).unwrap();
+    session.invoke("Edit", None).unwrap();
+    let checkpoint = session.checkpoint();
+    session
+        .reload(engine.compile_artifact(AFTER).unwrap())
+        .unwrap();
+
+    session.restore(&checkpoint);
+    let snap = session.snapshot("Panel").unwrap();
+    assert_eq!(
+        snap["label"],
+        json!(3),
+        "an Int field does not take a String"
+    );
+    assert_eq!(snap["pulse"], json!(4));
+    assert_eq!(snap["extra"], json!(7), "not in the checkpoint");
+}
+
+#[test]
+fn restore_skips_a_lifecycle_state_the_new_machine_lacks() {
+    let engine = GraphemeEngine::builder().build();
+    let mut session = engine.store_session(LIFECYCLE).unwrap();
+    session.invoke("Phase", None).unwrap();
+    let checkpoint = session.checkpoint();
+
+    let without_pulsing = LIFECYCLE.replace("pulsing", "done");
+    session
+        .reload(engine.compile_artifact(&without_pulsing).unwrap())
+        .unwrap();
+    assert_eq!(session.snapshot("Panel").unwrap()["phase"], json!("idle"));
+    session.restore(&checkpoint);
+    assert_eq!(
+        session.snapshot("Panel").unwrap()["phase"],
+        json!("idle"),
+        "the new machine has no 'pulsing'"
+    );
+
+    let reordered = LIFECYCLE.replace(
+        "  transition idle -> pulsing\n  transition pulsing -> idle\n",
+        "  transition pulsing -> idle\n  transition idle -> pulsing\n",
+    );
+    assert_ne!(reordered, LIFECYCLE);
+    session
+        .reload(engine.compile_artifact(&reordered).unwrap())
+        .unwrap();
+    session.restore(&checkpoint);
+    assert_eq!(
+        session.snapshot("Panel").unwrap()["phase"],
+        json!("pulsing"),
+        "reordering the transitions keeps 'pulsing' a state"
+    );
+}
