@@ -67,6 +67,14 @@ impl RevisionCause {
         }
     }
 
+    /// [`StoreSession::restore`] of a checkpoint.
+    pub fn restore() -> Self {
+        Self {
+            kind: "restore".to_string(),
+            name: None,
+        }
+    }
+
     fn label(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.kind.clone())
     }
@@ -77,7 +85,7 @@ impl RevisionCause {
 pub struct StoreRevision {
     pub store: String,
     pub revision: u64,
-    /// What produced this revision. `kind` is `mutation`, `task`, or `reload`.
+    /// What produced this revision. `kind` is `mutation`, `task`, `reload`, or `restore`.
     pub cause: RevisionCause,
     /// Every changed field as `[old, new]`, transient fields included.
     pub diff: Map<String, JsonValue>,
@@ -102,6 +110,22 @@ pub struct ReloadOutcome {
     pub diagnostics: Vec<ReloadDiagnostic>,
     /// Tasks that were in flight when the reload fenced them.
     pub cancelled: Vec<String>,
+}
+
+/// Stored field values of every store, taken by [`StoreSession::checkpoint`]
+/// so a host can put them back with [`StoreSession::restore`], for example
+/// after rolling back a reload. It is only meaningful for the session that
+/// took it.
+#[derive(Debug, Clone)]
+pub struct StoreCheckpoint {
+    stores: BTreeMap<String, Vec<CheckpointField>>,
+}
+
+#[derive(Debug, Clone)]
+struct CheckpointField {
+    name: String,
+    type_name: String,
+    value: StoreValue,
 }
 
 /// Why a task made a capability call (RFC-0007 F.4). `generation` is unset in
@@ -504,6 +528,87 @@ impl StoreSession {
             diagnostics,
             cancelled,
         })
+    }
+
+    /// Every store's stored fields (transient and const included, derives
+    /// not), with each field's type.
+    pub fn checkpoint(&self) -> StoreCheckpoint {
+        let stores = self
+            .stores
+            .borrow()
+            .iter()
+            .map(|(name, instance)| {
+                let fields = stored_fields(&instance.schema)
+                    .filter_map(|field| {
+                        Some(CheckpointField {
+                            name: field.name.clone(),
+                            type_name: field.type_name.clone(),
+                            value: instance.fields.get(&field.name)?.clone(),
+                        })
+                    })
+                    .collect();
+                (name.clone(), fields)
+            })
+            .collect();
+        StoreCheckpoint { stores }
+    }
+
+    /// Put back the field values of `checkpoint`.
+    ///
+    /// A field is restored when the current program still has it as a stored
+    /// field of the same type. Other fields keep their current value. No
+    /// lifecycle check runs: the values were already valid when taken. Each
+    /// store that changed commits one revision with `cause.kind` `"restore"`,
+    /// and the revision counter continues. Unlike a commit, it does not call
+    /// the commit observer.
+    pub fn restore(&self, checkpoint: &StoreCheckpoint) -> Vec<StoreRevision> {
+        let intern = self.interner.borrow().clone();
+        let mut revisions = Vec::new();
+        let mut stores = self.stores.borrow_mut();
+        for (name, instance) in stores.iter_mut() {
+            let Some(saved) = checkpoint.stores.get(name) else {
+                continue;
+            };
+            let mut next = instance.fields.clone();
+            let mut diff = Map::new();
+            let mut history_diff = Map::new();
+            for field in stored_fields(&instance.schema) {
+                let Some(saved) = saved
+                    .iter()
+                    .find(|s| s.name == field.name && s.type_name == field.type_name)
+                else {
+                    continue;
+                };
+                let current = instance.fields.get(&field.name);
+                if current.is_some_and(|value| value.json_eq(&saved.value)) {
+                    continue;
+                }
+                let change = JsonValue::Array(vec![
+                    current.map_or(JsonValue::Null, |value| value.to_json(&intern)),
+                    saved.value.to_json(&intern),
+                ]);
+                if field.kind != MirStoreFieldKind::Transient {
+                    history_diff.insert(field.name.clone(), change.clone());
+                }
+                diff.insert(field.name.clone(), change);
+                next.insert(field.name.clone(), saved.value.clone());
+            }
+            if diff.is_empty() {
+                continue;
+            }
+            instance.fields = next;
+            instance.revision += 1;
+            revisions.push(StoreRevision {
+                store: name.clone(),
+                revision: instance.revision,
+                cause: RevisionCause::restore(),
+                diff,
+                history_diff,
+            });
+        }
+        drop(stores);
+        self.log.borrow_mut().extend(revisions.clone());
+        revisions
     }
 
     /// Apply A.9 field rules and commit one reload revision per changed store.

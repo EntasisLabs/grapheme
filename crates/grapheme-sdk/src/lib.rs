@@ -704,6 +704,22 @@ impl GraphemeStoreSession {
         Ok(self.session.reload(artifact)?)
     }
 
+    /// Every store's stored field values. See
+    /// [`grapheme_runtime::StoreSession::checkpoint`].
+    pub fn checkpoint(&self) -> grapheme_runtime::StoreCheckpoint {
+        self.session.checkpoint()
+    }
+
+    /// Put back the values of `checkpoint`, for example after rolling a
+    /// reload back to the previous artifact. See
+    /// [`grapheme_runtime::StoreSession::restore`].
+    pub fn restore(
+        &self,
+        checkpoint: &grapheme_runtime::StoreCheckpoint,
+    ) -> Vec<grapheme_runtime::StoreRevision> {
+        self.session.restore(checkpoint)
+    }
+
     /// Install a callback for each task commit. See
     /// [`grapheme_runtime::CommitObserver`].
     ///
