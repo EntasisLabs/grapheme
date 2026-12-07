@@ -57,6 +57,32 @@ impl StringInterner {
             .map(String::as_str)
             .unwrap_or("")
     }
+
+    /// Number of distinct strings in the table.
+    pub fn len(&self) -> usize {
+        self.strings.len()
+    }
+
+    /// True when the table holds no strings.
+    pub fn is_empty(&self) -> bool {
+        self.strings.is_empty()
+    }
+
+    /// Heap bytes the table holds, by capacity: every string twice (the list
+    /// and the index key) plus both tables' slots. Allocator overhead is not
+    /// counted, so this is a lower bound on what the allocator gave out.
+    pub fn heap_bytes(&self) -> usize {
+        let text: usize = self
+            .strings
+            .iter()
+            .chain(self.index.keys())
+            .map(String::capacity)
+            .sum();
+        let list = self.strings.capacity() * std::mem::size_of::<String>();
+        // hashbrown stores one control byte per bucket next to each slot.
+        let index = self.index.capacity() * (std::mem::size_of::<(String, u32)>() + 1);
+        text + list + index
+    }
 }
 
 /// One evaluated view. `nodes` is an arena; [`Self::root`] indexes it.
@@ -133,6 +159,13 @@ impl EvalTree {
     /// Every node, in arena order. Children are stored earlier than their parent.
     pub fn nodes(&self) -> &[EvalNode] {
         &self.nodes
+    }
+
+    /// The session string table this tree resolves against. It is shared with
+    /// the session, so it holds every string the session interned so far, not
+    /// only this tree's.
+    pub fn interner(&self) -> &StringInterner {
+        &self.intern
     }
 
     /// The string for `id`.
@@ -1213,6 +1246,23 @@ mod tests {
     fn round_trip(value: &JsonValue) -> JsonValue {
         let mut intern = StringInterner::default();
         classify_value(value, &mut intern).to_json(&intern)
+    }
+
+    #[test]
+    fn interner_reports_len_and_grows_heap_bytes() {
+        let mut intern = StringInterner::default();
+        assert!(intern.is_empty());
+        let empty = intern.heap_bytes();
+        intern.intern("hello");
+        intern.intern("hello");
+        assert_eq!(intern.len(), 1);
+        let one = intern.heap_bytes();
+        assert!(one >= empty + 2 * "hello".len(), "{empty} -> {one}");
+        for i in 0..100 {
+            intern.intern(&format!("value {i}"));
+        }
+        assert_eq!(intern.len(), 101);
+        assert!(intern.heap_bytes() > one);
     }
 
     #[test]
