@@ -237,7 +237,7 @@ fn restore_skips_a_field_whose_type_changed() {
 }
 
 #[test]
-fn restore_skips_a_lifecycle_field_whose_state_machine_changed() {
+fn restore_skips_a_lifecycle_state_the_new_machine_lacks() {
     let engine = GraphemeEngine::builder().build();
     let mut session = engine.store_session(LIFECYCLE).unwrap();
     session.invoke("Phase", None).unwrap();
@@ -255,12 +255,18 @@ fn restore_skips_a_lifecycle_field_whose_state_machine_changed() {
         "the new machine has no 'pulsing'"
     );
 
+    let reordered = LIFECYCLE.replace(
+        "  transition idle -> pulsing\n  transition pulsing -> idle\n",
+        "  transition pulsing -> idle\n  transition idle -> pulsing\n",
+    );
+    assert_ne!(reordered, LIFECYCLE);
     session
-        .reload(engine.compile_artifact(LIFECYCLE).unwrap())
+        .reload(engine.compile_artifact(&reordered).unwrap())
         .unwrap();
     session.restore(&checkpoint);
     assert_eq!(
         session.snapshot("Panel").unwrap()["phase"],
-        json!("pulsing")
+        json!("pulsing"),
+        "reordering the transitions keeps 'pulsing' a state"
     );
 }
