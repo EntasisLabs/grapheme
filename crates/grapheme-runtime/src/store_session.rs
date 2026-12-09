@@ -1658,6 +1658,7 @@ impl StoreSession {
                 "'{mutation}' is a query; queries are read-only"
             )));
         }
+        self.check_from_states(mutation, &store_name)?;
         if matches!(kind, MirFunctionKind::Task) {
             return self.invoke_task(mutation, &store_name, args, options, host, action);
         }
@@ -1710,6 +1711,48 @@ impl StoreSession {
             &next,
             &writes,
         )
+    }
+
+    /// Refuses `name` before it runs when a lifecycle field is in a state the
+    /// compiler found it cannot run from (`MirFunction::from_states`).
+    fn check_from_states(&self, name: &str, store_name: &str) -> Result<(), RuntimeError> {
+        let artifact = self.artifact.borrow();
+        let Some(function) = artifact
+            .payload
+            .mir
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+        else {
+            return Ok(());
+        };
+        if function.from_states.is_empty() {
+            return Ok(());
+        }
+        let intern = self.interner.borrow();
+        let stores = self.stores.borrow();
+        let Some(instance) = stores.get(store_name) else {
+            return Ok(());
+        };
+        for (field, states) in &function.from_states {
+            let current = instance
+                .fields
+                .get(field)
+                .map(|value| value.to_json(&intern))
+                .unwrap_or(JsonValue::Null);
+            let current = current.as_str().unwrap_or_default();
+            if !states.iter().any(|s| s == current) {
+                let legal = if states.is_empty() {
+                    "no state".to_string()
+                } else {
+                    states.join(", ")
+                };
+                return Err(session_error(format!(
+                    "invalid_transition: '{name}' cannot run while '{field}' is '{current}'; it runs from {legal}; nothing committed"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn invoke_task(

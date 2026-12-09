@@ -185,6 +185,12 @@ pub struct MirFunction {
     /// Store this function is declared `on`; its runs commit store revisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
+    /// Lifecycle field -> the states this function can run from. The compiler
+    /// infers it from the function's transitions; the runtime refuses an invoke
+    /// from any other state before running it. A field that is absent is
+    /// unconstrained.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub from_states: BTreeMap<String, Vec<String>>,
     /// Position of this function's name in the source, when the compiler recorded one.
     /// Not part of the serialized MIR. A JSON round trip leaves it unset.
     #[serde(skip)]

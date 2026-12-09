@@ -2423,6 +2423,7 @@ mod tests {
             }),
             loop_config: None,
             store: None,
+            from_states: Default::default(),
             span: None,
             blocks: vec![MirBlock {
                 id: 0,
@@ -2491,6 +2492,7 @@ mod tests {
                 intent_config: None,
                 loop_config: None,
                 store: None,
+                from_states: Default::default(),
                 span: None,
                 blocks: vec![MirBlock {
                     id: 0,
@@ -3267,6 +3269,7 @@ mod tests {
             intent_config: None,
             loop_config: None,
             store: None,
+            from_states: Default::default(),
             span: None,
             blocks: vec![MirBlock {
                 id: 0,
@@ -3401,6 +3404,7 @@ mod tests {
             intent_config: None,
             loop_config: None,
             store: None,
+            from_states: Default::default(),
             span: None,
             blocks: vec![MirBlock {
                 id: 0,
@@ -3497,6 +3501,7 @@ mod tests {
                 merge,
             }),
             store: None,
+            from_states: Default::default(),
             span: None,
             blocks: vec![MirBlock {
                 id: 0,

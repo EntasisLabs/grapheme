@@ -148,13 +148,17 @@ fn lifecycle_fields_follow_state_machine_edges() {
     let mut session = session();
     let err = session.invoke("Finish", None).unwrap_err().to_string();
     assert!(err.contains("invalid_transition"), "{err}");
+    assert!(
+        err.contains("'Finish' cannot run while 'mode' is 'idle'; it runs from busy"),
+        "refused before running: {err}"
+    );
     assert_eq!(session.revision("Counter"), Some(0));
 
     session.invoke("Start", None).unwrap();
     session.invoke("Finish", None).unwrap();
     assert_eq!(session.snapshot("Counter").unwrap()["mode"], json!("done"));
     let err = session.invoke("Start", None).unwrap_err().to_string();
-    assert!(err.contains("terminal"), "{err}");
+    assert!(err.contains("cannot run while 'mode' is 'done'"), "{err}");
 }
 
 #[test]
@@ -232,7 +236,10 @@ fn declared_self_edges_allow_reentry_and_undeclared_ones_fail() {
     );
 
     let err = session.invoke("Relight", None).unwrap_err().to_string();
-    assert!(err.contains("no edge off -> off"), "{err}");
+    assert!(
+        err.contains("'Relight' cannot run while 'light' is 'off'; it runs from on"),
+        "{err}"
+    );
 }
 
 #[test]
