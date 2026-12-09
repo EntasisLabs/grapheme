@@ -366,7 +366,7 @@ assert!(!revision.history_diff.contains_key("pulse"));
 assert_eq!(session.snapshot("Counter")?["double"], json!(6));
 ```
 
-`query(name, args)` (args are `Option<JsonValue>`, as for `invoke`) runs a store query read-only; `revisions()` (a `Vec` of every committed revision), `revision(store)` and `store_names()` inspect the session. `grapheme_runtime::StoreSession` is the same session without the SDK's module bindings.
+`query(name, args)` (args are `Option<JsonValue>`, as for `invoke`) runs a store query read-only; `revisions()` (a `Vec` of the latest committed revisions, at most `grapheme_runtime::REVISION_LOG_LIMIT` = 1024), `revision(store)` and `store_names()` inspect the session. `grapheme_runtime::StoreSession` is the same session without the SDK's module bindings.
 
 `set_fuel` / `GraphemeEngineBuilder::with_fuel` install a `FuelBudget` for later renders, mounts, invokes, and queries. `max_steps` is how many loop iterations, calls, and recursive entries one evaluation may charge; `timeout` is an optional wall-clock deadline checked at those same boundaries (`Duration::ZERO` stops at the first one). The default budget is unset and does not count or read a clock. Exhaustion is `GraphemeSdkError::fuel_exhausted` (`RuntimeError::FuelExhausted`): `stop` is `Steps` or `Deadline`, and `span` is the source position when the compiler recorded one. The session stays usable. A mutation that stops commits nothing; a task keeps revisions it already committed. This is separate from `with_max_steps`, the per-instruction backstop. On `wasm32-unknown-unknown` the deadline is not enforced.
 
