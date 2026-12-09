@@ -61,6 +61,7 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
                 loop_config: lower_loop_config(def.loop_args.as_ref()),
                 blocks: vec![block],
                 store: def.store.clone(),
+                from_states: Default::default(),
                 span: def.span.map(|pos| MirSpan {
                     line: pos.line,
                     column: pos.column,
@@ -69,13 +70,15 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
         })
         .collect();
 
-    MirProgram {
+    let mut program = MirProgram {
         functions,
         capabilities: hir.capabilities.clone(),
         stores: hir.stores.iter().map(|s| lower_store(hir, s)).collect(),
         views: hir.views.clone(),
         ui_glyphs: hir.ui_glyphs.clone(),
-    }
+    };
+    crate::edges::infer_from_states(&mut program, &hir.enum_defs);
+    program
 }
 
 fn lower_store(hir: &HirProgram, store: &crate::hir::HirStore) -> MirStore {

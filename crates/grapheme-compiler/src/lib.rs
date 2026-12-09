@@ -5,6 +5,7 @@
 
 pub mod ast;
 mod catalog;
+mod edges;
 pub mod compiler_api;
 pub mod error;
 mod expr_types;
