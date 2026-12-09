@@ -25,52 +25,85 @@ pub struct Interned(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub u32);
 
-/// Session-owned string table. Snapshots share it until the next intern that
-/// happens while an older snapshot is still alive, which copies the table.
+/// A string table, optionally layered over a frozen, shared base.
+///
+/// A session keeps the strings its program names in a base table that never
+/// changes after load. Each evaluated tree gets its own layer over that base
+/// for the strings it computes, so evaluation never copies or grows the base,
+/// and a tree's computed strings are freed with the tree.
 #[derive(Debug, Clone, Default)]
 pub struct StringInterner {
+    base: Option<Arc<StringInterner>>,
+    /// Ids below this resolve in `base`.
+    offset: u32,
     strings: Vec<String>,
     index: HashMap<String, u32>,
 }
 
 impl StringInterner {
+    /// An empty table whose lookups fall back to `base`.
+    pub(crate) fn layered(base: Arc<StringInterner>) -> Self {
+        let offset = u32::try_from(base.len()).expect("string interner overflow");
+        Self {
+            base: Some(base),
+            offset,
+            strings: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
     /// The id of `value`, inserting it when it is new.
     pub fn intern(&mut self, value: &str) -> Interned {
-        if let Some(&id) = self.index.get(value) {
-            return Interned(id);
+        if let Some(id) = self.lookup(value) {
+            return id;
         }
-        let id = u32::try_from(self.strings.len()).expect("string interner overflow");
+        let id = u32::try_from(self.strings.len())
+            .ok()
+            .and_then(|local| local.checked_add(self.offset))
+            .expect("string interner overflow");
         self.strings.push(value.to_string());
         self.index.insert(value.to_string(), id);
         Interned(id)
     }
 
-    /// The id of `value` when it is already in the table.
+    /// The id of `value` when it is already in the table or its base.
     pub fn lookup(&self, value: &str) -> Option<Interned> {
+        if let Some(id) = self.base.as_ref().and_then(|base| base.lookup(value)) {
+            return Some(id);
+        }
         self.index.get(value).copied().map(Interned)
     }
 
     /// The string for `id`.
     pub fn resolve(&self, id: Interned) -> &str {
+        if id.0 < self.offset {
+            return self.base.as_ref().map_or("", |base| base.resolve(id));
+        }
         self.strings
-            .get(id.0 as usize)
+            .get((id.0 - self.offset) as usize)
             .map(String::as_str)
             .unwrap_or("")
     }
 
-    /// Number of distinct strings in the table.
+    /// Number of distinct strings, including the base's.
     pub fn len(&self) -> usize {
+        self.offset as usize + self.strings.len()
+    }
+
+    /// True when neither this table nor its base holds a string.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of strings this table holds itself, not counting the base.
+    pub fn own_len(&self) -> usize {
         self.strings.len()
     }
 
-    /// True when the table holds no strings.
-    pub fn is_empty(&self) -> bool {
-        self.strings.is_empty()
-    }
-
-    /// Heap bytes the table holds, by capacity: every string twice (the list
-    /// and the index key) plus both tables' slots. Allocator overhead is not
-    /// counted, so this is a lower bound on what the allocator gave out.
+    /// Heap bytes this table holds itself, by capacity: every string twice
+    /// (the list and the index key) plus both tables' slots. The shared base
+    /// is not counted. Allocator overhead is not counted either, so this is a
+    /// lower bound on what the allocator gave out.
     pub fn heap_bytes(&self) -> usize {
         let text: usize = self
             .strings
@@ -82,6 +115,13 @@ impl StringInterner {
         // hashbrown stores one control byte per bucket next to each slot.
         let index = self.index.capacity() * (std::mem::size_of::<(String, u32)>() + 1);
         text + list + index
+    }
+
+    /// Heap bytes of the shared base, as [`Self::heap_bytes`] counts them.
+    pub fn base_heap_bytes(&self) -> usize {
+        self.base
+            .as_ref()
+            .map_or(0, |base| base.heap_bytes() + base.base_heap_bytes())
     }
 }
 
@@ -161,9 +201,8 @@ impl EvalTree {
         &self.nodes
     }
 
-    /// The session string table this tree resolves against. It is shared with
-    /// the session, so it holds every string the session interned so far, not
-    /// only this tree's.
+    /// The string table this tree resolves against: the strings this
+    /// evaluation computed, layered over the program's shared table.
     pub fn interner(&self) -> &StringInterner {
         &self.intern
     }
@@ -1246,6 +1285,24 @@ mod tests {
     fn round_trip(value: &JsonValue) -> JsonValue {
         let mut intern = StringInterner::default();
         classify_value(value, &mut intern).to_json(&intern)
+    }
+
+    #[test]
+    fn layered_interner_reuses_base_ids_and_owns_only_new_strings() {
+        let mut base = StringInterner::default();
+        let shared = base.intern("Text");
+        let base = Arc::new(base);
+        let mut layer = StringInterner::layered(Arc::clone(&base));
+        assert_eq!(layer.intern("Text"), shared);
+        assert_eq!(layer.own_len(), 0);
+        assert_eq!(layer.heap_bytes(), StringInterner::default().heap_bytes());
+        let computed = layer.intern("Count: 5");
+        assert_eq!(layer.resolve(shared), "Text");
+        assert_eq!(layer.resolve(computed), "Count: 5");
+        assert_eq!(layer.lookup("Count: 5"), Some(computed));
+        assert_eq!((layer.len(), layer.own_len()), (2, 1));
+        assert_eq!(layer.base_heap_bytes(), base.heap_bytes());
+        assert_eq!(base.len(), 1, "a layer never grows its base");
     }
 
     #[test]

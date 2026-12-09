@@ -2956,6 +2956,9 @@ fn emit_session_cmd(args: &[String]) -> Result<(), CompilerError> {
     let mut queries = Vec::new();
     let mut renders = Vec::new();
     let mut apps = Vec::new();
+    // The session keeps only its latest revisions, so collect them as they commit.
+    let mut revisions = Vec::new();
+    let mut seen = BTreeMap::new();
     for (kind, name, payload) in invokes {
         match kind {
             "query" => {
@@ -2978,6 +2981,7 @@ fn emit_session_cmd(args: &[String]) -> Result<(), CompilerError> {
                 session.invoke(&name, payload).map_err(sdk_error)?;
             }
         }
+        collect_new_revisions(&session, &mut seen, &mut revisions);
     }
     let mut stores = serde_json::Map::new();
     for store in session.store_names() {
@@ -2987,7 +2991,7 @@ fn emit_session_cmd(args: &[String]) -> Result<(), CompilerError> {
             json!({"revision": session.revision(&store), "fields": snapshot}),
         );
     }
-    let mut out = json!({"revisions": session.revisions(), "stores": stores});
+    let mut out = json!({"revisions": revisions, "stores": stores});
     if !queries.is_empty() {
         out["queries"] = JsonValue::Array(queries);
     }
@@ -3003,6 +3007,21 @@ fn emit_session_cmd(args: &[String]) -> Result<(), CompilerError> {
             .map_err(|e| CompilerError::RuntimeError(e.to_string()))?
     );
     Ok(())
+}
+
+/// Append the revisions committed since the last call, per store.
+fn collect_new_revisions(
+    session: &grapheme_sdk::GraphemeStoreSession,
+    seen: &mut BTreeMap<String, u64>,
+    out: &mut Vec<grapheme_runtime::StoreRevision>,
+) {
+    for revision in session.revisions() {
+        let last = seen.entry(revision.store.clone()).or_insert(0);
+        if revision.revision > *last {
+            *last = revision.revision;
+            out.push(revision);
+        }
+    }
 }
 
 fn catalog_path(args: &[String], index: usize) -> Result<&str, CompilerError> {

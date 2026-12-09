@@ -5,15 +5,12 @@
 //! capability, a loop, a retry) is left to the JSON engine by
 //! [`can_execute_typed`] returning false.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
 
 use grapheme_artifact::mir::{MirCompareOp, MirMatchTarget};
 use grapheme_artifact::{Capability, CapabilityPolicy, MirFunction, MirFunctionKind, MirInst};
 use serde_json::Value as JsonValue;
 
-use crate::eval_tree::StringInterner;
 use crate::fuel::{FuelBudget, FuelExhausted, FuelMeter, FuelSpan};
 use crate::host::{CapabilityCall, CapabilityHost, HostCallError};
 use crate::store_value::{StoreFields, StoreValue, TemplateScope, resolve_template};
@@ -59,7 +56,6 @@ pub(crate) fn execute(
     entry: &str,
     lane: StoreFields,
     args: Option<&JsonValue>,
-    intern: &RefCell<Arc<StringInterner>>,
     policy: &CapabilityPolicy,
     host: &mut dyn CapabilityHost,
     mut on_commit: impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
@@ -74,14 +70,11 @@ pub(crate) fn execute(
         .ok_or_else(|| format!("call target '{entry}' not found in artifact MIR"))?;
     let kind = functions[entry_idx].kind.clone();
     let is_task = matches!(kind, MirFunctionKind::Task);
-    let locals = with_intern(intern, |intern| {
-        bind_json(
-            &functions[entry_idx].params,
-            args.unwrap_or(&JsonValue::Null),
-            entry,
-            intern,
-        )
-    })?;
+    let locals = bind_json(
+        &functions[entry_idx].params,
+        args.unwrap_or(&JsonValue::Null),
+        entry,
+    )?;
     let mut vm = Vm {
         functions,
         index,
@@ -100,7 +93,6 @@ pub(crate) fn execute(
         locals,
         16,
         host,
-        intern,
         &mut on_commit,
         &mut validate,
         fenced,
@@ -134,7 +126,6 @@ impl<'a> Vm<'a> {
         locals: BTreeMap<String, StoreValue>,
         max_depth: usize,
         host: &mut dyn CapabilityHost,
-        intern: &RefCell<Arc<StringInterner>>,
         on_commit: &mut impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
         validate: &mut impl FnMut(&[FieldWrite]) -> Result<(), String>,
         fenced: &dyn Fn() -> bool,
@@ -162,9 +153,7 @@ impl<'a> Vm<'a> {
             });
         }
         self.depth += 1;
-        let result = self.run_body(
-            idx, &locals, max_depth, host, intern, on_commit, validate, fenced,
-        );
+        let result = self.run_body(idx, &locals, max_depth, host, on_commit, validate, fenced);
         self.depth -= 1;
         if opening_mutation {
             let frame = self.frames.pop().expect("mutation frame");
@@ -194,7 +183,6 @@ impl<'a> Vm<'a> {
         locals: &BTreeMap<String, StoreValue>,
         limit: usize,
         host: &mut dyn CapabilityHost,
-        intern: &RefCell<Arc<StringInterner>>,
         on_commit: &mut impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
         validate: &mut impl FnMut(&[FieldWrite]) -> Result<(), String>,
         fenced: &dyn Fn() -> bool,
@@ -235,7 +223,6 @@ impl<'a> Vm<'a> {
                             locals,
                             limit,
                             host,
-                            intern,
                             on_commit,
                             validate,
                             fenced,
@@ -249,19 +236,17 @@ impl<'a> Vm<'a> {
                         else_target,
                         max_depth,
                     } => {
-                        let take_then = with_intern(intern, |intern| {
-                            let scope = scope_of(&self.lane, &self.current, locals);
-                            let expected = resolve_template(value, &scope, intern);
-                            if is_expr_error(&expected, intern) {
-                                return Err(expected
-                                    .first_error(intern)
-                                    .unwrap_or("expression error")
-                                    .to_string());
-                            }
-                            let current = select_field(field, &scope, intern);
-                            Ok(current
-                                .is_some_and(|current| branch_compare(&current, cmp, &expected)))
-                        })?;
+                        let scope = scope_of(&self.lane, &self.current, locals);
+                        let expected = resolve_template(value, &scope);
+                        if is_expr_error(&expected) {
+                            return Err(expected
+                                .first_error()
+                                .unwrap_or("expression error")
+                                .to_string()
+                                .into());
+                        }
+                        let take_then = select_field(field, &scope)
+                            .is_some_and(|current| branch_compare(&current, cmp, &expected));
                         let target = if take_then {
                             Some(then_target.as_str())
                         } else {
@@ -277,7 +262,6 @@ impl<'a> Vm<'a> {
                                 BTreeMap::new(),
                                 depth,
                                 host,
-                                intern,
                                 on_commit,
                                 validate,
                                 fenced,
@@ -290,10 +274,8 @@ impl<'a> Vm<'a> {
                         default_target,
                         max_depth,
                     } => {
-                        let target = with_intern(intern, |intern| {
-                            let scope = scope_of(&self.lane, &self.current, locals);
-                            resolve_match(field, cases, default_target, &scope, intern)
-                        })?;
+                        let scope = scope_of(&self.lane, &self.current, locals);
+                        let target = resolve_match(field, cases, default_target, &scope)?;
                         if target == "$return" {
                             return Ok(());
                         }
@@ -303,7 +285,6 @@ impl<'a> Vm<'a> {
                             BTreeMap::new(),
                             depth,
                             host,
-                            intern,
                             on_commit,
                             validate,
                             fenced,
@@ -331,47 +312,35 @@ impl<'a> Vm<'a> {
         locals: &BTreeMap<String, StoreValue>,
         limit: usize,
         host: &mut dyn CapabilityHost,
-        intern: &RefCell<Arc<StringInterner>>,
         on_commit: &mut impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
         validate: &mut impl FnMut(&[FieldWrite]) -> Result<(), String>,
         fenced: &dyn Fn() -> bool,
     ) -> Result<(), ExecFailure> {
         if module.is_some_and(|module| module.eq_ignore_ascii_case("call")) {
-            let resolved = with_intern(intern, |intern| {
-                let scope = scope_of(&self.lane, &self.current, locals);
-                let resolved = resolve_template(args, &scope, intern);
-                if let Some(message) = resolved.first_error(intern) {
-                    return Err(message.to_string());
-                }
-                Ok(resolved)
-            })?;
+            let resolved = resolve_template(args, &scope_of(&self.lane, &self.current, locals));
+            if let Some(message) = resolved.first_error() {
+                return Err(message.to_string().into());
+            }
             let callee = self
                 .index
                 .get(op)
                 .copied()
                 .ok_or_else(|| format!("call target '{op}' not found in artifact MIR"))?;
-            let (bound, depth) = with_intern(intern, |intern| {
-                let bound = bind_record(&self.functions[callee].params, &resolved, op, intern)?;
-                let depth = call_depth_of(&resolved, intern, limit)?;
-                Ok::<_, String>((bound, depth))
-            })?;
-            return self.call_function(op, bound, depth, host, intern, on_commit, validate, fenced);
+            let bound = bind_record(&self.functions[callee].params, &resolved, op)?;
+            let depth = call_depth_of(&resolved, limit)?;
+            return self.call_function(op, bound, depth, host, on_commit, validate, fenced);
         }
 
-        let resolved = with_intern(intern, |intern| {
-            let scope = scope_of(&self.lane, &self.current, locals);
-            let resolved = resolve_template(args, &scope, intern);
-            if let Some(message) = resolved.first_error(intern) {
-                return Err(message.to_string());
-            }
-            Ok(resolved)
-        })?;
+        let resolved = resolve_template(args, &scope_of(&self.lane, &self.current, locals));
+        if let Some(message) = resolved.first_error() {
+            return Err(message.to_string().into());
+        }
 
         if module == Some("core") && op == "set_fields" {
-            return self.apply_fields(&resolved, intern, on_commit, validate, fenced);
+            return self.apply_fields(&resolved, on_commit, validate, fenced);
         }
 
-        let json_args = with_intern(intern, |intern| resolved.to_json(intern));
+        let json_args = resolved.to_json();
         let call = CapabilityCall {
             module: module.map(str::to_string),
             op: op.to_string(),
@@ -383,29 +352,25 @@ impl<'a> Vm<'a> {
         let output = host.call(&call).map_err(|err| match err {
             HostCallError::Retryable(message) | HostCallError::Fatal(message) => message,
         })?;
-        self.current = with_intern(intern, |intern| StoreValue::from_json(&output, intern));
+        self.current = StoreValue::from_json(&output);
         Ok(())
     }
 
     fn apply_fields(
         &mut self,
         args: &StoreValue,
-        intern: &RefCell<Arc<StringInterner>>,
         on_commit: &mut impl FnMut(&StoreFields, &[FieldWrite]) -> Result<(), String>,
         validate: &mut impl FnMut(&[FieldWrite]) -> Result<(), String>,
         fenced: &dyn Fn() -> bool,
     ) -> Result<(), ExecFailure> {
-        let writes = with_intern(intern, |intern| field_writes(&self.lane, args, intern));
+        let writes = field_writes(&self.lane, args);
         validate(&writes)?;
-        with_intern(intern, |intern| {
-            if let Some(StoreValue::Record(record)) = record_field(args, intern, "fields") {
-                for (name, value) in &record.fields {
-                    self.lane
-                        .insert(intern.resolve(*name).to_string(), value.clone());
-                }
+        if let Some(StoreValue::Record(record)) = record_field(args, "fields") {
+            for (name, value) in &record.fields {
+                self.lane.insert(name.to_string(), value.clone());
             }
-            self.current = self.lane.to_record(intern);
-        });
+        }
+        self.current = self.lane.to_record();
         self.writes.extend(writes.iter().cloned());
         if let Some(frame) = self.frames.last_mut() {
             frame.writes.extend(writes);
@@ -421,29 +386,25 @@ impl<'a> Vm<'a> {
     }
 }
 
-fn field_writes(lane: &StoreFields, args: &StoreValue, intern: &StringInterner) -> Vec<FieldWrite> {
-    let Some(StoreValue::Record(record)) = record_field(args, intern, "fields") else {
+fn field_writes(lane: &StoreFields, args: &StoreValue) -> Vec<FieldWrite> {
+    let Some(StoreValue::Record(record)) = record_field(args, "fields") else {
         return Vec::new();
     };
     let mut writes = Vec::with_capacity(record.fields.len());
     for (name, value) in &record.fields {
-        let name = intern.resolve(*name).to_string();
+        let name = name.as_ref().to_string();
         let old = lane
             .get(&name)
             .cloned()
             .unwrap_or(StoreValue::Null)
-            .to_json(intern);
-        writes.push((name, old, value.to_json(intern)));
+            .to_json();
+        writes.push((name, old, value.to_json()));
     }
     writes
 }
 
-fn record_field<'a>(
-    value: &'a StoreValue,
-    intern: &StringInterner,
-    name: &str,
-) -> Option<&'a StoreValue> {
-    value.walk(intern, name)
+fn record_field<'a>(value: &'a StoreValue, name: &str) -> Option<&'a StoreValue> {
+    value.walk(name)
 }
 
 fn scope_of<'a>(
@@ -458,16 +419,12 @@ fn scope_of<'a>(
     }
 }
 
-fn select_field(
-    field: &str,
-    scope: &TemplateScope<'_>,
-    intern: &StringInterner,
-) -> Option<StoreValue> {
+fn select_field(field: &str, scope: &TemplateScope<'_>) -> Option<StoreValue> {
     if let Some(path) = field.strip_prefix("state.") {
-        return scope.state.select(intern, path);
+        return scope.state.select(path);
     }
     if let Some(path) = field.strip_prefix("current.") {
-        return scope.current.select(intern, path);
+        return scope.current.select(path);
     }
     if field.starts_with("item.")
         || field.starts_with("loop.")
@@ -476,7 +433,7 @@ fn select_field(
     {
         return None;
     }
-    scope.current.select(intern, field)
+    scope.current.select(field)
 }
 
 fn branch_compare(current: &StoreValue, cmp: &MirCompareOp, expected: &StoreValue) -> bool {
@@ -501,48 +458,39 @@ fn resolve_match(
     cases: &[grapheme_artifact::MirMatchCase],
     default_target: &MirMatchTarget,
     scope: &TemplateScope<'_>,
-    intern: &mut StringInterner,
 ) -> Result<String, String> {
-    let current = select_field(field, scope, intern);
+    let current = select_field(field, scope);
     if let Some(current) = current {
         for case in cases {
-            let expected = resolve_template(&case.eq, scope, intern);
-            if let Some(message) = expected.first_error(intern) {
+            let expected = resolve_template(&case.eq, scope);
+            if let Some(message) = expected.first_error() {
                 return Err(message.to_string());
             }
             if current.json_eq(&expected) {
-                return match_target(&case.then_target, scope, intern);
+                return match_target(&case.then_target, scope);
             }
         }
     }
-    match_target(default_target, scope, intern)
+    match_target(default_target, scope)
 }
 
-fn match_target(
-    target: &MirMatchTarget,
-    scope: &TemplateScope<'_>,
-    intern: &mut StringInterner,
-) -> Result<String, String> {
+fn match_target(target: &MirMatchTarget, scope: &TemplateScope<'_>) -> Result<String, String> {
     match target {
         MirMatchTarget::Target(target) => Ok(target.clone()),
         MirMatchTarget::Nested {
             field,
             cases,
             default_target,
-        } => resolve_match(field, cases, default_target, scope, intern),
+        } => resolve_match(field, cases, default_target, scope),
     }
 }
 
-fn is_expr_error(value: &StoreValue, intern: &StringInterner) -> bool {
-    value.first_error(intern).is_some()
+fn is_expr_error(value: &StoreValue) -> bool {
+    value.first_error().is_some()
 }
 
-fn call_depth_of(
-    resolved: &StoreValue,
-    intern: &StringInterner,
-    inherited: usize,
-) -> Result<usize, String> {
-    let Some(value) = resolved.walk(intern, "max_depth") else {
+fn call_depth_of(resolved: &StoreValue, inherited: usize) -> Result<usize, String> {
+    let Some(value) = resolved.walk("max_depth") else {
         return Ok(inherited);
     };
     let Some(depth) = value.as_i64() else {
@@ -558,7 +506,6 @@ fn bind_json(
     params: &[grapheme_artifact::MirParam],
     args: &JsonValue,
     function: &str,
-    intern: &mut StringInterner,
 ) -> Result<BTreeMap<String, StoreValue>, String> {
     let map = match args {
         JsonValue::Null => None,
@@ -570,11 +517,11 @@ fn bind_json(
     let mut locals = BTreeMap::new();
     for param in params {
         if let Some(value) = map.and_then(|map| map.get(&param.name)) {
-            locals.insert(param.name.clone(), StoreValue::from_json(value, intern));
+            locals.insert(param.name.clone(), StoreValue::from_json(value));
             continue;
         }
         if let Some(default) = &param.default {
-            locals.insert(param.name.clone(), StoreValue::from_json(default, intern));
+            locals.insert(param.name.clone(), StoreValue::from_json(default));
             continue;
         }
         if param.required {
@@ -591,16 +538,15 @@ fn bind_record(
     params: &[grapheme_artifact::MirParam],
     args: &StoreValue,
     function: &str,
-    intern: &mut StringInterner,
 ) -> Result<BTreeMap<String, StoreValue>, String> {
     let mut locals = BTreeMap::new();
     for param in params {
-        if let Some(value) = args.walk(intern, &param.name) {
+        if let Some(value) = args.walk(&param.name) {
             locals.insert(param.name.clone(), value.clone());
             continue;
         }
         if let Some(default) = &param.default {
-            locals.insert(param.name.clone(), StoreValue::from_json(default, intern));
+            locals.insert(param.name.clone(), StoreValue::from_json(default));
             continue;
         }
         if param.required {
@@ -716,18 +662,4 @@ fn scan_target(
             scan_target(default_target, functions, index, seen)
         }
     }
-}
-
-fn with_intern<T>(
-    slot: &RefCell<Arc<StringInterner>>,
-    body: impl FnOnce(&mut StringInterner) -> T,
-) -> T {
-    let mut guard = slot.borrow_mut();
-    if Arc::strong_count(&guard) > 1 {
-        let mut owned = (**guard).clone();
-        let out = body(&mut owned);
-        *guard = Arc::new(owned);
-        return out;
-    }
-    body(Arc::get_mut(&mut guard).expect("string interner"))
 }
