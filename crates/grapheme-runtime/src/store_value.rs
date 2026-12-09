@@ -15,7 +15,7 @@ use std::sync::Arc;
 use grapheme_artifact::expr::{EXPR_ERROR_KEY, expr_parts};
 use serde_json::{Map, Number, Value as JsonValue};
 
-use crate::eval_tree::{Interned, PropValue, StringInterner, classify_value};
+use crate::eval_tree::{PropValue, StringInterner, classify_value};
 
 /// Stored fields of one store instance. Cloning is an [`Arc`] clone; the first
 /// insert copies the map and shares unchanged list and record values.
@@ -34,18 +34,18 @@ impl StoreFields {
     }
 
     /// `{ field: value }` in the same key order as `serde_json::Map`.
-    pub(crate) fn to_json(&self, intern: &StringInterner) -> Map<String, JsonValue> {
+    pub(crate) fn to_json(&self) -> Map<String, JsonValue> {
         let mut out = Map::new();
         for (name, value) in self.map.iter() {
-            out.insert(name.clone(), value.to_json(intern));
+            out.insert(name.clone(), value.to_json());
         }
         out
     }
 
-    pub(crate) fn from_json(map: &Map<String, JsonValue>, intern: &mut StringInterner) -> Self {
+    pub(crate) fn from_json(map: &Map<String, JsonValue>) -> Self {
         let mut fields = BTreeMap::new();
         for (name, value) in map {
-            fields.insert(name.clone(), StoreValue::from_json(value, intern));
+            fields.insert(name.clone(), StoreValue::from_json(value));
         }
         Self {
             map: Arc::new(fields),
@@ -53,29 +53,30 @@ impl StoreFields {
     }
 
     /// The lane as one record, sharing each field value.
-    pub(crate) fn to_record(&self, intern: &mut StringInterner) -> StoreValue {
+    pub(crate) fn to_record(&self) -> StoreValue {
         let mut fields = Vec::with_capacity(self.map.len());
         for (name, value) in self.map.iter() {
-            fields.push((intern.intern(name), value.clone()));
+            fields.push((arc(name), value.clone()));
         }
         StoreValue::record(fields)
     }
 
     /// `path` against this object, including a final `count`.
-    pub(crate) fn select(&self, intern: &StringInterner, path: &str) -> Option<StoreValue> {
+    pub(crate) fn select(&self, path: &str) -> Option<StoreValue> {
         let (first, rest) = split_once(path)?;
         let value = self.map.get(first)?;
         match rest {
             None => Some(value.clone()),
-            Some(rest) => value.select(intern, rest),
+            Some(rest) => value.select(rest),
         }
     }
 }
 
 /// One store or expression value.
 ///
-/// Strings are indexes into the session [`StringInterner`]. Lists and records
-/// are shared: [`Clone`] bumps a refcount.
+/// Strings, record field names and error messages are owned, so a value
+/// never depends on a string table. Strings, lists and records are shared:
+/// [`Clone`] bumps a refcount.
 #[derive(Debug, Clone)]
 pub(crate) enum StoreValue {
     Null,
@@ -84,16 +85,16 @@ pub(crate) enum StoreValue {
     /// JSON integer that does not fit in `i64`.
     UInt(u64),
     Float(f64),
-    String(Interned),
+    String(Arc<str>),
     List(Arc<[StoreValue]>),
     Record(Arc<StoreRecord>),
     /// `{"$expr_error": message}`.
-    Error(Interned),
+    Error(Arc<str>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StoreRecord {
-    pub(crate) fields: Vec<(Interned, StoreValue)>,
+    pub(crate) fields: Vec<(Arc<str>, StoreValue)>,
 }
 
 impl PartialEq for StoreValue {
@@ -114,7 +115,7 @@ impl PartialEq for StoreValue {
 }
 
 impl StoreValue {
-    pub(crate) fn record(fields: Vec<(Interned, StoreValue)>) -> Self {
+    pub(crate) fn record(fields: Vec<(Arc<str>, StoreValue)>) -> Self {
         Self::Record(Arc::new(StoreRecord { fields }))
     }
 
@@ -132,43 +133,38 @@ impl StoreValue {
         }
     }
 
-    pub(crate) fn from_json(value: &JsonValue, intern: &mut StringInterner) -> Self {
+    pub(crate) fn from_json(value: &JsonValue) -> Self {
         match value {
             JsonValue::Null => Self::Null,
             JsonValue::Bool(value) => Self::Bool(*value),
             JsonValue::Number(number) => from_number(number),
-            JsonValue::String(text) => Self::String(intern.intern(text)),
-            JsonValue::Array(items) => Self::list(
-                items
-                    .iter()
-                    .map(|item| Self::from_json(item, intern))
-                    .collect(),
-            ),
+            JsonValue::String(text) => Self::String(arc(text)),
+            JsonValue::Array(items) => Self::list(items.iter().map(Self::from_json).collect()),
             JsonValue::Object(map) => {
                 let mut fields = Vec::with_capacity(map.len());
                 for (name, value) in map {
-                    fields.push((intern.intern(name), Self::from_json(value, intern)));
+                    fields.push((arc(name), Self::from_json(value)));
                 }
                 Self::record(fields)
             }
         }
     }
 
-    pub(crate) fn to_json(&self, intern: &StringInterner) -> JsonValue {
+    pub(crate) fn to_json(&self) -> JsonValue {
         match self {
             Self::Null => JsonValue::Null,
             Self::Bool(value) => JsonValue::from(*value),
             Self::Int(value) => JsonValue::from(*value),
             Self::UInt(value) => JsonValue::from(*value),
             Self::Float(value) => JsonValue::from(*value),
-            Self::String(id) => JsonValue::from(intern.resolve(*id)),
+            Self::String(id) => JsonValue::from(id.as_ref()),
             Self::List(items) => {
-                JsonValue::Array(items.iter().map(|item| item.to_json(intern)).collect())
+                JsonValue::Array(items.iter().map(|item| item.to_json()).collect())
             }
             Self::Record(record) => {
                 let mut map = Map::new();
                 for (name, value) in &record.fields {
-                    map.insert(intern.resolve(*name).to_string(), value.to_json(intern));
+                    map.insert(name.as_ref().to_string(), value.to_json());
                 }
                 JsonValue::Object(map)
             }
@@ -176,14 +172,14 @@ impl StoreValue {
                 let mut map = Map::new();
                 map.insert(
                     EXPR_ERROR_KEY.to_string(),
-                    JsonValue::from(intern.resolve(*message)),
+                    JsonValue::from(message.as_ref()),
                 );
                 JsonValue::Object(map)
             }
         }
     }
 
-    /// View-prop form. Scalars reuse interned strings. Records go through the
+    /// View-prop form. Strings go into the tree's table. Records go through the
     /// same style and colour classification as a JSON prop, so `ir` stays
     /// byte-identical. Row text and ids never hit that path.
     pub(crate) fn to_prop(&self, intern: &mut StringInterner) -> PropValue {
@@ -196,12 +192,14 @@ impl StoreValue {
                 Err(_) => PropValue::Float(*value as f64),
             },
             Self::Float(value) => PropValue::Float(*value),
-            Self::String(id) => PropValue::String(*id),
+            Self::String(text) => PropValue::String(intern.intern(text)),
             Self::List(items) => {
                 PropValue::List(items.iter().map(|item| item.to_prop(intern)).collect())
             }
-            Self::Error(message) => PropValue::Enum(intern.intern(EXPR_ERROR_KEY), *message),
-            Self::Record(_) => classify_value(&self.to_json(intern), intern),
+            Self::Error(message) => {
+                PropValue::Enum(intern.intern(EXPR_ERROR_KEY), intern.intern(message))
+            }
+            Self::Record(_) => classify_value(&self.to_json(), intern),
         }
     }
 
@@ -212,9 +210,9 @@ impl StoreValue {
         }
     }
 
-    pub(crate) fn as_str<'a>(&self, intern: &'a StringInterner) -> Option<&'a str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
-            Self::String(id) => Some(intern.resolve(*id)),
+            Self::String(id) => Some(id.as_ref()),
             _ => None,
         }
     }
@@ -241,18 +239,18 @@ impl StoreValue {
     }
 
     /// Unquoted string, or compact JSON for everything else.
-    pub(crate) fn display(&self, intern: &StringInterner) -> String {
+    pub(crate) fn display(&self) -> String {
         match self {
-            Self::String(id) => intern.resolve(*id).to_string(),
-            other => other.to_json(intern).to_string(),
+            Self::String(id) => id.as_ref().to_string(),
+            other => other.to_json().to_string(),
         }
     }
 
     /// Text used as a `for` row key. Matches `serde_json` number spelling.
-    pub(crate) fn row_key(&self, intern: &StringInterner) -> Result<String, String> {
+    pub(crate) fn row_key(&self) -> Result<String, String> {
         let raw = match self {
             Self::String(id) => {
-                let text = intern.resolve(*id);
+                let text = id.as_ref();
                 if text.is_empty() {
                     return Err("for key must be a non-empty string or number".to_string());
                 }
@@ -271,15 +269,15 @@ impl StoreValue {
         Ok(raw)
     }
 
-    pub(crate) fn first_error<'a>(&'a self, intern: &'a StringInterner) -> Option<&'a str> {
+    pub(crate) fn first_error(&self) -> Option<&str> {
         match self {
-            Self::Error(message) => Some(intern.resolve(*message)),
-            Self::List(items) => items.iter().find_map(|item| item.first_error(intern)),
+            Self::Error(message) => Some(message.as_ref()),
+            Self::List(items) => items.iter().find_map(|item| item.first_error()),
             Self::Record(record) => {
                 if record.fields.len() == 1 {
                     let (name, value) = &record.fields[0];
-                    if intern.resolve(*name) == EXPR_ERROR_KEY
-                        && let Some(message) = value.as_str(intern)
+                    if name.as_ref() == EXPR_ERROR_KEY
+                        && let Some(message) = value.as_str()
                     {
                         return Some(message);
                     }
@@ -287,39 +285,38 @@ impl StoreValue {
                 record
                     .fields
                     .iter()
-                    .find_map(|(_, value)| value.first_error(intern))
+                    .find_map(|(_, value)| value.first_error())
             }
             _ => None,
         }
     }
 
-    fn get_member<'a>(&'a self, intern: &StringInterner, name: &str) -> Option<&'a StoreValue> {
+    fn get_member<'a>(&'a self, name: &str) -> Option<&'a StoreValue> {
         let Self::Record(record) = self else {
             return None;
         };
-        let id = intern.lookup(name)?;
         record
             .fields
             .iter()
-            .find(|(key, _)| *key == id)
+            .find(|(key, _)| key.as_ref() == name)
             .map(|(_, value)| value)
     }
 
     /// Dotted path. A final `count` that is not a field is the length of a
     /// list or string. The result shares list and record storage.
-    pub(crate) fn select(&self, intern: &StringInterner, path: &str) -> Option<Self> {
+    pub(crate) fn select(&self, path: &str) -> Option<Self> {
         let mut current = self;
         let mut segments = path.split('.').peekable();
         while let Some(segment) = segments.next() {
             if segment.is_empty() {
                 return None;
             }
-            if let Some(next) = current.get_member(intern, segment) {
+            if let Some(next) = current.get_member(segment) {
                 current = next;
                 continue;
             }
             if segment == "count" && segments.peek().is_none() {
-                return current.count(intern);
+                return current.count();
             }
             return None;
         }
@@ -328,24 +325,28 @@ impl StoreValue {
 
     /// Borrow `path` when every segment is a real field. `count` is computed,
     /// so it is not borrowed.
-    pub(crate) fn walk<'a>(&'a self, intern: &StringInterner, path: &str) -> Option<&'a Self> {
+    pub(crate) fn walk<'a>(&'a self, path: &str) -> Option<&'a Self> {
         let mut current = self;
         for segment in path.split('.') {
             if segment.is_empty() {
                 return None;
             }
-            current = current.get_member(intern, segment)?;
+            current = current.get_member(segment)?;
         }
         Some(current)
     }
 
-    fn count(&self, intern: &StringInterner) -> Option<Self> {
+    fn count(&self) -> Option<Self> {
         match self {
             Self::List(items) => Some(int_len(items.len())),
-            Self::String(id) => Some(int_len(intern.resolve(*id).chars().count())),
+            Self::String(id) => Some(int_len(id.as_ref().chars().count())),
             _ => None,
         }
     }
+}
+
+fn arc(text: &str) -> Arc<str> {
+    Arc::from(text)
 }
 
 fn from_number(number: &Number) -> StoreValue {
@@ -408,43 +409,36 @@ fn is_error(value: &StoreValue) -> bool {
 /// Evaluates a view or store-default expression (`$var`, `$symbol`, `$expr`).
 ///
 /// `lookup` resolves a path with any `state.` prefix already removed. A missing
-/// path is null. The interner is passed into `lookup` so a path read does not
-/// need its own mutable borrow.
+/// path is null.
 pub(crate) fn eval_view(
     value: &JsonValue,
-    lookup: &mut dyn FnMut(&str, &StringInterner) -> StoreValue,
-    intern: &mut StringInterner,
+    lookup: &mut dyn FnMut(&str) -> StoreValue,
 ) -> StoreValue {
     match value {
         JsonValue::Object(map) => {
             if map.len() == 1 {
                 if let Some(path) = map.get("$var").and_then(JsonValue::as_str) {
                     let path = path.strip_prefix("state.").unwrap_or(path);
-                    return lookup(path, intern);
+                    return lookup(path);
                 }
                 if let Some(symbol) = map.get("$symbol").and_then(JsonValue::as_str) {
-                    return StoreValue::String(intern.intern(symbol));
+                    return StoreValue::String(arc(symbol));
                 }
             }
             if let Some((op, args)) = expr_parts(map) {
-                return evaluate(op, args, intern, |arg, intern| {
-                    eval_view(arg, lookup, intern)
-                });
+                return evaluate(op, args, |arg| eval_view(arg, lookup));
             }
             let mut fields = Vec::with_capacity(map.len());
             for (name, child) in map {
-                fields.push((intern.intern(name), eval_view(child, lookup, intern)));
+                fields.push((arc(name), eval_view(child, lookup)));
             }
             StoreValue::record(fields)
         }
-        JsonValue::Array(items) => StoreValue::list(
-            items
-                .iter()
-                .map(|item| eval_view(item, lookup, intern))
-                .collect(),
-        ),
-        JsonValue::String(text) => StoreValue::String(intern.intern(text)),
-        other => StoreValue::from_json(other, intern),
+        JsonValue::Array(items) => {
+            StoreValue::list(items.iter().map(|item| eval_view(item, lookup)).collect())
+        }
+        JsonValue::String(text) => StoreValue::String(arc(text)),
+        other => StoreValue::from_json(other),
     }
 }
 
@@ -458,64 +452,49 @@ pub(crate) struct TemplateScope<'a> {
     pub(crate) locals: &'a BTreeMap<String, StoreValue>,
 }
 
-pub(crate) fn resolve_template(
-    value: &JsonValue,
-    scope: &TemplateScope<'_>,
-    intern: &mut StringInterner,
-) -> StoreValue {
+pub(crate) fn resolve_template(value: &JsonValue, scope: &TemplateScope<'_>) -> StoreValue {
     match value {
         JsonValue::Object(map) => {
             if map.len() == 1
                 && let Some(reference) = map.get("$var").and_then(JsonValue::as_str)
             {
-                return resolve_reference(reference, scope, intern);
+                return resolve_reference(reference, scope);
             }
             if let Some((op, args)) = expr_parts(map) {
-                return evaluate(op, args, intern, |arg, intern| {
-                    resolve_template(arg, scope, intern)
-                });
+                return evaluate(op, args, |arg| resolve_template(arg, scope));
             }
             let mut fields = Vec::with_capacity(map.len());
             for (name, child) in map {
-                fields.push((intern.intern(name), resolve_template(child, scope, intern)));
+                fields.push((arc(name), resolve_template(child, scope)));
             }
             StoreValue::record(fields)
         }
         JsonValue::Array(items) => StoreValue::list(
             items
                 .iter()
-                .map(|item| resolve_template(item, scope, intern))
+                .map(|item| resolve_template(item, scope))
                 .collect(),
         ),
-        JsonValue::String(text) => resolve_string_template(text, scope, intern),
-        other => StoreValue::from_json(other, intern),
+        JsonValue::String(text) => resolve_string_template(text, scope),
+        other => StoreValue::from_json(other),
     }
 }
 
-fn resolve_reference(
-    reference: &str,
-    scope: &TemplateScope<'_>,
-    intern: &mut StringInterner,
-) -> StoreValue {
-    if let Some(value) = resolve_local(reference, scope, intern) {
+fn resolve_reference(reference: &str, scope: &TemplateScope<'_>) -> StoreValue {
+    if let Some(value) = resolve_local(reference, scope) {
         return value;
     }
     if reference == "state" {
-        // `to_record` interns field names. The caller passes a mutable interner.
-        // Rebuild from the map without a second intern pass when names are known.
-        return record_of_fields(scope.state, intern);
+        return record_of_fields(scope.state);
     }
     if reference == "current" {
         return scope.current.clone();
     }
     if let Some(path) = reference.strip_prefix("state.") {
-        return scope.state.select(intern, path).unwrap_or(StoreValue::Null);
+        return scope.state.select(path).unwrap_or(StoreValue::Null);
     }
     if let Some(path) = reference.strip_prefix("current.") {
-        return scope
-            .current
-            .select(intern, path)
-            .unwrap_or(StoreValue::Null);
+        return scope.current.select(path).unwrap_or(StoreValue::Null);
     }
     if reference == "item"
         || reference == "loop"
@@ -524,23 +503,19 @@ fn resolve_reference(
     {
         return StoreValue::Null;
     }
-    StoreValue::String(intern.intern(&format!("${reference}")))
+    StoreValue::String(arc(&format!("${reference}")))
 }
 
-fn record_of_fields(fields: &StoreFields, intern: &mut StringInterner) -> StoreValue {
-    fields.to_record(intern)
+fn record_of_fields(fields: &StoreFields) -> StoreValue {
+    fields.to_record()
 }
 
-fn resolve_local(
-    reference: &str,
-    scope: &TemplateScope<'_>,
-    intern: &mut StringInterner,
-) -> Option<StoreValue> {
+fn resolve_local(reference: &str, scope: &TemplateScope<'_>) -> Option<StoreValue> {
     if reference == "args" {
-        return Some(locals_record(scope, intern));
+        return Some(locals_record(scope));
     }
     if let Some(path) = reference.strip_prefix("args.") {
-        return locals_record(scope, intern).select(intern, path);
+        return locals_record(scope).select(path);
     }
     if let Some(value) = scope.locals.get(reference) {
         return Some(value.clone());
@@ -548,34 +523,30 @@ fn resolve_local(
     if let Some((name, path)) = reference.split_once('.')
         && let Some(value) = scope.locals.get(name)
     {
-        return Some(value.select(intern, path).unwrap_or(StoreValue::Null));
+        return Some(value.select(path).unwrap_or(StoreValue::Null));
     }
     None
 }
 
-fn locals_record(scope: &TemplateScope<'_>, intern: &mut StringInterner) -> StoreValue {
+fn locals_record(scope: &TemplateScope<'_>) -> StoreValue {
     let mut fields = Vec::with_capacity(scope.locals.len());
     for (name, value) in scope.locals {
-        fields.push((intern.intern(name), value.clone()));
+        fields.push((arc(name), value.clone()));
     }
     StoreValue::record(fields)
 }
 
-fn resolve_string_template(
-    template: &str,
-    scope: &TemplateScope<'_>,
-    intern: &mut StringInterner,
-) -> StoreValue {
+fn resolve_string_template(template: &str, scope: &TemplateScope<'_>) -> StoreValue {
     if let Some(reference) = template.strip_prefix('$')
         && reference
             .chars()
             .all(|ch| is_selector_char(ch) || ch == '.')
-        && let Some(value) = resolve_local(reference, scope, intern)
+        && let Some(value) = resolve_local(reference, scope)
     {
         return value;
     }
     if template == "$state" {
-        return record_of_fields(scope.state, intern);
+        return record_of_fields(scope.state);
     }
     if template == "$current" {
         return scope.current.clone();
@@ -583,15 +554,12 @@ fn resolve_string_template(
     if let Some(path) = template.strip_prefix("$state.")
         && path.chars().all(is_selector_char)
     {
-        return scope.state.select(intern, path).unwrap_or(StoreValue::Null);
+        return scope.state.select(path).unwrap_or(StoreValue::Null);
     }
     if let Some(path) = template.strip_prefix("$current.")
         && path.chars().all(is_selector_char)
     {
-        return scope
-            .current
-            .select(intern, path)
-            .unwrap_or(StoreValue::Null);
+        return scope.current.select(path).unwrap_or(StoreValue::Null);
     }
     if template == "$item" || template == "$loop" {
         return StoreValue::Null;
@@ -603,7 +571,7 @@ fn resolve_string_template(
     }
 
     if !template.contains('$') {
-        return StoreValue::String(intern.intern(template));
+        return StoreValue::String(arc(template));
     }
 
     let mut out = String::new();
@@ -613,14 +581,14 @@ fn resolve_string_template(
         if bytes[index] == b'{'
             && index + 1 < bytes.len()
             && bytes[index + 1] == b'$'
-            && let Some((end, text)) = braced_at(template, index + 1, scope, intern)
+            && let Some((end, text)) = braced_at(template, index + 1, scope)
         {
             out.push_str(&text);
             index = end;
             continue;
         }
         if bytes[index] == b'$'
-            && let Some((end, text)) = bare_at(template, index, scope, intern)
+            && let Some((end, text)) = bare_at(template, index, scope)
         {
             out.push_str(&text);
             index = end;
@@ -629,38 +597,27 @@ fn resolve_string_template(
         out.push(bytes[index] as char);
         index += 1;
     }
-    StoreValue::String(intern.intern(&out))
+    StoreValue::String(arc(&out))
 }
 
-fn braced_at(
-    template: &str,
-    dollar: usize,
-    scope: &TemplateScope<'_>,
-    intern: &mut StringInterner,
-) -> Option<(usize, String)> {
-    let (end, value) = dollar_expr_at(template, dollar, scope, intern)?;
+fn braced_at(template: &str, dollar: usize, scope: &TemplateScope<'_>) -> Option<(usize, String)> {
+    let (end, value) = dollar_expr_at(template, dollar, scope)?;
     if end < template.len() && template.as_bytes()[end] == b'}' {
-        Some((end + 1, value.display(intern)))
+        Some((end + 1, value.display()))
     } else {
         None
     }
 }
 
-fn bare_at(
-    template: &str,
-    dollar: usize,
-    scope: &TemplateScope<'_>,
-    intern: &mut StringInterner,
-) -> Option<(usize, String)> {
-    let (end, value) = dollar_expr_at(template, dollar, scope, intern)?;
-    Some((end, value.display(intern)))
+fn bare_at(template: &str, dollar: usize, scope: &TemplateScope<'_>) -> Option<(usize, String)> {
+    let (end, value) = dollar_expr_at(template, dollar, scope)?;
+    Some((end, value.display()))
 }
 
 fn dollar_expr_at(
     template: &str,
     dollar: usize,
     scope: &TemplateScope<'_>,
-    intern: &mut StringInterner,
 ) -> Option<(usize, StoreValue)> {
     if !template[dollar..].starts_with('$') {
         return None;
@@ -683,21 +640,19 @@ fn dollar_expr_at(
             }
             let path = &template[start..index];
             let value = match prefix {
-                "$state" => scope.state.select(intern, path).unwrap_or(StoreValue::Null),
-                "$current" => scope
-                    .current
-                    .select(intern, path)
-                    .unwrap_or(StoreValue::Null),
-                "$args" => resolve_local(&format!("args.{path}"), scope, intern)
-                    .unwrap_or(StoreValue::Null),
+                "$state" => scope.state.select(path).unwrap_or(StoreValue::Null),
+                "$current" => scope.current.select(path).unwrap_or(StoreValue::Null),
+                "$args" => {
+                    resolve_local(&format!("args.{path}"), scope).unwrap_or(StoreValue::Null)
+                }
                 _ => StoreValue::Null,
             };
             return Some((index, value));
         }
         let value = match prefix {
-            "$state" => record_of_fields(scope.state, intern),
+            "$state" => record_of_fields(scope.state),
             "$current" => scope.current.clone(),
-            "$args" => resolve_local("args", scope, intern).unwrap_or(StoreValue::Null),
+            "$args" => resolve_local("args", scope).unwrap_or(StoreValue::Null),
             _ => StoreValue::Null,
         };
         return Some((index, value));
@@ -723,7 +678,7 @@ fn dollar_expr_at(
         }
     }
     let reference = &template[dollar + 1..end];
-    let value = resolve_local(reference, scope, intern)?;
+    let value = resolve_local(reference, scope)?;
     Some((end, value))
 }
 
@@ -738,17 +693,16 @@ fn is_selector_char(ch: char) -> bool {
 pub(crate) fn evaluate(
     op: &str,
     args: &[JsonValue],
-    intern: &mut StringInterner,
-    mut resolve: impl FnMut(&JsonValue, &mut StringInterner) -> StoreValue,
+    mut resolve: impl FnMut(&JsonValue) -> StoreValue,
 ) -> StoreValue {
-    let mut arg = |index: usize, intern: &mut StringInterner| {
+    let mut arg = |index: usize| {
         args.get(index)
-            .map(|arg| resolve(arg, intern))
+            .map(&mut resolve)
             .unwrap_or(StoreValue::Null)
     };
     macro_rules! operand {
         ($index:expr) => {{
-            let value = arg($index, intern);
+            let value = arg($index);
             if is_error(&value) {
                 return value;
             }
@@ -758,19 +712,19 @@ pub(crate) fn evaluate(
     match op {
         "if" => {
             if truthy(&operand!(0)) {
-                arg(1, intern)
+                arg(1)
             } else {
-                arg(2, intern)
+                arg(2)
             }
         }
         "&&" => StoreValue::Bool(truthy(&operand!(0)) && truthy(&operand!(1))),
         "||" => StoreValue::Bool(truthy(&operand!(0)) || truthy(&operand!(1))),
         "!" => StoreValue::Bool(!truthy(&operand!(0))),
-        "neg" => negate(&operand!(0), intern),
+        "neg" => negate(&operand!(0)),
         _ => {
             let left = operand!(0);
             let right = operand!(1);
-            binary(op, &left, &right, intern)
+            binary(op, &left, &right)
         }
     }
 }
@@ -779,34 +733,29 @@ fn truthy(value: &StoreValue) -> bool {
     !matches!(value, StoreValue::Null | StoreValue::Bool(false))
 }
 
-fn binary(
-    op: &str,
-    left: &StoreValue,
-    right: &StoreValue,
-    intern: &mut StringInterner,
-) -> StoreValue {
+fn binary(op: &str, left: &StoreValue, right: &StoreValue) -> StoreValue {
     match op {
-        "==" => StoreValue::Bool(values_equal(left, right, intern)),
-        "!=" => StoreValue::Bool(!values_equal(left, right, intern)),
-        "<" => relate(op, left, right, intern, Ordering::is_lt),
-        "<=" => relate(op, left, right, intern, Ordering::is_le),
-        ">" => relate(op, left, right, intern, Ordering::is_gt),
-        ">=" => relate(op, left, right, intern, Ordering::is_ge),
+        "==" => StoreValue::Bool(values_equal(left, right)),
+        "!=" => StoreValue::Bool(!values_equal(left, right)),
+        "<" => relate(op, left, right, Ordering::is_lt),
+        "<=" => relate(op, left, right, Ordering::is_le),
+        ">" => relate(op, left, right, Ordering::is_gt),
+        ">=" => relate(op, left, right, Ordering::is_ge),
         "+" => match (left, right) {
             (StoreValue::String(a), StoreValue::String(b)) => {
-                let text = format!("{}{}", intern.resolve(*a), intern.resolve(*b));
-                StoreValue::String(intern.intern(&text))
+                let text = format!("{}{}", a.as_ref(), b.as_ref());
+                StoreValue::String(arc(&text))
             }
-            _ => arithmetic(op, left, right, i64::checked_add, |a, b| a + b, intern),
+            _ => arithmetic(op, left, right, i64::checked_add, |a, b| a + b),
         },
-        "-" => arithmetic(op, left, right, i64::checked_sub, |a, b| a - b, intern),
-        "*" => arithmetic(op, left, right, i64::checked_mul, |a, b| a * b, intern),
+        "-" => arithmetic(op, left, right, i64::checked_sub, |a, b| a - b),
+        "*" => arithmetic(op, left, right, i64::checked_mul, |a, b| a * b),
         "/" | "%" if left.is_number() && right.as_f64() == Some(0.0) => {
-            error(intern, format!("division by zero in '{op}'"))
+            error(format!("division by zero in '{op}'"))
         }
-        "/" => arithmetic(op, left, right, i64::checked_div, |a, b| a / b, intern),
-        "%" => arithmetic(op, left, right, i64::checked_rem, |a, b| a % b, intern),
-        _ => error(intern, format!("unknown expression operator '{op}'")),
+        "/" => arithmetic(op, left, right, i64::checked_div, |a, b| a / b),
+        "%" => arithmetic(op, left, right, i64::checked_rem, |a, b| a % b),
+        _ => error(format!("unknown expression operator '{op}'")),
     }
 }
 
@@ -814,12 +763,11 @@ fn relate(
     op: &str,
     left: &StoreValue,
     right: &StoreValue,
-    intern: &mut StringInterner,
     accept: fn(Ordering) -> bool,
 ) -> StoreValue {
-    match cmp_order(left, right, intern) {
+    match cmp_order(left, right) {
         Some(ordering) => StoreValue::Bool(accept(ordering)),
-        None => mismatch(op, left, right, intern),
+        None => mismatch(op, left, right),
     }
 }
 
@@ -829,74 +777,62 @@ fn arithmetic(
     right: &StoreValue,
     int_op: impl Fn(i64, i64) -> Option<i64>,
     float_op: impl Fn(f64, f64) -> f64,
-    intern: &mut StringInterner,
 ) -> StoreValue {
     if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
         return match int_op(a, b) {
             Some(result) => StoreValue::Int(result),
-            None => error(intern, format!("integer overflow in '{op}'")),
+            None => error(format!("integer overflow in '{op}'")),
         };
     }
     if let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) {
-        return float_value(float_op(a, b), intern);
+        return float_value(float_op(a, b));
     }
-    mismatch(op, left, right, intern)
+    mismatch(op, left, right)
 }
 
-fn negate(value: &StoreValue, intern: &mut StringInterner) -> StoreValue {
+fn negate(value: &StoreValue) -> StoreValue {
     if let Some(int) = value.as_i64() {
         return int
             .checked_neg()
             .map(StoreValue::Int)
-            .unwrap_or_else(|| error(intern, "integer overflow in '-'".to_string()));
+            .unwrap_or_else(|| error("integer overflow in '-'".to_string()));
     }
     match value.as_f64() {
-        Some(float) => float_value(-float, intern),
-        None => error(
-            intern,
-            format!("cannot apply '-' to {}", expr_type_name(value)),
-        ),
+        Some(float) => float_value(-float),
+        None => error(format!("cannot apply '-' to {}", expr_type_name(value))),
     }
 }
 
-fn float_value(value: f64, intern: &mut StringInterner) -> StoreValue {
+fn float_value(value: f64) -> StoreValue {
     if value.is_finite() {
         StoreValue::Float(value)
     } else {
-        error(intern, format!("non-finite result {value}"))
+        error(format!("non-finite result {value}"))
     }
 }
 
-fn mismatch(
-    op: &str,
-    left: &StoreValue,
-    right: &StoreValue,
-    intern: &mut StringInterner,
-) -> StoreValue {
-    error(
-        intern,
-        format!(
-            "cannot apply '{op}' to {} and {}",
-            expr_type_name(left),
-            expr_type_name(right)
-        ),
-    )
+fn mismatch(op: &str, left: &StoreValue, right: &StoreValue) -> StoreValue {
+    error(format!(
+        "cannot apply '{op}' to {} and {}",
+        expr_type_name(left),
+        expr_type_name(right)
+    ))
 }
 
-fn error(intern: &mut StringInterner, message: String) -> StoreValue {
-    StoreValue::Error(intern.intern(&message))
+fn error(message: String) -> StoreValue {
+    StoreValue::Error(arc(&message))
 }
 
-fn values_equal(left: &StoreValue, right: &StoreValue, intern: &StringInterner) -> bool {
+fn values_equal(left: &StoreValue, right: &StoreValue) -> bool {
     if left.is_number() && right.is_number() {
-        return cmp_order(left, right, intern) == Some(Ordering::Equal);
+        return cmp_order(left, right) == Some(Ordering::Equal);
     }
     left == right
 }
 
 /// Number order matches the JSON evaluator (`1 < 1.5`, and `1 == 1.0`).
-/// String order is lexicographic on the interned text.
-fn cmp_order(left: &StoreValue, right: &StoreValue, intern: &StringInterner) -> Option<Ordering> {
+/// String order is lexicographic.
+fn cmp_order(left: &StoreValue, right: &StoreValue) -> Option<Ordering> {
     if left.is_number() && right.is_number() {
         if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
             return Some(a.cmp(&b));
@@ -904,9 +840,7 @@ fn cmp_order(left: &StoreValue, right: &StoreValue, intern: &StringInterner) -> 
         return left.as_f64()?.partial_cmp(&right.as_f64()?);
     }
     match (left, right) {
-        (StoreValue::String(a), StoreValue::String(b)) => {
-            Some(intern.resolve(*a).cmp(intern.resolve(*b)))
-        }
+        (StoreValue::String(a), StoreValue::String(b)) => Some(a.as_ref().cmp(b.as_ref())),
         _ => None,
     }
 }

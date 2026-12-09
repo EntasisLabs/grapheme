@@ -542,3 +542,44 @@ glyph CounterApp on Counter {
     let tree = &after.tree;
     assert_eq!(tree.root().prop_str(tree, "label"), Some("Increment"));
 }
+
+#[test]
+fn computed_strings_belong_to_each_tree_and_do_not_accumulate() {
+    let mut mounted = GraphemeEngine::builder()
+        .build()
+        .store_session(
+            r#"
+state Counter { count: Int = 0 }
+mutation Increment on Counter { apply { count: $count + 1 } }
+view CounterView on Counter {
+  Column {
+    Text(content: "Count: {$count}")
+    Button(label: "Increment") { on click: Increment }
+  }
+}
+glyph CounterApp on Counter {
+  expose Increment
+  CounterView
+}
+"#,
+        )
+        .unwrap();
+    let first = mounted.mount(Some("CounterApp")).unwrap();
+    let held = first.tree.clone();
+    let mut latest = first;
+    for _ in 0..50 {
+        let id = latest
+            .actions
+            .iter()
+            .find(|action| action.event == "click")
+            .unwrap()
+            .id
+            .clone();
+        mounted.invoke_action(&id, None).unwrap();
+        latest = mounted.app_snapshot().unwrap();
+    }
+    let (held, latest) = (held.interner(), latest.tree.interner());
+    assert_eq!(latest.own_len(), held.own_len());
+    assert_eq!(latest.len(), held.len());
+    assert_eq!(latest.base_heap_bytes(), held.base_heap_bytes());
+}

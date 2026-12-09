@@ -51,9 +51,9 @@ pub use policy::PolicyGuard;
 pub use runtime::{RuntimeEngine, RuntimeOptions};
 pub use state::{AgentState, TracePolicy, TraceProjection};
 pub use store_session::{
-    AppSnapshot, CommitObserver, EffectCause, EffectReceipt, ReloadDiagnostic, ReloadOutcome,
-    RevisionCause, StoreCheckpoint, StoreCommit, StoreRevision, StoreSession, ViewAction,
-    ViewSnapshot, task_failure_effects,
+    AppSnapshot, CommitObserver, EffectCause, EffectReceipt, REVISION_LOG_LIMIT, ReloadDiagnostic,
+    ReloadOutcome, RevisionCause, StoreCheckpoint, StoreCommit, StoreRevision, StoreSession,
+    ViewAction, ViewSnapshot, task_failure_effects,
 };
 #[cfg(feature = "wasix-runtime")]
 pub use wasix_backend::WasixBackend;

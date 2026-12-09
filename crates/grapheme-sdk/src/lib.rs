@@ -735,7 +735,8 @@ impl GraphemeStoreSession {
         Ok(self.session.snapshot(store)?)
     }
 
-    /// Every committed revision, oldest first.
+    /// The latest committed revisions, oldest first. Only the last
+    /// [`grapheme_runtime::REVISION_LOG_LIMIT`] are kept.
     pub fn revisions(&self) -> Vec<grapheme_runtime::StoreRevision> {
         self.session.revisions()
     }

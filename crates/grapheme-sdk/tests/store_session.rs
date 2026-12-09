@@ -116,6 +116,22 @@ fn each_invoke_commits_one_revision_with_runtime_and_history_diffs() {
 }
 
 #[test]
+fn revisions_keep_only_the_latest_window() {
+    let mut session = session();
+    let extra = 5;
+    for _ in 0..grapheme_runtime::REVISION_LOG_LIMIT + extra {
+        session.invoke("Pulse", None).unwrap();
+    }
+    let revisions = session.revisions();
+    assert_eq!(revisions.len(), grapheme_runtime::REVISION_LOG_LIMIT);
+    assert_eq!(revisions[0].revision, extra as u64 + 1);
+    assert_eq!(
+        revisions.last().unwrap().revision,
+        (grapheme_runtime::REVISION_LOG_LIMIT + extra) as u64
+    );
+}
+
+#[test]
 fn applies_in_one_mutation_are_one_transaction_reading_the_latest_writes() {
     let mut session = session();
     let revision = session.invoke("Twice", None).unwrap().committed.unwrap();

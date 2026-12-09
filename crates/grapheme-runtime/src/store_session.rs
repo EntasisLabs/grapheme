@@ -9,7 +9,7 @@
 //! transaction.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use grapheme_artifact::{
@@ -22,8 +22,8 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::error::RuntimeError;
 use crate::eval_tree::{
-    self, EvalNode, EvalTree, Interned, NodeId, PropMap, StringInterner, TreeBuilder,
-    collect_store_reads, field_set,
+    self, EvalNode, EvalTree, NodeId, PropMap, StringInterner, TreeBuilder, collect_store_reads,
+    field_set,
 };
 use crate::fuel::{FuelBudget, FuelMeter, FuelSpan};
 use crate::host::{CapabilityCall, CapabilityHost, HostCallError};
@@ -129,11 +129,11 @@ struct CheckpointField {
 }
 
 /// Whether `value` is a state of `field`'s state machine, if it has one.
-fn in_lifecycle(field: &MirStoreField, value: &StoreValue, intern: &StringInterner) -> bool {
+fn in_lifecycle(field: &MirStoreField, value: &StoreValue) -> bool {
     let Some(lifecycle) = &field.lifecycle else {
         return true;
     };
-    let Some(state) = value.as_str(intern) else {
+    let Some(state) = value.as_str() else {
         return false;
     };
     lifecycle
@@ -326,12 +326,16 @@ const MAX_VIEW_DEPTH: usize = 64;
 /// commits. Renderer-free: the argument is the committed revision, not a view.
 pub type CommitObserver = Arc<dyn Fn(&StoreSession, &StoreRevision) + Send + Sync>;
 
+/// How many revisions [`StoreSession::revisions`] keeps.
+pub const REVISION_LOG_LIMIT: usize = 1024;
+
 /// Owns one instance of every store declared by an artifact.
 #[derive(Debug, Clone)]
 pub struct StoreSession {
     artifact: RefCell<ArtifactEnvelope>,
     stores: RefCell<BTreeMap<String, StoreInstance>>,
-    log: RefCell<Vec<StoreRevision>>,
+    /// The latest [`REVISION_LOG_LIMIT`] revisions, oldest first.
+    log: RefCell<VecDeque<StoreRevision>>,
     bindings: RefCell<BTreeMap<(String, String), Binding>>,
     rendered: RefCell<BTreeSet<String>>,
     /// Currently mounted UI glyph, if any.
@@ -352,9 +356,9 @@ pub struct StoreSession {
     /// its pre-invoke re-render while the stamp still matches: that render
     /// would not move epochs, and the caller snapshots again after the commit.
     snapshot_stamp: RefCell<Option<SnapshotStamp>>,
-    /// Interned prim names, keys, and repeated strings. Shared with each
-    /// snapshot until a later evaluation needs a new string.
-    interner: RefCell<Arc<StringInterner>>,
+    /// Strings the loaded program names. Frozen per load: each evaluated tree
+    /// layers its own table over it, so evaluation never copies or grows it.
+    program_strings: RefCell<Arc<StringInterner>>,
     /// When false, [`Self::render`] and [`Self::app_snapshot`] leave `ir` as
     /// JSON null. [`ViewSnapshot::ir_json`] and [`AppSnapshot::ir_json`] still
     /// export the tree. Default is true, so `ir` stays populated.
@@ -411,7 +415,7 @@ impl StoreSession {
         artifact: ArtifactEnvelope,
         consts: &Map<String, JsonValue>,
     ) -> Result<Self, RuntimeError> {
-        let mut intern = StringInterner::default();
+        let program = program_strings(&artifact.payload.mir.views, &artifact.payload.mir.stores);
         let mut stores = BTreeMap::new();
         let empty = StoreFields::default();
         for schema in &artifact.payload.mir.stores {
@@ -420,7 +424,7 @@ impl StoreSession {
             for field in stored_fields(schema) {
                 let value = match seeds.and_then(|s| s.get(&field.name)) {
                     Some(seed) if field.kind == MirStoreFieldKind::Const => {
-                        StoreValue::from_json(seed, &mut intern)
+                        StoreValue::from_json(seed)
                     }
                     Some(_) => {
                         return Err(session_error(format!(
@@ -428,7 +432,7 @@ impl StoreSession {
                             schema.name, field.name
                         )));
                     }
-                    None => eval_store_value(&field.value, &empty, &mut intern).map_err(|e| {
+                    None => eval_store_value(&field.value, &empty).map_err(|e| {
                         session_error(format!(
                             "state '{}': default of '{}': {e}",
                             schema.name, field.name
@@ -458,7 +462,7 @@ impl StoreSession {
         Ok(Self {
             artifact: RefCell::new(artifact),
             stores: RefCell::new(stores),
-            log: RefCell::new(Vec::new()),
+            log: RefCell::new(VecDeque::new()),
             bindings: RefCell::new(BTreeMap::new()),
             rendered: RefCell::new(BTreeSet::new()),
             mounted: None,
@@ -468,7 +472,7 @@ impl StoreSession {
             inflight: RefCell::new(None),
             bind_generation: Cell::new(0),
             snapshot_stamp: RefCell::new(None),
-            interner: RefCell::new(Arc::new(intern)),
+            program_strings: RefCell::new(Arc::new(program)),
             export_ir: true,
             fuel: FuelBudget::unset(),
         })
@@ -537,6 +541,10 @@ impl StoreSession {
             .collect::<Vec<_>>();
         self.generation.set(self.generation.get().saturating_add(1));
         let (revisions, diagnostics) = self.migrate(&artifact)?;
+        *self.program_strings.borrow_mut() = Arc::new(program_strings(
+            &artifact.payload.mir.views,
+            &artifact.payload.mir.stores,
+        ));
         *self.artifact.borrow_mut() = artifact;
         Ok(ReloadOutcome {
             revisions,
@@ -578,7 +586,6 @@ impl StoreSession {
     /// and the revision counter continues. Unlike a commit, it does not call
     /// the commit observer.
     pub fn restore(&self, checkpoint: &StoreCheckpoint) -> Vec<StoreRevision> {
-        let intern = self.interner.borrow().clone();
         let mut revisions = Vec::new();
         let mut stores = self.stores.borrow_mut();
         for (name, instance) in stores.iter_mut() {
@@ -592,7 +599,7 @@ impl StoreSession {
                 let Some(saved) = saved.iter().find(|s| {
                     s.name == field.name
                         && s.type_name == field.type_name
-                        && in_lifecycle(field, &s.value, &intern)
+                        && in_lifecycle(field, &s.value)
                 }) else {
                     continue;
                 };
@@ -601,8 +608,8 @@ impl StoreSession {
                     continue;
                 }
                 let change = JsonValue::Array(vec![
-                    current.map_or(JsonValue::Null, |value| value.to_json(&intern)),
-                    saved.value.to_json(&intern),
+                    current.map_or(JsonValue::Null, |value| value.to_json()),
+                    saved.value.to_json(),
                 ]);
                 if field.kind != MirStoreFieldKind::Transient {
                     history_diff.insert(field.name.clone(), change.clone());
@@ -624,7 +631,7 @@ impl StoreSession {
             });
         }
         drop(stores);
-        self.log.borrow_mut().extend(revisions.clone());
+        self.record(revisions.iter().cloned());
         revisions
     }
 
@@ -635,15 +642,6 @@ impl StoreSession {
     ) -> Result<(Vec<StoreRevision>, Vec<ReloadDiagnostic>), RuntimeError> {
         let mut diagnostics = Vec::new();
         let mut revisions = Vec::new();
-        {
-            let mut slot = self.interner.borrow_mut();
-            if Arc::strong_count(&slot) > 1 {
-                let owned = (**slot).clone();
-                *slot = Arc::new(owned);
-            }
-        }
-        let mut intern_slot = self.interner.borrow_mut();
-        let intern = Arc::get_mut(&mut intern_slot).expect("string interner");
         let mut stores = self.stores.borrow_mut();
         let new_schemas = &artifact.payload.mir.stores;
         let stale: Vec<String> = stores
@@ -660,7 +658,7 @@ impl StoreSession {
                 let mut fields = StoreFields::default();
                 let empty = StoreFields::default();
                 for field in stored_fields(schema) {
-                    let value = eval_store_value(&field.value, &empty, intern).map_err(|e| {
+                    let value = eval_store_value(&field.value, &empty).map_err(|e| {
                         session_error(format!(
                             "state '{}': default of '{}': {e}",
                             schema.name, field.name
@@ -688,13 +686,12 @@ impl StoreSession {
             let empty = StoreFields::default();
             for field in stored_fields(schema) {
                 let previous = old_schema.fields.iter().find(|old| old.name == field.name);
-                let default_value =
-                    eval_store_value(&field.value, &empty, intern).map_err(|e| {
-                        session_error(format!(
-                            "state '{}': default of '{}': {e}",
-                            schema.name, field.name
-                        ))
-                    })?;
+                let default_value = eval_store_value(&field.value, &empty).map_err(|e| {
+                    session_error(format!(
+                        "state '{}': default of '{}': {e}",
+                        schema.name, field.name
+                    ))
+                })?;
                 let old_value = old_fields.get(&field.name).cloned();
                 let new_value = match previous {
                     None => default_value.clone(),
@@ -722,17 +719,15 @@ impl StoreSession {
                 };
                 if let Some(old_value) = old_value.as_ref() {
                     if !old_value.json_eq(&new_value) {
-                        let change = JsonValue::Array(vec![
-                            old_value.to_json(intern),
-                            new_value.to_json(intern),
-                        ]);
+                        let change =
+                            JsonValue::Array(vec![old_value.to_json(), new_value.to_json()]);
                         if field.kind != MirStoreFieldKind::Transient {
                             history_diff.insert(field.name.clone(), change.clone());
                         }
                         diff.insert(field.name.clone(), change);
                     }
                 } else {
-                    let change = JsonValue::Array(vec![JsonValue::Null, new_value.to_json(intern)]);
+                    let change = JsonValue::Array(vec![JsonValue::Null, new_value.to_json()]);
                     if field.kind != MirStoreFieldKind::Transient {
                         history_diff.insert(field.name.clone(), change.clone());
                     }
@@ -755,7 +750,7 @@ impl StoreSession {
             });
         }
         drop(stores);
-        self.log.borrow_mut().extend(revisions.clone());
+        self.record(revisions.iter().cloned());
         Ok((revisions, diagnostics))
     }
 
@@ -789,7 +784,7 @@ impl StoreSession {
             instance.fields.clone_from(fields);
             instance.revision = revision.revision;
         }
-        self.log.borrow_mut().push(revision.clone());
+        self.record([revision.clone()]);
         self.emit_commit(revision);
     }
 
@@ -820,16 +815,26 @@ impl StoreSession {
         self.stores.borrow().get(store).map(|s| s.revision)
     }
 
-    /// Every committed revision, oldest first.
+    /// The latest committed revisions, oldest first. Only the last
+    /// [`REVISION_LOG_LIMIT`] are kept.
     pub fn revisions(&self) -> Vec<StoreRevision> {
-        self.log.borrow().clone()
+        self.log.borrow().iter().cloned().collect()
+    }
+
+    fn record(&self, revisions: impl IntoIterator<Item = StoreRevision>) {
+        let mut log = self.log.borrow_mut();
+        for revision in revisions {
+            if log.len() == REVISION_LOG_LIMIT {
+                log.pop_front();
+            }
+            log.push_back(revision);
+        }
     }
 
     /// The store's stored fields plus its derives, evaluated at the latest revision.
     pub fn snapshot(&self, store: &str) -> Result<JsonValue, RuntimeError> {
         let fields = self.snapshot_fields(store)?;
-        let intern = self.interner.borrow();
-        Ok(JsonValue::Object(fields.to_json(&intern)))
+        Ok(JsonValue::Object(fields.to_json()))
     }
 
     /// Stored fields plus derives, still typed. Derives read the stored fields,
@@ -851,14 +856,11 @@ impl StoreSession {
         };
         if !derives.is_empty() {
             let stored = out.clone();
-            self.with_interner(|intern| {
-                for (name, value) in &derives {
-                    let value = eval_store_value(value, &stored, intern)
-                        .map_err(|e| session_error(format!("derive '{name}': {e}")))?;
-                    out.insert(name.clone(), value);
-                }
-                Ok::<(), RuntimeError>(())
-            })?;
+            for (name, value) in &derives {
+                let value = eval_store_value(value, &stored)
+                    .map_err(|e| session_error(format!("derive '{name}': {e}")))?;
+                out.insert(name.clone(), value);
+            }
         }
         Ok(out)
     }
@@ -902,8 +904,7 @@ impl StoreSession {
                     &|| false,
                 )
                 .map_err(|err| exec_error(query, err))?;
-            let intern = self.interner.borrow();
-            return Ok(output.current.to_json(&intern));
+            return Ok(output.current.to_json());
         }
         let (state, _) = self.run(query, &store, args, options, host)?;
         Ok(state.current)
@@ -1157,12 +1158,7 @@ impl StoreSession {
         let mut events = Vec::new();
         let mut builder = TreeBuilder::default();
         let mut fuel = FuelMeter::start(self.fuel);
-        let mut slot = self.interner.borrow_mut();
-        if Arc::strong_count(&slot) > 1 {
-            let owned = (**slot).clone();
-            *slot = Arc::new(owned);
-        }
-        let intern = Arc::get_mut(&mut slot).expect("string interner");
+        let mut intern = StringInterner::layered(Arc::clone(&self.program_strings.borrow()));
         let root = self.evaluate_node(
             &view,
             &view.root,
@@ -1172,7 +1168,7 @@ impl StoreSession {
                 depth: 0,
             },
             &mut events,
-            intern,
+            &mut intern,
             &mut builder,
             &mut fuel,
         )?;
@@ -1182,6 +1178,7 @@ impl StoreSession {
                 store: view.store.clone(),
                 revision,
                 builder,
+                intern,
                 root,
             },
             events,
@@ -1189,13 +1186,11 @@ impl StoreSession {
     }
 
     /// Intern action ids, write them onto the tree, and export `ir`.
-    fn seal(&self, built: BuiltView, actions: Vec<ViewAction>) -> ViewSnapshot {
+    fn seal(&self, mut built: BuiltView, actions: Vec<ViewAction>) -> ViewSnapshot {
         for action in &actions {
-            self.intern(&action.id);
+            built.intern.intern(&action.id);
         }
-        let mut tree = built
-            .builder
-            .finish(built.root, Arc::clone(&self.interner.borrow()));
+        let mut tree = built.builder.finish(built.root, Arc::new(built.intern));
         eval_tree::attach_action_ids(&mut tree, &actions);
         // Opted-out hosts read `tree`. `ir_json()` still exports on demand.
         let ir = if self.export_ir {
@@ -1211,24 +1206,6 @@ impl StoreSession {
             ir,
             actions,
         }
-    }
-
-    fn intern(&self, value: &str) -> Interned {
-        if let Some(id) = self.interner.borrow().lookup(value) {
-            return id;
-        }
-        self.with_interner(|interner| interner.intern(value))
-    }
-
-    fn with_interner<T>(&self, body: impl FnOnce(&mut StringInterner) -> T) -> T {
-        let mut slot = self.interner.borrow_mut();
-        if Arc::strong_count(&slot) > 1 {
-            let mut owned = (**slot).clone();
-            let out = body(&mut owned);
-            *slot = Arc::new(owned);
-            return out;
-        }
-        body(Arc::get_mut(&mut slot).expect("string interner"))
     }
 
     fn find_view(&self, name: &str) -> Result<MirView, RuntimeError> {
@@ -1269,7 +1246,7 @@ impl StoreSession {
             let child_key = format!("{}{suffix}", place.key);
             if let Some(when) = &child.when {
                 collect_store_reads(when, sink.reads);
-                let branch = self.if_branch(view, child, &child_key, place.scope, sink.intern)?;
+                let branch = self.if_branch(view, child, &child_key, place.scope)?;
                 let branch_place = Place {
                     key: &child_key,
                     scope: place.scope,
@@ -1323,11 +1300,11 @@ impl StoreSession {
         // row. Anything computed (a filter, a concat) is materialized once.
         let source_owned;
         let source_ref = if let Some(path) = pure_var_path(&repeat.source)
-            && let Some(found) = borrow_path(place.scope, path, sink.intern)
+            && let Some(found) = borrow_path(place.scope, path)
         {
             found
         } else {
-            source_owned = eval_view_value(&repeat.source, place.scope, sink.intern)
+            source_owned = eval_view_value(&repeat.source, place.scope)
                 .map_err(|e| fail(format!("for source: {e}")))?;
             &source_owned
         };
@@ -1353,9 +1330,9 @@ impl StoreSession {
                 (index_name.as_str(), index)
             });
             let row_scope = Scope::frame(place.scope, borrowed, owned);
-            let item_key = eval_view_value(&repeat.key, &row_scope, sink.intern)
+            let item_key = eval_view_value(&repeat.key, &row_scope)
                 .map_err(|e| fail(format!("for key: {e}")))?;
-            let item_key = match item_key.row_key(sink.intern) {
+            let item_key = match item_key.row_key() {
                 Ok(key) => escape_key_segment(&key),
                 Err(message) => return Err(fail(message)),
             };
@@ -1380,7 +1357,6 @@ impl StoreSession {
         node: &'a MirViewNode,
         key: &str,
         scope: &Scope<'_>,
-        intern: &mut StringInterner,
     ) -> Result<&'a [MirViewNode], RuntimeError> {
         let fail = |message: String| {
             session_error(format!("view '{}', element '{key}': {message}", view.name))
@@ -1389,8 +1365,7 @@ impl StoreSession {
             .when
             .as_ref()
             .ok_or_else(|| fail("if is missing a condition".to_string()))?;
-        let value =
-            eval_view_value(cond, scope, intern).map_err(|e| fail(format!("if condition: {e}")))?;
+        let value = eval_view_value(cond, scope).map_err(|e| fail(format!("if condition: {e}")))?;
         match value {
             StoreValue::Bool(true) => Ok(&node.children),
             StoreValue::Bool(false) => Ok(&node.else_children),
@@ -1452,10 +1427,10 @@ impl StoreSession {
         let mut label = None;
         for (name, value) in &node.props {
             collect_store_reads(value, &mut reads);
-            let value = eval_view_value(value, place.scope, intern)
+            let value = eval_view_value(value, place.scope)
                 .map_err(|e| fail(format!("prop '{name}': {e}")))?;
             if name == "label" {
-                label = Some(value.display(intern));
+                label = Some(value.display());
             }
             prop_entries.push((intern.intern(name), value.to_prop(intern)));
         }
@@ -1482,9 +1457,9 @@ impl StoreSession {
             let mut arg_entries = Vec::new();
             for (name, value) in &binding.args {
                 collect_store_reads(value, &mut reads);
-                let value = eval_view_value(value, place.scope, intern)
+                let value = eval_view_value(value, place.scope)
                     .map_err(|e| fail(format!("argument '{name}' of '{}': {e}", binding.target)))?;
-                args.insert(name.clone(), value.to_json(intern));
+                args.insert(name.clone(), value.to_json());
                 arg_entries.push((intern.intern(name), value.to_prop(intern)));
             }
             event_entries.push((
@@ -1609,7 +1584,7 @@ impl StoreSession {
             .ok_or_else(|| session_error(format!("no state named '{store}'")))?;
         let mut artifact = self.artifact.borrow().clone();
         artifact.entrypoint = name.to_string();
-        let fields = JsonValue::Object(encode_fields(&self.interner, &instance.fields));
+        let fields = JsonValue::Object(encode_fields(&instance.fields));
         options.initial_state_current = Some(fields.clone());
         options.initial_state_lane = Some(fields);
         options.entrypoint_args = args;
@@ -1703,7 +1678,7 @@ impl StoreSession {
             .and_then(JsonValue::as_object)
             .cloned()
             .unwrap_or_default();
-        let next = parse_fields(&self.interner, &next);
+        let next = parse_fields(&next);
         self.commit_fields(
             &store_name,
             &RevisionCause::mutation(mutation),
@@ -1729,7 +1704,7 @@ impl StoreSession {
                 .cloned()
                 .ok_or_else(|| session_error(format!("no state named '{store_name}'")))?;
             (
-                JsonValue::Object(encode_fields(&self.interner, &instance.fields)),
+                JsonValue::Object(encode_fields(&instance.fields)),
                 TaskCommitSink {
                     store: store_name.to_string(),
                     schema: instance.schema.clone(),
@@ -1778,7 +1753,6 @@ impl StoreSession {
                 txns: Vec::new(),
                 on_commit: &mut on_commit,
                 fenced: &is_fenced,
-                intern: &self.interner,
             };
             RuntimeEngine::new(options).execute_artifact(&artifact, &mut task_host)
         };
@@ -1860,7 +1834,6 @@ impl StoreSession {
             name,
             lane,
             args,
-            &self.interner,
             &options.capability_policy,
             host,
             on_commit,
@@ -1893,9 +1866,7 @@ impl StoreSession {
             host,
             |lane, writes| {
                 let before = sink.log.len();
-                let intern = self.interner.borrow();
-                sink.commit(task, lane, writes, &intern)?;
-                drop(intern);
+                sink.commit(task, lane, writes)?;
                 if sink.log.len() > before {
                     let revision = sink.last_committed.clone().expect("task commit");
                     self.publish_task_commit(store_name, &sink.fields, &revision);
@@ -1948,7 +1919,6 @@ impl StoreSession {
         next: &StoreFields,
         writes: &[FieldWrite],
     ) -> Result<StoreCommit, RuntimeError> {
-        let intern = self.interner.borrow();
         let mut stores = self.stores.borrow_mut();
         let instance = stores
             .get_mut(store_name)
@@ -1994,7 +1964,7 @@ impl StoreSession {
                     field.name
                 )));
             }
-            let change = JsonValue::Array(vec![old.to_json(&intern), new.to_json(&intern)]);
+            let change = JsonValue::Array(vec![old.to_json(), new.to_json()]);
             if field.kind != MirStoreFieldKind::Transient {
                 history_diff.insert(field.name.clone(), change.clone());
             }
@@ -2025,7 +1995,7 @@ impl StoreSession {
             diff,
             history_diff,
         };
-        self.log.borrow_mut().push(revision.clone());
+        self.record([revision.clone()]);
         Ok(StoreCommit {
             store: store_name.to_string(),
             revision: instance.revision,
@@ -2082,7 +2052,6 @@ impl TaskCommitSink {
         cause: &str,
         next: &StoreFields,
         writes: &[FieldWrite],
-        intern: &StringInterner,
     ) -> Result<(), String> {
         let mut transitioned = Vec::new();
         for (name, from, to) in writes {
@@ -2123,7 +2092,7 @@ impl TaskCommitSink {
                     field.name
                 ));
             }
-            let change = JsonValue::Array(vec![old.to_json(intern), new.to_json(intern)]);
+            let change = JsonValue::Array(vec![old.to_json(), new.to_json()]);
             if field.kind != MirStoreFieldKind::Transient {
                 history_diff.insert(field.name.clone(), change.clone());
             }
@@ -2175,7 +2144,6 @@ struct TaskHost<'a> {
     on_commit: &'a mut dyn FnMut(&StoreRevision, StoreFields),
     /// True once [`StoreSession::reload`] has bumped the task's generation.
     fenced: &'a dyn Fn() -> bool,
-    intern: &'a RefCell<Arc<StringInterner>>,
 }
 
 impl CapabilityHost for TaskHost<'_> {
@@ -2212,11 +2180,9 @@ impl CapabilityHost for TaskHost<'_> {
         }
         if let Some(next) = frame.next {
             let before = self.sink.log.len();
-            let intern = self.intern.borrow();
             self.sink
-                .commit(&self.cause, &next, &frame.writes, &intern)
+                .commit(&self.cause, &next, &frame.writes)
                 .map_err(HostCallError::Fatal)?;
-            drop(intern);
             self.note_commit(before);
         }
         Ok(())
@@ -2235,7 +2201,7 @@ impl CapabilityHost for TaskHost<'_> {
             let writes = field_writes_of(call);
             let output = self.inner.call(call)?;
             let next_json = output.as_object().cloned().unwrap_or_default();
-            let next = parse_fields(self.intern, &next_json);
+            let next = parse_fields(&next_json);
             if let Some(frame) = self.txns.last_mut() {
                 // Validate now so a bad transition fails this step. The
                 // revision is committed in `leave_call` if the mutation returns.
@@ -2245,11 +2211,9 @@ impl CapabilityHost for TaskHost<'_> {
                 frame.next = Some(next);
             } else {
                 let before = self.sink.log.len();
-                let intern = self.intern.borrow();
                 self.sink
-                    .commit(&self.cause, &next, &writes, &intern)
+                    .commit(&self.cause, &next, &writes)
                     .map_err(HostCallError::Fatal)?;
-                drop(intern);
                 self.note_commit(before);
             }
             return Ok(output);
@@ -2376,23 +2340,51 @@ fn is_capability_effect(module: &str, op: &str) -> bool {
     }
 }
 
-fn encode_fields(
-    slot: &RefCell<Arc<StringInterner>>,
-    fields: &StoreFields,
-) -> Map<String, JsonValue> {
-    let intern = slot.borrow();
-    fields.to_json(&intern)
+fn encode_fields(fields: &StoreFields) -> Map<String, JsonValue> {
+    fields.to_json()
 }
 
-fn parse_fields(slot: &RefCell<Arc<StringInterner>>, map: &Map<String, JsonValue>) -> StoreFields {
-    let mut guard = slot.borrow_mut();
-    if Arc::strong_count(&guard) > 1 {
-        let mut owned = (**guard).clone();
-        let fields = StoreFields::from_json(map, &mut owned);
-        *guard = Arc::new(owned);
-        return fields;
+fn parse_fields(map: &Map<String, JsonValue>) -> StoreFields {
+    StoreFields::from_json(map)
+}
+
+/// The strings every evaluation of a program needs: element, role, key, prop,
+/// event and action names, literal prop strings and store field names.
+fn program_strings(views: &[MirView], stores: &[MirStore]) -> StringInterner {
+    fn walk(node: &MirViewNode, intern: &mut StringInterner) {
+        intern.intern(&node.key);
+        for name in [&node.prim, &node.view, &node.role].into_iter().flatten() {
+            intern.intern(name);
+        }
+        for (name, value) in &node.props {
+            intern.intern(name);
+            if let JsonValue::String(text) = value {
+                intern.intern(text);
+            }
+        }
+        for (event, binding) in &node.events {
+            intern.intern(event);
+            intern.intern(&binding.target);
+            for name in binding.args.keys().chain(&binding.payload_params) {
+                intern.intern(name);
+            }
+        }
+        for child in node.children.iter().chain(&node.else_children) {
+            walk(child, intern);
+        }
     }
-    StoreFields::from_json(map, Arc::get_mut(&mut guard).expect("string interner"))
+    let mut intern = StringInterner::default();
+    intern.intern("");
+    for view in views {
+        intern.intern(&view.name);
+        walk(&view.root, &mut intern);
+    }
+    for store in stores {
+        for field in &store.fields {
+            intern.intern(&field.name);
+        }
+    }
+    intern
 }
 
 fn stored_fields(schema: &MirStore) -> impl Iterator<Item = &MirStoreField> {
@@ -2548,62 +2540,47 @@ fn first_text_in(builder: &TreeBuilder, intern: &StringInterner, ids: &[NodeId])
 
 /// Evaluates a view prop or binding argument against the view scope,
 /// including `{$state.path}` interpolation in strings.
-fn eval_view_value(
-    value: &JsonValue,
-    scope: &Scope<'_>,
-    intern: &mut StringInterner,
-) -> Result<StoreValue, String> {
-    let resolved = eval_view(
-        value,
-        &mut |path, intern| scope.lookup_path(path, intern),
-        intern,
-    );
-    let resolved = interpolate(&resolved, value, scope, intern);
-    match resolved.first_error(intern) {
+fn eval_view_value(value: &JsonValue, scope: &Scope<'_>) -> Result<StoreValue, String> {
+    let resolved = eval_view(value, &mut |path| scope.lookup_path(path));
+    let resolved = interpolate(&resolved, value, scope);
+    match resolved.first_error() {
         Some(message) => Err(message.to_string()),
         None => Ok(resolved),
     }
 }
 
 /// Interpolates the strings of `resolved` that were literal strings in `original`.
-fn interpolate(
-    resolved: &StoreValue,
-    original: &JsonValue,
-    scope: &Scope<'_>,
-    intern: &mut StringInterner,
-) -> StoreValue {
+fn interpolate(resolved: &StoreValue, original: &JsonValue, scope: &Scope<'_>) -> StoreValue {
     match (resolved, original) {
-        (StoreValue::String(id), JsonValue::String(_)) if intern.resolve(*id).contains("{$") => {
-            let template = intern.resolve(*id).to_string();
+        (StoreValue::String(template), JsonValue::String(_)) if template.contains("{$") => {
             let mut out = String::with_capacity(template.len());
-            let mut rest = template.as_str();
+            let mut rest: &str = template;
             while let Some(pos) = rest.find("{$") {
                 out.push_str(&rest[..pos]);
                 rest = &rest[pos + 2..];
                 let end = rest.find('}').unwrap_or(rest.len());
                 let path = rest[..end].strip_prefix("state.").unwrap_or(&rest[..end]);
-                out.push_str(&scope.lookup_path(path, intern).display(intern));
+                out.push_str(&scope.lookup_path(path).display());
                 rest = rest.get(end + 1..).unwrap_or("");
             }
             out.push_str(rest);
-            StoreValue::String(intern.intern(&out))
+            StoreValue::String(Arc::from(out))
         }
         (StoreValue::List(items), JsonValue::Array(originals)) => StoreValue::list(
             items
                 .iter()
                 .zip(originals)
-                .map(|(value, original)| interpolate(value, original, scope, intern))
+                .map(|(value, original)| interpolate(value, original, scope))
                 .collect(),
         ),
         (StoreValue::Record(record), JsonValue::Object(originals)) => {
             let mut fields = Vec::with_capacity(record.fields.len());
             for (name, value) in &record.fields {
-                let key = intern.resolve(*name);
-                let value = match originals.get(key) {
-                    Some(original) => interpolate(value, original, scope, intern),
+                let value = match originals.get(name.as_ref()) {
+                    Some(original) => interpolate(value, original, scope),
                     None => value.clone(),
                 };
-                fields.push((*name, value));
+                fields.push((Arc::clone(name), value));
             }
             StoreValue::record(fields)
         }
@@ -2612,17 +2589,11 @@ fn interpolate(
 }
 
 /// Evaluates a lowered store value (default or derive) against `fields`.
-fn eval_store_value(
-    value: &JsonValue,
-    fields: &StoreFields,
-    intern: &mut StringInterner,
-) -> Result<StoreValue, String> {
-    let resolved = eval_view(
-        value,
-        &mut |path, intern| fields.select(intern, path).unwrap_or(StoreValue::Null),
-        intern,
-    );
-    match resolved.first_error(intern) {
+fn eval_store_value(value: &JsonValue, fields: &StoreFields) -> Result<StoreValue, String> {
+    let resolved = eval_view(value, &mut |path| {
+        fields.select(path).unwrap_or(StoreValue::Null)
+    });
+    match resolved.first_error() {
         Some(message) => Err(message.to_string()),
         None => Ok(resolved),
     }
@@ -2644,6 +2615,8 @@ struct BuiltView {
     store: Option<String>,
     revision: Option<u64>,
     builder: TreeBuilder,
+    /// This evaluation's strings, layered over the program's.
+    intern: StringInterner,
     root: NodeId,
 }
 
@@ -2696,7 +2669,7 @@ impl<'a> Scope<'a> {
     /// First segment walks the scope chain (inner binders win). The rest is a
     /// normal path, including a final `count` on a list or string. Missing
     /// paths are null.
-    fn lookup_path(&self, path: &str, intern: &StringInterner) -> StoreValue {
+    fn lookup_path(&self, path: &str) -> StoreValue {
         let (first, rest) = match path.split_once('.') {
             Some((first, rest)) if !first.is_empty() => (first, Some(rest)),
             None if !path.is_empty() => (path, None),
@@ -2706,7 +2679,7 @@ impl<'a> Scope<'a> {
             return StoreValue::Null;
         };
         match rest {
-            Some(rest) => found.select(intern, rest).unwrap_or(StoreValue::Null),
+            Some(rest) => found.select(rest).unwrap_or(StoreValue::Null),
             None => found.clone(),
         }
     }
@@ -2748,11 +2721,7 @@ fn pure_var_path(value: &JsonValue) -> Option<&str> {
 }
 
 /// Borrows `path` out of `scope`. A final `count` is computed, so it is not borrowed.
-fn borrow_path<'a>(
-    scope: &'a Scope<'a>,
-    path: &str,
-    intern: &StringInterner,
-) -> Option<&'a StoreValue> {
+fn borrow_path<'a>(scope: &'a Scope<'a>, path: &str) -> Option<&'a StoreValue> {
     let (first, rest) = match path.split_once('.') {
         Some((first, rest)) => (first, Some(rest)),
         None => (path, None),
@@ -2762,7 +2731,7 @@ fn borrow_path<'a>(
     }
     let mut current = scope.read(first)?;
     if let Some(rest) = rest {
-        current = current.walk(intern, rest)?;
+        current = current.walk(rest)?;
     }
     Some(current)
 }
@@ -2787,7 +2756,6 @@ mod tests {
 
     #[test]
     fn scope_chain_inner_name_wins_and_outer_names_remain() {
-        let mut intern = StringInterner::default();
         let store = StoreFields::from_json(
             json!({
                 "name": "store",
@@ -2796,19 +2764,14 @@ mod tests {
             })
             .as_object()
             .unwrap(),
-            &mut intern,
         );
         let root = Scope::root(&store);
-        let group =
-            StoreValue::from_json(&json!({"name": "g", "posts": [{"id": "a"}]}), &mut intern);
-        let post = StoreValue::from_json(&json!({"name": "p", "title": "T"}), &mut intern);
+        let group = StoreValue::from_json(&json!({"name": "g", "posts": [{"id": "a"}]}));
+        let post = StoreValue::from_json(&json!({"name": "p", "title": "T"}));
         let outer = Scope::frame(
             &root,
             [Some(("group", &group)), None],
-            Some((
-                "name",
-                StoreValue::from_json(&json!("outer-shadow"), &mut intern),
-            )),
+            Some(("name", StoreValue::from_json(&json!("outer-shadow")))),
         );
         let inner = Scope::frame(
             &outer,
@@ -2816,7 +2779,7 @@ mod tests {
             Some(("index", StoreValue::Int(3))),
         );
 
-        let at = |scope: &Scope<'_>, path: &str| scope.lookup_path(path, &intern).to_json(&intern);
+        let at = |scope: &Scope<'_>, path: &str| scope.lookup_path(path).to_json();
         assert_eq!(at(&inner, "post.title"), json!("T"));
         assert_eq!(at(&inner, "post.name"), json!("p"));
         assert_eq!(at(&inner, "group.name"), json!("g"));
