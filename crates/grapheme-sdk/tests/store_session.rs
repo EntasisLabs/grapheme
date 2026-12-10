@@ -637,3 +637,104 @@ task T on S { apply { n: $n + 1 } }
     session.invoke("T", None).unwrap();
     assert_eq!(session.snapshot("S").unwrap()["n"], json!(2));
 }
+
+const EACH_LOOP: &str = r#"
+enum Mode { idle, busy }
+
+state_machine Work on Mode {
+  transition idle -> busy
+  terminal busy
+}
+
+state S {
+  mode: Mode = idle
+  pending: [String] = []
+  finished: Bool = false
+}
+
+mutation Start on S { transition $mode -> busy }
+mutation Fill on S { apply { pending: ["x"] } }
+
+iterator Mark on S @loop(each: "$state.pending") {
+  transition $mode -> busy
+}
+
+task Finish on S {
+  call Mark
+  apply { finished: true }
+}
+
+task OnlyForward on S {
+  call Mark
+  transition $mode -> busy
+}
+"#;
+
+fn each_session() -> grapheme_sdk::GraphemeStoreSession {
+    GraphemeEngine::builder()
+        .build()
+        .store_session(EACH_LOOP)
+        .expect("store session")
+}
+
+#[test]
+fn empty_each_loop_lets_finish_commit_while_mode_is_busy() {
+    let mut session = each_session();
+    session.invoke("Finish", None).unwrap();
+    let snap = session.snapshot("S").unwrap();
+    assert_eq!(snap["mode"], json!("idle"));
+    assert_eq!(snap["finished"], json!(true));
+
+    let mut session = each_session();
+    session.invoke("Start", None).unwrap();
+    session.invoke("Finish", None).unwrap();
+    let snap = session.snapshot("S").unwrap();
+    assert_eq!(
+        snap["mode"],
+        json!("busy"),
+        "the empty body does not transition"
+    );
+    assert_eq!(snap["finished"], json!(true));
+}
+
+#[test]
+fn each_loop_still_runs_its_body_when_the_list_is_not_empty() {
+    let mut session = each_session();
+    session.invoke("Fill", None).unwrap();
+    session.invoke("Finish", None).unwrap();
+    let snap = session.snapshot("S").unwrap();
+    assert_eq!(snap["mode"], json!("busy"));
+    assert_eq!(snap["finished"], json!(true));
+
+    let mut session = each_session();
+    session.invoke("Start", None).unwrap();
+    session.invoke("Fill", None).unwrap();
+    let err = session.invoke("Finish", None).unwrap_err().to_string();
+    assert!(
+        err.contains("terminal"),
+        "the body runs and the commit check rejects it: {err}"
+    );
+    assert!(
+        !err.contains("cannot run while"),
+        "the pre-check must not refuse a loop that might be empty: {err}"
+    );
+    let snap = session.snapshot("S").unwrap();
+    assert_eq!(snap["mode"], json!("busy"));
+    assert_eq!(snap["finished"], json!(false));
+}
+
+#[test]
+fn each_loop_still_refuses_when_every_exit_fails() {
+    let mut session = each_session();
+    session.invoke("Start", None).unwrap();
+    let err = session.invoke("OnlyForward", None).unwrap_err().to_string();
+    assert!(
+        err.contains("'OnlyForward' cannot run while 'mode' is 'busy'; it runs from idle"),
+        "{err}"
+    );
+    assert_eq!(session.snapshot("S").unwrap()["mode"], json!("busy"));
+
+    let mut session = each_session();
+    session.invoke("OnlyForward", None).unwrap();
+    assert_eq!(session.snapshot("S").unwrap()["mode"], json!("busy"));
+}
