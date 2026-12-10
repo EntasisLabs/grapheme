@@ -18,35 +18,48 @@ pub const BUILTIN_CATALOG_NAME: &str = "grapheme/builtins";
 
 /// Prop types a catalog may declare.
 ///
-/// `Text` accepts any scalar and is not checked against a store field's type.
-/// The others must match the expression's static type when that type is known.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Scalar spellings stay JSON strings (`"Text"`, `"String"`, `"Int"`,
+/// `"Float"`, `"Bool"`). An enum is `{ "enum": ["Glass", "Solid"] }`. A list
+/// is `{ "list": <type> }`, and that type may itself be a scalar, an enum, or
+/// a list. `Text` accepts any value. The other scalars must match the
+/// expression's static type when that type is known. An `Int` is accepted
+/// where a prop is `Float`; the literal is not rewritten.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PropType {
-    /// Any scalar, rendered as text.
+    /// Any value, rendered as text.
     Text,
     /// `String`.
     String,
     /// `Int`.
     Int,
-    /// `Float`. An `Int` literal is not widened to `Float` for props.
+    /// `Float`. An `Int` is accepted and kept as an integer.
     Float,
     /// `Bool`.
     Bool,
+    /// Bare variant names, written in source as `Glass`, not `.Glass`.
+    Enum {
+        /// Variant names in document order.
+        variants: Vec<String>,
+    },
+    /// A list whose elements have type `item`.
+    List(Box<PropType>),
 }
 
 impl PropType {
-    /// Catalog spelling of this type.
-    pub fn as_str(self) -> &'static str {
+    /// Spelling used in `expects …` diagnostics.
+    pub fn label(&self) -> String {
         match self {
-            PropType::Text => "Text",
-            PropType::String => "String",
-            PropType::Int => "Int",
-            PropType::Float => "Float",
-            PropType::Bool => "Bool",
+            PropType::Text => "Text".to_string(),
+            PropType::String => "String".to_string(),
+            PropType::Int => "Int".to_string(),
+            PropType::Float => "Float".to_string(),
+            PropType::Bool => "Bool".to_string(),
+            PropType::Enum { variants } => english_or(variants),
+            PropType::List(item) => format!("[{}]", item.label()),
         }
     }
 
-    fn parse(raw: &str) -> Option<Self> {
+    fn parse_scalar(raw: &str) -> Option<Self> {
         match raw {
             "Text" => Some(PropType::Text),
             "String" => Some(PropType::String),
@@ -54,6 +67,19 @@ impl PropType {
             "Float" => Some(PropType::Float),
             "Bool" => Some(PropType::Bool),
             _ => None,
+        }
+    }
+}
+
+/// `Glass`, `Glass or Solid`, or `Glass, Solid or Flat`.
+fn english_or(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} or {b}"),
+        _ => {
+            let (last, rest) = items.split_last().unwrap();
+            format!("{} or {last}", rest.join(", "))
         }
     }
 }
@@ -83,6 +109,9 @@ pub struct CatalogProp {
     pub name: String,
     /// Declared type.
     pub ty: PropType,
+    /// When true, omitting the prop is a compile error. Absent in the
+    /// document means false, so existing catalogs stay optional.
+    pub required: bool,
 }
 
 /// One element in a catalog.
@@ -159,8 +188,10 @@ impl ElementCatalog {
     /// ```
     ///
     /// `$catalog` is the name unknown-element and unknown-prop errors use.
-    /// Prop types are `Text`, `String`, `Int`, `Float` and `Bool`. Payload
-    /// param types are `String`, `Int`, `Float` and `Bool`.
+    /// A prop `type` is `Text`, `String`, `Int`, `Float`, `Bool`,
+    /// `{ "enum": ["Glass", "Solid"] }`, or `{ "list": <type> }`. `"required": true`
+    /// makes a missing prop a compile error; omitting it leaves the prop
+    /// optional. Payload param types are `String`, `Int`, `Float` and `Bool`.
     pub fn parse(json: &str) -> Result<Self, CompilerError> {
         let value: JsonValue = serde_json::from_str(json)
             .map_err(|err| invalid(format!("catalog document is not JSON: {err}")))?;
@@ -308,7 +339,7 @@ fn parse_props(
             &format!("element catalog '{catalog}' {element} prop {index}"),
         )?;
         for key in obj.keys() {
-            if key != "name" && key != "type" {
+            if key != "name" && key != "type" && key != "required" {
                 return Err(invalid_named(
                     catalog,
                     format!("{element} prop {index} has unknown field '{key}'"),
@@ -330,26 +361,140 @@ fn parse_props(
                 format!("{element} declares prop '{name}' more than once"),
             ));
         }
-        let ty_raw = expect_string(
+        let ty = parse_prop_type(
+            catalog,
+            element,
+            &name,
             obj.get("type").ok_or_else(|| {
                 invalid_named(
                     catalog,
-                    format!("{element} prop '{name}' is missing string \"type\""),
+                    format!("{element} prop '{name}' is missing \"type\""),
                 )
             })?,
-            &format!("element catalog '{catalog}' {element} prop '{name}' \"type\""),
         )?;
-        let Some(ty) = PropType::parse(&ty_raw) else {
+        let required = expect_bool(
+            obj.get("required"),
+            catalog,
+            &format!("{element} prop '{name}'"),
+            "required",
+        )?;
+        props.push(CatalogProp { name, ty, required });
+    }
+    Ok(props)
+}
+
+fn parse_prop_type(
+    catalog: &str,
+    element: &str,
+    prop: &str,
+    value: &JsonValue,
+) -> Result<PropType, CompilerError> {
+    match value {
+        JsonValue::String(raw) => PropType::parse_scalar(raw).ok_or_else(|| {
+            invalid_named(
+                catalog,
+                format!(
+                    "{element} prop '{prop}' has unknown type '{raw}'; expected Text, String, Int, Float, Bool, {{\"enum\": [\"…\"]}} or {{\"list\": <type>}}"
+                ),
+            )
+        }),
+        JsonValue::Object(map) => parse_type_object(catalog, element, prop, map),
+        _ => Err(invalid_named(
+            catalog,
+            format!(
+                "{element} prop '{prop}' \"type\" must be a string or a {{\"enum\"}} / {{\"list\"}} object"
+            ),
+        )),
+    }
+}
+
+fn parse_type_object(
+    catalog: &str,
+    element: &str,
+    prop: &str,
+    map: &Map<String, JsonValue>,
+) -> Result<PropType, CompilerError> {
+    if map.len() != 1 {
+        return Err(invalid_named(
+            catalog,
+            format!(
+                "{element} prop '{prop}' type object must be {{\"enum\": [\"…\"]}} or {{\"list\": <type>}}"
+            ),
+        ));
+    }
+    let (key, value) = map.iter().next().unwrap();
+    match key.as_str() {
+        "enum" => parse_enum_type(catalog, element, prop, value),
+        "list" => {
+            let item = parse_prop_type(catalog, element, prop, value)?;
+            Ok(PropType::List(Box::new(item)))
+        }
+        other => Err(invalid_named(
+            catalog,
+            format!(
+                "{element} prop '{prop}' type object has unknown field '{other}'; expected \"enum\" or \"list\""
+            ),
+        )),
+    }
+}
+
+fn parse_enum_type(
+    catalog: &str,
+    element: &str,
+    prop: &str,
+    value: &JsonValue,
+) -> Result<PropType, CompilerError> {
+    let items = value.as_array().ok_or_else(|| {
+        invalid_named(
+            catalog,
+            format!("{element} prop '{prop}' \"enum\" must be an array of names"),
+        )
+    })?;
+    if items.is_empty() {
+        return Err(invalid_named(
+            catalog,
+            format!("{element} prop '{prop}' enum has no variants"),
+        ));
+    }
+    let mut variants = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let name = expect_name(
+            item,
+            &format!("element catalog '{catalog}' {element} prop '{prop}' enum variant {index}"),
+        )?;
+        if !is_bare_variant(&name) {
             return Err(invalid_named(
                 catalog,
                 format!(
-                    "{element} prop '{name}' has unknown type '{ty_raw}'; expected Text, String, Int, Float or Bool"
+                    "{element} prop '{prop}' enum variant '{name}' cannot be written as a bare name"
                 ),
             ));
-        };
-        props.push(CatalogProp { name, ty });
+        }
+        if variants.iter().any(|variant: &String| variant == &name) {
+            return Err(invalid_named(
+                catalog,
+                format!("{element} prop '{prop}' lists enum variant '{name}' more than once"),
+            ));
+        }
+        variants.push(name);
     }
-    Ok(props)
+    Ok(PropType::Enum { variants })
+}
+
+/// A variant is a source `symbol_lit`: an identifier that is not `true`,
+/// `false`, `null`, or `if`, which the value grammar takes first.
+fn is_bare_variant(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+        return false;
+    }
+    !matches!(name, "true" | "false" | "null" | "if")
 }
 
 fn parse_events(
@@ -540,6 +685,7 @@ mod tests {
         assert!(button.interactive());
         assert!(button.children);
         assert_eq!(button.prop("enabled").unwrap().ty, PropType::Bool);
+        assert!(!button.prop("label").unwrap().required);
         let field = catalog.element("TextField").unwrap();
         assert_eq!(
             field.event("change").unwrap().payload[0].ty.as_str(),
@@ -578,5 +724,85 @@ mod tests {
             err.contains("declares element 'Box' more than once"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn parses_enum_list_and_required_props() {
+        let catalog = ElementCatalog::parse(
+            r#"{
+              "$catalog": "sample",
+              "elements": [{
+                "name": "Card",
+                "role": "group",
+                "props": [
+                  { "name": "surface", "type": { "enum": ["Glass", "Solid"] }, "required": true },
+                  { "name": "tags", "type": { "list": "String" } },
+                  { "name": "surfaces", "type": { "list": { "enum": ["Glass", "Solid"] } } },
+                  { "name": "elevation", "type": "Float", "required": false }
+                ]
+              }]
+            }"#,
+        )
+        .expect("catalog");
+        let card = catalog.element("Card").unwrap();
+        assert_eq!(
+            card.prop("surface").unwrap().ty,
+            PropType::Enum {
+                variants: vec!["Glass".to_string(), "Solid".to_string()]
+            }
+        );
+        assert!(card.prop("surface").unwrap().required);
+        assert_eq!(
+            card.prop("tags").unwrap().ty,
+            PropType::List(Box::new(PropType::String))
+        );
+        assert!(!card.prop("tags").unwrap().required);
+        assert_eq!(card.prop("elevation").unwrap().ty, PropType::Float);
+        assert_eq!(card.prop("surface").unwrap().ty.label(), "Glass or Solid");
+        assert_eq!(card.prop("tags").unwrap().ty.label(), "[String]");
+    }
+
+    #[test]
+    fn rejects_bad_enum_lists_and_required_flags() {
+        let err = ElementCatalog::parse(
+            r#"{"$catalog":"sample","elements":[{"name":"Card","role":"group","props":[{"name":"surface","type":{"enum":[]}}]}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("enum has no variants"), "{err}");
+
+        let err = ElementCatalog::parse(
+            r#"{"$catalog":"sample","elements":[{"name":"Card","role":"group","props":[{"name":"surface","type":{"enum":["Glass","Glass"]}}]}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("lists enum variant 'Glass' more than once"),
+            "{err}"
+        );
+
+        let err = ElementCatalog::parse(
+            r#"{"$catalog":"sample","elements":[{"name":"Card","role":"group","props":[{"name":"surface","type":{"enum":["true"]}}]}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("variant 'true' cannot be written as a bare name"),
+            "{err}"
+        );
+
+        let err = ElementCatalog::parse(
+            r#"{"$catalog":"sample","elements":[{"name":"Card","role":"group","props":[{"name":"surface","type":"Enum"}]}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown type 'Enum'"), "{err}");
+
+        let err = ElementCatalog::parse(
+            r#"{"$catalog":"sample","elements":[{"name":"Card","role":"group","props":[{"name":"surface","type":"Float","required":"yes"}]}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("\"required\" must be a boolean"), "{err}");
     }
 }
