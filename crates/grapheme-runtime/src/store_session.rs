@@ -1704,18 +1704,17 @@ impl StoreSession {
         if function.from_states.is_empty() {
             return Ok(());
         }
-        let intern = self.interner.borrow();
         let stores = self.stores.borrow();
         let Some(instance) = stores.get(store_name) else {
             return Ok(());
         };
         for (field, states) in &function.from_states {
+            // Store strings own their text. The session no longer has an interner.
             let current = instance
                 .fields
                 .get(field)
-                .map(|value| value.to_json(&intern))
-                .unwrap_or(JsonValue::Null);
-            let current = current.as_str().unwrap_or_default();
+                .and_then(StoreValue::as_str)
+                .unwrap_or("");
             if !states.iter().any(|s| s == current) {
                 let legal = if states.is_empty() {
                     "no state".to_string()
