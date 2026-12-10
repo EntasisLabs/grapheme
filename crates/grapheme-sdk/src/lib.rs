@@ -177,8 +177,10 @@ impl GraphemeEngineBuilder {
     /// Check view elements against a data-only catalog document.
     ///
     /// `json` is `{ "$catalog": "<name>", "elements": [ ... ] }`. The compiler
-    /// validates element names, props, prop types, events and payload params.
-    /// It does not render. Omit this to keep the five built-in elements
+    /// validates element names, props, prop types (`Text`, `String`, `Int`,
+    /// `Float`, `Bool`, `{ "enum": ["…"] }`, `{ "list": <type> }`, and
+    /// `"required": true`), events and payload params. It does not render.
+    /// Omit this to keep the five built-in elements
     /// (`Column`, `Row`, `Text`, `Button`, `TextField`). An invalid document
     /// fails here, before a source compile. Unknown elements and props in a
     /// later compile name `$catalog` and carry `--> line:column`.

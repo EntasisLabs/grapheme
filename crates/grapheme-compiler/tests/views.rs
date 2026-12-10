@@ -735,6 +735,271 @@ view V on S { Divider(label: "rule") { on activate: Flip } }
     );
 }
 
+const CARD_CATALOG: &str = r#"{
+  "$catalog": "test/card",
+  "elements": [
+    {
+      "name": "Card",
+      "role": "group",
+      "children": true,
+      "props": [
+        {
+          "name": "surface",
+          "type": { "enum": ["Glass", "Solid", "Flat"] },
+          "required": true
+        },
+        { "name": "elevation", "type": "Float" },
+        { "name": "tags", "type": { "list": "String" } },
+        { "name": "levels", "type": { "list": "Float" } },
+        { "name": "surfaces", "type": { "list": { "enum": ["Glass", "Solid"] } } }
+      ],
+      "events": []
+    }
+  ]
+}"#;
+
+#[test]
+fn catalog_enum_accepts_a_bare_name_and_rejects_an_unknown_one() {
+    let source = "state S { n: Int = 0 }\nmutation Nop on S { apply { n: $n } }\nview V on S { Card(surface: Glass) }\n";
+    let artifact = compile_with_catalog(source, CARD_CATALOG).expect("Glass is a variant");
+    let surface = &artifact.mir.views[0].root.props["surface"];
+    assert_eq!(surface["$symbol"], "Glass", "{surface}");
+
+    for (value, expected) in [
+        ("Paper", "found 'Paper'"),
+        ("solid", "found 'solid'"),
+        ("\"Glass\"", "found String"),
+        ("$n", "found Int"),
+    ] {
+        let err = compile_with_catalog(
+            &format!("state S {{ n: Int = 0 }}\nview V on S {{ Card(surface: {value}) }}\n"),
+            CARD_CATALOG,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("prop 'surface' expects Glass, Solid or Flat") && err.contains(expected),
+            "{value}: {err}"
+        );
+    }
+
+    let artifact = compile_with_catalog(
+        "state S { n: Int = 0 }\nmutation Nop on S { apply { n: $n } }\nview V on S { Card(surface: if $n == 0 then Glass else Solid) }\n",
+        CARD_CATALOG,
+    )
+    .expect("both branches are variants");
+    let args = &artifact.mir.views[0].root.props["surface"]["$expr"]["args"];
+    assert_eq!(args[1], "Glass");
+    assert_eq!(args[2], "Solid");
+
+    let err = compile_with_catalog(
+        "state S { n: Int = 0 }\nview V on S { Card(surface: if $n == 0 then Glass else Paper) }\n",
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("found 'Paper'") && err.contains("Glass, Solid or Flat"),
+        "{err}"
+    );
+}
+
+#[test]
+fn missing_required_prop_is_a_compile_error() {
+    let err = compile_with_catalog(
+        "state S { n: Int = 0 }\nview V on S { Card(elevation: 12) }\n",
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(err.contains("prop 'surface' is required"), "{err}");
+
+    compile_with_catalog(
+        "state S { n: Int = 0 }\nmutation Nop on S { apply { n: $n } }\nview V on S { Card(surface: Flat) }\n",
+        CARD_CATALOG,
+    )
+    .expect("optional props may be omitted");
+}
+
+#[test]
+fn float_prop_accepts_an_int_literal_and_an_int_field() {
+    let artifact = compile_with_catalog(
+        "state S { n: Int = 0 }\nmutation Nop on S { apply { n: $n } }\nview V on S { Card(surface: Glass, elevation: 12, levels: [12, 1.5]) }\n",
+        CARD_CATALOG,
+    )
+    .expect("Int is accepted for Float");
+    let props = &artifact.mir.views[0].root.props;
+    assert!(
+        props["elevation"].as_number().unwrap().is_i64(),
+        "elevation stays the integer 12, got {}",
+        props["elevation"]
+    );
+    assert_eq!(props["elevation"], 12);
+    assert!(props["levels"][0].as_number().unwrap().is_i64());
+    assert!(props["levels"][1].as_number().unwrap().is_f64());
+
+    compile_with_catalog(
+        "state S { n: Int = 0 }\nmutation Nop on S { apply { n: $n } }\nview V on S { Card(surface: Glass, elevation: $n) }\n",
+        CARD_CATALOG,
+    )
+    .expect("an Int field is accepted for Float");
+
+    let err = compile_with_catalog(
+        "state S { n: Int = 0, label: String = \"\" }\nview V on S { Card(surface: Glass, elevation: $label) }\n",
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("prop 'elevation' expects Float, found String"),
+        "{err}"
+    );
+
+    let err = error(r#"view V on Counter { Column(gap: 1.5) { Text("a") } }"#);
+    assert!(err.contains("prop 'gap' expects Int, found Float"), "{err}");
+}
+
+#[test]
+fn list_props_check_literals_and_field_types() {
+    let artifact = compile_with_catalog(
+        "state S { n: Int = 0 }\nmutation Nop on S { apply { n: $n } }\nview V on S { Card(surface: Glass, tags: [\"a\", \"b\"], surfaces: [Glass, Solid]) }\n",
+        CARD_CATALOG,
+    )
+    .expect("list literals");
+    let props = &artifact.mir.views[0].root.props;
+    assert_eq!(props["tags"][0], "a");
+    assert_eq!(props["tags"][1], "b");
+    assert_eq!(props["surfaces"][0]["$symbol"], "Glass");
+    assert_eq!(props["surfaces"][1]["$symbol"], "Solid");
+
+    let err = compile_with_catalog(
+        "state S { n: Int = 0 }\nview V on S { Card(surface: Glass, tags: [1]) }\n",
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("prop 'tags[0]' expects String, found Int"),
+        "{err}"
+    );
+
+    let err = compile_with_catalog(
+        "state S { n: Int = 0 }\nview V on S { Card(surface: Glass, surfaces: [Paper]) }\n",
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("prop 'surfaces[0]' expects Glass or Solid, found 'Paper'"),
+        "{err}"
+    );
+
+    compile_with_catalog(
+        "state S { n: Int = 0, levels: [Int] = [] }\nmutation Nop on S { apply { n: $n } }\nview V on S { Card(surface: Glass, levels: $levels) }\n",
+        CARD_CATALOG,
+    )
+    .expect("[Int] field is accepted for [Float]");
+
+    let err = compile_with_catalog(
+        "state S { n: Int = 0, tags: [String] = [] }\nview V on S { Card(surface: Glass, levels: $tags) }\n",
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("prop 'levels' expects [Float], found [String]"),
+        "{err}"
+    );
+
+    compile_with_catalog(
+        "state S { n: Int = 0 }\nmutation Nop on S { apply { n: $n } }\nview V on S { Card(surface: Glass, tags: []) }\n",
+        CARD_CATALOG,
+    )
+    .expect("an empty list has nothing to contradict");
+}
+
+#[test]
+fn catalog_enum_accepts_a_source_enum_whose_members_fit() {
+    let source = |body: &str| {
+        format!(
+            r#"
+enum Finish {{ Glass, Solid }}
+enum Exact {{ Glass, Solid, Flat }}
+enum Wide {{ Glass, Solid, Paper }}
+enum Wider {{ Glass, Paper, Gloss }}
+state S {{
+  n: Int = 0
+  label: String = ""
+  finish: Finish = Glass
+  exact: Exact = Glass
+  wide: Wide = Glass
+  wider: Wider = Glass
+  finishes: [Finish] = []
+  exacts: [Exact] = []
+}}
+mutation Nop on S {{ apply {{ n: $n }} }}
+view V on S {{ {body} }}
+"#
+        )
+    };
+
+    let subset = compile_with_catalog(&source("Card(surface: $finish)"), CARD_CATALOG)
+        .expect("Finish is a subset of Glass, Solid, Flat");
+    assert_eq!(
+        subset.mir.views[0].root.props["surface"]["$var"],
+        "state.finish"
+    );
+    compile_with_catalog(&source("Card(surface: $exact)"), CARD_CATALOG)
+        .expect("Exact matches the catalog variants");
+    compile_with_catalog(
+        &source("Card(surface: if $n == 0 then $finish else Glass)"),
+        CARD_CATALOG,
+    )
+    .expect("an if branch is checked the same way");
+
+    let err = compile_with_catalog(&source("Card(surface: $wide)"), CARD_CATALOG).unwrap_err();
+    assert!(
+        err.contains("prop 'surface' expects Glass, Solid or Flat")
+            && err.contains("enum 'Wide' member 'Paper'"),
+        "{err}"
+    );
+    let err = compile_with_catalog(&source("Card(surface: $wider)"), CARD_CATALOG).unwrap_err();
+    assert!(
+        err.contains("enum 'Wider' members 'Paper' and 'Gloss'"),
+        "{err}"
+    );
+    let err = compile_with_catalog(&source("Card(surface: $label)"), CARD_CATALOG).unwrap_err();
+    assert!(
+        err.contains("prop 'surface' expects Glass, Solid or Flat, found String"),
+        "{err}"
+    );
+
+    compile_with_catalog(
+        &source("Card(surface: Glass, surfaces: [$finish, $finish])"),
+        CARD_CATALOG,
+    )
+    .expect("a list of fitting enum fields");
+    compile_with_catalog(
+        &source("Card(surface: Glass, surfaces: $finishes)"),
+        CARD_CATALOG,
+    )
+    .expect("a [Finish] field fits [Glass or Solid]");
+
+    let err = compile_with_catalog(
+        &source("Card(surface: Glass, surfaces: [$exact])"),
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("prop 'surfaces[0]' expects Glass or Solid")
+            && err.contains("enum 'Exact' member 'Flat'"),
+        "{err}"
+    );
+    let err = compile_with_catalog(
+        &source("Card(surface: Glass, surfaces: $exacts)"),
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("prop 'surfaces' expects [Glass or Solid]")
+            && err.contains("enum 'Exact' member 'Flat'"),
+        "{err}"
+    );
+}
+
 #[test]
 fn style_block_typechecks_sizes_roles_and_states() {
     let artifact = compile(

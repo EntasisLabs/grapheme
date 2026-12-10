@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Map, Value as JsonValue};
 
 use crate::ast::{
-    Definition, GlyphDef, Program, ScalarKind, SourcePos, TypeRef, Value, ViewDef, ViewElement,
+    Definition, GlyphDef, Program, ScalarKind, SourcePos, TypeRef, Value, ValueExpr, ViewDef,
+    ViewElement,
 };
 use crate::catalog::{CatalogElement, ElementCatalog, PropType};
 use crate::error::{GraphemeError, SpanGuard};
-use crate::hir::{HirExecutable, HirExecutableKind, HirStore, value_to_json};
+use crate::hir::{HirEnumDef, HirExecutable, HirExecutableKind, HirStore, value_to_json};
 use crate::stores::{find_field, rewrite_strings, rewrite_vars, split_path};
 use crate::verifier::LintWarning;
 use grapheme_artifact::{MirSpan, MirUiGlyph, MirView, MirViewBinding, MirViewFor, MirViewNode};
@@ -84,6 +85,7 @@ pub(crate) fn lower_views(
     program: &Program,
     stores: &[HirStore],
     executables: &[HirExecutable],
+    enums: &[HirEnumDef],
     catalog: &ElementCatalog,
 ) -> Result<Vec<MirView>, GraphemeError> {
     let defs: Vec<&ViewDef> = program
@@ -137,6 +139,7 @@ pub(crate) fn lower_views(
                 store,
                 views: &names,
                 executables,
+                enums,
                 catalog,
             };
             Ok(MirView {
@@ -167,6 +170,7 @@ pub(crate) fn lower_ui_glyphs(
     program: &Program,
     stores: &[HirStore],
     executables: &[HirExecutable],
+    enums: &[HirEnumDef],
     views: &mut Vec<MirView>,
     catalog: &ElementCatalog,
 ) -> Result<Vec<MirUiGlyph>, GraphemeError> {
@@ -240,6 +244,7 @@ pub(crate) fn lower_ui_glyphs(
                 store: Some(store),
                 views: &view_stores,
                 executables,
+                enums,
                 catalog,
             };
             let mir = MirView {
@@ -326,6 +331,7 @@ struct Ctx<'a> {
     store: Option<&'a HirStore>,
     views: &'a HashMap<&'a str, Option<&'a str>>,
     executables: &'a [HirExecutable],
+    enums: &'a [HirEnumDef],
     catalog: &'a ElementCatalog,
 }
 
@@ -381,11 +387,11 @@ impl Ctx<'_> {
             }
             let content_ty = prim
                 .prop("content")
-                .map(|prop| prop.ty)
+                .map(|prop| prop.ty.clone())
                 .unwrap_or(PropType::Text);
             props.insert(
                 "content".to_string(),
-                self.lower_prop(&key, "content", content_ty, content, items)?,
+                self.lower_prop(&key, "content", &content_ty, content, items)?,
             );
         }
         for (index, (name, value)) in element.props.iter().enumerate() {
@@ -413,8 +419,13 @@ impl Ctx<'_> {
             }
             props.insert(
                 name.clone(),
-                self.lower_prop(&key, name, declared.ty, value, items)?,
+                self.lower_prop(&key, name, &declared.ty, value, items)?,
             );
+        }
+        for declared in &prim.props {
+            if declared.required && !props.contains_key(&declared.name) {
+                return Err(self.error(&key, format!("prop '{}' is required", declared.name)));
+            }
         }
         if let Some(style) = &element.style {
             let style = self.lower_style(&key, style, items)?;
@@ -720,27 +731,198 @@ impl Ctx<'_> {
         &self,
         key: &str,
         name: &str,
-        ty: PropType,
+        ty: &PropType,
         value: &Value,
         items: &[String],
     ) -> Result<JsonValue, GraphemeError> {
-        let lowered = self.lower_value(key, value, items)?;
-        if let Some(actual) = self.static_type(&lowered) {
-            let expected = match ty {
-                PropType::Text => return Ok(lowered),
-                PropType::String => "String",
-                PropType::Int => "Int",
-                PropType::Float => "Float",
-                PropType::Bool => "Bool",
-            };
-            if actual != expected {
-                return Err(self.error(
-                    key,
-                    format!("prop '{name}' expects {expected}, found {actual}"),
-                ));
+        self.ensure_prop(key, name, ty, value, items)?;
+        self.lower_value(key, value, items)
+    }
+
+    /// Checks `value` against `ty`. Scalar props keep the previous rule: a
+    /// known static type must match, and an `Int` is accepted for `Float`.
+    /// An enum accepts a bare variant name (`Glass`), including each branch
+    /// of an `if`, and a value whose source enum's members are all catalog
+    /// variants. A list accepts a list literal, checked element by element,
+    /// or a field whose declared type is a compatible list.
+    fn ensure_prop(
+        &self,
+        key: &str,
+        name: &str,
+        ty: &PropType,
+        value: &Value,
+        items: &[String],
+    ) -> Result<(), GraphemeError> {
+        match ty {
+            PropType::Text => Ok(()),
+            PropType::String | PropType::Int | PropType::Float | PropType::Bool => {
+                let lowered = self.lower_value(key, value, items)?;
+                if let Some(actual) = self.static_type(&lowered)
+                    && !scalar_fits(ty, actual)
+                {
+                    return Err(self.prop_mismatch(key, name, ty, actual));
+                }
+                Ok(())
+            }
+            PropType::Enum { variants } => self.ensure_enum(key, name, ty, variants, value, items),
+            PropType::List(item) => self.ensure_list(key, name, ty, item, value, items),
+        }
+    }
+
+    fn ensure_enum(
+        &self,
+        key: &str,
+        name: &str,
+        ty: &PropType,
+        variants: &[String],
+        value: &Value,
+        items: &[String],
+    ) -> Result<(), GraphemeError> {
+        match value {
+            Value::Symbol(variant) => {
+                if variants.iter().any(|declared| declared == variant) {
+                    Ok(())
+                } else {
+                    Err(self.prop_mismatch(key, name, ty, &format!("'{variant}'")))
+                }
+            }
+            Value::Expr(expr) => match expr.as_ref() {
+                ValueExpr::If(_, then_value, else_value) => {
+                    self.ensure_enum(key, name, ty, variants, then_value, items)?;
+                    self.ensure_enum(key, name, ty, variants, else_value, items)
+                }
+                _ => Err(self.prop_mismatch(key, name, ty, "an expression")),
+            },
+            Value::Variable(path) => {
+                self.ensure_enum_variable(key, name, ty, variants, path, items)
+            }
+            other => Err(self.prop_mismatch(key, name, ty, &describe_value(other))),
+        }
+    }
+
+    /// A store field whose type is a source enum is accepted when every
+    /// member of that enum is a catalog variant. A subset is enough. Any
+    /// member the catalog does not list is named in the error. A field that
+    /// is not a source enum cannot be checked, so it is rejected. A `for`
+    /// binding or a dotted path has no source enum type here, so it is
+    /// rejected too. A missing field is left for [`Self::lower_value`].
+    fn ensure_enum_variable(
+        &self,
+        key: &str,
+        name: &str,
+        ty: &PropType,
+        variants: &[String],
+        path: &str,
+        items: &[String],
+    ) -> Result<(), GraphemeError> {
+        match self.field_type(path, items) {
+            FieldType::Known(type_ref) => match source_enum(self.enums, type_ref) {
+                Some(def) => match members_outside(variants, &def.members) {
+                    None => Ok(()),
+                    Some(outside) => Err(self.prop_mismatch(
+                        key,
+                        name,
+                        ty,
+                        &enum_member_message(&def.name, &outside),
+                    )),
+                },
+                None => Err(self.prop_mismatch(key, name, ty, &type_ref_label(type_ref))),
+            },
+            FieldType::Defer => Ok(()),
+            FieldType::Unchecked => {
+                Err(self.prop_mismatch(key, name, ty, &format!("a field '${path}'")))
             }
         }
-        Ok(lowered)
+    }
+
+    /// The type of a direct store field. `state.` is the same prefix view
+    /// lowering strips. A `for` binding or any remaining dotted path is
+    /// [`FieldType::Unchecked`]. A name that is not a field is
+    /// [`FieldType::Defer`].
+    fn field_type<'b>(&'b self, path: &str, items: &[String]) -> FieldType<'b> {
+        if item_in_scope(items, path) {
+            return FieldType::Unchecked;
+        }
+        let path = path.strip_prefix("state.").unwrap_or(path);
+        if path.contains('.') || item_in_scope(items, path) {
+            return FieldType::Unchecked;
+        }
+        let Some(store) = self.store else {
+            return FieldType::Defer;
+        };
+        match find_field(store, path) {
+            Some(field) => FieldType::Known(&field.type_ref),
+            None => FieldType::Defer,
+        }
+    }
+
+    fn ensure_list(
+        &self,
+        key: &str,
+        name: &str,
+        ty: &PropType,
+        item: &PropType,
+        value: &Value,
+        items: &[String],
+    ) -> Result<(), GraphemeError> {
+        match value {
+            Value::List(elements) => {
+                for (index, element) in elements.iter().enumerate() {
+                    self.ensure_prop(key, &format!("{name}[{index}]"), item, element, items)?;
+                }
+                Ok(())
+            }
+            Value::Expr(expr) => match expr.as_ref() {
+                ValueExpr::If(_, then_value, else_value) => {
+                    self.ensure_list(key, name, ty, item, then_value, items)?;
+                    self.ensure_list(key, name, ty, item, else_value, items)
+                }
+                _ => Err(self.prop_mismatch(key, name, ty, "an expression")),
+            },
+            Value::Variable(path) => self.ensure_list_field(key, name, ty, item, path, items),
+            other => Err(self.prop_mismatch(key, name, ty, &describe_value(other))),
+        }
+    }
+
+    /// A direct store field whose type is a list is checked against `item`.
+    /// `Any` / `Json`, a `for` binding, and a dotted path stay unchecked, the
+    /// same way a scalar prop skips a value with no static type. A missing
+    /// field is reported by [`Self::lower_value`].
+    fn ensure_list_field(
+        &self,
+        key: &str,
+        name: &str,
+        ty: &PropType,
+        item: &PropType,
+        path: &str,
+        items: &[String],
+    ) -> Result<(), GraphemeError> {
+        if item_in_scope(items, path) || path.contains('.') {
+            return Ok(());
+        }
+        let Some(store) = self.store else {
+            return Ok(());
+        };
+        let Some(field) = find_field(store, path) else {
+            return Ok(());
+        };
+        if let Some(found) = list_prop_mismatch(item, &field.type_ref, self.enums) {
+            return Err(self.prop_mismatch(key, name, ty, &found));
+        }
+        Ok(())
+    }
+
+    fn prop_mismatch(
+        &self,
+        key: &str,
+        name: &str,
+        expected: &PropType,
+        found: &str,
+    ) -> GraphemeError {
+        self.error(
+            key,
+            format!("prop '{name}' expects {}, found {found}", expected.label()),
+        )
     }
 
     fn lower_binding(
@@ -962,6 +1144,166 @@ impl Ctx<'_> {
 
 fn payload_type_compatible(expected: &str, payload_ty: &str) -> bool {
     expected == payload_ty || (expected == "Float" && payload_ty == "Int")
+}
+
+/// `Int` satisfies `Float`. Other scalars must match by name.
+fn scalar_fits(expected: &PropType, actual: &str) -> bool {
+    match expected {
+        PropType::Text => true,
+        PropType::Float => actual == "Float" || actual == "Int",
+        PropType::String => actual == "String",
+        PropType::Int => actual == "Int",
+        PropType::Bool => actual == "Bool",
+        PropType::Enum { .. } | PropType::List(_) => false,
+    }
+}
+
+fn describe_value(value: &Value) -> String {
+    match value {
+        Value::Int(_) => "Int".to_string(),
+        Value::Float(_) => "Float".to_string(),
+        Value::Bool(_) => "Bool".to_string(),
+        Value::Null => "null".to_string(),
+        Value::String(_) => "String".to_string(),
+        Value::Variable(path) => format!("a field '${path}'"),
+        Value::Symbol(name) => format!("'{name}'"),
+        Value::List(_) => "List".to_string(),
+        Value::Object(_) => "an object".to_string(),
+        Value::Expr(_) => "an expression".to_string(),
+    }
+}
+
+enum FieldType<'a> {
+    /// A direct store field.
+    Known(&'a TypeRef),
+    /// Not a field this checker can type. [`Ctx::lower_value`] reports it.
+    Defer,
+    /// A `for` binding or a dotted path, which has no source enum type here.
+    Unchecked,
+}
+
+enum ItemCompat {
+    Yes,
+    /// The field's element type is `Any` or `Json`, so it is not rejected.
+    Unknown,
+    /// A type name. The caller wraps it in `[]` when the value was a list.
+    No(String),
+    /// An enum member the catalog does not list. Already a full phrase.
+    Member(String),
+}
+
+/// `None` when the field is a compatible list, or its type is unchecked.
+/// `Some` is the type to print after `found`.
+fn list_prop_mismatch(item: &PropType, type_ref: &TypeRef, enums: &[HirEnumDef]) -> Option<String> {
+    if is_unchecked_type(type_ref) && !matches!(type_ref, TypeRef::List(_, _)) {
+        return None;
+    }
+    match type_ref {
+        TypeRef::List(inner, _) => match item_compatible(item, inner, enums) {
+            ItemCompat::Yes | ItemCompat::Unknown => None,
+            ItemCompat::No(found) => Some(format!("[{found}]")),
+            ItemCompat::Member(message) => Some(message),
+        },
+        other => Some(type_ref_label(other)),
+    }
+}
+
+fn item_compatible(expected: &PropType, inner: &TypeRef, enums: &[HirEnumDef]) -> ItemCompat {
+    if matches!(expected, PropType::Text) {
+        return ItemCompat::Yes;
+    }
+    if is_unchecked_type(inner) {
+        return ItemCompat::Unknown;
+    }
+    match expected {
+        PropType::List(item) => match inner {
+            TypeRef::List(nested, _) => match item_compatible(item, nested, enums) {
+                ItemCompat::No(found) => ItemCompat::No(format!("[{found}]")),
+                other => other,
+            },
+            _ => ItemCompat::No(type_ref_label(inner)),
+        },
+        PropType::Enum { variants } => match source_enum(enums, inner) {
+            Some(def) => match members_outside(variants, &def.members) {
+                None => ItemCompat::Yes,
+                Some(outside) => ItemCompat::Member(enum_member_message(&def.name, &outside)),
+            },
+            None => ItemCompat::No(type_ref_label(inner)),
+        },
+        scalar => match scalar_name(inner) {
+            Some(actual) if scalar_fits(scalar, actual) => ItemCompat::Yes,
+            Some(actual) => ItemCompat::No(actual.to_string()),
+            None => ItemCompat::No(type_ref_label(inner)),
+        },
+    }
+}
+
+fn source_enum<'a>(enums: &'a [HirEnumDef], type_ref: &TypeRef) -> Option<&'a HirEnumDef> {
+    let TypeRef::Named(name, _) = type_ref else {
+        return None;
+    };
+    enums.iter().find(|def| &def.name == name)
+}
+
+/// Members of the source enum that the catalog variants do not include, in
+/// the source enum's declaration order. `None` when every member fits.
+fn members_outside<'a>(variants: &[String], members: &'a [String]) -> Option<Vec<&'a str>> {
+    let outside: Vec<&str> = members
+        .iter()
+        .filter(|member| !variants.iter().any(|variant| variant == *member))
+        .map(String::as_str)
+        .collect();
+    if outside.is_empty() {
+        None
+    } else {
+        Some(outside)
+    }
+}
+
+fn enum_member_message(enum_name: &str, outside: &[&str]) -> String {
+    match outside {
+        [member] => format!("enum '{enum_name}' member '{member}'"),
+        _ => {
+            let names: Vec<String> = outside.iter().map(|member| format!("'{member}'")).collect();
+            format!("enum '{enum_name}' members {}", english_and(&names))
+        }
+    }
+}
+
+fn english_and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        _ => {
+            let (last, rest) = items.split_last().unwrap();
+            format!("{} and {last}", rest.join(", "))
+        }
+    }
+}
+
+fn is_unchecked_type(type_ref: &TypeRef) -> bool {
+    match type_ref {
+        TypeRef::Scalar(ScalarKind::Any | ScalarKind::Json, _) => true,
+        TypeRef::Named(name, _) => matches!(name.as_str(), "Any" | "Json"),
+        _ => false,
+    }
+}
+
+fn type_ref_label(type_ref: &TypeRef) -> String {
+    match type_ref {
+        TypeRef::List(inner, _) => format!("[{}]", type_ref_label(inner)),
+        TypeRef::Scalar(kind, _) => match kind {
+            ScalarKind::String => "String",
+            ScalarKind::Int => "Int",
+            ScalarKind::Float => "Float",
+            ScalarKind::Bool => "Bool",
+            ScalarKind::Any => "Any",
+            ScalarKind::Json => "Json",
+        }
+        .to_string(),
+        TypeRef::Named(name, _) => name.clone(),
+    }
 }
 
 fn scalar_name(type_ref: &TypeRef) -> Option<&'static str> {

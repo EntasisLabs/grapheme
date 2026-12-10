@@ -336,7 +336,7 @@ let engine = GraphemeEngine::builder()
     .build();
 ```
 
-`$catalog` is the name unknown-element and unknown-prop errors use. Those errors also include `--> line:column`. Prop types are `Text`, `String`, `Int`, `Float` and `Bool`. An event payload param is `String`, `Int`, `Float` or `Bool`.
+`$catalog` is the name unknown-element and unknown-prop errors use. Those errors also include `--> line:column`. A prop `type` is `Text`, `String`, `Int`, `Float`, `Bool`, `{ "enum": ["Glass", "Solid"] }`, or `{ "list": <type> }`. `"required": true` makes a missing prop a compile error. In source an enum value is the bare name (`Card(surface: Glass)`); an unknown name is a compile error. A `$field` whose source enum members are all catalog variants is accepted; a member outside the catalog is a compile error that names it. A field that is not a source enum is a compile error. An `Int` is accepted where a prop is `Float`. An event payload param is `String`, `Int`, `Float` or `Bool`.
 
 ## State Store Session
 
