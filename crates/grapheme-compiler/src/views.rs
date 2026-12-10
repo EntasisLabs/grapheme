@@ -16,7 +16,7 @@ use crate::ast::{
 };
 use crate::catalog::{CatalogElement, ElementCatalog, PropType};
 use crate::error::{GraphemeError, SpanGuard};
-use crate::hir::{HirExecutable, HirExecutableKind, HirStore, value_to_json};
+use crate::hir::{HirEnumDef, HirExecutable, HirExecutableKind, HirStore, value_to_json};
 use crate::stores::{find_field, rewrite_strings, rewrite_vars, split_path};
 use crate::verifier::LintWarning;
 use grapheme_artifact::{MirSpan, MirUiGlyph, MirView, MirViewBinding, MirViewFor, MirViewNode};
@@ -85,6 +85,7 @@ pub(crate) fn lower_views(
     program: &Program,
     stores: &[HirStore],
     executables: &[HirExecutable],
+    enums: &[HirEnumDef],
     catalog: &ElementCatalog,
 ) -> Result<Vec<MirView>, GraphemeError> {
     let defs: Vec<&ViewDef> = program
@@ -138,6 +139,7 @@ pub(crate) fn lower_views(
                 store,
                 views: &names,
                 executables,
+                enums,
                 catalog,
             };
             Ok(MirView {
@@ -168,6 +170,7 @@ pub(crate) fn lower_ui_glyphs(
     program: &Program,
     stores: &[HirStore],
     executables: &[HirExecutable],
+    enums: &[HirEnumDef],
     views: &mut Vec<MirView>,
     catalog: &ElementCatalog,
 ) -> Result<Vec<MirUiGlyph>, GraphemeError> {
@@ -241,6 +244,7 @@ pub(crate) fn lower_ui_glyphs(
                 store: Some(store),
                 views: &view_stores,
                 executables,
+                enums,
                 catalog,
             };
             let mir = MirView {
@@ -327,6 +331,7 @@ struct Ctx<'a> {
     store: Option<&'a HirStore>,
     views: &'a HashMap<&'a str, Option<&'a str>>,
     executables: &'a [HirExecutable],
+    enums: &'a [HirEnumDef],
     catalog: &'a ElementCatalog,
 }
 
@@ -737,7 +742,8 @@ impl Ctx<'_> {
     /// Checks `value` against `ty`. Scalar props keep the previous rule: a
     /// known static type must match, and an `Int` is accepted for `Float`.
     /// An enum accepts a bare variant name (`Glass`), including each branch
-    /// of an `if`. A list accepts a list literal, checked element by element,
+    /// of an `if`, and a value whose source enum's members are all catalog
+    /// variants. A list accepts a list literal, checked element by element,
     /// or a field whose declared type is a compatible list.
     fn ensure_prop(
         &self,
@@ -758,7 +764,7 @@ impl Ctx<'_> {
                 }
                 Ok(())
             }
-            PropType::Enum { variants } => self.ensure_enum(key, name, ty, variants, value),
+            PropType::Enum { variants } => self.ensure_enum(key, name, ty, variants, value, items),
             PropType::List(item) => self.ensure_list(key, name, ty, item, value, items),
         }
     }
@@ -770,6 +776,7 @@ impl Ctx<'_> {
         ty: &PropType,
         variants: &[String],
         value: &Value,
+        items: &[String],
     ) -> Result<(), GraphemeError> {
         match value {
             Value::Symbol(variant) => {
@@ -781,12 +788,71 @@ impl Ctx<'_> {
             }
             Value::Expr(expr) => match expr.as_ref() {
                 ValueExpr::If(_, then_value, else_value) => {
-                    self.ensure_enum(key, name, ty, variants, then_value)?;
-                    self.ensure_enum(key, name, ty, variants, else_value)
+                    self.ensure_enum(key, name, ty, variants, then_value, items)?;
+                    self.ensure_enum(key, name, ty, variants, else_value, items)
                 }
                 _ => Err(self.prop_mismatch(key, name, ty, "an expression")),
             },
+            Value::Variable(path) => {
+                self.ensure_enum_variable(key, name, ty, variants, path, items)
+            }
             other => Err(self.prop_mismatch(key, name, ty, &describe_value(other))),
+        }
+    }
+
+    /// A store field whose type is a source enum is accepted when every
+    /// member of that enum is a catalog variant. A subset is enough. Any
+    /// member the catalog does not list is named in the error. A field that
+    /// is not a source enum cannot be checked, so it is rejected. A `for`
+    /// binding or a dotted path has no source enum type here, so it is
+    /// rejected too. A missing field is left for [`Self::lower_value`].
+    fn ensure_enum_variable(
+        &self,
+        key: &str,
+        name: &str,
+        ty: &PropType,
+        variants: &[String],
+        path: &str,
+        items: &[String],
+    ) -> Result<(), GraphemeError> {
+        match self.field_type(path, items) {
+            FieldType::Known(type_ref) => match source_enum(self.enums, type_ref) {
+                Some(def) => match members_outside(variants, &def.members) {
+                    None => Ok(()),
+                    Some(outside) => Err(self.prop_mismatch(
+                        key,
+                        name,
+                        ty,
+                        &enum_member_message(&def.name, &outside),
+                    )),
+                },
+                None => Err(self.prop_mismatch(key, name, ty, &type_ref_label(type_ref))),
+            },
+            FieldType::Defer => Ok(()),
+            FieldType::Unchecked => {
+                Err(self.prop_mismatch(key, name, ty, &format!("a field '${path}'")))
+            }
+        }
+    }
+
+    /// The type of a direct store field. `state.` is the same prefix view
+    /// lowering strips. A `for` binding or any remaining dotted path is
+    /// [`FieldType::Unchecked`]. A name that is not a field is
+    /// [`FieldType::Defer`].
+    fn field_type<'b>(&'b self, path: &str, items: &[String]) -> FieldType<'b> {
+        if item_in_scope(items, path) {
+            return FieldType::Unchecked;
+        }
+        let path = path.strip_prefix("state.").unwrap_or(path);
+        if path.contains('.') || item_in_scope(items, path) {
+            return FieldType::Unchecked;
+        }
+        let Some(store) = self.store else {
+            return FieldType::Defer;
+        };
+        match find_field(store, path) {
+            Some(field) => FieldType::Known(&field.type_ref),
+            None => FieldType::Defer,
         }
     }
 
@@ -840,7 +906,7 @@ impl Ctx<'_> {
         let Some(field) = find_field(store, path) else {
             return Ok(());
         };
-        if let Some(found) = list_prop_mismatch(item, &field.type_ref) {
+        if let Some(found) = list_prop_mismatch(item, &field.type_ref, self.enums) {
             return Err(self.prop_mismatch(key, name, ty, &found));
         }
         Ok(())
@@ -1107,29 +1173,42 @@ fn describe_value(value: &Value) -> String {
     }
 }
 
+enum FieldType<'a> {
+    /// A direct store field.
+    Known(&'a TypeRef),
+    /// Not a field this checker can type. [`Ctx::lower_value`] reports it.
+    Defer,
+    /// A `for` binding or a dotted path, which has no source enum type here.
+    Unchecked,
+}
+
 enum ItemCompat {
     Yes,
     /// The field's element type is `Any` or `Json`, so it is not rejected.
     Unknown,
+    /// A type name. The caller wraps it in `[]` when the value was a list.
     No(String),
+    /// An enum member the catalog does not list. Already a full phrase.
+    Member(String),
 }
 
 /// `None` when the field is a compatible list, or its type is unchecked.
 /// `Some` is the type to print after `found`.
-fn list_prop_mismatch(item: &PropType, type_ref: &TypeRef) -> Option<String> {
+fn list_prop_mismatch(item: &PropType, type_ref: &TypeRef, enums: &[HirEnumDef]) -> Option<String> {
     if is_unchecked_type(type_ref) && !matches!(type_ref, TypeRef::List(_, _)) {
         return None;
     }
     match type_ref {
-        TypeRef::List(inner, _) => match item_compatible(item, inner) {
+        TypeRef::List(inner, _) => match item_compatible(item, inner, enums) {
             ItemCompat::Yes | ItemCompat::Unknown => None,
             ItemCompat::No(found) => Some(format!("[{found}]")),
+            ItemCompat::Member(message) => Some(message),
         },
         other => Some(type_ref_label(other)),
     }
 }
 
-fn item_compatible(expected: &PropType, inner: &TypeRef) -> ItemCompat {
+fn item_compatible(expected: &PropType, inner: &TypeRef, enums: &[HirEnumDef]) -> ItemCompat {
     if matches!(expected, PropType::Text) {
         return ItemCompat::Yes;
     }
@@ -1138,18 +1217,68 @@ fn item_compatible(expected: &PropType, inner: &TypeRef) -> ItemCompat {
     }
     match expected {
         PropType::List(item) => match inner {
-            TypeRef::List(nested, _) => match item_compatible(item, nested) {
+            TypeRef::List(nested, _) => match item_compatible(item, nested, enums) {
                 ItemCompat::No(found) => ItemCompat::No(format!("[{found}]")),
                 other => other,
             },
             _ => ItemCompat::No(type_ref_label(inner)),
         },
-        PropType::Enum { .. } => ItemCompat::No(type_ref_label(inner)),
+        PropType::Enum { variants } => match source_enum(enums, inner) {
+            Some(def) => match members_outside(variants, &def.members) {
+                None => ItemCompat::Yes,
+                Some(outside) => ItemCompat::Member(enum_member_message(&def.name, &outside)),
+            },
+            None => ItemCompat::No(type_ref_label(inner)),
+        },
         scalar => match scalar_name(inner) {
             Some(actual) if scalar_fits(scalar, actual) => ItemCompat::Yes,
             Some(actual) => ItemCompat::No(actual.to_string()),
             None => ItemCompat::No(type_ref_label(inner)),
         },
+    }
+}
+
+fn source_enum<'a>(enums: &'a [HirEnumDef], type_ref: &TypeRef) -> Option<&'a HirEnumDef> {
+    let TypeRef::Named(name, _) = type_ref else {
+        return None;
+    };
+    enums.iter().find(|def| &def.name == name)
+}
+
+/// Members of the source enum that the catalog variants do not include, in
+/// the source enum's declaration order. `None` when every member fits.
+fn members_outside<'a>(variants: &[String], members: &'a [String]) -> Option<Vec<&'a str>> {
+    let outside: Vec<&str> = members
+        .iter()
+        .filter(|member| !variants.iter().any(|variant| variant == *member))
+        .map(String::as_str)
+        .collect();
+    if outside.is_empty() {
+        None
+    } else {
+        Some(outside)
+    }
+}
+
+fn enum_member_message(enum_name: &str, outside: &[&str]) -> String {
+    match outside {
+        [member] => format!("enum '{enum_name}' member '{member}'"),
+        _ => {
+            let names: Vec<String> = outside.iter().map(|member| format!("'{member}'")).collect();
+            format!("enum '{enum_name}' members {}", english_and(&names))
+        }
+    }
+}
+
+fn english_and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        _ => {
+            let (last, rest) = items.split_last().unwrap();
+            format!("{} and {last}", rest.join(", "))
+        }
     }
 }
 

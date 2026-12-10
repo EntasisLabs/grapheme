@@ -451,9 +451,16 @@ pub(crate) fn lower_from_ast_with_catalog(
         &state_machines,
         &mut executable_defs,
     )?;
-    let mut views = crate::views::lower_views(program, &stores, &executable_defs, catalog)?;
-    let ui_glyphs =
-        crate::views::lower_ui_glyphs(program, &stores, &executable_defs, &mut views, catalog)?;
+    let mut views =
+        crate::views::lower_views(program, &stores, &executable_defs, &enum_defs, catalog)?;
+    let ui_glyphs = crate::views::lower_ui_glyphs(
+        program,
+        &stores,
+        &executable_defs,
+        &enum_defs,
+        &mut views,
+        catalog,
+    )?;
 
     let mut capabilities = executable_defs
         .iter()

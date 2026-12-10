@@ -769,7 +769,7 @@ fn catalog_enum_accepts_a_bare_name_and_rejects_an_unknown_one() {
         ("Paper", "found 'Paper'"),
         ("solid", "found 'solid'"),
         ("\"Glass\"", "found String"),
-        ("$n", "found a field '$n'"),
+        ("$n", "found Int"),
     ] {
         let err = compile_with_catalog(
             &format!("state S {{ n: Int = 0 }}\nview V on S {{ Card(surface: {value}) }}\n"),
@@ -909,6 +909,95 @@ fn list_props_check_literals_and_field_types() {
         CARD_CATALOG,
     )
     .expect("an empty list has nothing to contradict");
+}
+
+#[test]
+fn catalog_enum_accepts_a_source_enum_whose_members_fit() {
+    let source = |body: &str| {
+        format!(
+            r#"
+enum Finish {{ Glass, Solid }}
+enum Exact {{ Glass, Solid, Flat }}
+enum Wide {{ Glass, Solid, Paper }}
+enum Wider {{ Glass, Paper, Gloss }}
+state S {{
+  n: Int = 0
+  label: String = ""
+  finish: Finish = Glass
+  exact: Exact = Glass
+  wide: Wide = Glass
+  wider: Wider = Glass
+  finishes: [Finish] = []
+  exacts: [Exact] = []
+}}
+mutation Nop on S {{ apply {{ n: $n }} }}
+view V on S {{ {body} }}
+"#
+        )
+    };
+
+    let subset = compile_with_catalog(&source("Card(surface: $finish)"), CARD_CATALOG)
+        .expect("Finish is a subset of Glass, Solid, Flat");
+    assert_eq!(
+        subset.mir.views[0].root.props["surface"]["$var"],
+        "state.finish"
+    );
+    compile_with_catalog(&source("Card(surface: $exact)"), CARD_CATALOG)
+        .expect("Exact matches the catalog variants");
+    compile_with_catalog(
+        &source("Card(surface: if $n == 0 then $finish else Glass)"),
+        CARD_CATALOG,
+    )
+    .expect("an if branch is checked the same way");
+
+    let err = compile_with_catalog(&source("Card(surface: $wide)"), CARD_CATALOG).unwrap_err();
+    assert!(
+        err.contains("prop 'surface' expects Glass, Solid or Flat")
+            && err.contains("enum 'Wide' member 'Paper'"),
+        "{err}"
+    );
+    let err = compile_with_catalog(&source("Card(surface: $wider)"), CARD_CATALOG).unwrap_err();
+    assert!(
+        err.contains("enum 'Wider' members 'Paper' and 'Gloss'"),
+        "{err}"
+    );
+    let err = compile_with_catalog(&source("Card(surface: $label)"), CARD_CATALOG).unwrap_err();
+    assert!(
+        err.contains("prop 'surface' expects Glass, Solid or Flat, found String"),
+        "{err}"
+    );
+
+    compile_with_catalog(
+        &source("Card(surface: Glass, surfaces: [$finish, $finish])"),
+        CARD_CATALOG,
+    )
+    .expect("a list of fitting enum fields");
+    compile_with_catalog(
+        &source("Card(surface: Glass, surfaces: $finishes)"),
+        CARD_CATALOG,
+    )
+    .expect("a [Finish] field fits [Glass or Solid]");
+
+    let err = compile_with_catalog(
+        &source("Card(surface: Glass, surfaces: [$exact])"),
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("prop 'surfaces[0]' expects Glass or Solid")
+            && err.contains("enum 'Exact' member 'Flat'"),
+        "{err}"
+    );
+    let err = compile_with_catalog(
+        &source("Card(surface: Glass, surfaces: $exacts)"),
+        CARD_CATALOG,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("prop 'surfaces' expects [Glass or Solid]")
+            && err.contains("enum 'Exact' member 'Flat'"),
+        "{err}"
+    );
 }
 
 #[test]
