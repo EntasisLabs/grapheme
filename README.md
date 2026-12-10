@@ -17,6 +17,7 @@ Write workflows in `.gr`, compile them into verified MIR artifacts, and run them
 - Operational runbooks that branch and recover safely (`if`, `match`, `@loop`, `@retry`, `@timeout`).
 - Data and integration pipelines with explicit state transitions (`set`, `transition`, typed state machines).
 - **Reusable callables (0.7.0):** executable `$param` lists, tagged ambient vars, and scoped `using`.
+- **Statement bodies:** `let`, `throws`, `fail`, and `?` inside `query`, `mutation`, `task`, `iterator`, and `subscription`. Pipeline ops still use `$param`. See the language tour.
 - **Interactive apps (0.8.0):** `state` stores, pure `view` trees, UI glyphs with `expose`, and headless `grapheme session` mount/render/action.
 - Policy-scoped automations that call HTTP, SQL, SMTP, secrets, TCP, memory, and custom modules.
 - **Stage B AOT (0.7.0):** Wasm-safe workflow containers with host capability fulfillment.

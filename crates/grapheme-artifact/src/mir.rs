@@ -31,6 +31,23 @@ pub struct MirProgram {
     /// UI glyphs: `glyph Name on Store { … }` (RFC-0007 Part H).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_glyphs: Vec<MirUiGlyph>,
+    /// User `error` declarations. Absent on artifacts that predate `throws`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<MirErrorDef>,
+}
+
+/// A record-shaped `error` type. `message` is always one of the fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirErrorDef {
+    pub name: String,
+    pub fields: Vec<MirErrorField>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirErrorField {
+    pub name: String,
+    /// Scalar name, list form such as `[Int]`, or a named type.
+    pub type_name: String,
 }
 
 /// A UI application rooted on a store (RFC-0007 Part H).
@@ -195,6 +212,9 @@ pub struct MirFunction {
     /// Not part of the serialized MIR. A JSON round trip leaves it unset.
     #[serde(skip)]
     pub span: Option<MirSpan>,
+    /// Declared `throws` type names, in source order. Empty when the op does not throw.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

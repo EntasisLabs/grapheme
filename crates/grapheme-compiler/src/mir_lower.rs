@@ -1,9 +1,9 @@
 use grapheme_artifact::mir::MirCompareOp;
 use grapheme_artifact::{
-    MirBlock, MirFunction, MirFunctionKind, MirInst, MirIntentConfig, MirLifecycle, MirLoopConfig,
-    MirLoopMergeMode, MirLoopUntil, MirMatchCase, MirMatchTarget, MirParam, MirProgram,
-    MirRetryConfig, MirSpan, MirStore, MirStoreField, MirStoreFieldKind, MirTerminator,
-    MirTimeoutConfig,
+    MirBlock, MirErrorDef, MirErrorField, MirFunction, MirFunctionKind, MirInst, MirIntentConfig,
+    MirLifecycle, MirLoopConfig, MirLoopMergeMode, MirLoopUntil, MirMatchCase, MirMatchTarget,
+    MirParam, MirProgram, MirRetryConfig, MirSpan, MirStore, MirStoreField, MirStoreFieldKind,
+    MirTerminator, MirTimeoutConfig,
 };
 use serde_json::Value as JsonValue;
 
@@ -66,6 +66,7 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
                     line: pos.line,
                     column: pos.column,
                 }),
+                throws: def.throws.iter().map(type_ref_label).collect(),
             }
         })
         .collect();
@@ -76,6 +77,21 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
         stores: hir.stores.iter().map(|s| lower_store(hir, s)).collect(),
         views: hir.views.clone(),
         ui_glyphs: hir.ui_glyphs.clone(),
+        errors: hir
+            .error_defs
+            .iter()
+            .map(|error| MirErrorDef {
+                name: error.name.clone(),
+                fields: error
+                    .fields
+                    .iter()
+                    .map(|field| MirErrorField {
+                        name: field.name.clone(),
+                        type_name: type_ref_label(&field.type_ref),
+                    })
+                    .collect(),
+            })
+            .collect(),
     };
     crate::edges::infer_from_states(&mut program, &hir.enum_defs);
     program
