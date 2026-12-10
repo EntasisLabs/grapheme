@@ -10,7 +10,9 @@
 //! The result over-approximates: a state is kept unless every path from it
 //! fails. `match` and `if` on the field itself narrow it. A transition target
 //! that is not a literal state, a branch on anything else, and recursion keep
-//! every path.
+//! every path. An `@loop(each:)` may run zero times, and again up to `max`
+//! (or until the field stops changing, when `max` is omitted). Each of those
+//! exits is a path. A loop without `each` enters its body.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -128,6 +130,60 @@ impl Walk<'_> {
         if !self.active.borrow_mut().insert(key.clone()) {
             return BTreeSet::from([State::Unknown]);
         }
+        let live = match self.each_limit(idx) {
+            Some(limit) => self.repeat_each(name, start, limit),
+            None => self.walk_body(name, start),
+        };
+        self.active.borrow_mut().remove(&key);
+        self.memo.borrow_mut().insert(key, live.clone());
+        live
+    }
+
+    /// How many times an `each` loop may run. `None` when `name` is not one.
+    ///
+    /// A missing `max` is unbounded: the collection length is data, so every
+    /// successful iteration count is a possible exit. The transfer depends
+    /// only on the lifecycle state, so the reachable set is finite.
+    fn each_limit(&self, idx: usize) -> Option<u32> {
+        let cfg = self.functions[idx].loop_config.as_ref()?;
+        cfg.each
+            .as_ref()
+            .map(|_| cfg.max.unwrap_or(u32::MAX))
+    }
+
+    /// Exits of an `each` loop. Zero iterations leave `start` unchanged. Each
+    /// longer count, through `max`, is also an exit when that iteration
+    /// succeeds. A count that fails does not remove the shorter ones: the
+    /// collection can be that short.
+    fn repeat_each(&self, name: &str, start: State, max: u32) -> BTreeSet<State> {
+        let mut exits = BTreeSet::from([start.clone()]);
+        let mut frontier = BTreeSet::from([start]);
+        let mut expanded = BTreeSet::new();
+        for _ in 0..max {
+            let mut next = BTreeSet::new();
+            let mut stepped = false;
+            for state in std::mem::take(&mut frontier) {
+                if !expanded.insert(state.clone()) {
+                    continue;
+                }
+                stepped = true;
+                let produced = self.walk_body(name, state);
+                exits.extend(produced.iter().cloned());
+                next.extend(produced);
+            }
+            if !stepped {
+                break;
+            }
+            frontier = next;
+        }
+        exits
+    }
+
+    /// One pass through the body, with no loop repetition.
+    fn walk_body(&self, name: &str, start: State) -> BTreeSet<State> {
+        let Some(&idx) = self.index.get(name) else {
+            return BTreeSet::from([State::Unknown]);
+        };
         let mut live = BTreeSet::from([start]);
         let mut returned = BTreeSet::new();
         for inst in self.functions[idx]
@@ -195,8 +251,6 @@ impl Walk<'_> {
             }
         }
         live.extend(returned);
-        self.active.borrow_mut().remove(&key);
-        self.memo.borrow_mut().insert(key, live.clone());
         live
     }
 
@@ -388,6 +442,144 @@ mutation Twice on Order { transition $status -> paid |> transition $status -> sh
         assert!(
             all["__inline_target_0"].is_empty(),
             "fragments are not invoked"
+        );
+    }
+
+    fn states_of(source: &str) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
+        crate::compile(source)
+            .expect("compiles")
+            .mir
+            .functions
+            .into_iter()
+            .map(|f| (f.name, f.from_states))
+            .collect()
+    }
+
+    const EACH: &str = r#"
+enum Mode { idle, busy }
+state_machine Work on Mode {
+  transition idle -> busy
+  terminal busy
+}
+state S {
+  mode: Mode = idle
+  pending: [String] = []
+  finished: Bool = false
+}
+iterator Mark on S @loop(each: "$state.pending") {
+  transition $mode -> busy
+}
+iterator Once on S @loop(max: 1) {
+  transition $mode -> busy
+}
+task Finish on S {
+  call Mark
+  apply { finished: true }
+}
+task OnlyForward on S {
+  call Mark
+  transition $mode -> busy
+}
+task AfterOnce on S {
+  call Once
+  apply { finished: true }
+}
+"#;
+
+    #[test]
+    fn an_each_loop_keeps_the_entry_state_when_it_can_run_zero_times() {
+        let all = states_of(EACH);
+        assert!(
+            all["Finish"].is_empty(),
+            "empty pending skips Mark, so Finish commits from idle and busy: {:?}",
+            all["Finish"]
+        );
+        assert_eq!(
+            all["OnlyForward"],
+            mode(&["idle"]),
+            "skipping Mark still leaves the following transition, which busy cannot make"
+        );
+    }
+
+    #[test]
+    fn a_loop_without_each_still_enters_its_body() {
+        let all = states_of(EACH);
+        assert_eq!(
+            all["AfterOnce"],
+            mode(&["idle"]),
+            "@loop(max:) runs the body, so busy is not a zero-iteration exit"
+        );
+    }
+
+    const PHASES: &str = r#"
+enum Phase { a, b, c, done }
+state_machine Flow on Phase {
+  transition a -> b
+  transition b -> c
+  transition c -> done
+  terminal done
+}
+state S {
+  phase: Phase = a
+  items: [String] = []
+}
+iterator Step on S @loop(each: "$state.items") {
+  match $phase {
+    case a => transition $phase -> b
+    case b => transition $phase -> c
+    case c => transition $phase -> done
+    default => return
+  }
+}
+iterator One on S @loop(each: "$state.items", max: 1) {
+  match $phase {
+    case a => transition $phase -> b
+    case b => transition $phase -> c
+    case c => transition $phase -> done
+    default => return
+  }
+}
+task ReachDone on S {
+  call Step
+  transition $phase -> done
+}
+task ReachDoneOnce on S {
+  call One
+  transition $phase -> done
+}
+"#;
+
+    fn mode(list: &[&str]) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([(
+            "mode".to_string(),
+            list.iter().map(|s| s.to_string()).collect(),
+        )])
+    }
+
+    fn phase(list: &[&str]) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([(
+            "phase".to_string(),
+            list.iter().map(|s| s.to_string()).collect(),
+        )])
+    }
+
+    #[test]
+    fn an_each_loop_includes_states_reached_on_later_iterations() {
+        let all = states_of(PHASES);
+        assert_eq!(
+            all["ReachDone"],
+            phase(&["a", "b", "c"]),
+            "two items take a to c, where the following transition is legal"
+        );
+    }
+
+    #[test]
+    fn an_each_loop_stops_at_max() {
+        let all = states_of(PHASES);
+        assert_eq!(
+            all["ReachDoneOnce"],
+            phase(&["b", "c"]),
+            "max: 1 cannot walk a to c, and zero iterations leave a short of done"
         );
     }
 }
