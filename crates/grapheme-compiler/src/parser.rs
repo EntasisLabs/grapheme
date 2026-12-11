@@ -24,12 +24,14 @@ impl ParseState {
         self.synthetic_iterators.push(IteratorDef {
             name: name.clone(),
             variables: vec![],
-            signature: ExecutableSignature {
+            signature: Some(ExecutableSignature {
                 input: TypeRef::Scalar(ScalarKind::Any, false),
                 output: Some(TypeRef::Scalar(ScalarKind::Any, false)),
-            },
+            }),
+            throws: vec![],
             directives: vec![],
             pipelines: vec![Pipeline { steps }],
+            statements: vec![],
             span: None,
         });
 
@@ -162,6 +164,7 @@ fn parse_program(pair: Pair<Rule>, state: &mut ParseState) -> Result<Program, Gr
                     Rule::struct_def => {
                         definitions.push(Definition::Struct(parse_struct_def(def)?))
                     }
+                    Rule::error_def => definitions.push(Definition::Error(parse_error_def(def)?)),
                     Rule::enum_def => definitions.push(Definition::Enum(parse_enum_def(def)?)),
                     Rule::state_machine_def => {
                         definitions.push(Definition::StateMachine(parse_state_machine_def(def)?))
@@ -1113,26 +1116,30 @@ fn parse_op_def(pair: Pair<Rule>) -> Result<OpDef, GraphemeError> {
 fn parse_query(pair: Pair<Rule>, state: &mut ParseState) -> Result<QueryDef, GraphemeError> {
     let mut inner = pair.into_inner();
     let name = inner.next().unwrap().as_str().to_string();
-    let (variables, signature, directives, pipelines) = parse_operation_body(inner, state)?;
+    let header = parse_operation_body(inner, state)?;
     Ok(QueryDef {
         name,
-        variables,
-        signature,
-        directives,
-        pipelines,
+        variables: header.variables,
+        signature: header.signature,
+        throws: header.throws,
+        directives: header.directives,
+        pipelines: header.pipelines,
+        statements: header.statements,
     })
 }
 
 fn parse_mutation(pair: Pair<Rule>, state: &mut ParseState) -> Result<MutationDef, GraphemeError> {
     let mut inner = pair.into_inner();
     let name = inner.next().unwrap().as_str().to_string();
-    let (variables, signature, directives, pipelines) = parse_operation_body(inner, state)?;
+    let header = parse_operation_body(inner, state)?;
     Ok(MutationDef {
         name,
-        variables,
-        signature,
-        directives,
-        pipelines,
+        variables: header.variables,
+        signature: header.signature,
+        throws: header.throws,
+        directives: header.directives,
+        pipelines: header.pipelines,
+        statements: header.statements,
     })
 }
 
@@ -1142,13 +1149,15 @@ fn parse_task(
 ) -> Result<crate::ast::TaskDef, GraphemeError> {
     let mut inner = pair.into_inner();
     let name = inner.next().unwrap().as_str().to_string();
-    let (variables, signature, directives, pipelines) = parse_operation_body(inner, state)?;
+    let header = parse_operation_body(inner, state)?;
     Ok(crate::ast::TaskDef {
         name,
-        variables,
-        signature,
-        directives,
-        pipelines,
+        variables: header.variables,
+        signature: header.signature,
+        throws: header.throws,
+        directives: header.directives,
+        pipelines: header.pipelines,
+        statements: header.statements,
     })
 }
 
@@ -1157,16 +1166,21 @@ fn parse_iterator(pair: Pair<Rule>, state: &mut ParseState) -> Result<IteratorDe
     let name_pair = inner.next().unwrap();
     let span = Some(source_pos(&name_pair));
     let name = name_pair.as_str().to_string();
-    let (variables, signature, directives, pipelines) = parse_operation_body(inner, state)?;
-    let signature = signature.ok_or_else(|| {
-        GraphemeError::parse_error(format!("iterator '{}' is missing required signature", name))
-    })?;
+    let header = parse_operation_body(inner, state)?;
+    if header.signature.is_none() && header.statements.is_empty() {
+        return Err(GraphemeError::parse_error(format!(
+            "iterator '{}' is missing required signature",
+            name
+        )));
+    }
     Ok(IteratorDef {
         name,
-        variables,
-        signature,
-        directives,
-        pipelines,
+        variables: header.variables,
+        signature: header.signature,
+        throws: header.throws,
+        directives: header.directives,
+        pipelines: header.pipelines,
+        statements: header.statements,
         span,
     })
 }
@@ -1174,10 +1188,17 @@ fn parse_iterator(pair: Pair<Rule>, state: &mut ParseState) -> Result<IteratorDe
 fn parse_fragment(pair: Pair<Rule>, state: &mut ParseState) -> Result<FragmentDef, GraphemeError> {
     let mut inner = pair.into_inner();
     let name = inner.next().unwrap().as_str().to_string();
-    let (_, signature, directives, pipelines) = parse_operation_body(inner, state)?;
-    let signature = signature.ok_or_else(|| {
+    let header = parse_operation_body(inner, state)?;
+    let signature = header.signature.ok_or_else(|| {
         GraphemeError::parse_error(format!("fragment '{}' is missing required signature", name))
     })?;
+    let directives = header.directives;
+    let pipelines = header.pipelines;
+    if !header.throws.is_empty() {
+        return Err(GraphemeError::parse_error(format!(
+            "fragment '{name}' cannot declare throws"
+        )));
+    }
 
     if !directives.is_empty() {
         return Err(GraphemeError::parse_error(format!(
@@ -1199,51 +1220,84 @@ fn parse_subscription(
 ) -> Result<SubscriptionDef, GraphemeError> {
     let mut inner = pair.into_inner();
     let name = inner.next().unwrap().as_str().to_string();
-    let (variables, signature, directives, pipelines) = parse_operation_body(inner, state)?;
+    let header = parse_operation_body(inner, state)?;
     Ok(SubscriptionDef {
         name,
-        variables,
-        signature,
-        directives,
-        pipelines,
+        variables: header.variables,
+        signature: header.signature,
+        throws: header.throws,
+        directives: header.directives,
+        pipelines: header.pipelines,
+        statements: header.statements,
     })
 }
 
-type OperationBody = (
-    Vec<VariableDef>,
-    Option<ExecutableSignature>,
-    Vec<Directive>,
-    Vec<Pipeline>,
-);
+struct OperationBody {
+    variables: Vec<VariableDef>,
+    signature: Option<ExecutableSignature>,
+    throws: Vec<TypeRef>,
+    directives: Vec<Directive>,
+    pipelines: Vec<Pipeline>,
+    statements: Vec<Stmt>,
+}
 
-/// Shared body parser for query/mutation/subscription
+/// Shared body parser for query/mutation/task/iterator/subscription.
 fn parse_operation_body<'a>(
     inner: impl Iterator<Item = Pair<'a, Rule>>,
     state: &mut ParseState,
 ) -> Result<OperationBody, GraphemeError> {
     let mut variables = vec![];
     let mut signature = None;
+    let mut throws = vec![];
     let mut directives = vec![];
     let mut pipelines = vec![];
+    let mut statements = vec![];
 
     for p in inner {
         match p.as_rule() {
             Rule::variable_defs => {
                 for vd in p.into_inner() {
-                    variables.push(parse_variable_def(vd)?);
+                    if vd.as_rule() == Rule::op_param {
+                        variables.push(parse_op_param(vd)?);
+                    }
                 }
             }
             Rule::executable_signature => {
-                signature = Some(parse_executable_signature(p)?);
+                let (sig, sig_throws) = parse_executable_signature(p)?;
+                signature = Some(sig);
+                if !sig_throws.is_empty() {
+                    if !throws.is_empty() {
+                        return Err(GraphemeError::parse_error(
+                            "throws is declared more than once".to_string(),
+                        ));
+                    }
+                    throws = sig_throws;
+                }
+            }
+            Rule::throws_clause => {
+                if !throws.is_empty() {
+                    return Err(GraphemeError::parse_error(
+                        "throws is declared more than once".to_string(),
+                    ));
+                }
+                throws = parse_throws_clause(p)?;
             }
             Rule::directive => directives.push(parse_directive(p)?),
             Rule::pipeline => pipelines.push(parse_pipeline(p, state)?),
             Rule::expr_body => pipelines.push(parse_expr_body(p)?),
+            Rule::stmt_list => statements = parse_stmt_list(p)?,
             _ => {}
         }
     }
 
-    Ok((variables, signature, directives, pipelines))
+    Ok(OperationBody {
+        variables,
+        signature,
+        throws,
+        directives,
+        pipelines,
+        statements,
+    })
 }
 
 /// `{ expr }` lowers to one `core.value(value: expr)` step, whose output is the result.
@@ -1260,11 +1314,83 @@ fn parse_expr_body(pair: Pair<Rule>) -> Result<Pipeline, GraphemeError> {
     })
 }
 
-fn parse_executable_signature(pair: Pair<Rule>) -> Result<ExecutableSignature, GraphemeError> {
-    let mut inner = pair.into_inner();
-    let input = parse_type_ref(inner.next().unwrap())?;
-    let output = inner.next().map(parse_type_ref).transpose()?;
-    Ok(ExecutableSignature { input, output })
+fn parse_executable_signature(
+    pair: Pair<Rule>,
+) -> Result<(ExecutableSignature, Vec<TypeRef>), GraphemeError> {
+    let mut input = None;
+    let mut output = None;
+    let mut throws = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::type_ref if input.is_none() => input = Some(parse_type_ref(child)?),
+            Rule::throws_clause => throws = parse_throws_clause(child)?,
+            Rule::type_ref => output = Some(parse_type_ref(child)?),
+            _ => {}
+        }
+    }
+    let input =
+        input.ok_or_else(|| GraphemeError::parse_error("signature is missing 'on' type"))?;
+    Ok((ExecutableSignature { input, output }, throws))
+}
+
+fn parse_throws_clause(pair: Pair<Rule>) -> Result<Vec<TypeRef>, GraphemeError> {
+    pair.into_inner()
+        .filter(|child| child.as_rule() == Rule::type_ref)
+        .map(parse_type_ref)
+        .collect()
+}
+
+fn parse_op_param(pair: Pair<Rule>) -> Result<VariableDef, GraphemeError> {
+    let mut bare = true;
+    let mut name = None;
+    let mut type_ref = None;
+    let mut default = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::dollar_token => bare = false,
+            Rule::ident => name = Some(child.as_str().to_string()),
+            Rule::type_ref => type_ref = Some(parse_type_ref(child)?),
+            Rule::value => default = Some(parse_value(child)?),
+            _ => {}
+        }
+    }
+    let name = name.ok_or_else(|| GraphemeError::parse_error("parameter is missing a name"))?;
+    let type_ref = match type_ref {
+        Some(type_ref) => type_ref,
+        None if bare => infer_param_type(&name, default.as_ref())?,
+        None => {
+            return Err(GraphemeError::parse_error(format!(
+                "parameter '${name}' requires a type"
+            )));
+        }
+    };
+    Ok(VariableDef {
+        name,
+        type_ref,
+        default,
+        bare,
+    })
+}
+
+/// Literal defaults give a bare parameter its type. Anything else needs `: Type`.
+fn infer_param_type(name: &str, default: Option<&Value>) -> Result<TypeRef, GraphemeError> {
+    let Some(default) = default else {
+        return Err(GraphemeError::parse_error(format!(
+            "parameter '{name}' needs a type"
+        )));
+    };
+    let kind = match default {
+        Value::Int(_) => ScalarKind::Int,
+        Value::Float(_) => ScalarKind::Float,
+        Value::String(_) => ScalarKind::String,
+        Value::Bool(_) => ScalarKind::Bool,
+        _ => {
+            return Err(GraphemeError::parse_error(format!(
+                "parameter '{name}' needs a type; only a literal default implies one"
+            )));
+        }
+    };
+    Ok(TypeRef::Scalar(kind, false))
 }
 
 fn parse_variable_def(pair: Pair<Rule>) -> Result<VariableDef, GraphemeError> {
@@ -1277,6 +1403,7 @@ fn parse_variable_def(pair: Pair<Rule>) -> Result<VariableDef, GraphemeError> {
         name,
         type_ref,
         default,
+        bare: false,
     })
 }
 
@@ -2180,6 +2307,515 @@ fn parse_directive(pair: Pair<Rule>) -> Result<Directive, GraphemeError> {
     }
 
     Ok(Directive { name, args })
+}
+
+// ── Statement bodies ──────────────────────────────────────────
+
+fn parse_error_def(pair: Pair<Rule>) -> Result<ErrorDef, GraphemeError> {
+    let mut name = None;
+    let mut fields = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident => name = Some(child.as_str().to_string()),
+            Rule::error_fields => {
+                for field in child.into_inner() {
+                    if field.as_rule() == Rule::error_field {
+                        fields.push(parse_error_field(field)?);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let name = name.ok_or_else(|| GraphemeError::parse_error("error type is missing a name"))?;
+    if fields
+        .iter()
+        .filter(|field| field.name == "message")
+        .count()
+        > 1
+    {
+        return Err(GraphemeError::parse_error(format!(
+            "error '{name}' declares 'message' more than once"
+        )));
+    }
+    if let Some(message) = fields.iter().find(|field| field.name == "message") {
+        let is_string = matches!(message.type_ref, TypeRef::Scalar(ScalarKind::String, _));
+        if !is_string {
+            return Err(GraphemeError::parse_error(format!(
+                "error '{name}' field 'message' must be String"
+            )));
+        }
+    } else {
+        fields.push(StructFieldDef {
+            name: "message".to_string(),
+            type_ref: TypeRef::Scalar(ScalarKind::String, false),
+            optional: false,
+        });
+    }
+    let mut seen = std::collections::HashSet::new();
+    for field in &fields {
+        if !seen.insert(field.name.clone()) {
+            return Err(GraphemeError::parse_error(format!(
+                "error '{name}' declares field '{}' more than once",
+                field.name
+            )));
+        }
+    }
+    Ok(ErrorDef { name, fields })
+}
+
+fn parse_error_field(pair: Pair<Rule>) -> Result<StructFieldDef, GraphemeError> {
+    let mut inner = pair.into_inner();
+    let name = inner.next().unwrap().as_str().to_string();
+    let type_ref = parse_type_ref(inner.next().unwrap())?;
+    Ok(StructFieldDef {
+        name,
+        type_ref,
+        optional: false,
+    })
+}
+
+fn parse_stmt_list(pair: Pair<Rule>) -> Result<Vec<Stmt>, GraphemeError> {
+    pair.into_inner()
+        .filter(|child| child.as_rule() == Rule::stmt)
+        .map(parse_stmt)
+        .collect()
+}
+
+fn parse_stmt(pair: Pair<Rule>) -> Result<Stmt, GraphemeError> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("empty statement".to_string()))?;
+    let span = source_pos(&inner);
+    match inner.as_rule() {
+        Rule::let_stmt => parse_let_stmt(inner, span),
+        Rule::fail_stmt => parse_fail_stmt(inner, span),
+        Rule::if_stmt => parse_if_stmt(inner, span),
+        Rule::match_stmt => parse_match_stmt(inner, span),
+        Rule::return_stmt => parse_return_stmt(inner, span),
+        Rule::expr_stmt => Ok(Stmt::Expr {
+            expr: parse_expr_stmt(inner)?,
+            span,
+        }),
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_let_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut name = None;
+    let mut ty = None;
+    let mut expr = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident => name = Some(child.as_str().to_string()),
+            Rule::type_ref => ty = Some(parse_type_ref(child)?),
+            Rule::stmt_expr => expr = Some(parse_stmt_expr(child)?),
+            _ => {}
+        }
+    }
+    Ok(Stmt::Let {
+        name: name.ok_or_else(|| GraphemeError::parse_error("let is missing a name"))?,
+        ty,
+        expr: expr.ok_or_else(|| GraphemeError::parse_error("let is missing an expression"))?,
+        span,
+    })
+}
+
+fn parse_fail_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut name = None;
+    let mut fields = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident => name = Some(child.as_str().to_string()),
+            Rule::stmt_brace => fields = Some(parse_stmt_fields(child)?),
+            _ => {}
+        }
+    }
+    Ok(Stmt::Fail {
+        name: name.ok_or_else(|| GraphemeError::parse_error("fail is missing an error name"))?,
+        fields: fields.unwrap_or_default(),
+        span,
+    })
+}
+
+fn parse_if_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut expr = None;
+    let mut is_test = None;
+    let mut blocks = Vec::new();
+    let mut else_if = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::stmt_expr => expr = Some(parse_stmt_expr(child)?),
+            Rule::is_test => is_test = Some(parse_is_test(child)?),
+            Rule::stmt_block => blocks.push(parse_stmt_block(child)?),
+            Rule::if_stmt => {
+                let span = source_pos(&child);
+                else_if = Some(parse_if_stmt(child, span)?);
+            }
+            _ => {}
+        }
+    }
+    let expr = expr.ok_or_else(|| GraphemeError::parse_error("if is missing a condition"))?;
+    let then_body = blocks.first().cloned().unwrap_or_default();
+    let else_body = if let Some(stmt) = else_if {
+        Some(vec![stmt])
+    } else {
+        blocks.get(1).cloned()
+    };
+    let cond = if let Some((ty_name, binding)) = is_test {
+        Cond::Is {
+            expr,
+            ty_name,
+            binding,
+        }
+    } else {
+        Cond::Expr(expr)
+    };
+    Ok(Stmt::If {
+        cond,
+        then_body,
+        else_body,
+        span,
+    })
+}
+
+fn parse_is_test(pair: Pair<Rule>) -> Result<(String, String), GraphemeError> {
+    let mut ty = None;
+    let mut binding = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::type_ref => ty = Some(named_type(parse_type_ref(child)?, "is")?),
+            Rule::ident => binding = Some(child.as_str().to_string()),
+            _ => {}
+        }
+    }
+    Ok((
+        ty.ok_or_else(|| GraphemeError::parse_error("'is' is missing a type"))?,
+        binding.ok_or_else(|| GraphemeError::parse_error("'is' is missing a binding"))?,
+    ))
+}
+
+fn parse_match_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut scrutinee = None;
+    let mut arms = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::stmt_expr => scrutinee = Some(parse_stmt_expr(child)?),
+            Rule::match_arm => arms.push(parse_match_arm(child)?),
+            _ => {}
+        }
+    }
+    Ok(Stmt::Match {
+        scrutinee: scrutinee
+            .ok_or_else(|| GraphemeError::parse_error("match is missing an expression"))?,
+        arms,
+        span,
+    })
+}
+
+fn parse_match_arm(pair: Pair<Rule>) -> Result<MatchArm, GraphemeError> {
+    let mut pattern = None;
+    let mut expr = None;
+    let mut block = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::match_pattern => pattern = Some(parse_match_pattern(child)?),
+            Rule::match_arm_body => {
+                let body = child.into_inner().next().ok_or_else(|| {
+                    GraphemeError::parse_error("match arm is missing a body".to_string())
+                })?;
+                match body.as_rule() {
+                    Rule::stmt_block => block = Some(parse_stmt_block(body)?),
+                    Rule::stmt_expr => expr = Some(parse_stmt_expr(body)?),
+                    other => {
+                        return Err(GraphemeError::UnexpectedRule(format!("{other:?}")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(MatchArm {
+        pattern: pattern
+            .ok_or_else(|| GraphemeError::parse_error("match arm is missing a pattern"))?,
+        expr,
+        block,
+    })
+}
+
+fn parse_match_pattern(pair: Pair<Rule>) -> Result<MatchPattern, GraphemeError> {
+    let mut ty = None;
+    let mut binding = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::type_ref => ty = Some(named_type(parse_type_ref(child)?, "match")?),
+            Rule::ident => binding = Some(child.as_str().to_string()),
+            _ => {}
+        }
+    }
+    match (ty, binding) {
+        (None, None) => Ok(MatchPattern::Wildcard),
+        (Some(name), Some(binding)) => Ok(MatchPattern::Type { name, binding }),
+        _ => Err(GraphemeError::parse_error(
+            "match pattern must be '_' or Type(name)".to_string(),
+        )),
+    }
+}
+
+fn parse_return_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let expr = pair
+        .into_inner()
+        .find(|child| child.as_rule() == Rule::stmt_expr)
+        .map(parse_stmt_expr)
+        .transpose()?;
+    Ok(Stmt::Return { expr, span })
+}
+
+fn parse_expr_stmt(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    let questioned = pair.as_str().trim_end().ends_with('?');
+    let path = pair
+        .into_inner()
+        .find(|child| child.as_rule() == Rule::stmt_path)
+        .ok_or_else(|| GraphemeError::parse_error("expression statement is empty".to_string()))?;
+    let expr = parse_stmt_path(path)?;
+    if questioned {
+        Ok(SExpr::Question(Box::new(expr)))
+    } else {
+        Ok(expr)
+    }
+}
+
+fn parse_stmt_block(pair: Pair<Rule>) -> Result<Vec<Stmt>, GraphemeError> {
+    pair.into_inner()
+        .filter(|child| child.as_rule() == Rule::stmt)
+        .map(parse_stmt)
+        .collect()
+}
+
+fn parse_stmt_fields(pair: Pair<Rule>) -> Result<Vec<(String, SExpr)>, GraphemeError> {
+    let mut fields = Vec::new();
+    for child in pair.into_inner() {
+        if child.as_rule() == Rule::stmt_field_list {
+            for named in child.into_inner() {
+                if named.as_rule() == Rule::stmt_named {
+                    fields.push(parse_stmt_named(named)?);
+                }
+            }
+        }
+    }
+    Ok(fields)
+}
+
+fn parse_stmt_named(pair: Pair<Rule>) -> Result<(String, SExpr), GraphemeError> {
+    let mut name = None;
+    let mut expr = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident => name = Some(child.as_str().to_string()),
+            Rule::stmt_expr => expr = Some(parse_stmt_expr(child)?),
+            _ => {}
+        }
+    }
+    Ok((
+        name.ok_or_else(|| GraphemeError::parse_error("field is missing a name"))?,
+        expr.ok_or_else(|| GraphemeError::parse_error("field is missing a value"))?,
+    ))
+}
+
+fn named_type(type_ref: TypeRef, what: &str) -> Result<String, GraphemeError> {
+    match type_ref {
+        TypeRef::Named(name, _) => Ok(name),
+        _ => Err(GraphemeError::parse_error(format!(
+            "{what} expects a named type"
+        ))),
+    }
+}
+
+fn parse_stmt_expr(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("empty expression".to_string()))?;
+    parse_stmt_expr_rule(inner)
+}
+
+fn parse_stmt_expr_rule(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    match pair.as_rule() {
+        Rule::stmt_expr | Rule::stmt_paren => {
+            parse_stmt_expr_rule(pair.into_inner().next().unwrap())
+        }
+        Rule::stmt_if_expr => {
+            let mut parts = pair
+                .into_inner()
+                .filter(|child| matches!(child.as_rule(), Rule::stmt_or_expr | Rule::stmt_expr));
+            let cond = parse_stmt_expr_rule(parts.next().unwrap())?;
+            let then_expr = parse_stmt_expr_rule(parts.next().unwrap())?;
+            let else_expr = parse_stmt_expr_rule(parts.next().unwrap())?;
+            Ok(SExpr::If {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            })
+        }
+        Rule::stmt_match_expr => {
+            let mut scrutinee = None;
+            let mut arms = Vec::new();
+            for child in pair.into_inner() {
+                match child.as_rule() {
+                    Rule::stmt_or_expr => scrutinee = Some(parse_stmt_expr_rule(child)?),
+                    Rule::match_arm => arms.push(parse_match_arm(child)?),
+                    _ => {}
+                }
+            }
+            Ok(SExpr::Match {
+                scrutinee: Box::new(scrutinee.ok_or_else(|| {
+                    GraphemeError::parse_error("match is missing an expression".to_string())
+                })?),
+                arms,
+            })
+        }
+        Rule::stmt_or_expr
+        | Rule::stmt_and_expr
+        | Rule::stmt_cmp_expr
+        | Rule::stmt_add_expr
+        | Rule::stmt_mul_expr => parse_stmt_binary(pair),
+        Rule::stmt_unary_expr => parse_stmt_unary(pair),
+        Rule::stmt_postfix => parse_stmt_postfix(pair),
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_stmt_binary(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    let mut inner = pair.into_inner();
+    let mut left = parse_stmt_expr_rule(inner.next().unwrap())?;
+    while let Some(op_pair) = inner.next() {
+        let op = BinaryOp::from_token(op_pair.as_str().trim()).ok_or_else(|| {
+            GraphemeError::parse_error(format!("unknown operator '{}'", op_pair.as_str()))
+        })?;
+        let right = parse_stmt_expr_rule(inner.next().unwrap())?;
+        left = SExpr::Binary(op, Box::new(left), Box::new(right));
+    }
+    Ok(left)
+}
+
+fn parse_stmt_unary(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    let mut ops = Vec::new();
+    let mut operand = None;
+    for child in pair.into_inner() {
+        if child.as_rule() == Rule::stmt_unary_op {
+            ops.push(if child.as_str().starts_with('!') {
+                UnaryOp::Not
+            } else {
+                UnaryOp::Neg
+            });
+        } else {
+            operand = Some(parse_stmt_expr_rule(child)?);
+        }
+    }
+    let mut expr =
+        operand.ok_or_else(|| GraphemeError::parse_error("unary expression is empty"))?;
+    for op in ops.into_iter().rev() {
+        expr = match (op, expr) {
+            (UnaryOp::Neg, SExpr::Value(Value::Int(value))) => SExpr::Value(Value::Int(-value)),
+            (UnaryOp::Neg, SExpr::Value(Value::Float(value))) => SExpr::Value(Value::Float(-value)),
+            (op, operand) => SExpr::Unary(op, Box::new(operand)),
+        };
+    }
+    Ok(expr)
+}
+
+fn parse_stmt_postfix(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    let questioned = pair.as_str().trim_end().ends_with('?');
+    let atom = pair.into_inner().next().unwrap();
+    let expr = parse_stmt_atom(atom)?;
+    if questioned {
+        Ok(SExpr::Question(Box::new(expr)))
+    } else {
+        Ok(expr)
+    }
+}
+
+fn parse_stmt_atom(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    match pair.as_rule() {
+        Rule::string_lit => Ok(SExpr::Value(Value::String(parse_string_lit(pair)))),
+        Rule::int_lit => Ok(SExpr::Value(Value::Int(pair.as_str().parse().map_err(
+            |_| GraphemeError::parse_error(format!("invalid integer '{}'", pair.as_str())),
+        )?))),
+        Rule::float_lit => Ok(SExpr::Value(Value::Float(pair.as_str().parse().map_err(
+            |_| GraphemeError::parse_error(format!("invalid float '{}'", pair.as_str())),
+        )?))),
+        Rule::bool_lit => Ok(SExpr::Value(Value::Bool(pair.as_str() == "true"))),
+        Rule::null_lit => Ok(SExpr::Value(Value::Null)),
+        Rule::variable => {
+            let name = pair.as_str().trim_start_matches('$').to_string();
+            Ok(SExpr::Value(Value::Variable(name)))
+        }
+        Rule::stmt_paren => parse_stmt_expr_rule(pair),
+        Rule::stmt_list_lit => {
+            let items = pair
+                .into_inner()
+                .map(parse_stmt_expr)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(SExpr::List(items))
+        }
+        Rule::stmt_object => Ok(SExpr::Object(parse_stmt_fields(pair)?)),
+        Rule::stmt_path => parse_stmt_path(pair),
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_stmt_path(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    let mut idents = Vec::new();
+    let mut args = None;
+    let mut fields = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident => idents.push(child.as_str().to_string()),
+            Rule::stmt_args => args = Some(parse_stmt_fields(child)?),
+            Rule::stmt_brace => fields = Some(parse_stmt_fields(child)?),
+            _ => {}
+        }
+    }
+    if idents.is_empty() {
+        return Err(GraphemeError::parse_error("expression is missing a name"));
+    }
+    if args.is_some() && fields.is_some() {
+        return Err(GraphemeError::parse_error(
+            "a call cannot also be a struct literal".to_string(),
+        ));
+    }
+    match (idents.len(), args, fields) {
+        (1, None, None) => Ok(SExpr::Name(idents.pop().unwrap())),
+        (1, Some(args), None) => Ok(SExpr::Call {
+            module: None,
+            name: idents.pop().unwrap(),
+            args,
+        }),
+        (1, None, Some(fields)) => Ok(SExpr::Struct {
+            name: idents.pop().unwrap(),
+            fields,
+        }),
+        (2, Some(args), None) => Ok(SExpr::Call {
+            module: Some(idents[0].clone()),
+            name: idents[1].clone(),
+            args,
+        }),
+        (_, None, None) => {
+            let mut expr = SExpr::Name(idents[0].clone());
+            for field in idents.iter().skip(1) {
+                expr = SExpr::Field {
+                    base: Box::new(expr),
+                    field: field.clone(),
+                };
+            }
+            Ok(expr)
+        }
+        _ => Err(GraphemeError::parse_error(format!(
+            "cannot call or build '{}'",
+            idents.join(".")
+        ))),
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────

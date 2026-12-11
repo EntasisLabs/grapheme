@@ -16,7 +16,8 @@ Think in three layers:
 
 - Imports: declare module capabilities.
 - Executables: define named workflow entry points (`query`, `mutation`, `iterator`, …).
-- **Parameters (0.7.0):** named `$param` lists with defaults; bind via `call` or CLI `--args-json`.
+- **Parameters (0.7.0):** named `$param` lists with defaults on pipeline ops; bind via `call` or CLI `--args-json`.
+- **Statement bodies:** `let`, `throws`, `fail`, `?`, `if value is Error(name)`, and `match` inside `query`, `mutation`, `task`, `iterator`, and `subscription`. Parameters in that body are bare names. `$name` is a tag binding. Pipeline ops still use `$param`.
 - **Tags / `using` (0.7.0):** ambient tagged bindings activated for a scoped block.
 - **State stores (0.8.0):** `state Name { … }` with `mutation` / `apply`, revisions, and `grapheme session`.
 - **Views / UI glyphs (0.8.0):** pure `view` trees, View IR, and `glyph … on Store { expose …; View }`.
@@ -24,6 +25,26 @@ Think in three layers:
 - State transitions: evolve structured data through steps.
 - Control flow: branch and iterate with explicit intent.
 - **Stage B AOT (0.7.0):** compile/run workflows through the Wasm container path (`grapheme build` defaults to `stage_b`).
+
+## Statement bodies, `let`, and `throws`
+
+A pipeline op is still a chain of steps, and its parameters are still `$name`. An op may instead use a statement body. That body declares bare parameters and reads them by those names:
+
+```gr
+error PayError { code: Int }
+
+query Charge(cents: Int) on Any throws PayError -> Int {
+  if cents <= 0 {
+    fail PayError { code: 1, message: "empty" }
+  }
+  let paid = cents
+  return paid
+}
+```
+
+`let paid = cents` is visible until the end of the block and nowhere else. `let paid: Int = cents` keeps that type. `Charge` returns `Int | PayError` to its caller. The caller handles it with `paid?` (only if the caller also declares `throws`), `if result is PayError(e) { ... } else { ... }` (the else branch sees `Int`), or `match result { PayError(e) => 0, _ => result }`. `?` in an op that does not declare `throws` is a compile error. So is using `Int | PayError` where an `Int` is required.
+
+`http.get(...)` in a statement body has type `Any | CapabilityError`. `Timeout` is the other built-in error. Neither is raised by the runtime in this slice, and a statement body is typechecked and stored on the artifact but not executed yet.
 
 ## Authoring Style
 

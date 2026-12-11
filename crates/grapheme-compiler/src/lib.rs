@@ -5,14 +5,15 @@
 
 pub mod ast;
 mod catalog;
-mod edges;
 pub mod compiler_api;
+mod edges;
 pub mod error;
 mod expr_types;
 pub mod hir;
 pub mod mir_lower;
 pub mod parser;
 pub mod pipeline;
+mod statements;
 mod stores;
 mod style;
 pub mod verifier;

@@ -130,6 +130,12 @@ pub(crate) fn verify_hir_with_lints_mode_catalog(
         .iter()
         .map(|struct_def| struct_def.name.clone())
         .chain(hir.enum_defs.iter().map(|enum_def| enum_def.name.clone()))
+        .chain(
+            hir.error_defs
+                .iter()
+                .map(|error_def| error_def.name.clone()),
+        )
+        .chain(crate::statements::builtin_type_names().map(str::to_string))
         .collect::<HashSet<_>>();
 
     let imported_type_namespaces = hir
@@ -149,7 +155,7 @@ pub(crate) fn verify_hir_with_lints_mode_catalog(
             ));
         }
 
-        if def.pipelines.is_empty() {
+        if def.pipelines.is_empty() && def.statements.is_empty() {
             return Err(GraphemeError::VerificationError(format!(
                 "definition '{}' has no pipeline",
                 def.name
@@ -276,6 +282,8 @@ pub(crate) fn verify_hir_with_lints_mode_catalog(
         verify_retry_directive(def, &executable_names)?;
         verify_timeout_directive(def, &executable_names)?;
     }
+
+    crate::statements::check(hir)?;
 
     Ok(lint_warnings)
 }
@@ -516,6 +524,17 @@ fn verify_known_type_refs(
                 known_type_names,
                 imported_type_namespaces,
                 &format!("struct '{}' field '{}'", struct_def.name, field.name),
+            )?;
+        }
+    }
+
+    for error_def in &hir.error_defs {
+        for field in &error_def.fields {
+            verify_type_ref_known(
+                &field.type_ref,
+                known_type_names,
+                imported_type_namespaces,
+                &format!("error '{}' field '{}'", error_def.name, field.name),
             )?;
         }
     }
@@ -1266,6 +1285,14 @@ fn verify_timeout_directive(
 
 const RESERVED_PARAM_NAMES: &[&str] = &["state", "current", "item", "loop", "args", "env"];
 
+fn param_label(param: &super::hir::HirParam) -> String {
+    if param.bare {
+        param.name.clone()
+    } else {
+        format!("${}", param.name)
+    }
+}
+
 fn verify_executable_params(def: &super::hir::HirExecutable) -> Result<(), GraphemeError> {
     let mut seen = HashSet::new();
     for param in &def.params {
@@ -1280,14 +1307,16 @@ fn verify_executable_params(def: &super::hir::HirExecutable) -> Result<(), Graph
             .any(|reserved| param.name.eq_ignore_ascii_case(reserved))
         {
             return Err(GraphemeError::type_error(format!(
-                "definition '{}': parameter '${}' uses reserved name",
-                def.name, param.name
+                "definition '{}': parameter '{}' uses reserved name",
+                def.name,
+                param_label(param)
             )));
         }
         if !seen.insert(param.name.clone()) {
             return Err(GraphemeError::type_error(format!(
-                "definition '{}': duplicate parameter '${}'",
-                def.name, param.name
+                "definition '{}': duplicate parameter '{}'",
+                def.name,
+                param_label(param)
             )));
         }
     }
