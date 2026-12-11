@@ -24,6 +24,27 @@ pub struct HirProgram {
     pub views: Vec<grapheme_artifact::MirView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_glyphs: Vec<grapheme_artifact::MirUiGlyph>,
+    /// User `error` declarations. `message: String` is present even when the
+    /// source left it implicit. Built-ins are not repeated here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_defs: Vec<HirErrorDef>,
+    /// Program-level `using` handles. Statement bodies resolve `$name` here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_bindings: Vec<HirTagBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HirErrorDef {
+    pub name: String,
+    pub fields: Vec<HirStructField>,
+}
+
+/// A program-level `using` activation. `fields` come from the tag schema.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HirTagBinding {
+    pub handle: String,
+    pub tag: String,
+    pub fields: Vec<HirStructField>,
 }
 
 /// A `state` store (RFC-0007 Part A). Its stored fields are also exposed as a
@@ -93,6 +114,9 @@ pub struct HirParam {
     pub type_ref: TypeRef,
     pub default: Option<JsonValue>,
     pub required: bool,
+    /// Declared without `$`. Statement bodies require this; pipeline bodies reject it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,6 +142,12 @@ pub struct HirExecutable {
     /// Position of the executable name. Not serialized; lowered onto MIR in memory.
     #[serde(skip)]
     pub span: Option<crate::ast::SourcePos>,
+    /// Declared `throws` types, in source order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<TypeRef>,
+    /// Statement body. Empty when the op is a 0.11 pipeline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<crate::ast::Stmt>,
     pub pipelines: Vec<HirPipeline>,
 }
 
@@ -183,6 +213,7 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Tag(_)
             | Definition::Using(_)
             | Definition::Schema(_)
+            | Definition::Error(_)
             | Definition::ModuleProposal(_) => None,
         })
         .collect::<HashSet<_>>();
@@ -261,6 +292,8 @@ pub(crate) fn lower_from_ast_with_catalog(
                 intent_args: None,
                 store: None,
                 span: None,
+                throws: Vec::new(),
+                statements: Vec::new(),
                 pipelines: lower_pipelines(
                     &g.name,
                     &g.pipelines,
@@ -293,6 +326,8 @@ pub(crate) fn lower_from_ast_with_catalog(
                     intent_args: first_intent_args(&directives),
                     store: None,
                     span: None,
+                    throws: q.throws.clone(),
+                    statements: q.statements.clone(),
                     pipelines: lower_pipelines(
                         &q.name,
                         &q.pipelines,
@@ -325,6 +360,8 @@ pub(crate) fn lower_from_ast_with_catalog(
                     intent_args: first_intent_args(&directives),
                     store: None,
                     span: None,
+                    throws: m.throws.clone(),
+                    statements: m.statements.clone(),
                     pipelines: lower_pipelines(
                         &m.name,
                         &m.pipelines,
@@ -357,6 +394,8 @@ pub(crate) fn lower_from_ast_with_catalog(
                     intent_args: first_intent_args(&directives),
                     store: None,
                     span: None,
+                    throws: t.throws.clone(),
+                    statements: t.statements.clone(),
                     pipelines: lower_pipelines(
                         &t.name,
                         &t.pipelines,
@@ -389,6 +428,8 @@ pub(crate) fn lower_from_ast_with_catalog(
                     intent_args: first_intent_args(&directives),
                     store: None,
                     span: None,
+                    throws: s.throws.clone(),
+                    statements: s.statements.clone(),
                     pipelines: lower_pipelines(
                         &s.name,
                         &s.pipelines,
@@ -405,8 +446,8 @@ pub(crate) fn lower_from_ast_with_catalog(
                     kind: HirExecutableKind::Fragment,
                     name: f.name.clone(),
                     params: lower_params(&f.variables),
-                    input_type: Some(f.signature.input.clone()),
-                    output_type: f.signature.output.clone(),
+                    input_type: f.signature.as_ref().map(|sig| sig.input.clone()),
+                    output_type: f.signature.as_ref().and_then(|sig| sig.output.clone()),
                     loop_directive_count: loop_directive_count(&directives),
                     loop_args: first_loop_args(&directives),
                     recursive_directive_count: recursive_directive_count(&directives),
@@ -421,6 +462,8 @@ pub(crate) fn lower_from_ast_with_catalog(
                     intent_args: first_intent_args(&directives),
                     store: None,
                     span: f.span,
+                    throws: f.throws.clone(),
+                    statements: f.statements.clone(),
                     pipelines: lower_pipelines(
                         &f.name,
                         &f.pipelines,
@@ -440,6 +483,7 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Tag(_)
             | Definition::Using(_)
             | Definition::Schema(_)
+            | Definition::Error(_)
             | Definition::ModuleProposal(_) => {}
         }
     }
@@ -472,6 +516,62 @@ pub(crate) fn lower_from_ast_with_catalog(
     capabilities.sort();
     capabilities.dedup();
 
+    let error_defs = program
+        .definitions
+        .iter()
+        .filter_map(|def| match def {
+            Definition::Error(error_def) => Some(HirErrorDef {
+                name: error_def.name.clone(),
+                fields: error_def
+                    .fields
+                    .iter()
+                    .map(|field| HirStructField {
+                        name: field.name.clone(),
+                        type_ref: field.type_ref.clone(),
+                        optional: field.optional,
+                    })
+                    .collect(),
+            }),
+            _ => None,
+        })
+        .collect();
+
+    let tags_by_name = program
+        .definitions
+        .iter()
+        .filter_map(|def| match def {
+            Definition::Tag(tag) => Some((tag.name.clone(), tag)),
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
+    let tag_bindings = program
+        .definitions
+        .iter()
+        .filter_map(|def| match def {
+            Definition::Using(using) => {
+                let fields = tags_by_name
+                    .get(&using.tag)
+                    .map(|tag| {
+                        tag.variables
+                            .iter()
+                            .map(|variable| HirStructField {
+                                name: variable.name.clone(),
+                                type_ref: variable.type_ref.clone(),
+                                optional: false,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(HirTagBinding {
+                    handle: using.handle.clone(),
+                    tag: using.tag.clone(),
+                    fields,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+
     Ok(HirProgram {
         imports,
         struct_defs,
@@ -482,6 +582,8 @@ pub(crate) fn lower_from_ast_with_catalog(
         stores,
         views,
         ui_glyphs,
+        error_defs,
+        tag_bindings,
     })
 }
 
@@ -758,6 +860,7 @@ fn lower_params(variables: &[VariableDef]) -> Vec<HirParam> {
             type_ref: variable.type_ref.clone(),
             default: variable.default.as_ref().map(value_to_json),
             required: variable.default.is_none(),
+            bare: variable.bare,
         })
         .collect()
 }

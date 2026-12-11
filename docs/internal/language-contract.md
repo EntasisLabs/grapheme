@@ -135,6 +135,25 @@ query Demo {
 
 Out of 0.7.0: tag-typed parameters as the fundamental call-edge model, and `uses` sugar (RFC-0004 Phase 3+).
 
+## Statement bodies (`let` and `throws`)
+
+`query`, `mutation`, `task`, `iterator`, and `subscription` accept a statement body as well as a pipeline. The two shapes are not mixed in one spelling of parameters.
+
+| Body | Parameters | Names in the body |
+| --- | --- | --- |
+| Pipeline (0.11) | `$name: Type` | `$name` is the parameter. Unchanged. |
+| Statements | `name: Type` or `name = literal` | `name` is the parameter or `let`. `$name` is a program-level tag binding. |
+
+A `$` parameter in a statement body is `error[dollar_param]`. A bare parameter on a pipeline is `error[bare_param]`. This keeps existing pipeline programs compiling. It does not treat `$name` as another spelling of a statement parameter.
+
+Statements in this slice are `let`, `fail Name { field: expr }`, `if`, `match`, `return`, and a call or `expr?`. `let` runs from the declaration to the end of the block, is not visible to other ops, and cannot shadow a parameter, a `let`, or a field of the `on` type. `throws E` and `throws A | B` are allowed on all five op kinds. `error Name { ... }` is a record; `message: String` is implicit when omitted. `?` requires `throws`. A propagated error missing from `throws` is `error[undeclared_error]`. A `T \| E` used as `T` is `error[unchecked_error]`.
+
+In a statement body, a call with a module other than `core` has type `Any | CapabilityError`. `Timeout` is a built-in error with `message: String`. `CapabilityError.status` is the built-in enum `CapabilityStatus` (`failed`, `indeterminate`), written as a bare name.
+
+The compiler records `throws` on the MIR function and user `error` declarations on the artifact (`errors`). Statement bodies lower to an empty instruction list. The interpreter does not execute `let`, `fail`, or `?` yet. A pipeline that calls a `throws` op is `error[unchecked_error]`, because a pipeline has no `?`, `is`, or `match`.
+
+A body that starts with `fail Name { ... }` is the statement, not a pipeline step named `fail` followed by a struct literal. A bare `fail` step is still a pipeline step.
+
 Canonical examples: `examples/params-call-bind.gr`, `examples/tag-using-scope.gr`.
 
 ## Value Expressions (RFC-0007 Part B)

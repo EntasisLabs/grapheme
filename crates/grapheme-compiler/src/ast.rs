@@ -457,12 +457,134 @@ pub struct Pipeline {
 
 // ── Top-Level Definitions ─────────────────────────────────────
 
-/// Variable declared in the operation signature: $name: Type = default
+/// Variable declared in the operation signature.
+///
+/// `bare` is false for the 0.11 spelling `$name`. Statement bodies declare
+/// parameters without `$` and set `bare`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VariableDef {
     pub name: String,
     pub type_ref: TypeRef,
     pub default: Option<Value>,
+    /// Written without `$`. Pipeline ops reject this; statement bodies require it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
+}
+
+/// Record-shaped error type. `message: String` is added when the source omits it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorDef {
+    pub name: String,
+    pub fields: Vec<StructFieldDef>,
+}
+
+/// A name read in a statement expression.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SExpr {
+    /// Literal, operator, list, object, or `$tag` path (the `$` is already stripped).
+    Value(Value),
+    /// Bare name: a `let`, a parameter, or a field of the `on` type.
+    Name(String),
+    Field {
+        base: Box<SExpr>,
+        field: String,
+    },
+    Call {
+        module: Option<String>,
+        name: String,
+        args: Vec<(String, SExpr)>,
+    },
+    Struct {
+        name: String,
+        fields: Vec<(String, SExpr)>,
+    },
+    Match {
+        scrutinee: Box<SExpr>,
+        arms: Vec<MatchArm>,
+    },
+    If {
+        cond: Box<SExpr>,
+        then_expr: Box<SExpr>,
+        else_expr: Box<SExpr>,
+    },
+    /// Postfix `?`.
+    Question(Box<SExpr>),
+    Unary(UnaryOp, Box<SExpr>),
+    Binary(BinaryOp, Box<SExpr>, Box<SExpr>),
+    List(Vec<SExpr>),
+    Object(Vec<(String, SExpr)>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchArm {
+    pub pattern: MatchPattern,
+    pub expr: Option<SExpr>,
+    pub block: Option<Vec<Stmt>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MatchPattern {
+    Wildcard,
+    /// `Type(binding)`, an error or other named type test.
+    Type {
+        name: String,
+        binding: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Cond {
+    Expr(SExpr),
+    Is {
+        expr: SExpr,
+        ty_name: String,
+        binding: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Stmt {
+    Let {
+        name: String,
+        ty: Option<TypeRef>,
+        expr: SExpr,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Fail {
+        name: String,
+        fields: Vec<(String, SExpr)>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    If {
+        cond: Cond,
+        then_body: Vec<Stmt>,
+        else_body: Option<Vec<Stmt>>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Match {
+        scrutinee: SExpr,
+        arms: Vec<MatchArm>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Return {
+        expr: Option<SExpr>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    /// A call, a path, or `expr?`, used as a statement.
+    Expr {
+        expr: SExpr,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+}
+
+fn unknown_span() -> SourcePos {
+    SourcePos { line: 0, column: 0 }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,8 +592,14 @@ pub struct QueryDef {
     pub name: String,
     pub variables: Vec<VariableDef>,
     pub signature: Option<ExecutableSignature>,
+    /// `throws E` or `throws A | B`. Empty when the op does not declare `throws`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<TypeRef>,
     pub directives: Vec<Directive>,
     pub pipelines: Vec<Pipeline>,
+    /// Statement body. Empty when the body is a 0.11 pipeline or expression.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<Stmt>,
 }
 
 /// Glyph: a workflow composition root, or a UI app on a store (RFC-0007 Part H).
@@ -494,8 +622,12 @@ pub struct MutationDef {
     pub name: String,
     pub variables: Vec<VariableDef>,
     pub signature: Option<ExecutableSignature>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<TypeRef>,
     pub directives: Vec<Directive>,
     pub pipelines: Vec<Pipeline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<Stmt>,
 }
 
 /// Task: a store-bound effect workflow (RFC-0007 Part F).
@@ -504,8 +636,12 @@ pub struct TaskDef {
     pub name: String,
     pub variables: Vec<VariableDef>,
     pub signature: Option<ExecutableSignature>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<TypeRef>,
     pub directives: Vec<Directive>,
     pub pipelines: Vec<Pipeline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<Stmt>,
 }
 
 /// Iterator: a named, reusable executable pipeline.
@@ -513,9 +649,14 @@ pub struct TaskDef {
 pub struct IteratorDef {
     pub name: String,
     pub variables: Vec<VariableDef>,
-    pub signature: ExecutableSignature,
+    /// Required for a pipeline body. A statement body may omit it (`Any`).
+    pub signature: Option<ExecutableSignature>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<TypeRef>,
     pub directives: Vec<Directive>,
     pub pipelines: Vec<Pipeline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<Stmt>,
     /// Position of the iterator name. Absent for synthetic iterators.
     #[serde(skip)]
     pub span: Option<SourcePos>,
@@ -535,8 +676,12 @@ pub struct SubscriptionDef {
     pub name: String,
     pub variables: Vec<VariableDef>,
     pub signature: Option<ExecutableSignature>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<TypeRef>,
     pub directives: Vec<Directive>,
     pub pipelines: Vec<Pipeline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub statements: Vec<Stmt>,
 }
 
 // ── Program Root ──────────────────────────────────────────────
@@ -551,6 +696,7 @@ pub enum Definition {
     Fragment(FragmentDef),
     Subscription(SubscriptionDef),
     Struct(StructDef),
+    Error(ErrorDef),
     Enum(EnumDef),
     StateMachine(StateMachineDef),
     Store(StoreDef),

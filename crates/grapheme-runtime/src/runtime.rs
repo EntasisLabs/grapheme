@@ -2425,6 +2425,7 @@ mod tests {
             store: None,
             from_states: Default::default(),
             span: None,
+            throws: vec![],
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -2438,6 +2439,7 @@ mod tests {
             stores: vec![],
             views: vec![],
             ui_glyphs: vec![],
+            errors: vec![],
         };
 
         let artifact = build_artifact_from_mir(&mir, Some("Main")).expect("artifact builds");
@@ -2494,6 +2496,7 @@ mod tests {
                 store: None,
                 from_states: Default::default(),
                 span: None,
+                throws: vec![],
                 blocks: vec![MirBlock {
                     id: 0,
                     instructions: vec![],
@@ -2504,6 +2507,7 @@ mod tests {
             stores: vec![],
             views: vec![],
             ui_glyphs: vec![],
+            errors: vec![],
         };
 
         let artifact = build_artifact_from_mir(&mir, Some("Main")).expect("artifact builds");
@@ -3271,6 +3275,7 @@ mod tests {
             store: None,
             from_states: Default::default(),
             span: None,
+            throws: vec![],
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -3283,6 +3288,7 @@ mod tests {
             stores: vec![],
             views: vec![],
             ui_glyphs: vec![],
+            errors: vec![],
         };
         let artifact = build_artifact_from_mir(&mir, Some("NeedsHost")).expect("artifact");
         let stage_a = build_aot_from_artifact(&artifact).expect("stage_a");
@@ -3406,6 +3412,7 @@ mod tests {
             store: None,
             from_states: Default::default(),
             span: None,
+            throws: vec![],
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -3418,6 +3425,7 @@ mod tests {
             stores: vec![],
             views: vec![],
             ui_glyphs: vec![],
+            errors: vec![],
         };
         let artifact = build_artifact_from_mir(&mir, Some("NeedsHost")).expect("artifact");
         let stage_a = build_aot_from_artifact(&artifact).expect("stage_a");
@@ -3503,6 +3511,7 @@ mod tests {
             store: None,
             from_states: Default::default(),
             span: None,
+            throws: vec![],
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -3516,6 +3525,7 @@ mod tests {
             stores: vec![],
             views: vec![],
             ui_glyphs: vec![],
+            errors: vec![],
         };
 
         build_artifact_from_mir(&mir, Some("Main")).expect("artifact builds")
