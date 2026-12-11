@@ -28,7 +28,7 @@ Write workflows in `.gr`, compile them into verified MIR artifacts, and run them
 
 ### Prerequisites
 
-- Rust **1.94+** stable + Cargo (edition 2024; see `rust-toolchain.toml`). The optional `grapheme-cli` feature `ui` needs Rust **1.95+** because it links grapheme-ui. A headless `cargo install grapheme-cli` stays on 1.94.
+- Rust **1.95+** stable + Cargo (edition 2024; see `rust-toolchain.toml`). SurrealDB 4.1 and grapheme-ui both need 1.95, so a headless install and `--features ui` use the same floor.
 - `wasm32-wasip1` target
 - Node.js + npm (for extension packaging/local extension work)
 

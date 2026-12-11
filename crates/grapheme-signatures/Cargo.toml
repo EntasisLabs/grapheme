@@ -1,8 +1,8 @@
 [package]
 name = "grapheme-signatures"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 description = "Shared operation signatures and effects metadata for Grapheme"
 license = "Apache-2.0"
 repository = "https://github.com/entasislabs/grapheme"

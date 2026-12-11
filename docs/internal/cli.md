@@ -101,7 +101,7 @@ A file with a UI glyph (`glyph App on Store { … }`) and no workflow entry open
 
 `grapheme dev <file.gr> [--glyph <name>]` is the same window, and it reloads when the file is saved. Plain fields and non-transient lifecycle fields are kept, transient fields reset, derives recompute, and a running task is fenced. The migration is one revision with `cause.kind` `reload`. A save that does not compile leaves the last good UI in place and shows the file, line, column, and message in the window. It needs the same `ui` feature. Without it, the command names the reinstall and exits non-zero.
 
-A file with exactly one UI glyph opens that glyph. Several UI glyphs (`glyph Name on Store`) in one file are allowed; `grapheme run` exits unless you pass `--glyph <name>` (`grapheme run app.gr --glyph FeedApp`, or `--glyph FeedApp app.gr`). The error names the glyphs you can pass. The name is forwarded to grapheme-ui's `desktop::run_file`. A workflow glyph (`glyph Name { … }`) is still limited to one per file. The default CLI build's `rust-version` stays **1.94**. The `ui` feature needs Rust **1.95** (grapheme-ui's rust-version).
+A file with exactly one UI glyph opens that glyph. Several UI glyphs (`glyph Name on Store`) in one file are allowed; `grapheme run` exits unless you pass `--glyph <name>` (`grapheme run app.gr --glyph FeedApp`, or `--glyph FeedApp app.gr`). The error names the glyphs you can pass. The name is forwarded to grapheme-ui's `desktop::run_file`. A workflow glyph (`glyph Name { … }`) is still limited to one per file. The default CLI build's `rust-version` is **1.95** (SurrealDB 4.1). The `ui` feature needs the same Rust **1.95** (grapheme-ui's rust-version).
 
 Plain text output (best-effort extraction from final state):
 

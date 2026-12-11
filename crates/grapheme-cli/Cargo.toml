@@ -1,12 +1,11 @@
 [package]
 name = "grapheme-cli"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
-# Headless default stays on the workspace MSRV. Cargo has no per-feature
-# rust-version: `--features ui` needs Rust 1.95 because grapheme-ui does.
-# That floor is the CLI UI job. This field stays 1.94 so `cargo install
-# grapheme-cli` (no features) still builds on 1.94.
-rust-version = "1.94"
+# SurrealDB 4.1 uses `std::hint::cold_path`, stable in Rust 1.95, and the
+# default CLI enables the surreal feature. grapheme-ui's rust-version is
+# also 1.95. Cargo has no per-feature rust-version.
+rust-version = "1.95"
 description = "Grapheme CLI for parsing, compiling, and running .gr workflows"
 license = "Apache-2.0"
 repository = "https://github.com/entasislabs/grapheme"
@@ -26,7 +25,7 @@ full = [
 ]
 # Run UI glyph files in-process: `grapheme run app.gr` opens a window.
 # Pulls grapheme-ui (rust-version 1.95) and its rndr/winit/wgpu window stack.
-# Off by default so a plain install stays headless and on Rust 1.94.
+# Off by default so a plain install stays headless.
 # `cargo install grapheme-cli --features ui` needs Rust 1.95+.
 ui = ["dep:grapheme-ui", "grapheme-ui/desktop"]
 
@@ -35,13 +34,16 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 toml = "0.8"
-grapheme-compiler = { path = "../grapheme-compiler", version = "0.11.0", default-features = false, features = ["full"] }
-grapheme-runtime = { path = "../grapheme-runtime", version = "0.11.0", default-features = false, features = ["wasix-runtime", "full"] }
+grapheme-compiler = { path = "../grapheme-compiler", version = "0.12.0", default-features = false, features = ["full"] }
+grapheme-runtime = { path = "../grapheme-runtime", version = "0.12.0", default-features = false, features = ["wasix-runtime", "full"] }
 grapheme-artifact = { path = "../grapheme-artifact", version = "0.5.0" }
-grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.11.0" }
-grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.11.0", features = ["full"] }
-grapheme-sdk = { path = "../grapheme-sdk", version = "0.11.0", default-features = false, features = ["full"] }
-# Optional: only the `ui` feature links it. grapheme-ui depends on the
-# grapheme-* crates from crates.io; the workspace `[patch.crates-io]` maps
-# them back to these paths so the binary carries one runtime.
+grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.12.0" }
+grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.12.0", features = ["full"] }
+grapheme-sdk = { path = "../grapheme-sdk", version = "0.12.0", default-features = false, features = ["full"] }
+# Optional: only the `ui` feature links it. grapheme-ui 0.3.1 depends on
+# grapheme-runtime and grapheme-sdk ^0.11.0. The workspace `[patch.crates-io]`
+# maps those crates back to these paths only while the workspace versions
+# satisfy that requirement. 0.12.0 does not, so `--features ui` links the
+# published 0.11 crates beside these 0.12 crates until grapheme-ui is
+# released against this minor.
 grapheme-ui = { version = "0.3.1", optional = true }
