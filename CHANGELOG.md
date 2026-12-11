@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Language crates, `grapheme-lsp` and `grapheme-cli` are **0.12.0**. `grapheme-artifact` is **0.6.0** and `grapheme-aot-container` is **0.12.1** (see below). The VS Code extension is **0.12.0** (not published to a marketplace).
 
-`grapheme-cli`'s `ui` feature still names grapheme-ui **0.3.1**. That crate depends on `grapheme-runtime` and `grapheme-sdk` **^0.11.0** (`slim`), which does not include 0.12.0. The workspace `[patch.crates-io]` overlay applies only while the workspace versions satisfy that requirement, so `--features ui` links the published 0.11 crates beside the workspace 0.12 crates. The CLI UI job rejects that duplicate. Publish a grapheme-ui release that accepts 0.12 before publishing `grapheme-cli` 0.12.0 if the `ui` feature is part of the cut. Headless `grapheme-cli` does not link grapheme-ui.
+`grapheme-cli`'s `ui` feature uses grapheme-ui **0.4.0**, which depends on `grapheme-runtime` and `grapheme-sdk` **^0.12.0** (`slim`) and `grapheme-artifact` **0.6.0**, so `--features ui` links one copy of each grapheme crate.
 
 ### Added
 

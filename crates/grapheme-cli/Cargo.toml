@@ -40,10 +40,7 @@ grapheme-artifact = { path = "../grapheme-artifact", version = "0.6.0" }
 grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.12.1" }
 grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.12.0", features = ["full"] }
 grapheme-sdk = { path = "../grapheme-sdk", version = "0.12.0", default-features = false, features = ["full"] }
-# Optional: only the `ui` feature links it. grapheme-ui 0.3.1 depends on
-# grapheme-runtime and grapheme-sdk ^0.11.0. The workspace `[patch.crates-io]`
-# maps those crates back to these paths only while the workspace versions
-# satisfy that requirement. 0.12.0 does not, so `--features ui` links the
-# published 0.11 crates beside these 0.12 crates until grapheme-ui is
-# released against this minor.
-grapheme-ui = { version = "0.3.1", optional = true }
+# Optional: only the `ui` feature links it. grapheme-ui 0.4.0 depends on
+# grapheme-runtime and grapheme-sdk ^0.12.0. The workspace `[patch.crates-io]`
+# maps those crates back to these paths, so `--features ui` links one runtime.
+grapheme-ui = { version = "0.4.0", optional = true }
