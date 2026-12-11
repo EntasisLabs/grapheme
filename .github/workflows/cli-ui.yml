@@ -2,9 +2,9 @@ name: CLI UI
 
 # grapheme-cli's optional `ui` feature links grapheme-ui and its rndr /
 # winit / wgpu window stack. The other workflows build the default (headless)
-# CLI only. grapheme-ui's rust-version is 1.95, and grapheme-cli's own
-# rust-version stays 1.94 for the headless default (see the MSRV job in
-# conformance.yml). This job is the 1.95 floor for `--features ui`.
+# CLI only. Both need Rust 1.95: SurrealDB 4.1 uses `std::hint::cold_path`,
+# and grapheme-ui's rust-version is 1.95. The MSRV job in conformance.yml
+# checks the headless CLI. This job checks `--features ui`.
 # RUSTUP_TOOLCHAIN overrides rust-toolchain.toml, which pins stable.
 
 on:

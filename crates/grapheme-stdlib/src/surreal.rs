@@ -255,7 +255,10 @@ fn build_select_query(
         q.push_str(where_clause);
     }
     if let Some(limit) = limit {
-        q.push_str(&format!(" limit {}", limit));
+        // SurrealDB 4 returns an arbitrary subset for LIMIT without ORDER BY.
+        // id is the 3.x key order, so the cap stays the lowest record ids.
+        q.push_str(" order by id");
+        q.push_str(&format!(" limit {limit}"));
     }
     q.push(';');
     q
@@ -509,13 +512,22 @@ mod tests {
     #[test]
     fn select_query_builder_includes_where_and_limit() {
         let q = build_select_query("person", Some("active = true"), Some(5));
-        assert_eq!(q, "select * from person where active = true limit 5;");
+        assert_eq!(
+            q,
+            "select * from person where active = true order by id limit 5;"
+        );
     }
 
     #[test]
     fn select_query_builder_handles_minimal_form() {
         let q = build_select_query("person", None, None);
         assert_eq!(q, "select * from person;");
+    }
+
+    #[test]
+    fn select_query_builder_orders_by_id_when_limited() {
+        let q = build_select_query("person", None, Some(5));
+        assert_eq!(q, "select * from person order by id limit 5;");
     }
 
     #[test]

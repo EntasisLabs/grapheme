@@ -1,8 +1,8 @@
 [package]
 name = "grapheme-stdlib"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 description = "Standard library operation implementations for Grapheme"
 license = "Apache-2.0"
 repository = "https://github.com/entasislabs/grapheme"
@@ -36,7 +36,7 @@ serde_yaml = { version = "0.9", optional = true }
 ehttp = { version = "0.7.1", optional = true }
 html-to-markdown-rs = { version = "3.4.0", optional = true, features = ["serde"] }
 # RUSTSEC-2026-0386: 1.52.x and earlier are vulnerable. 1.53.3 is the first
-# patched release on this line (1.54 keeps MSRV 1.85, under our 1.94 floor).
+# patched release on this line (1.54 keeps MSRV 1.85, under our 1.95 floor).
 tokio = { version = "1.53.3", optional = true, features = ["rt", "time", "net"] }
 # Replaces websearch 0.1.1, which pinned reqwest 0.11.27 and rustls 0.21
 # (rustls-webpki 0.101 / webpki-roots 0.25, no fix). 0.13 is the reqwest
@@ -65,9 +65,9 @@ lettre = { version = "0.11", optional = true, default-features = false, features
 # `runtime-tokio` + `tls-rustls` replaces the removed `runtime-tokio-rustls` feature
 # (still rustls/ring). `sqlite` stays bundled, matching 0.8.
 sqlx = { version = "0.9", optional = true, features = ["runtime-tokio", "tls-rustls", "any", "sqlite", "postgres", "json"] }
-surrealdb = { version = "3.0.5", optional = true, default-features = false, features = ["protocol-http", "rustls"] }
+surrealdb = { version = "4.1.0", optional = true, default-features = false, features = ["protocol-http", "rustls"] }
 polars = { version = "0.46", optional = true, default-features = false, features = ["csv", "fmt"] }
 
 [dev-dependencies]
-grapheme-signatures = { path = "../grapheme-signatures", version = "0.11.0", features = ["full"] }
+grapheme-signatures = { path = "../grapheme-signatures", version = "0.12.0", features = ["full"] }
 tempfile = "3.20"

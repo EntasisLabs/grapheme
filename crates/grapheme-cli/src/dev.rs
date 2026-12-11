@@ -2,7 +2,7 @@
 //!
 //! Watching and reloading come from grapheme-ui's `desktop::dev_file`,
 //! behind the `ui` feature. Without it, the command explains
-//! how to reinstall. The headless compiler stays on Rust 1.94.
+//! how to reinstall. The headless compiler and the UI feature both need Rust 1.95.
 
 #[cfg(feature = "ui")]
 use std::path::Path;

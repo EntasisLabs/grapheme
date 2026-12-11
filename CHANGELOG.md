@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-11
+
+Language crates, `grapheme-lsp` and `grapheme-cli` are **0.12.0**. `grapheme-artifact` stays **0.5.0** (no format change). The VS Code extension is **0.12.0** (not published to a marketplace).
+
+`grapheme-cli`'s `ui` feature still names grapheme-ui **0.3.1**. That crate depends on `grapheme-runtime` and `grapheme-sdk` **^0.11.0** (`slim`), which does not include 0.12.0. The workspace `[patch.crates-io]` overlay applies only while the workspace versions satisfy that requirement, so `--features ui` links the published 0.11 crates beside the workspace 0.12 crates. The CLI UI job rejects that duplicate. Publish a grapheme-ui release that accepts 0.12 before publishing `grapheme-cli` 0.12.0 if the `ui` feature is part of the cut. Headless `grapheme-cli` does not link grapheme-ui.
+
 ### Added
 
 - **Catalog prop types `enum`, `list`, and `required`, and `Int` accepted for `Float`.** A prop `type` may be `{ "enum": ["Glass", "Solid"] }` or `{ "list": <type> }` as well as `Text`, `String`, `Int`, `Float`, and `Bool`. `"required": true` makes a missing prop a compile error; omitting it leaves the prop optional, so existing catalogs are unchanged. An enum value is a bare name (`Card(surface: Glass)`). An unknown name is a compile error. A `$field` whose type is a source enum is accepted when every member of that enum is a catalog variant (a subset or an exact match). A member the catalog does not list is a compile error that names it. A field that is not a source enum stays a compile error. The same check applies to enum list elements and to a field whose type is a list of that enum. An `Int` literal or `Int` field is accepted where a prop or list item is `Float`, and the integer is kept in the IR. Slots, view params, and extensible `style { }` properties are unchanged.
@@ -18,6 +24,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Empty `@loop(each:)` no longer refuses the caller.** Derived source states counted an iterator body as always running, so a task whose `each` collection was empty was refused before it ran (`invalid_transition: … cannot run while …`) even though the body would have been skipped. Zero iterations and every longer successful count up to `max` are now exits. A loop without `each` still enters its body.
+
+### Changed
+
+- **Rust 1.95+.** SurrealDB 4.1 calls `std::hint::cold_path`, which stabilized in Rust 1.95. The default CLI enables the `surreal` feature, so the workspace `rust-version` and the MSRV job move from 1.94 to 1.95. The `ui` feature already required 1.95.
+- **SurrealDB 4.1.0.** The `surreal` feature of `grapheme-stdlib` depends on `surrealdb` **4.1.0** with `protocol-http` and `rustls`, in place of 3.0.5. The module is a remote HTTP client. It does not embed a datastore, and it does not enable `kv-mem`, `kv-surrealkv`, or the `kv-indxdb` feature SurrealDB 4 removed. `surreal.query`, `create`, `update`, `delete`, and `health` send the same statements as before. `surreal.select` with `limit` now emits `order by id` before `limit` (`select * from person where active = true order by id limit 5`). SurrealDB 4 returns an arbitrary subset for `LIMIT` without `ORDER BY`; `id` keeps the lowest record ids, which is the 3.x key order. A select without `limit` is unchanged. The Rust client calls (`authenticate`, `use_ns`/`use_db`, `query`, `bind`, `check`, `take`) are the same.
+
+### Migration
+
+- **SurrealDB 3.x data.** The 4.1 client connects to a 3.x server and to a 4.x server. A 3.x datastore does not open on a 4.1 server until it is upgraded. Stop every writer and take a `surreal db export` (or a copy of the data directory) first. The in-place upgrade is one-way: start that server once with `SURREAL_EXPERIMENTAL_UPGRADE_FROM_3X=true`, wait until it is ready, then remove the variable. Later starts omit it. A 3.x build cannot open the upgraded store. Restoring the export into a new 3.x datastore is the way back, and it drops writes made on 4.1. Grapheme does not open the data directory, so it does not set `experimental_upgrade_from_3x`. Upgrade the server before pointing a connection at the upgraded store. An embedded engine does not read that environment variable; pass `Config::datastore_option("experimental_upgrade_from_3x", true)` in the host that opens the directory.
+- **Browser storage and query dialect.** SurrealDB 4 stores a browser database in the origin private file system under `surrealkv://`. `indxdb://` is a deprecated spelling of that engine, and the first open copies an IndexedDB database of the same name. Grapheme never opened either scheme. `surreal.query` forwards SurrealQL unchanged. This crate does not emit `HAVING` or `SELECT DISTINCT`. The SurrealQL `SELECT` statement has no `HAVING` clause, and unique rows are `GROUP BY` (or `array::distinct` / `array::group`). The 4.1 release notes and the 3.x-to-4.0 upgrade guide do not list a SurrealQL `HAVING` removal; `HAVING` remains part of the PostgreSQL and MySQL listeners, which this HTTP client does not speak. A `LIMIT` without `ORDER BY` in a statement sent through `surreal.query` returns an arbitrary subset on a 4.x server. Add `ORDER BY` there when the order matters.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.12.0 |
+| `grapheme-stdlib` | 0.12.0 |
+| `grapheme-aot-container` | 0.12.0 |
+| `grapheme-runtime` | 0.12.0 |
+| `grapheme-compiler` | 0.12.0 |
+| `grapheme-sdk` | 0.12.0 |
+| `grapheme-wasm` | 0.12.0 |
+| `grapheme-lsp` | 0.12.0 |
+| `grapheme-cli` | 0.12.0 |
+| `grapheme-artifact` | 0.5.0 |
 
 ## [0.11.0] - 2026-11-27
 
