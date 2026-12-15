@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-15
+
+Patch of `grapheme-runtime` only. No user-visible CLI, SDK, LSP, or language behavior changes, so the 0.12.0 docs snapshot in `docs/internal/` still applies (`docs/internal/release/release-gates-and-doc-versioning.md` §4.3).
+
+### Changed
+
+- **`grapheme-runtime` 0.12.1.** `wasix-runtime` requires `wasmer` ^7.4 and `wasmer-wasix` ^0.704. wasmer-wasix 0.704.2 requires `wasmer` =7.4.2, and wasmer-compiler 7.4.2 uses `object` ^0.40 / `ruzstd` ^0.9 (resolved 0.9.1, RUSTSEC-2026-0344). wasmer 7.2.1 could not move: wasmer-wasix 0.702.1 requires `wasmer` =7.2.1, and that compiler only accepts `ruzstd` ^0.8. wasmer 7.6.0 also clears the advisory and requires rustc 1.99, above this workspace's 1.95 MSRV. The wasix runner calls are unchanged.
+- **`grapheme-stdlib` stays 0.12.0.** Its `sqlx` requirement is already ^0.9, so a crates.io user can resolve sqlx 0.9.1 and `libsqlite3-sys` 0.40.0 (RUSTSEC-2026-0459). sqlx-sqlite 0.9.1 still rejects `libsqlite3-sys` ^0.41. The workspace lockfile now selects 0.9.1 / 0.40.0. No stdlib republish.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.12.0 |
+| `grapheme-stdlib` | 0.12.0 |
+| `grapheme-aot-container` | 0.12.1 |
+| `grapheme-runtime` | 0.12.1 |
+| `grapheme-compiler` | 0.12.0 |
+| `grapheme-sdk` | 0.12.0 |
+| `grapheme-wasm` | 0.12.0 |
+| `grapheme-lsp` | 0.12.0 |
+| `grapheme-cli` | 0.12.0 |
+| `grapheme-artifact` | 0.6.0 |
+
 ## [0.12.0] - 2026-12-11
 
 Language crates, `grapheme-lsp` and `grapheme-cli` are **0.12.0**. `grapheme-artifact` is **0.6.0** and `grapheme-aot-container` is **0.12.1** (see below). The VS Code extension is **0.12.0** (not published to a marketplace).

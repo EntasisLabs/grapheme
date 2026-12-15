@@ -1,6 +1,6 @@
 [package]
 name = "grapheme-runtime"
-version = "0.12.0"
+version = "0.12.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Policy-governed Grapheme runtime engine"
@@ -36,9 +36,13 @@ thiserror = "1.0"
 grapheme-artifact = { path = "../grapheme-artifact", version = "0.6.0" }
 grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.12.1", optional = true }
 grapheme-signatures = { path = "../grapheme-signatures", version = "0.12.0", default-features = false }
-wasmer = { version = "7.2.0-alpha.2", optional = true, default-features = false }
-wasmer-types = { version = "7.2.0-alpha.2", optional = true }
-wasmer-wasix = { version = "0.702.0-alpha.2", optional = true, default-features = false, features = ["sys-default"] }
+# RUSTSEC-2026-0344. wasmer 7.2.1 pins wasmer-compiler object ^0.39 (ruzstd ^0.8).
+# wasmer-wasix 0.702.1 requires wasmer =7.2.1, so the 7.2 line cannot move.
+# 7.4.2 / wasmer-wasix 0.704.2 use object ^0.40 and ruzstd ^0.9 (0.9.1 is patched)
+# and still declare rustc 1.95, the workspace MSRV. 7.6.0 requires rustc 1.99.
+wasmer = { version = "^7.4", optional = true, default-features = false }
+wasmer-types = { version = "^7.4", optional = true }
+wasmer-wasix = { version = "^0.704", optional = true, default-features = false, features = ["sys-default"] }
 # RUSTSEC-2026-0386.
 tokio = { version = "1.53.3", optional = true, features = ["rt-multi-thread"] }
 # RUSTSEC-2026-0382. wasmer-wasix pulls reqwest 0.13 -> rustls, whose range
