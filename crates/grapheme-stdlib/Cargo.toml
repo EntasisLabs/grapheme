@@ -60,10 +60,12 @@ rustls = { version = "0.23.46", default-features = false, optional = true }
 # Distinct from the webpki-roots crate above.
 webpki-root-certs = { version = "1.0.11", optional = true }
 lettre = { version = "0.11", optional = true, default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
-# sqlx 0.9 accepts libsqlite3-sys >=0.30.1, <0.38 (sqlx 0.8 pinned ^0.30.1).
-# That range includes 0.35, so a consumer can link rusqlite 0.37 in the same build.
+# sqlx 0.9.0's sqlx-sqlite capped libsqlite3-sys at <0.38 (RUSTSEC-2026-0459).
+# 0.9.1 widens that to <0.41, so the lockfile can use 0.40.0, which is patched
+# (>=0.39) and matches rusqlite 0.43. rusqlite 0.44 needs libsqlite3-sys ^0.41,
+# which this sqlx release still rejects. `sqlite` stays bundled.
 # `runtime-tokio` + `tls-rustls` replaces the removed `runtime-tokio-rustls` feature
-# (still rustls/ring). `sqlite` stays bundled, matching 0.8.
+# (still rustls/ring).
 sqlx = { version = "0.9", optional = true, features = ["runtime-tokio", "tls-rustls", "any", "sqlite", "postgres", "json"] }
 surrealdb = { version = "4.1.0", optional = true, default-features = false, features = ["protocol-http", "rustls"] }
 polars = { version = "0.46", optional = true, default-features = false, features = ["csv", "fmt"] }
