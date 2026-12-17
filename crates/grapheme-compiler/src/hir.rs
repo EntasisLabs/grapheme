@@ -523,7 +523,6 @@ pub(crate) fn lower_from_ast_with_catalog(
         &struct_defs,
         &mut lowered.views,
         catalog,
-        &lowered.named_styles,
     )?;
 
     let mut capabilities = executable_defs

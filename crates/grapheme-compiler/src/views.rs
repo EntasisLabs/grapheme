@@ -221,7 +221,6 @@ pub(crate) fn lower_ui_glyphs(
     structs: &[HirStructDef],
     views: &mut Vec<MirView>,
     catalog: &ElementCatalog,
-    named_styles: &[MirNamedStyle],
 ) -> Result<Vec<MirUiGlyph>, GraphemeError> {
     let glyphs: Vec<&GlyphDef> = program
         .definitions
@@ -234,6 +233,23 @@ pub(crate) fn lower_ui_glyphs(
     if glyphs.is_empty() {
         return Ok(Vec::new());
     }
+
+    let view_defs: HashMap<&str, &ViewDef> = program
+        .definitions
+        .iter()
+        .filter_map(|def| match def {
+            Definition::View(view) => Some((view.name.as_str(), view)),
+            _ => None,
+        })
+        .collect();
+    let consts = collect_consts(program, enums)?;
+    let themes = collect_themes(program, &consts)?;
+    let style_defs = collect_styles(program, &view_defs, catalog)?;
+    let named_styles = lower_named_styles(&style_defs, &consts, &themes, enums)?;
+    let style_json: HashMap<&str, &JsonValue> = named_styles
+        .iter()
+        .map(|style| (style.name.as_str(), &style.style))
+        .collect();
 
     let mut out = Vec::new();
     for glyph in glyphs {
@@ -248,16 +264,6 @@ pub(crate) fn lower_ui_glyphs(
                 ))
             })?;
 
-        let view_defs: HashMap<&str, &ViewDef> = program
-            .definitions
-            .iter()
-            .filter_map(|def| match def {
-                Definition::View(view) => Some((view.name.as_str(), view)),
-                _ => None,
-            })
-            .collect();
-        let consts = collect_consts(program, enums)?;
-        let themes = collect_themes(program, &consts)?;
         if let Some(theme) = &glyph.theme
             && !themes.iter().any(|item| &item.name == theme)
         {
@@ -266,10 +272,6 @@ pub(crate) fn lower_ui_glyphs(
                 glyph.name
             )));
         }
-        let style_json: HashMap<&str, &JsonValue> = named_styles
-            .iter()
-            .map(|style| (style.name.as_str(), &style.style))
-            .collect();
 
         let root_el = glyph.root.as_ref().ok_or_else(|| {
             type_error(format!(
