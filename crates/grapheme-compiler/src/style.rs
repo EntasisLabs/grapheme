@@ -13,14 +13,24 @@
 //! `#rgb` / `#rrggbb` / `#rrggbbaa`), `size` (font size in px) and `weight`
 //! (`regular`, `medium`, `semibold`, `bold`, or an integer from 100 to 900).
 //!
+//! Adopted 2026-12-17: `font` (string), `line_height` (float ratio or int px),
+//! `letter_spacing` (em), `transform` (`uppercase`, `lowercase`, `capitalize`,
+//! `none`), `radius` (int px), `border` (`{ width, color }`), `decoration`
+//! (`none`, `underline`), `whitespace` (`normal`, `pre`, `pre_wrap`, `nowrap`),
+//! `opacity` (float 0 through 1), `margin` (same shape as padding, plus
+//! `x: auto`), `position` (`static`, `sticky`), `top` (int px), `wrap` (bool),
+//! `columns` (list of fr shares) and `direction` (`row`, `column`).
+//! `below(px) { … }` nests those keys under a max-width breakpoint.
+//!
 //! Theme roles: `bg`, `text`, `text_secondary`, `accent`, `separator`,
 //! `selection`, `transparent`, `control_off`, `hover`, `press`, `pressed`,
 //! `disabled`. Interaction states `hover`, `pressed`, `focused` and `disabled`
-//! are nested blocks, not properties.
+//! are nested blocks, not properties. A `{ "$theme", "$key" }` value is a theme
+//! token; its `$light` sample is checked and then removed.
 
 use serde_json::{Map, Value as JsonValue};
 
-use crate::ast::{Value, ValueExpr, ViewStyle, ViewStyleItem, ViewStyleState};
+use crate::ast::{Value, ValueExpr, ViewStyle, ViewStyleBelow, ViewStyleItem, ViewStyleState};
 use crate::error::GraphemeError;
 
 /// A style failure. [`StyleError::Value`] is already a view error from
@@ -36,16 +46,58 @@ enum Slot {
     Size,
     Length,
     Padding,
+    Margin,
     Edges,
     Align,
     Justify,
     Color,
     Weight,
+    Font,
+    LineHeight,
+    LetterSpacing,
+    Transform,
+    Radius,
+    Border,
+    Decoration,
+    Whitespace,
+    Opacity,
+    Position,
+    Top,
+    Wrap,
+    Columns,
+    Direction,
+    /// One share in `columns: [fr…]`. Not a property name.
+    Fr,
 }
 
 const PROPERTIES: &[&str] = &[
-    "width", "height", "min", "max", "padding", "gap", "align", "justify", "fill", "color", "size",
+    "width",
+    "height",
+    "min",
+    "max",
+    "padding",
+    "gap",
+    "align",
+    "justify",
+    "fill",
+    "color",
+    "size",
     "weight",
+    "font",
+    "line_height",
+    "letter_spacing",
+    "transform",
+    "radius",
+    "border",
+    "decoration",
+    "whitespace",
+    "opacity",
+    "margin",
+    "position",
+    "top",
+    "wrap",
+    "columns",
+    "direction",
 ];
 
 const ROLES: &[&str] = &[
@@ -73,6 +125,11 @@ const JUSTIFY: &[&str] = &[
     "space_evenly",
 ];
 const WEIGHTS: &[&str] = &["regular", "medium", "semibold", "bold"];
+const TRANSFORMS: &[&str] = &["uppercase", "lowercase", "capitalize", "none"];
+const DECORATIONS: &[&str] = &["none", "underline"];
+const WHITESPACE_VALUES: &[&str] = &["normal", "pre", "pre_wrap", "nowrap"];
+const POSITIONS: &[&str] = &["static", "sticky"];
+const DIRECTIONS: &[&str] = &["row", "column"];
 
 pub(crate) fn lower_style_block(
     style: &ViewStyle,
@@ -82,6 +139,7 @@ pub(crate) fn lower_style_block(
     let mut out = Map::new();
     let mut seen_props = Vec::new();
     let mut seen_states = Vec::new();
+    let mut seen_below = Vec::new();
     for item in &style.items {
         match item {
             ViewStyleItem::Prop(name, value) => {
@@ -104,9 +162,67 @@ pub(crate) fn lower_style_block(
                     &mut static_type,
                 )?;
             }
+            ViewStyleItem::Below(below) => {
+                insert_below(
+                    &mut out,
+                    &mut seen_below,
+                    below,
+                    &mut lower_value,
+                    &mut static_type,
+                )?;
+            }
         }
     }
     Ok(JsonValue::Object(out))
+}
+
+/// Inline style keys replace the same keys from a named style. Interaction
+/// states and `below` blocks merge: an inline key inside the same state or
+/// the same breakpoint wins, and the other keys stay.
+pub(crate) fn merge_style(base: &mut Map<String, JsonValue>, over: Map<String, JsonValue>) {
+    for (key, value) in over {
+        if key == "below" {
+            let merged = merge_below(base.get("below"), &value);
+            base.insert(key, merged);
+            continue;
+        }
+        if is_state(&key)
+            && let (Some(JsonValue::Object(left)), JsonValue::Object(right)) =
+                (base.get(&key).cloned(), &value)
+        {
+            let mut left = left.clone();
+            merge_style(&mut left, right.clone());
+            base.insert(key, JsonValue::Object(left));
+            continue;
+        }
+        base.insert(key, value);
+    }
+}
+
+fn merge_below(base: Option<&JsonValue>, over: &JsonValue) -> JsonValue {
+    let mut items = base
+        .and_then(JsonValue::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for extra in over.as_array().into_iter().flatten() {
+        let Some(px) = extra.get("px").and_then(JsonValue::as_i64) else {
+            items.push(extra.clone());
+            continue;
+        };
+        if let Some(existing) = items
+            .iter_mut()
+            .find(|item| item.get("px").and_then(JsonValue::as_i64) == Some(px))
+        {
+            if let (Some(left), Some(right)) = (existing.as_object().cloned(), extra.as_object()) {
+                let mut left = left;
+                merge_style(&mut left, right.clone());
+                *existing = JsonValue::Object(left);
+            }
+        } else {
+            items.push(extra.clone());
+        }
+    }
+    JsonValue::Array(items)
 }
 
 fn insert_state(
@@ -152,6 +268,67 @@ fn insert_state(
     Ok(())
 }
 
+fn insert_below(
+    out: &mut Map<String, JsonValue>,
+    seen: &mut Vec<i64>,
+    below: &ViewStyleBelow,
+    lower_value: &mut impl FnMut(&Value) -> Result<JsonValue, GraphemeError>,
+    static_type: &mut impl FnMut(&JsonValue) -> Option<&'static str>,
+) -> Result<(), StyleError> {
+    if below.px <= 0 {
+        return Err(style(format!(
+            "below({}) expects a breakpoint in px greater than 0",
+            below.px
+        )));
+    }
+    if seen.contains(&below.px) {
+        return Err(style(format!(
+            "below({}) is given more than once",
+            below.px
+        )));
+    }
+    seen.push(below.px);
+    if below.items.is_empty() {
+        return Err(style(format!("below({}) has no properties", below.px)));
+    }
+    let mut body = Map::new();
+    body.insert("px".to_string(), JsonValue::from(below.px));
+    let mut seen_props = Vec::new();
+    let mut seen_states = Vec::new();
+    for item in &below.items {
+        match item {
+            ViewStyleItem::Prop(name, value) => {
+                insert_prop(
+                    &mut body,
+                    &mut seen_props,
+                    name,
+                    value,
+                    false,
+                    lower_value,
+                    static_type,
+                )?;
+            }
+            ViewStyleItem::State(state) => {
+                insert_state(&mut body, &mut seen_states, state, lower_value, static_type)?;
+            }
+            ViewStyleItem::Below(nested) => {
+                return Err(style(format!(
+                    "below({}) cannot contain below({}); name each breakpoint on the style itself",
+                    below.px, nested.px
+                )));
+            }
+        }
+    }
+    let entry = JsonValue::Object(body);
+    match out.get_mut("below") {
+        Some(JsonValue::Array(items)) => items.push(entry),
+        _ => {
+            out.insert("below".to_string(), JsonValue::Array(vec![entry]));
+        }
+    }
+    Ok(())
+}
+
 fn insert_prop(
     out: &mut Map<String, JsonValue>,
     seen: &mut Vec<String>,
@@ -193,13 +370,41 @@ fn slot_of(name: &str) -> Option<Slot> {
         "width" | "height" => Slot::Size,
         "gap" | "size" => Slot::Length,
         "padding" => Slot::Padding,
+        "margin" => Slot::Margin,
         "min" | "max" => Slot::Edges,
         "align" => Slot::Align,
         "justify" => Slot::Justify,
         "fill" | "color" => Slot::Color,
         "weight" => Slot::Weight,
+        "font" => Slot::Font,
+        "line_height" => Slot::LineHeight,
+        "letter_spacing" => Slot::LetterSpacing,
+        "transform" => Slot::Transform,
+        "radius" => Slot::Radius,
+        "border" => Slot::Border,
+        "decoration" => Slot::Decoration,
+        "whitespace" => Slot::Whitespace,
+        "opacity" => Slot::Opacity,
+        "position" => Slot::Position,
+        "top" => Slot::Top,
+        "wrap" => Slot::Wrap,
+        "columns" => Slot::Columns,
+        "direction" => Slot::Direction,
         _ => return None,
     })
+}
+
+fn is_builtin_word(name: &str) -> bool {
+    matches!(name, "fill" | "hug" | "full" | "auto")
+        || ALIGN.contains(&name)
+        || JUSTIFY.contains(&name)
+        || WEIGHTS.contains(&name)
+        || ROLES.contains(&name)
+        || TRANSFORMS.contains(&name)
+        || DECORATIONS.contains(&name)
+        || WHITESPACE_VALUES.contains(&name)
+        || POSITIONS.contains(&name)
+        || DIRECTIONS.contains(&name)
 }
 
 fn is_state(name: &str) -> bool {
@@ -214,11 +419,26 @@ fn lower_slot(
     static_type: &mut impl FnMut(&JsonValue) -> Option<&'static str>,
 ) -> Result<JsonValue, StyleError> {
     match value {
-        Value::Symbol(name) => resolve_symbol(prop, slot, name),
+        Value::Symbol(name) if is_builtin_word(name) => resolve_symbol(prop, slot, name),
+        Value::Symbol(name) => {
+            let lowered = lower_raw(value, lower_value)?;
+            if lowered
+                .as_object()
+                .and_then(|map| map.get("$symbol"))
+                .is_some()
+            {
+                resolve_symbol(prop, slot, name)
+            } else {
+                accept_dynamic(prop, slot, &lowered, static_type)
+            }
+        }
         Value::Int(n) => accept_number(prop, slot, JsonValue::from(*n)),
         Value::Float(n) => accept_number(prop, slot, JsonValue::from(*n)),
+        Value::Bool(flag) => accept_bool(prop, slot, *flag),
         Value::String(text) => accept_string(prop, slot, text),
+        Value::List(items) => lower_list(prop, slot, items, lower_value, static_type),
         Value::Object(fields) => lower_object(prop, slot, fields, lower_value, static_type),
+        Value::Path(_) => accept_dynamic(prop, slot, &lower_raw(value, lower_value)?, static_type),
         Value::Expr(expr) => match expr.as_ref() {
             ValueExpr::If(cond, then_value, else_value) => lower_if(
                 prop,
@@ -274,8 +494,10 @@ fn lower_object(
     static_type: &mut impl FnMut(&JsonValue) -> Option<&'static str>,
 ) -> Result<JsonValue, StyleError> {
     match slot {
-        Slot::Padding => lower_padding(prop, fields, lower_value, static_type),
+        Slot::Padding => lower_padding(prop, fields, false, lower_value, static_type),
+        Slot::Margin => lower_padding(prop, fields, true, lower_value, static_type),
         Slot::Edges => lower_edges(prop, fields, lower_value, static_type),
+        Slot::Border => lower_border(prop, fields, lower_value, static_type),
         _ => Err(style(format!(
             "style property '{prop}' expects {}, found an object",
             expects(slot)
@@ -286,6 +508,7 @@ fn lower_object(
 fn lower_padding(
     prop: &str,
     fields: &[(String, Value)],
+    allow_auto_x: bool,
     lower_value: &mut impl FnMut(&Value) -> Result<JsonValue, GraphemeError>,
     static_type: &mut impl FnMut(&JsonValue) -> Option<&'static str>,
 ) -> Result<JsonValue, StyleError> {
@@ -309,13 +532,21 @@ fn lower_padding(
                 "style property '{prop}.{name}' is given more than once"
             )));
         }
-        let length = lower_slot(
-            &format!("{prop}.{name}"),
-            Slot::Length,
-            value,
-            lower_value,
-            static_type,
-        )?;
+        let length = if allow_auto_x && name == "x" && is_auto(value) {
+            JsonValue::from("auto")
+        } else if is_auto(value) {
+            return Err(style(format!(
+                "style property '{prop}.{name}' cannot be auto; auto is only valid for margin x"
+            )));
+        } else {
+            lower_slot(
+                &format!("{prop}.{name}"),
+                Slot::Length,
+                value,
+                lower_value,
+                static_type,
+            )?
+        };
         raw.push((name.clone(), length));
     }
     let mut edges: Vec<(&str, JsonValue)> = Vec::new();
@@ -382,12 +613,138 @@ fn lower_edges(
     Ok(JsonValue::Object(out))
 }
 
+fn is_auto(value: &Value) -> bool {
+    matches!(value, Value::Symbol(name) if name == "auto")
+}
+
+fn is_theme_ref(value: &JsonValue) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.contains_key("$theme") && map.contains_key("$key"))
+}
+
+fn without_light(value: &JsonValue) -> JsonValue {
+    let mut value = value.clone();
+    if let Some(map) = value.as_object_mut() {
+        map.remove("$light");
+    }
+    value
+}
+
+fn lower_list(
+    prop: &str,
+    slot: Slot,
+    items: &[Value],
+    lower_value: &mut impl FnMut(&Value) -> Result<JsonValue, GraphemeError>,
+    static_type: &mut impl FnMut(&JsonValue) -> Option<&'static str>,
+) -> Result<JsonValue, StyleError> {
+    if !matches!(slot, Slot::Columns) {
+        return Err(style(format!(
+            "style property '{prop}' expects {}, found a list",
+            expects(slot)
+        )));
+    }
+    if items.is_empty() {
+        return Err(style(format!(
+            "style property '{prop}' expects a list of fr shares"
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        out.push(lower_slot(
+            &format!("{prop}[{index}]"),
+            Slot::Fr,
+            item,
+            lower_value,
+            static_type,
+        )?);
+    }
+    Ok(JsonValue::Array(out))
+}
+
+fn lower_border(
+    prop: &str,
+    fields: &[(String, Value)],
+    lower_value: &mut impl FnMut(&Value) -> Result<JsonValue, GraphemeError>,
+    static_type: &mut impl FnMut(&JsonValue) -> Option<&'static str>,
+) -> Result<JsonValue, StyleError> {
+    if fields.is_empty() {
+        return Err(style(format!(
+            "style property '{prop}' needs width and color"
+        )));
+    }
+    let mut width = None;
+    let mut color = None;
+    for (name, value) in fields {
+        match name.as_str() {
+            "width" if width.is_some() => {
+                return Err(style(format!(
+                    "style property '{prop}.width' is given more than once"
+                )));
+            }
+            "color" if color.is_some() => {
+                return Err(style(format!(
+                    "style property '{prop}.color' is given more than once"
+                )));
+            }
+            "width" => {
+                width = Some(lower_slot(
+                    &format!("{prop}.width"),
+                    Slot::Radius,
+                    value,
+                    lower_value,
+                    static_type,
+                )?);
+            }
+            "color" => {
+                color = Some(lower_slot(
+                    &format!("{prop}.color"),
+                    Slot::Color,
+                    value,
+                    lower_value,
+                    static_type,
+                )?);
+            }
+            _ => {
+                return Err(style(format!(
+                    "style property '{prop}' has no field '{name}'; fields are width, color"
+                )));
+            }
+        }
+    }
+    let (Some(width), Some(color)) = (width, color) else {
+        return Err(style(format!(
+            "style property '{prop}' needs width and color"
+        )));
+    };
+    Ok(serde_json::json!({ "width": width, "color": color }))
+}
+
+fn accept_bool(prop: &str, slot: Slot, value: bool) -> Result<JsonValue, StyleError> {
+    match slot {
+        Slot::Wrap => Ok(JsonValue::from(value)),
+        _ => Err(style(format!(
+            "style property '{prop}' expects {}, found Bool",
+            expects(slot)
+        ))),
+    }
+}
+
 fn accept_dynamic(
     prop: &str,
     slot: Slot,
     value: &JsonValue,
     static_type: &mut impl FnMut(&JsonValue) -> Option<&'static str>,
 ) -> Result<JsonValue, StyleError> {
+    if is_theme_ref(value) {
+        let light = value
+            .as_object()
+            .and_then(|map| map.get("$light"))
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+        accept_dynamic(prop, slot, &light, static_type)?;
+        return Ok(without_light(value));
+    }
     if let Some(name) = value
         .as_object()
         .filter(|map| map.len() == 1)
@@ -413,11 +770,26 @@ fn accept_dynamic(
         JsonValue::Number(_) => accept_number(prop, slot, value.clone()),
         JsonValue::String(text) => accept_string(prop, slot, text),
         JsonValue::Object(_) => match static_type(value) {
-            Some("Int" | "Float") if matches!(slot, Slot::Size | Slot::Length | Slot::Padding) => {
+            Some("Int" | "Float")
+                if matches!(
+                    slot,
+                    Slot::Size
+                        | Slot::Length
+                        | Slot::Padding
+                        | Slot::Margin
+                        | Slot::LineHeight
+                        | Slot::LetterSpacing
+                        | Slot::Opacity
+                        | Slot::Fr
+                ) =>
+            {
                 Ok(value.clone())
             }
-            Some("Int") if matches!(slot, Slot::Weight) => Ok(value.clone()),
-            Some("String") if matches!(slot, Slot::Color) => Ok(value.clone()),
+            Some("Int") if matches!(slot, Slot::Weight | Slot::Radius | Slot::Top) => {
+                Ok(value.clone())
+            }
+            Some("String") if matches!(slot, Slot::Color | Slot::Font) => Ok(value.clone()),
+            Some("Bool") if matches!(slot, Slot::Wrap) => Ok(value.clone()),
             Some(found) => Err(style(format!(
                 "style property '{prop}' expects {}, found {found}",
                 expects(slot)
@@ -434,8 +806,30 @@ fn accept_dynamic(
 
 fn accept_expr(prop: &str, slot: Slot, value: JsonValue) -> Result<JsonValue, StyleError> {
     match slot {
-        Slot::Size | Slot::Length | Slot::Padding | Slot::Color | Slot::Weight => Ok(value),
-        Slot::Edges | Slot::Align | Slot::Justify => Err(style(format!(
+        Slot::Size
+        | Slot::Length
+        | Slot::Padding
+        | Slot::Margin
+        | Slot::Color
+        | Slot::Weight
+        | Slot::Font
+        | Slot::LineHeight
+        | Slot::LetterSpacing
+        | Slot::Radius
+        | Slot::Opacity
+        | Slot::Top
+        | Slot::Fr => Ok(value),
+        Slot::Edges
+        | Slot::Align
+        | Slot::Justify
+        | Slot::Transform
+        | Slot::Border
+        | Slot::Decoration
+        | Slot::Whitespace
+        | Slot::Position
+        | Slot::Wrap
+        | Slot::Columns
+        | Slot::Direction => Err(style(format!(
             "style property '{prop}' expects {}, found an expression",
             expects(slot)
         ))),
@@ -463,7 +857,7 @@ fn accept_number(prop: &str, slot: Slot, value: JsonValue) -> Result<JsonValue, 
             }
             Ok(value)
         }
-        Slot::Padding => {
+        Slot::Padding | Slot::Margin => {
             if number < 0.0 {
                 return Err(style(format!(
                     "style property '{prop}' expects a length >= 0, found {number}"
@@ -475,6 +869,46 @@ fn accept_number(prop: &str, slot: Slot, value: JsonValue) -> Result<JsonValue, 
                 "bottom": value,
                 "left": value,
             }))
+        }
+        Slot::LineHeight => {
+            if number <= 0.0 {
+                return Err(style(format!(
+                    "style property '{prop}' expects a ratio or a length in px greater than 0, found {number}"
+                )));
+            }
+            Ok(value)
+        }
+        Slot::LetterSpacing => Ok(value),
+        Slot::Radius => match value.as_i64() {
+            Some(int) if int >= 0 => Ok(value),
+            Some(int) => Err(style(format!(
+                "style property '{prop}' expects an integer >= 0, found {int}"
+            ))),
+            None => Err(style(format!(
+                "style property '{prop}' expects an integer length in px, found {number}"
+            ))),
+        },
+        Slot::Top => match value.as_i64() {
+            Some(_) => Ok(value),
+            None => Err(style(format!(
+                "style property '{prop}' expects an integer length in px, found {number}"
+            ))),
+        },
+        Slot::Opacity => {
+            if !(0.0..=1.0).contains(&number) {
+                return Err(style(format!(
+                    "style property '{prop}' expects a float from 0 to 1, found {number}"
+                )));
+            }
+            Ok(value)
+        }
+        Slot::Fr => {
+            if number < 0.0 {
+                return Err(style(format!(
+                    "style property '{prop}' expects an fr share >= 0, found {number}"
+                )));
+            }
+            Ok(value)
         }
         Slot::Weight => match value.as_i64() {
             Some(int) if (100..=900).contains(&int) => Ok(value),
@@ -501,6 +935,12 @@ fn accept_string(prop: &str, slot: Slot, text: &str) -> Result<JsonValue, StyleE
         Slot::Weight if WEIGHTS.contains(&text) => Ok(JsonValue::from(text)),
         Slot::Color if is_hex(text) => Ok(JsonValue::from(text)),
         Slot::Color if ROLES.contains(&text) => role(text),
+        Slot::Font => Ok(JsonValue::from(text)),
+        Slot::Transform if TRANSFORMS.contains(&text) => Ok(JsonValue::from(text)),
+        Slot::Decoration if DECORATIONS.contains(&text) => Ok(JsonValue::from(text)),
+        Slot::Whitespace if WHITESPACE_VALUES.contains(&text) => Ok(JsonValue::from(text)),
+        Slot::Position if POSITIONS.contains(&text) => Ok(JsonValue::from(text)),
+        Slot::Direction if DIRECTIONS.contains(&text) => Ok(JsonValue::from(text)),
         _ => Err(misplaced(prop, slot, text)),
     }
 }
@@ -513,6 +953,11 @@ fn resolve_symbol(prop: &str, slot: Slot, name: &str) -> Result<JsonValue, Style
         Slot::Justify if JUSTIFY.contains(&name) => Ok(JsonValue::from(name)),
         Slot::Weight if WEIGHTS.contains(&name) => Ok(JsonValue::from(name)),
         Slot::Color if ROLES.contains(&name) => role(name),
+        Slot::Transform if TRANSFORMS.contains(&name) => Ok(JsonValue::from(name)),
+        Slot::Decoration if DECORATIONS.contains(&name) => Ok(JsonValue::from(name)),
+        Slot::Whitespace if WHITESPACE_VALUES.contains(&name) => Ok(JsonValue::from(name)),
+        Slot::Position if POSITIONS.contains(&name) => Ok(JsonValue::from(name)),
+        Slot::Direction if DIRECTIONS.contains(&name) => Ok(JsonValue::from(name)),
         _ => Err(misplaced(prop, slot, name)),
     }
 }
@@ -545,6 +990,24 @@ fn found_word(name: &str) -> String {
     if WEIGHTS.contains(&name) {
         return format!("font weight '{name}'");
     }
+    if TRANSFORMS.contains(&name) {
+        return format!("transform '{name}'");
+    }
+    if DECORATIONS.contains(&name) {
+        return format!("decoration '{name}'");
+    }
+    if WHITESPACE_VALUES.contains(&name) {
+        return format!("whitespace '{name}'");
+    }
+    if POSITIONS.contains(&name) {
+        return format!("position '{name}'");
+    }
+    if DIRECTIONS.contains(&name) {
+        return format!("direction '{name}'");
+    }
+    if name == "auto" {
+        return "auto".to_string();
+    }
     if ROLES.contains(&name) {
         return format!("theme role '{name}'");
     }
@@ -561,6 +1024,22 @@ fn expects(slot: Slot) -> &'static str {
         Slot::Justify => "start, center, end, space_between, space_around, or space_evenly",
         Slot::Color => "a theme role (bg, text, text_secondary, accent, …) or a #rrggbb color",
         Slot::Weight => "regular, medium, semibold, bold, or an integer from 100 to 900",
+        Slot::Font => "a font name",
+        Slot::LineHeight => "a float ratio or an integer length in px",
+        Slot::LetterSpacing => "an em ratio",
+        Slot::Transform => "uppercase, lowercase, capitalize, or none",
+        Slot::Radius => "an integer length in px",
+        Slot::Border => "{ width, color }",
+        Slot::Decoration => "none or underline",
+        Slot::Whitespace => "normal, pre, pre_wrap, or nowrap",
+        Slot::Opacity => "a float from 0 to 1",
+        Slot::Margin => "a length, or { x, y, top, right, bottom, left } (x may be auto)",
+        Slot::Position => "static or sticky",
+        Slot::Top => "an integer length in px",
+        Slot::Wrap => "true or false",
+        Slot::Columns => "a list of fr shares",
+        Slot::Direction => "row or column",
+        Slot::Fr => "an fr share >= 0",
     }
 }
 
@@ -574,6 +1053,7 @@ fn value_kind(value: &Value) -> &'static str {
         Value::Object(_) => "an object",
         Value::Variable(_) => "a variable",
         Value::Symbol(_) => "an identifier",
+        Value::Path(_) => "a path",
         Value::Expr(_) => "an expression",
     }
 }

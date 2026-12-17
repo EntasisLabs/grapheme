@@ -1,9 +1,9 @@
 # RFC-0007: GraphemeUI — State Stores, Views and Tasks v1
 
-Status: Accepted — Implementation in progress (revision 4; rollout steps 0–2, Part H headless mount, Part F tasks headless slice, Part C.5 style, Part C.7 view `if` / `for`)
+Status: Accepted — Implementation in progress (revision 5; rollout steps 0–2, Part H headless mount, Part F tasks headless slice, Part C.5 style, Part C.7 view `if` / `for`, Part C.8 tokens / named styles / breakpoints / params / slots)
 Authors: language + runtime
 Created: 2026-11-07
-Revised: 2026-11-09
+Revised: 2026-12-17
 Target release window: after the RFC-0004 0.7.0 parameter and tag work
 
 ## Summary
@@ -35,6 +35,13 @@ This RFC adds:
 
 ## Revision history
 
+- **r5 (2026-12-17).** Donato delegated the final choice; every item below is Option A, adopted as written. Normative examples are also in [`docs/SPEC.md`](../../SPEC.md). Core parses, type-checks, and records the data. It does not render, and it does not add catalog elements (`Grid`, `Link` children, aria-label) — those stay in grapheme-ui.
+  - Top-level `const NAME = literal`, referenced by the bare name. `$NAME` is an error.
+  - `theme Name { key: literal … dark { key: literal … } }`, attached with `glyph X on Store theme Name`. Referenced as `Name.key` or, when the key is unambiguous, the bare key. Never `$`.
+  - Top-level `style Name { … }`, applied as `style Name`. Inline `style { … }` still works; its keys override the named block.
+  - `below(<int px>) { …style keys… }` inside `style`, including a comma-separated inline style.
+  - Flat style keys: `font`, `line_height`, `letter_spacing`, `transform`, `radius`, `border`, `decoration`, `whitespace`, `opacity`, `margin`, `position`, `top`, `wrap`, `columns`, and `direction` (the responsive example writes `direction: column`).
+  - `view Name(a: T, b: T = default)` with optional `on Store`. `slot name` is declared on the view and placed by the bare name. A call fills it with a same-named child: `PageSection(eyebrow: "FAILS CLOSED") { body: Row { … } }`.
 - **r1 (2026-11-07).** UI expressed through existing constructs: `struct` + init query for state, `fragment`-like `view` returning struct literals with `children: [ … ]`, `@derive` queries passed through tags, `@task` iterators delegating writes to helper mutations.
 - **r2.** After review, a middle ground between r1 and the original friendly draft:
   - State becomes a declared store instead of a bare `$state` blob. Init queries, derive tags and helper mutations disappear.
@@ -581,7 +588,84 @@ view_for   = "for" variable ("," variable)? "in" expr "key" expr "{" element* "}
 8. **Recursion** is allowed (layers panels, trees). Each level is a view reference that the renderer evaluates lazily, bounded by data and by the call-depth limit.
 9. `fragment` keeps its inline-macro contract unchanged.
 
-**Implementation status (rollout step 2 + C.7 + TextField):** the element grammar (named children, positional content, props, view references, rule 1's rejection of steps and module calls), rules 2–4, 6 and 7 (`if` / `else` / `for`, including `for $item, $index`) for `on Store` views, with a built-in catalog of `Column`, `Row`, `Text`, `Button` and `TextField` (`change` supplies `value: String`). A view `if` condition must be `Bool`. Nested `for` bodies see outer items; shadowing an outer binding is a compile error. Unnamed `if` / `for` keys use a `$if` / `$for` segment. `for` keys must be a non-empty string or number (`/` and `#` escaped); duplicates fail the render. Compiler `--emit view-ir` is `grapheme-ui/2` because it still contains `$if` / `$for` nodes. Expanded session trees stay `grapheme-ui/1`. Style blocks (rule 5) type-check: `width` and `height` (`fill`, `hug`, or px; `full` is `fill`), `min` / `max`, `padding`, `gap`, `align`, `justify`, `fill`, `color`, `size` and `weight`. A bare identifier is resolved by the property's expected type (a theme role in a colour slot, an enum variant in an enum slot) and recorded as data (`{ "$role": "bg" }`, `"center"`). Interaction states are nested blocks. Not yet: view params, slots, `VirtualList`, `transient state` on views, registry stores in scope, and recursion beyond eager inlining.
+### C.8 Tokens, named styles, breakpoints, params and slots (adopted 2026-12-17)
+
+`$` stays the spelling of a store-field read and of a tag binding. The constructs in this section use bare names. A `$` on a const or a theme is a compile error.
+
+```grapheme
+const PAGE_MAX = 1216
+const FONT_SANS = "IBM Plex Sans"
+
+theme SiteTheme {
+  paper: "#f5f2ea"
+  ink: "#1f3528"
+  dark { paper: "#141a16", ink: "#ece8df" }
+}
+
+style NavLink {
+  size: 14
+  weight: medium
+  color: SiteTheme.ink_muted
+  decoration: none
+  hover { color: SiteTheme.ink }
+}
+
+view LinkList(heading: String, items: [LinkItem]) {
+  col: Column {
+    title: Text(heading)
+    for item in items key item.label {
+      Text(item.label)
+    }
+  }
+}
+
+view PageSection(eyebrow: String = "") {
+  slot body
+  section: Column { body }
+}
+
+glyph LandingApp on Site theme SiteTheme { SiteFoot }
+```
+
+`const` and theme tokens are scalar literals (`String`, `Int`, `Float`, `Bool`). A `dark` block may only override tokens the theme already declares, and the override's type matches the base token. A const is inlined in view IR. A theme reference is not inlined, because the renderer chooses the light value or the dark override:
+
+```json
+{ "$theme": "SiteTheme", "$key": "ink" }
+```
+
+`below(px)` records `{ "px": 760, …keys }` on the style object's `below` array. `px` is an integer greater than 0. The same breakpoint twice in one block is an error. A `below` block does not contain another `below`.
+
+Named `style Name` is lowered once. At an element, inline keys replace the same keys; `hover` / `pressed` / `focused` / `disabled` and `below` entries with the same `px` merge, and the inline key wins.
+
+View parameters are checked against the declared type (`Int` is accepted for `Float`). A default is a literal or a const. Inside the view the parameter is a bare name and lowers to `{ "$var": "heading" }`, not `$state`. `for` accepts the existing `$item` spelling and a bare `item`. `item.label` is a field of the list element when that element is a declared struct.
+
+`slot body` must be placed exactly once by a bare `body` with no props and no children. A call must fill every slot with a child named that slot (`body: Row { … }`). The hole is `{ "$slot": "body" }`. The filler is the child with `"$fills": "body"`.
+
+Style keys added here, in addition to the C.5 set:
+
+| Key | Value |
+| --- | --- |
+| `font` | string |
+| `line_height` | float ratio, or int px; both must be > 0. Omitted means absent. Auto-scale is the renderer's job |
+| `letter_spacing` | finite em ratio, negative allowed |
+| `transform` | `uppercase`, `lowercase`, `capitalize`, `none` |
+| `radius` | int px >= 0 |
+| `border` | `{ width, color }`, both required |
+| `decoration` | `none`, `underline` |
+| `whitespace` | `normal`, `pre`, `pre_wrap`, `nowrap` |
+| `opacity` | number from 0 through 1 |
+| `margin` | same shape as `padding`; `x: auto` expands to left and right `"auto"` |
+| `position` | `static`, `sticky` |
+| `top` | int px |
+| `wrap` | bool |
+| `columns` | non-empty list of fr shares >= 0 (`Int` stays an int) |
+| `direction` | `row`, `column` |
+
+`Grid` and `Link` are not compiler builtins. grapheme-ui's catalog owns `Grid(columns: [fr…])` and `Link` with optional children (`children: true`), where `label` is the accessible name when children are present. Core only type-checks whatever catalog the host loads, and it records `columns` as style data.
+
+Compiler view IR stays `grapheme-ui/2`. The new fields are additive and omitted when empty: `MirProgram.consts`, `themes`, `named_styles`; `MirUiGlyph.theme`; `MirView.params`, `slots`; `MirViewNode.$slot`, `$fills`.
+
+**Implementation status (rollout step 2 + C.7 + TextField):** the element grammar (named children, positional content, props, view references, rule 1's rejection of steps and module calls), rules 2–4, 6 and 7 (`if` / `else` / `for`, including `for $item, $index`) for `on Store` views, with a built-in catalog of `Column`, `Row`, `Text`, `Button` and `TextField` (`change` supplies `value: String`). A view `if` condition must be `Bool`. Nested `for` bodies see outer items; shadowing an outer binding is a compile error. Unnamed `if` / `for` keys use a `$if` / `$for` segment. `for` keys must be a non-empty string or number (`/` and `#` escaped); duplicates fail the render. Compiler `--emit view-ir` is `grapheme-ui/2` because it still contains `$if` / `$for` nodes. Expanded session trees stay `grapheme-ui/1`. Style blocks (rule 5) type-check: `width` and `height` (`fill`, `hug`, or px; `full` is `fill`), `min` / `max`, `padding`, `gap`, `align`, `justify`, `fill`, `color`, `size` and `weight`. A bare identifier is resolved by the property's expected type (a theme role in a colour slot, an enum variant in an enum slot) and recorded as data (`{ "$role": "bg" }`, `"center"`). Interaction states are nested blocks. View params, slots, consts, themes, named styles and `below` are Part C.8 (adopted 2026-12-17). Not yet: `VirtualList`, `transient state` on views, registry stores in scope, and recursion beyond eager inlining.
 
 ## Part D — Events and delegates
 

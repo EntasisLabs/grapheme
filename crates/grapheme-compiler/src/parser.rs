@@ -170,6 +170,11 @@ fn parse_program(pair: Pair<Rule>, state: &mut ParseState) -> Result<Program, Gr
                         definitions.push(Definition::StateMachine(parse_state_machine_def(def)?))
                     }
                     Rule::store_def => definitions.push(Definition::Store(parse_store_def(def)?)),
+                    Rule::const_def => definitions.push(Definition::Const(parse_const_def(def)?)),
+                    Rule::theme_def => definitions.push(Definition::Theme(parse_theme_def(def)?)),
+                    Rule::style_def => {
+                        definitions.push(Definition::NamedStyle(parse_named_style(def)?))
+                    }
                     Rule::view_def => definitions.push(Definition::View(parse_view_def(def)?)),
                     Rule::tag_def => definitions.push(Definition::Tag(parse_tag_def(def)?)),
                     Rule::using_decl => definitions.push(Definition::Using(parse_using_decl(def)?)),
@@ -221,10 +226,27 @@ fn parse_glyph(pair: Pair<Rule>, state: &mut ParseState) -> Result<GlyphDef, Gra
             .ok_or_else(|| GraphemeError::parse_error(format!("glyph '{name}' missing store")))?
             .as_str()
             .to_string();
-        let body = inner.next().ok_or_else(|| {
+        let next = inner.next().ok_or_else(|| {
             GraphemeError::parse_error(format!("glyph '{name}' on {store} missing body"))
         })?;
-        return parse_ui_glyph(name, store, body);
+        let (theme, body) = if next.as_rule() == Rule::kw_theme {
+            let theme = inner
+                .next()
+                .ok_or_else(|| {
+                    GraphemeError::parse_error(format!("glyph '{name}' is missing its theme name"))
+                })?
+                .as_str()
+                .to_string();
+            let body = inner.next().ok_or_else(|| {
+                GraphemeError::parse_error(format!(
+                    "glyph '{name}' on {store} theme {theme} missing body"
+                ))
+            })?;
+            (Some(theme), body)
+        } else {
+            (None, next)
+        };
+        return parse_ui_glyph(name, store, theme, body);
     }
 
     // Workflow glyph: the first inner after the name is already a pipeline (or more follow).
@@ -242,6 +264,7 @@ fn parse_glyph(pair: Pair<Rule>, state: &mut ParseState) -> Result<GlyphDef, Gra
     Ok(GlyphDef {
         name,
         store: None,
+        theme: None,
         expose: Vec::new(),
         root: None,
         pipelines,
@@ -251,6 +274,7 @@ fn parse_glyph(pair: Pair<Rule>, state: &mut ParseState) -> Result<GlyphDef, Gra
 fn parse_ui_glyph(
     glyph: String,
     store: String,
+    theme: Option<String>,
     body: Pair<Rule>,
 ) -> Result<GlyphDef, GraphemeError> {
     let mut expose = Vec::new();
@@ -291,9 +315,141 @@ fn parse_ui_glyph(
     Ok(GlyphDef {
         name: glyph,
         store: Some(store),
+        theme,
         expose,
         root: Some(root),
         pipelines: Vec::new(),
+    })
+}
+
+fn parse_const_def(pair: Pair<Rule>) -> Result<crate::ast::ConstDef, GraphemeError> {
+    let mut name = None;
+    let mut value = None;
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::ident => name = Some(part.as_str().to_string()),
+            Rule::const_literal => value = Some(parse_const_literal(part)?),
+            _ => {}
+        }
+    }
+    let name = name.unwrap_or_default();
+    let value = value.ok_or_else(|| {
+        GraphemeError::parse_error(format!("const '{name}' is missing a literal"))
+    })?;
+    Ok(crate::ast::ConstDef { name, value })
+}
+
+fn parse_const_literal(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
+    let inner = pair.into_inner().next().ok_or_else(|| {
+        GraphemeError::parse_error("const value is missing a literal".to_string())
+    })?;
+    parse_value_atom(inner)
+}
+
+fn parse_theme_def(pair: Pair<Rule>) -> Result<crate::ast::ThemeDef, GraphemeError> {
+    let mut name = None;
+    let mut tokens: Vec<crate::ast::ThemeToken> = Vec::new();
+    let mut saw_dark = false;
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::ident if name.is_none() => name = Some(part.as_str().to_string()),
+            Rule::theme_item => {
+                for inner in part.into_inner() {
+                    match inner.as_rule() {
+                        Rule::theme_dark => {
+                            if saw_dark {
+                                return Err(GraphemeError::parse_error(
+                                    "theme dark override is given more than once".to_string(),
+                                ));
+                            }
+                            saw_dark = true;
+                            parse_theme_dark(inner, &mut tokens)?;
+                        }
+                        Rule::theme_token => {
+                            let (token_name, value) = parse_theme_token(inner)?;
+                            if tokens.iter().any(|token| token.name == token_name) {
+                                return Err(GraphemeError::parse_error(format!(
+                                    "theme token '{token_name}' is given more than once"
+                                )));
+                            }
+                            tokens.push(crate::ast::ThemeToken {
+                                name: token_name,
+                                value,
+                                dark: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(crate::ast::ThemeDef {
+        name: name.unwrap_or_default(),
+        tokens,
+    })
+}
+
+fn parse_theme_dark(
+    pair: Pair<Rule>,
+    tokens: &mut [crate::ast::ThemeToken],
+) -> Result<(), GraphemeError> {
+    for part in pair.into_inner() {
+        if part.as_rule() != Rule::theme_token {
+            continue;
+        }
+        let (name, value) = parse_theme_token(part)?;
+        let Some(token) = tokens.iter_mut().find(|token| token.name == name) else {
+            return Err(GraphemeError::parse_error(format!(
+                "theme dark override '{name}' is not a token of this theme"
+            )));
+        };
+        if token.dark.is_some() {
+            return Err(GraphemeError::parse_error(format!(
+                "theme dark override '{name}' is given more than once"
+            )));
+        }
+        token.dark = Some(value);
+    }
+    Ok(())
+}
+
+fn parse_theme_token(pair: Pair<Rule>) -> Result<(String, Value), GraphemeError> {
+    let mut name = None;
+    let mut value = None;
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::ident => name = Some(part.as_str().to_string()),
+            Rule::const_literal => value = Some(parse_const_literal(part)?),
+            _ => {}
+        }
+    }
+    match (name, value) {
+        (Some(name), Some(value)) => Ok((name, value)),
+        _ => Err(GraphemeError::parse_error(
+            "theme token is missing a name or a literal".to_string(),
+        )),
+    }
+}
+
+fn parse_named_style(pair: Pair<Rule>) -> Result<crate::ast::NamedStyleDef, GraphemeError> {
+    let mut name = None;
+    let mut items = Vec::new();
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::ident if name.is_none() => name = Some(part.as_str().to_string()),
+            Rule::style_item => {
+                for inner in part.into_inner() {
+                    push_style_item(&mut items, inner)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(crate::ast::NamedStyleDef {
+        name: name.unwrap_or_default(),
+        style: crate::ast::ViewStyle { items },
     })
 }
 
@@ -350,11 +506,15 @@ fn parse_struct_def(pair: Pair<Rule>) -> Result<StructDef, GraphemeError> {
 fn parse_view_def(pair: Pair<Rule>) -> Result<ViewDef, GraphemeError> {
     let mut name = None;
     let mut store = None;
+    let mut params = Vec::new();
+    let mut slots = Vec::new();
     let mut roots = Vec::new();
     for p in pair.into_inner() {
         match p.as_rule() {
             Rule::ident if name.is_none() => name = Some(p.as_str().to_string()),
             Rule::ident => store = Some(p.as_str().to_string()),
+            Rule::view_params => params = parse_view_params(p)?,
+            Rule::slot_decl => slots.push(parse_slot_decl(p)?),
             Rule::view_element => roots.push(parse_view_element(p)?),
             _ => {}
         }
@@ -368,8 +528,53 @@ fn parse_view_def(pair: Pair<Rule>) -> Result<ViewDef, GraphemeError> {
     Ok(ViewDef {
         name,
         store,
+        params,
+        slots,
         root: roots.remove(0),
     })
+}
+
+fn parse_view_params(pair: Pair<Rule>) -> Result<Vec<crate::ast::ViewParam>, GraphemeError> {
+    let mut params: Vec<crate::ast::ViewParam> = Vec::new();
+    for param in pair.into_inner() {
+        if param.as_rule() != Rule::view_param {
+            continue;
+        }
+        let mut name = None;
+        let mut type_ref = None;
+        let mut default = None;
+        for part in param.into_inner() {
+            match part.as_rule() {
+                Rule::ident => name = Some(part.as_str().to_string()),
+                Rule::type_ref => type_ref = Some(parse_type_ref(part)?),
+                Rule::value => default = Some(parse_value(part)?),
+                _ => {}
+            }
+        }
+        let name = name.ok_or_else(|| {
+            GraphemeError::parse_error("view parameter is missing a name".to_string())
+        })?;
+        if params.iter().any(|param| param.name == name) {
+            return Err(GraphemeError::parse_error(format!(
+                "view parameter '{name}' is declared more than once"
+            )));
+        }
+        params.push(crate::ast::ViewParam {
+            name,
+            type_ref: type_ref.ok_or_else(|| {
+                GraphemeError::parse_error("view parameter is missing a type".to_string())
+            })?,
+            default,
+        });
+    }
+    Ok(params)
+}
+
+fn parse_slot_decl(pair: Pair<Rule>) -> Result<String, GraphemeError> {
+    pair.into_inner()
+        .find(|part| part.as_rule() == Rule::ident)
+        .map(|part| part.as_str().to_string())
+        .ok_or_else(|| GraphemeError::parse_error("slot is missing a name".to_string()))
 }
 
 fn parse_view_element(pair: Pair<Rule>) -> Result<ViewElement, GraphemeError> {
@@ -402,6 +607,7 @@ fn empty_view_element() -> ViewElement {
         events: Vec::new(),
         children: Vec::new(),
         style: None,
+        style_ref: None,
         condition: None,
         else_children: Vec::new(),
         repeat: None,
@@ -413,9 +619,10 @@ fn parse_view_body_children(
     events: &mut Vec<crate::ast::ViewEvent>,
     children: &mut Vec<ViewElement>,
     style: &mut Option<crate::ast::ViewStyle>,
+    style_ref: &mut Option<String>,
 ) -> Result<(), GraphemeError> {
     for item in body.into_inner() {
-        take_view_body_item(item, events, children, style)?;
+        take_view_body_item(item, events, children, style, style_ref)?;
     }
     Ok(())
 }
@@ -425,6 +632,7 @@ fn take_view_body_item(
     events: &mut Vec<crate::ast::ViewEvent>,
     children: &mut Vec<ViewElement>,
     style: &mut Option<crate::ast::ViewStyle>,
+    style_ref: &mut Option<String>,
 ) -> Result<(), GraphemeError> {
     match item.as_rule() {
         Rule::view_event => events.push(parse_view_event(item)?),
@@ -439,6 +647,20 @@ fn take_view_body_item(
             }
             *style = Some(parse_style_block(item)?);
         }
+        Rule::style_ref => {
+            if style_ref.is_some() {
+                return Err(GraphemeError::parse_error(
+                    "named style is given more than once".to_string(),
+                ));
+            }
+            *style_ref = Some(parse_style_ref(item)?);
+        }
+        Rule::slot_decl => {
+            return Err(GraphemeError::parse_error(
+                "slot declarations belong on the view; place a slot by writing its bare name"
+                    .to_string(),
+            ));
+        }
         Rule::view_step => {
             return Err(GraphemeError::parse_error(format!(
                 "a view contains elements only; '{}' is a pipeline step or module call",
@@ -447,7 +669,7 @@ fn take_view_body_item(
         }
         Rule::view_child => {
             for inner in item.into_inner() {
-                take_view_body_item(inner, events, children, style)?;
+                take_view_body_item(inner, events, children, style, style_ref)?;
             }
         }
         _ => {}
@@ -482,9 +704,44 @@ fn push_style_item(
             let (name, value) = parse_style_prop(pair)?;
             items.push(crate::ast::ViewStyleItem::Prop(name, value));
         }
+        Rule::style_below => items.push(crate::ast::ViewStyleItem::Below(parse_style_below(pair)?)),
         _ => {}
     }
     Ok(())
+}
+
+fn parse_style_ref(pair: Pair<Rule>) -> Result<String, GraphemeError> {
+    pair.into_inner()
+        .find(|part| part.as_rule() == Rule::ident)
+        .map(|part| part.as_str().to_string())
+        .ok_or_else(|| GraphemeError::parse_error("named style is missing its name".to_string()))
+}
+
+fn parse_style_below(pair: Pair<Rule>) -> Result<crate::ast::ViewStyleBelow, GraphemeError> {
+    let mut px = None;
+    let mut items = Vec::new();
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::int_lit => {
+                px = Some(part.as_str().parse::<i64>().map_err(|_| {
+                    GraphemeError::parse_error(format!(
+                        "below({}) is not an integer breakpoint",
+                        part.as_str()
+                    ))
+                })?);
+            }
+            Rule::style_below_item => {
+                for inner in part.into_inner() {
+                    push_style_item(&mut items, inner)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    let px = px.ok_or_else(|| {
+        GraphemeError::parse_error("below() is missing its breakpoint".to_string())
+    })?;
+    Ok(crate::ast::ViewStyleBelow { px, items })
 }
 
 fn parse_style_state(pair: Pair<Rule>) -> Result<crate::ast::ViewStyleState, GraphemeError> {
@@ -547,6 +804,7 @@ fn parse_view_prim(pair: Pair<Rule>) -> Result<ViewElement, GraphemeError> {
                 &mut element.events,
                 &mut element.children,
                 &mut element.style,
+                &mut element.style_ref,
             )?,
             _ => {}
         }
@@ -588,8 +846,9 @@ fn parse_if_body(body: Pair<Rule>, which: &str) -> Result<Vec<ViewElement>, Grap
     let mut events = Vec::new();
     let mut children = Vec::new();
     let mut style = None;
-    parse_view_body_children(body, &mut events, &mut children, &mut style)?;
-    if !events.is_empty() || style.is_some() {
+    let mut style_ref = None;
+    parse_view_body_children(body, &mut events, &mut children, &mut style, &mut style_ref)?;
+    if !events.is_empty() || style.is_some() || style_ref.is_some() {
         return Err(GraphemeError::parse_error(format!(
             "{which} {{ … }} may only contain elements"
         )));
@@ -610,6 +869,11 @@ fn parse_view_for(pair: Pair<Rule>) -> Result<ViewElement, GraphemeError> {
                 element.child_name = Some(p.into_inner().next().unwrap().as_str().to_string())
             }
             Rule::ident => names.push(p.as_str().to_string()),
+            Rule::for_binding => {
+                if let Some(ident) = p.into_inner().find(|part| part.as_rule() == Rule::ident) {
+                    names.push(ident.as_str().to_string());
+                }
+            }
             Rule::value if source.is_none() => source = Some(parse_value(p)?),
             Rule::value if key.is_none() => key = Some(parse_value(p)?),
             Rule::view_body => {
@@ -2236,6 +2500,14 @@ fn parse_value_expr(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
     }
 }
 
+fn parse_path(pair: Pair<Rule>) -> String {
+    pair.into_inner()
+        .filter(|part| part.as_rule() == Rule::ident)
+        .map(|part| part.as_str())
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 fn parse_value_atom(inner: Pair<Rule>) -> Result<Value, GraphemeError> {
     match inner.as_rule() {
         Rule::paren_value => parse_value_expr(inner),
@@ -2249,6 +2521,7 @@ fn parse_value_atom(inner: Pair<Rule>) -> Result<Value, GraphemeError> {
             let name = inner.as_str().trim_start_matches('$').to_string();
             Ok(Value::Variable(name))
         }
+        Rule::path_value => Ok(Value::Path(parse_path(inner))),
         Rule::symbol_lit => Ok(Value::Symbol(inner.as_str().to_string())),
         Rule::list_value => {
             let items = inner

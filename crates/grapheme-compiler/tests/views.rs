@@ -1117,8 +1117,8 @@ fn style_resolves_identifiers_by_expected_type() {
             "length >= 0",
         ),
         (
-            r#"view V on Counter { Text("a") { style { radius: 3 } } }"#,
-            "style has no property 'radius'",
+            r#"view V on Counter { Text("a") { style { blur: 3 } } }"#,
+            "style has no property 'blur'",
         ),
         (
             r#"view V on Counter { Text("a") { style { hover: accent } } }"#,

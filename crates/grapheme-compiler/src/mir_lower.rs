@@ -77,6 +77,9 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
         stores: hir.stores.iter().map(|s| lower_store(hir, s)).collect(),
         views: hir.views.clone(),
         ui_glyphs: hir.ui_glyphs.clone(),
+        consts: hir.consts.clone(),
+        themes: hir.themes.clone(),
+        named_styles: hir.named_styles.clone(),
         errors: hir
             .error_defs
             .iter()

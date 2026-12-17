@@ -674,6 +674,8 @@ pub enum Color {
     Rgba(Rgba),
     /// `{ "$role": name }`.
     Role(Interned),
+    /// `{ "$theme": name, "$key": key }` — a theme token, not a painted colour.
+    Theme { theme: Interned, key: Interned },
 }
 
 impl Color {
@@ -681,7 +683,15 @@ impl Color {
     pub fn role<'a>(&self, tree: &'a EvalTree) -> Option<&'a str> {
         match self {
             Self::Role(id) => Some(tree.resolve(*id)),
-            Self::Rgba(_) => None,
+            Self::Rgba(_) | Self::Theme { .. } => None,
+        }
+    }
+
+    /// Theme name and token key, when this colour is a theme reference.
+    pub fn theme<'a>(&self, tree: &'a EvalTree) -> Option<(&'a str, &'a str)> {
+        match self {
+            Self::Theme { theme, key } => Some((tree.resolve(*theme), tree.resolve(*key))),
+            Self::Rgba(_) | Self::Role(_) => None,
         }
     }
 
@@ -693,6 +703,10 @@ impl Color {
                 map.insert("$role".to_string(), JsonValue::from(intern.resolve(*role)));
                 JsonValue::Object(map)
             }
+            Self::Theme { theme, key } => serde_json::json!({
+                "$theme": intern.resolve(*theme),
+                "$key": intern.resolve(*key),
+            }),
         }
     }
 }
@@ -855,6 +869,52 @@ pub struct StyleSlots {
     pub pressed: Option<Box<StyleSlots>>,
     pub focused: Option<Box<StyleSlots>>,
     pub disabled: Option<Box<StyleSlots>>,
+    pub font: Option<Interned>,
+    pub line_height: Option<StyleNumber>,
+    pub letter_spacing: Option<StyleNumber>,
+    pub transform: Option<Interned>,
+    pub radius: Option<StyleNumber>,
+    pub border: Option<StyleBorder>,
+    pub decoration: Option<Interned>,
+    pub whitespace: Option<Interned>,
+    pub opacity: Option<StyleNumber>,
+    pub margin: Option<StyleMargin>,
+    pub position: Option<Interned>,
+    pub top: Option<StyleNumber>,
+    pub wrap: Option<bool>,
+    pub columns: Option<Vec<StyleNumber>>,
+    pub direction: Option<Interned>,
+    pub below: Vec<StyleBelow>,
+}
+
+/// `border: { width, color }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleBorder {
+    pub width: StyleNumber,
+    pub color: Color,
+}
+
+/// A length, or `auto` on a horizontal margin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StyleLength {
+    Px(StyleNumber),
+    Auto,
+}
+
+/// `margin` after `x` / `y` have been expanded to edges.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StyleMargin {
+    pub top: Option<StyleLength>,
+    pub right: Option<StyleLength>,
+    pub bottom: Option<StyleLength>,
+    pub left: Option<StyleLength>,
+}
+
+/// `below(px) { … }`. `style` holds the keys that apply at that max width.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleBelow {
+    pub px: i64,
+    pub style: StyleSlots,
 }
 
 impl StyleSlots {
@@ -911,6 +971,120 @@ impl StyleSlots {
         if let Some(width) = self.width {
             map.insert("width".to_string(), width.to_json());
         }
+        if !self.below.is_empty() {
+            map.insert(
+                "below".to_string(),
+                JsonValue::Array(
+                    self.below
+                        .iter()
+                        .map(|below| {
+                            let mut object = below
+                                .style
+                                .to_json(intern)
+                                .as_object()
+                                .cloned()
+                                .unwrap_or_default();
+                            object.insert("px".to_string(), JsonValue::from(below.px));
+                            JsonValue::Object(object)
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(border) = &self.border {
+            map.insert(
+                "border".to_string(),
+                serde_json::json!({
+                    "width": border.width.to_json(),
+                    "color": border.color.to_json(intern),
+                }),
+            );
+        }
+        if let Some(columns) = &self.columns {
+            map.insert(
+                "columns".to_string(),
+                JsonValue::Array(columns.iter().copied().map(StyleNumber::to_json).collect()),
+            );
+        }
+        if let Some(decoration) = self.decoration {
+            map.insert(
+                "decoration".to_string(),
+                JsonValue::from(intern.resolve(decoration)),
+            );
+        }
+        if let Some(direction) = self.direction {
+            map.insert(
+                "direction".to_string(),
+                JsonValue::from(intern.resolve(direction)),
+            );
+        }
+        if let Some(font) = self.font {
+            map.insert("font".to_string(), JsonValue::from(intern.resolve(font)));
+        }
+        if let Some(letter_spacing) = self.letter_spacing {
+            map.insert("letter_spacing".to_string(), letter_spacing.to_json());
+        }
+        if let Some(line_height) = self.line_height {
+            map.insert("line_height".to_string(), line_height.to_json());
+        }
+        if let Some(margin) = self.margin {
+            map.insert("margin".to_string(), margin.to_json());
+        }
+        if let Some(opacity) = self.opacity {
+            map.insert("opacity".to_string(), opacity.to_json());
+        }
+        if let Some(position) = self.position {
+            map.insert(
+                "position".to_string(),
+                JsonValue::from(intern.resolve(position)),
+            );
+        }
+        if let Some(radius) = self.radius {
+            map.insert("radius".to_string(), radius.to_json());
+        }
+        if let Some(top) = self.top {
+            map.insert("top".to_string(), top.to_json());
+        }
+        if let Some(transform) = self.transform {
+            map.insert(
+                "transform".to_string(),
+                JsonValue::from(intern.resolve(transform)),
+            );
+        }
+        if let Some(whitespace) = self.whitespace {
+            map.insert(
+                "whitespace".to_string(),
+                JsonValue::from(intern.resolve(whitespace)),
+            );
+        }
+        if let Some(wrap) = self.wrap {
+            map.insert("wrap".to_string(), JsonValue::from(wrap));
+        }
+        JsonValue::Object(map)
+    }
+}
+
+impl StyleLength {
+    fn to_json(self) -> JsonValue {
+        match self {
+            Self::Px(length) => length.to_json(),
+            Self::Auto => JsonValue::from("auto"),
+        }
+    }
+}
+
+impl StyleMargin {
+    fn to_json(self) -> JsonValue {
+        let mut map = Map::new();
+        let mut put = |name: &str, value: Option<StyleLength>| {
+            if let Some(value) = value {
+                map.insert(name.to_string(), value.to_json());
+            }
+        };
+        put("top", self.top);
+        put("right", self.right);
+        put("bottom", self.bottom);
+        put("left", self.left);
         JsonValue::Object(map)
     }
 }
@@ -1013,6 +1187,14 @@ fn tagged_enum(
 }
 
 fn try_style(map: &Map<String, JsonValue>, intern: &mut StringInterner) -> Option<StyleSlots> {
+    try_style_inner(map, intern, true)
+}
+
+fn try_style_inner(
+    map: &Map<String, JsonValue>,
+    intern: &mut StringInterner,
+    allow_below: bool,
+) -> Option<StyleSlots> {
     let mut style = StyleSlots::default();
     for (key, value) in map {
         match key.as_str() {
@@ -1028,14 +1210,124 @@ fn try_style(map: &Map<String, JsonValue>, intern: &mut StringInterner) -> Optio
             "color" => style.color = Some(parse_color(value, intern)?),
             "size" => style.size = Some(StyleNumber::from_json(value)?),
             "weight" => style.weight = Some(parse_weight(value, intern)?),
-            "hover" => style.hover = Some(Box::new(try_style(value.as_object()?, intern)?)),
-            "pressed" => style.pressed = Some(Box::new(try_style(value.as_object()?, intern)?)),
-            "focused" => style.focused = Some(Box::new(try_style(value.as_object()?, intern)?)),
-            "disabled" => style.disabled = Some(Box::new(try_style(value.as_object()?, intern)?)),
+            "hover" => {
+                style.hover = Some(Box::new(try_style_inner(
+                    value.as_object()?,
+                    intern,
+                    false,
+                )?))
+            }
+            "pressed" => {
+                style.pressed = Some(Box::new(try_style_inner(
+                    value.as_object()?,
+                    intern,
+                    false,
+                )?))
+            }
+            "focused" => {
+                style.focused = Some(Box::new(try_style_inner(
+                    value.as_object()?,
+                    intern,
+                    false,
+                )?))
+            }
+            "disabled" => {
+                style.disabled = Some(Box::new(try_style_inner(
+                    value.as_object()?,
+                    intern,
+                    false,
+                )?))
+            }
+            "font" => style.font = Some(intern.intern(value.as_str()?)),
+            "line_height" => style.line_height = Some(StyleNumber::from_json(value)?),
+            "letter_spacing" => style.letter_spacing = Some(StyleNumber::from_json(value)?),
+            "transform" => style.transform = Some(intern.intern(value.as_str()?)),
+            "radius" => style.radius = Some(StyleNumber::from_json(value)?),
+            "border" => style.border = Some(parse_border(value, intern)?),
+            "decoration" => style.decoration = Some(intern.intern(value.as_str()?)),
+            "whitespace" => style.whitespace = Some(intern.intern(value.as_str()?)),
+            "opacity" => style.opacity = Some(StyleNumber::from_json(value)?),
+            "margin" => style.margin = Some(parse_margin(value)?),
+            "position" => style.position = Some(intern.intern(value.as_str()?)),
+            "top" => style.top = Some(StyleNumber::from_json(value)?),
+            "wrap" => style.wrap = Some(value.as_bool()?),
+            "columns" => style.columns = Some(parse_columns(value)?),
+            "direction" => style.direction = Some(intern.intern(value.as_str()?)),
+            "below" if allow_below => style.below = parse_below(value, intern)?,
             _ => return None,
         }
     }
     Some(style)
+}
+
+fn parse_border(value: &JsonValue, intern: &mut StringInterner) -> Option<StyleBorder> {
+    let map = value.as_object()?;
+    Some(StyleBorder {
+        width: StyleNumber::from_json(map.get("width")?)?,
+        color: parse_color(map.get("color")?, intern)?,
+    })
+}
+
+fn parse_margin(value: &JsonValue) -> Option<StyleMargin> {
+    if let Some(number) = StyleNumber::from_json(value) {
+        let length = StyleLength::Px(number);
+        return Some(StyleMargin {
+            top: Some(length),
+            right: Some(length),
+            bottom: Some(length),
+            left: Some(length),
+        });
+    }
+    let map = value.as_object()?;
+    let mut margin = StyleMargin::default();
+    for (key, value) in map {
+        let length = parse_margin_length(value)?;
+        match key.as_str() {
+            "top" => margin.top = Some(length),
+            "right" => margin.right = Some(length),
+            "bottom" => margin.bottom = Some(length),
+            "left" => margin.left = Some(length),
+            _ => return None,
+        }
+    }
+    if margin.top.is_none()
+        && margin.right.is_none()
+        && margin.bottom.is_none()
+        && margin.left.is_none()
+    {
+        return None;
+    }
+    Some(margin)
+}
+
+fn parse_margin_length(value: &JsonValue) -> Option<StyleLength> {
+    if value.as_str() == Some("auto") {
+        return Some(StyleLength::Auto);
+    }
+    StyleNumber::from_json(value).map(StyleLength::Px)
+}
+
+fn parse_columns(value: &JsonValue) -> Option<Vec<StyleNumber>> {
+    let items = value.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    items.iter().map(StyleNumber::from_json).collect()
+}
+
+fn parse_below(value: &JsonValue, intern: &mut StringInterner) -> Option<Vec<StyleBelow>> {
+    let mut out = Vec::new();
+    for item in value.as_array()? {
+        let map = item.as_object()?;
+        let px = map.get("px")?.as_i64()?;
+        let mut rest = map.clone();
+        rest.remove("px");
+        out.push(StyleBelow {
+            px,
+            style: try_style_inner(&rest, intern, false)?,
+        });
+    }
+    Some(out)
 }
 
 fn parse_size(value: &JsonValue) -> Option<StyleSize> {
@@ -1092,6 +1384,15 @@ fn parse_padding(value: &JsonValue) -> Option<StylePadding> {
 
 fn parse_color(value: &JsonValue, intern: &mut StringInterner) -> Option<Color> {
     if let Some(map) = value.as_object() {
+        if let (Some(theme), Some(key)) = (
+            map.get("$theme").and_then(JsonValue::as_str),
+            map.get("$key").and_then(JsonValue::as_str),
+        ) {
+            return Some(Color::Theme {
+                theme: intern.intern(theme),
+                key: intern.intern(key),
+            });
+        }
         return tagged_color(map, intern);
     }
     let text = value.as_str()?;
@@ -1363,6 +1664,30 @@ mod tests {
         };
         assert_eq!((rgba.r, rgba.g, rgba.b, rgba.a), (0xaa, 0xbb, 0xcc, 255));
         assert_eq!(intern.resolve(rgba.literal), "#abc");
+    }
+
+    #[test]
+    fn adopted_style_keys_round_trip() {
+        let style = json!({
+            "font": "IBM Plex Sans",
+            "line_height": 1.15,
+            "letter_spacing": -0.02,
+            "transform": "uppercase",
+            "radius": 2,
+            "border": { "width": 1, "color": "#1f3528" },
+            "decoration": "none",
+            "whitespace": "pre",
+            "opacity": 0.8,
+            "margin": { "left": "auto", "right": "auto" },
+            "position": "sticky",
+            "top": 0,
+            "wrap": true,
+            "columns": [1.4, 1],
+            "direction": "column",
+            "color": { "$theme": "SiteTheme", "$key": "ink" },
+            "below": [{ "px": 760, "width": "fill" }]
+        });
+        assert_eq!(round_trip(&style), style);
     }
 
     #[test]

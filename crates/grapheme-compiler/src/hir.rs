@@ -24,6 +24,12 @@ pub struct HirProgram {
     pub views: Vec<grapheme_artifact::MirView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ui_glyphs: Vec<grapheme_artifact::MirUiGlyph>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consts: Vec<grapheme_artifact::MirConst>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<grapheme_artifact::MirTheme>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_styles: Vec<grapheme_artifact::MirNamedStyle>,
     /// User `error` declarations. `message: String` is present even when the
     /// source left it implicit. Built-ins are not repeated here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -209,6 +215,9 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Enum(_)
             | Definition::StateMachine(_)
             | Definition::Store(_)
+            | Definition::Const(_)
+            | Definition::Theme(_)
+            | Definition::NamedStyle(_)
             | Definition::View(_)
             | Definition::Tag(_)
             | Definition::Using(_)
@@ -479,6 +488,9 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Enum(_)
             | Definition::StateMachine(_)
             | Definition::Store(_)
+            | Definition::Const(_)
+            | Definition::Theme(_)
+            | Definition::NamedStyle(_)
             | Definition::View(_)
             | Definition::Tag(_)
             | Definition::Using(_)
@@ -495,15 +507,23 @@ pub(crate) fn lower_from_ast_with_catalog(
         &state_machines,
         &mut executable_defs,
     )?;
-    let mut views =
-        crate::views::lower_views(program, &stores, &executable_defs, &enum_defs, catalog)?;
+    let mut lowered = crate::views::lower_views(
+        program,
+        &stores,
+        &executable_defs,
+        &enum_defs,
+        &struct_defs,
+        catalog,
+    )?;
     let ui_glyphs = crate::views::lower_ui_glyphs(
         program,
         &stores,
         &executable_defs,
         &enum_defs,
-        &mut views,
+        &struct_defs,
+        &mut lowered.views,
         catalog,
+        &lowered.named_styles,
     )?;
 
     let mut capabilities = executable_defs
@@ -580,8 +600,11 @@ pub(crate) fn lower_from_ast_with_catalog(
         executable_defs,
         capabilities,
         stores,
-        views,
+        views: lowered.views,
         ui_glyphs,
+        consts: lowered.consts,
+        themes: lowered.themes,
+        named_styles: lowered.named_styles,
         error_defs,
         tag_bindings,
     })
@@ -1043,6 +1066,11 @@ pub(crate) fn value_to_json(value: &Value) -> JsonValue {
         Value::Symbol(name) => {
             let mut object = Map::new();
             object.insert("$symbol".to_string(), JsonValue::from(name.clone()));
+            JsonValue::Object(object)
+        }
+        Value::Path(path) => {
+            let mut object = Map::new();
+            object.insert("$path".to_string(), JsonValue::from(path.clone()));
             JsonValue::Object(object)
         }
         Value::List(items) => JsonValue::Array(items.iter().map(value_to_json).collect()),
