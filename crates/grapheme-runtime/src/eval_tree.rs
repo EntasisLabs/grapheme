@@ -674,8 +674,24 @@ pub enum Color {
     Rgba(Rgba),
     /// `{ "$role": name }`.
     Role(Interned),
-    /// `{ "$theme": name, "$key": key }` — a theme token, not a painted colour.
-    Theme { theme: Interned, key: Interned },
+}
+
+/// A `{ "$theme", "$key" }` colour. Kept off [`Color`] so hosts that match
+/// `Color` exhaustively (grapheme-ui 0.4) still build. The view IR is the
+/// source of truth; this is only the evaluated-tree copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemePaint {
+    pub theme: Interned,
+    pub key: Interned,
+}
+
+impl ThemePaint {
+    fn to_json(&self, intern: &StringInterner) -> JsonValue {
+        serde_json::json!({
+            "$theme": intern.resolve(self.theme),
+            "$key": intern.resolve(self.key),
+        })
+    }
 }
 
 impl Color {
@@ -683,15 +699,7 @@ impl Color {
     pub fn role<'a>(&self, tree: &'a EvalTree) -> Option<&'a str> {
         match self {
             Self::Role(id) => Some(tree.resolve(*id)),
-            Self::Rgba(_) | Self::Theme { .. } => None,
-        }
-    }
-
-    /// Theme name and token key, when this colour is a theme reference.
-    pub fn theme<'a>(&self, tree: &'a EvalTree) -> Option<(&'a str, &'a str)> {
-        match self {
-            Self::Theme { theme, key } => Some((tree.resolve(*theme), tree.resolve(*key))),
-            Self::Rgba(_) | Self::Role(_) => None,
+            Self::Rgba(_) => None,
         }
     }
 
@@ -703,10 +711,6 @@ impl Color {
                 map.insert("$role".to_string(), JsonValue::from(intern.resolve(*role)));
                 JsonValue::Object(map)
             }
-            Self::Theme { theme, key } => serde_json::json!({
-                "$theme": intern.resolve(*theme),
-                "$key": intern.resolve(*key),
-            }),
         }
     }
 }
@@ -862,7 +866,11 @@ pub struct StyleSlots {
     pub align: Option<Interned>,
     pub justify: Option<Interned>,
     pub fill: Option<Color>,
+    /// Set when `fill` is a theme token rather than a role or a hex colour.
+    pub fill_theme: Option<ThemePaint>,
     pub color: Option<Color>,
+    /// Set when `color` is a theme token rather than a role or a hex colour.
+    pub color_theme: Option<ThemePaint>,
     pub size: Option<StyleNumber>,
     pub weight: Option<StyleWeight>,
     pub hover: Option<Box<StyleSlots>>,
@@ -891,7 +899,8 @@ pub struct StyleSlots {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StyleBorder {
     pub width: StyleNumber,
-    pub color: Color,
+    pub color: Option<Color>,
+    pub theme: Option<ThemePaint>,
 }
 
 /// A length, or `auto` on a horizontal margin.
@@ -923,13 +932,17 @@ impl StyleSlots {
         if let Some(align) = self.align {
             map.insert("align".to_string(), JsonValue::from(intern.resolve(align)));
         }
-        if let Some(color) = &self.color {
+        if let Some(theme) = &self.color_theme {
+            map.insert("color".to_string(), theme.to_json(intern));
+        } else if let Some(color) = &self.color {
             map.insert("color".to_string(), color.to_json(intern));
         }
         if let Some(disabled) = &self.disabled {
             map.insert("disabled".to_string(), disabled.to_json(intern));
         }
-        if let Some(fill) = &self.fill {
+        if let Some(theme) = &self.fill_theme {
+            map.insert("fill".to_string(), theme.to_json(intern));
+        } else if let Some(fill) = &self.fill {
             map.insert("fill".to_string(), fill.to_json(intern));
         }
         if let Some(focused) = &self.focused {
@@ -996,7 +1009,9 @@ impl StyleSlots {
                 "border".to_string(),
                 serde_json::json!({
                     "width": border.width.to_json(),
-                    "color": border.color.to_json(intern),
+                    "color": border.theme.as_ref().map(|theme| theme.to_json(intern)).unwrap_or_else(|| {
+                        border.color.as_ref().map(|color| color.to_json(intern)).unwrap_or(JsonValue::Null)
+                    }),
                 }),
             );
         }
@@ -1206,8 +1221,8 @@ fn try_style_inner(
             "gap" => style.gap = Some(StyleNumber::from_json(value)?),
             "align" => style.align = Some(intern.intern(value.as_str()?)),
             "justify" => style.justify = Some(intern.intern(value.as_str()?)),
-            "fill" => style.fill = Some(parse_color(value, intern)?),
-            "color" => style.color = Some(parse_color(value, intern)?),
+            "fill" => assign_paint(&mut style.fill, &mut style.fill_theme, value, intern)?,
+            "color" => assign_paint(&mut style.color, &mut style.color_theme, value, intern)?,
             "size" => style.size = Some(StyleNumber::from_json(value)?),
             "weight" => style.weight = Some(parse_weight(value, intern)?),
             "hover" => {
@@ -1262,9 +1277,39 @@ fn try_style_inner(
 
 fn parse_border(value: &JsonValue, intern: &mut StringInterner) -> Option<StyleBorder> {
     let map = value.as_object()?;
+    let width = StyleNumber::from_json(map.get("width")?)?;
+    let color_value = map.get("color")?;
+    let mut color = None;
+    let mut theme = None;
+    assign_paint(&mut color, &mut theme, color_value, intern)?;
     Some(StyleBorder {
-        width: StyleNumber::from_json(map.get("width")?)?,
-        color: parse_color(map.get("color")?, intern)?,
+        width,
+        color,
+        theme,
+    })
+}
+
+fn assign_paint(
+    slot: &mut Option<Color>,
+    theme: &mut Option<ThemePaint>,
+    value: &JsonValue,
+    intern: &mut StringInterner,
+) -> Option<()> {
+    if let Some(paint) = theme_paint(value, intern) {
+        *theme = Some(paint);
+        return Some(());
+    }
+    *slot = Some(parse_color(value, intern)?);
+    Some(())
+}
+
+fn theme_paint(value: &JsonValue, intern: &mut StringInterner) -> Option<ThemePaint> {
+    let map = value.as_object()?;
+    let theme = map.get("$theme")?.as_str()?;
+    let key = map.get("$key")?.as_str()?;
+    Some(ThemePaint {
+        theme: intern.intern(theme),
+        key: intern.intern(key),
     })
 }
 
@@ -1384,15 +1429,6 @@ fn parse_padding(value: &JsonValue) -> Option<StylePadding> {
 
 fn parse_color(value: &JsonValue, intern: &mut StringInterner) -> Option<Color> {
     if let Some(map) = value.as_object() {
-        if let (Some(theme), Some(key)) = (
-            map.get("$theme").and_then(JsonValue::as_str),
-            map.get("$key").and_then(JsonValue::as_str),
-        ) {
-            return Some(Color::Theme {
-                theme: intern.intern(theme),
-                key: intern.intern(key),
-            });
-        }
         return tagged_color(map, intern);
     }
     let text = value.as_str()?;
