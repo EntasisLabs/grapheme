@@ -36,21 +36,12 @@ jobs:
         with:
           key: cli-ui
 
-      # grapheme-ui 0.4.0 requires grapheme ^0.12.0 and grapheme-artifact 0.6.0.
-      # Workspace crates are 0.13.0, so [patch.crates-io] does not apply and
-      # this build links both generations. Known duplicates are allowed.
-      # A grapheme crate outside that set still fails the job. When
-      # crates/grapheme-cli/Cargo.toml's `grapheme-ui` version moves to a
-      # release that depends on grapheme ^0.13, the duplicate list goes empty
-      # and this step passes without an edit.
-      - name: Grapheme copies in the ui build
+      - name: One grapheme runtime in the ui build
         run: |
           dupes="$(cargo tree --locked -p grapheme-cli --features ui -d | grep -E '^grapheme' || true)"
-          echo "$dupes"
-          unexpected="$(printf '%s\n' "$dupes" | grep -E '^grapheme' | grep -Ev '^grapheme-(artifact|runtime|sdk|compiler|stdlib|signatures|aot-container) ' || true)"
-          if [ -n "$unexpected" ]; then
-            echo "unexpected duplicate grapheme crates:"
-            echo "$unexpected"
+          if [ -n "$dupes" ]; then
+            echo "duplicate grapheme crates in the ui build:"
+            echo "$dupes"
             exit 1
           fi
 

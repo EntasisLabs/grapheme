@@ -203,18 +203,9 @@ for crate in "${PUBLISH_ORDER[@]}"; do
     SKIP=0
   fi
 
-  # The ui feature keeps grapheme-ui 0.4.0's crates.io copies in the
-  # lockfile (0.12.x / artifact 0.6.0) beside the workspace 0.13.0 crates.
-  # `cargo pkgid -p <name>` is ambiguous until that dependency moves.
-  # The workspace copy is the one with no registry source.
-  version="$(
-    cargo metadata --no-deps --format-version 1 --offline \
-      | python3 -c 'import json,sys
-name=sys.argv[1]
-data=json.load(sys.stdin)
-print(next(p["version"] for p in data["packages"] if p["name"]==name and p.get("source") is None))' \
-      "$crate"
-  )"
+  package_id="$(cargo pkgid -p "$crate")"
+  version="${package_id##*#}"
+  version="${version##*@}"
 
   if crate_version_is_published "$crate" "$version"; then
     echo
@@ -247,8 +238,8 @@ if [[ $DRY_RUN -eq 1 ]]; then
   echo "Cargo overlays these crates on crates.io for this invocation so unpublished workspace versions resolve."
 
   specs=()
-  for i in "${!TO_PUBLISH[@]}"; do
-    specs+=("-p" "${TO_PUBLISH[$i]}@${TO_PUBLISH_VERSIONS[$i]}")
+  for crate in "${TO_PUBLISH[@]}"; do
+    specs+=("-p" "$crate")
   done
   cargo publish "${specs[@]}" "${COMMON_FLAGS[@]}"
 else
@@ -258,9 +249,9 @@ else
     echo
     echo "=== Publishing $crate $version ==="
     if [[ ${#COMMON_FLAGS[@]} -eq 0 ]]; then
-      cargo publish -p "${crate}@${version}"
+      cargo publish -p "$crate"
     else
-      cargo publish -p "${crate}@${version}" "${COMMON_FLAGS[@]}"
+      cargo publish -p "$crate" "${COMMON_FLAGS[@]}"
     fi
 
     if [[ "$crate" != "grapheme-lsp" && "$WAIT_SECONDS" -gt 0 ]]; then

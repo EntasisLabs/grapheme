@@ -11,13 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Every publishable workspace crate is **0.13.0**, including `grapheme-artifact` (was 0.6.0) and `grapheme-aot-container` / `grapheme-runtime` (were 0.12.1). Intra-workspace dependency requirements match. The VS Code extension is **0.13.0** (not published to a marketplace).
 
-`grapheme-cli`'s `ui` feature still depends on crates.io **grapheme-ui 0.4.0**. That release requires `grapheme-runtime` and `grapheme-sdk` **^0.12.0** (`slim`) and `grapheme-artifact` **0.6.0**. Those ranges do not include 0.13.0, so the workspace `[patch.crates-io]` does not apply and `--features ui` links both generations: crates.io `grapheme-artifact` 0.6.0, `grapheme-runtime` 0.12.1, and `grapheme-sdk`, `grapheme-compiler`, `grapheme-stdlib`, and `grapheme-signatures` 0.12.0, beside the workspace 0.13.0 crates. `grapheme-aot-container` is only the workspace 0.13.0 copy. Publish the library crates first (`grapheme-signatures`, `grapheme-artifact`, `grapheme-stdlib`, `grapheme-aot-container`, `grapheme-runtime`, `grapheme-compiler`, `grapheme-wasm`, `grapheme-sdk`). After grapheme-ui is published against grapheme **^0.13** and `grapheme-artifact` **0.13.0**, change this line in `crates/grapheme-cli/Cargo.toml`, then publish `grapheme-cli` and `grapheme-lsp`:
-
-```toml
-grapheme-ui = { version = "0.4.0", optional = true }
-```
-
-Replace `0.4.0` with that grapheme-ui release. Leave the line on `0.4.0` until the release is on crates.io.
+`grapheme-cli`'s `ui` feature uses grapheme-ui **0.5.0**, which depends on `grapheme-runtime`, `grapheme-sdk`, and `grapheme-artifact` **^0.13.0**, so `--features ui` links one copy of each grapheme crate. The library crates are already on crates.io at 0.13.0. Publish `grapheme-cli` and `grapheme-lsp` after this change (`grapheme-signatures`, `grapheme-artifact`, `grapheme-stdlib`, `grapheme-aot-container`, `grapheme-runtime`, `grapheme-compiler`, `grapheme-wasm`, `grapheme-sdk`, then `grapheme-cli`, then `grapheme-lsp`).
 
 ### Added
 
