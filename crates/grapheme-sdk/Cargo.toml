@@ -1,6 +1,6 @@
 [package]
 name = "grapheme-sdk"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Embedded SDK for compiling and executing Grapheme workflows"
@@ -37,9 +37,9 @@ thiserror = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
-grapheme-artifact = { path = "../grapheme-artifact", version = "0.6.0" }
-grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.12.1", optional = true }
-grapheme-compiler = { path = "../grapheme-compiler", version = "0.12.0", default-features = false }
-grapheme-runtime = { path = "../grapheme-runtime", version = "0.12.0", default-features = false }
-grapheme-signatures = { path = "../grapheme-signatures", version = "0.12.0", default-features = false }
-grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.12.0", default-features = false }
+grapheme-artifact = { path = "../grapheme-artifact", version = "0.13.0" }
+grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.13.0", optional = true }
+grapheme-compiler = { path = "../grapheme-compiler", version = "0.13.0", default-features = false }
+grapheme-runtime = { path = "../grapheme-runtime", version = "0.13.0", default-features = false }
+grapheme-signatures = { path = "../grapheme-signatures", version = "0.13.0", default-features = false }
+grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.13.0", default-features = false }

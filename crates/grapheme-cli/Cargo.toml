@@ -1,6 +1,6 @@
 [package]
 name = "grapheme-cli"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 # SurrealDB 4.1 uses `std::hint::cold_path`, stable in Rust 1.95, and the
 # default CLI enables the surreal feature. grapheme-ui's rust-version is
@@ -34,13 +34,17 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 toml = "0.8"
-grapheme-compiler = { path = "../grapheme-compiler", version = "0.12.0", default-features = false, features = ["full"] }
-grapheme-runtime = { path = "../grapheme-runtime", version = "0.12.0", default-features = false, features = ["wasix-runtime", "full"] }
-grapheme-artifact = { path = "../grapheme-artifact", version = "0.6.0" }
-grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.12.1" }
-grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.12.0", features = ["full"] }
-grapheme-sdk = { path = "../grapheme-sdk", version = "0.12.0", default-features = false, features = ["full"] }
+grapheme-compiler = { path = "../grapheme-compiler", version = "0.13.0", default-features = false, features = ["full"] }
+grapheme-runtime = { path = "../grapheme-runtime", version = "0.13.0", default-features = false, features = ["wasix-runtime", "full"] }
+grapheme-artifact = { path = "../grapheme-artifact", version = "0.13.0" }
+grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.13.0" }
+grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.13.0", features = ["full"] }
+grapheme-sdk = { path = "../grapheme-sdk", version = "0.13.0", default-features = false, features = ["full"] }
 # Optional: only the `ui` feature links it. grapheme-ui 0.4.0 depends on
-# grapheme-runtime and grapheme-sdk ^0.12.0. The workspace `[patch.crates-io]`
-# maps those crates back to these paths, so `--features ui` links one runtime.
+# grapheme-runtime and grapheme-sdk ^0.12.0 and grapheme-artifact 0.6.0.
+# The workspace `[patch.crates-io]` maps those crates back to these paths only
+# while the workspace versions satisfy that requirement. 0.13.0 does not, so
+# `--features ui` links the published 0.12 crates beside these 0.13 crates
+# until grapheme-ui is released against this minor. Change `0.4.0` below to
+# that release. Do not point it at a version that is not on crates.io yet.
 grapheme-ui = { version = "0.4.0", optional = true }
