@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Multiline strings decode escapes.** A double-quoted string may span lines. Decoding went through JSON, which rejects a raw line break, so the fallback kept `\"`, `\\`, `\n`, and the other escapes as source text. A multiline literal now decodes the same JSON escape set as a single-line literal. An unknown escape still leaves the literal undecoded.
+
 ## [0.13.0] - 2026-12-18
 
 Every publishable workspace crate is **0.13.0**, including `grapheme-artifact` (was 0.6.0) and `grapheme-aot-container` / `grapheme-runtime` (were 0.12.1). Intra-workspace dependency requirements match. The VS Code extension is **0.13.0** (not published to a marketplace).
