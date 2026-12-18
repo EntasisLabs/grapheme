@@ -11,15 +11,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde_json::{Map, Value as JsonValue};
 
 use crate::ast::{
-    Definition, GlyphDef, Program, ScalarKind, SourcePos, TypeRef, Value, ValueExpr, ViewDef,
-    ViewElement,
+    ConstDef, Definition, GlyphDef, NamedStyleDef, Program, ScalarKind, SourcePos, ThemeDef,
+    ThemeToken, TypeRef, Value, ValueExpr, ViewDef, ViewElement,
 };
 use crate::catalog::{CatalogElement, ElementCatalog, PropType};
 use crate::error::{GraphemeError, SpanGuard};
-use crate::hir::{HirEnumDef, HirExecutable, HirExecutableKind, HirStore, value_to_json};
-use crate::stores::{find_field, rewrite_strings, rewrite_vars, split_path};
+use crate::hir::{
+    HirEnumDef, HirExecutable, HirExecutableKind, HirStore, HirStructDef, value_to_json,
+};
+use crate::stores::{find_field, rewrite_strings, split_path};
 use crate::verifier::LintWarning;
-use grapheme_artifact::{MirSpan, MirUiGlyph, MirView, MirViewBinding, MirViewFor, MirViewNode};
+use grapheme_artifact::{
+    MirConst, MirNamedStyle, MirSpan, MirTheme, MirThemeToken, MirUiGlyph, MirView, MirViewBinding,
+    MirViewFor, MirViewNode, MirViewParam,
+};
 
 fn node_span(element: &ViewElement) -> Option<MirSpan> {
     element.span.map(|pos| MirSpan {
@@ -81,13 +86,21 @@ fn type_error(message: String) -> GraphemeError {
     GraphemeError::type_error(message)
 }
 
+pub(crate) struct UiLowering {
+    pub views: Vec<MirView>,
+    pub consts: Vec<MirConst>,
+    pub themes: Vec<MirTheme>,
+    pub named_styles: Vec<MirNamedStyle>,
+}
+
 pub(crate) fn lower_views(
     program: &Program,
     stores: &[HirStore],
     executables: &[HirExecutable],
     enums: &[HirEnumDef],
+    structs: &[HirStructDef],
     catalog: &ElementCatalog,
-) -> Result<Vec<MirView>, GraphemeError> {
+) -> Result<UiLowering, GraphemeError> {
     let defs: Vec<&ViewDef> = program
         .definitions
         .iter()
@@ -123,7 +136,18 @@ pub(crate) fn lower_views(
             )));
         }
     }
-    defs.iter()
+    let consts = collect_consts(program, enums)?;
+    let themes = collect_themes(program, &consts)?;
+    let view_defs: HashMap<&str, &ViewDef> =
+        defs.iter().map(|def| (def.name.as_str(), *def)).collect();
+    let style_defs = collect_styles(program, &view_defs, catalog)?;
+    let named_styles = lower_named_styles(&style_defs, &consts, &themes, enums)?;
+    let style_json: HashMap<&str, &JsonValue> = named_styles
+        .iter()
+        .map(|style| (style.name.as_str(), &style.style))
+        .collect();
+    let views = defs
+        .iter()
         .map(|def| {
             let store = match &def.store {
                 Some(name) => Some(stores.iter().find(|s| &s.name == name).ok_or_else(|| {
@@ -137,27 +161,50 @@ pub(crate) fn lower_views(
             let ctx = Ctx {
                 view: def,
                 store,
-                views: &names,
+                views: &view_defs,
                 executables,
                 enums,
+                structs,
+                consts: &consts,
+                themes: &themes,
+                styles: &style_json,
                 catalog,
+                preferred_theme: None,
             };
+            ctx.check_view_decl()?;
+            let params = ctx.lower_params()?;
             Ok(MirView {
                 name: def.name.clone(),
                 store: def.store.clone(),
+                params,
+                slots: def.slots.clone(),
                 root: ctx.lower_element(&def.root, def.name.clone(), &[])?,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(UiLowering {
+        views,
+        consts: consts
+            .iter()
+            .map(|item| MirConst {
+                name: item.name.clone(),
+                type_name: literal_type_name(&item.value).unwrap_or("Null").to_string(),
+                value: value_to_json(&item.value),
+            })
+            .collect(),
+        themes: themes.iter().map(theme_to_mir).collect(),
+        named_styles,
+    })
 }
 
-fn is_bare_view_ref(element: &ViewElement, views: &HashMap<&str, Option<&str>>) -> bool {
+fn is_bare_view_ref(element: &ViewElement, views: &HashMap<&str, &ViewDef>) -> bool {
     element.child_name.is_none()
         && element.content.is_none()
         && element.props.is_empty()
         && element.events.is_empty()
         && element.children.is_empty()
         && element.style.is_none()
+        && element.style_ref.is_none()
         && views.contains_key(element.kind.as_str())
 }
 
@@ -171,6 +218,7 @@ pub(crate) fn lower_ui_glyphs(
     stores: &[HirStore],
     executables: &[HirExecutable],
     enums: &[HirEnumDef],
+    structs: &[HirStructDef],
     views: &mut Vec<MirView>,
     catalog: &ElementCatalog,
 ) -> Result<Vec<MirUiGlyph>, GraphemeError> {
@@ -186,6 +234,23 @@ pub(crate) fn lower_ui_glyphs(
         return Ok(Vec::new());
     }
 
+    let view_defs: HashMap<&str, &ViewDef> = program
+        .definitions
+        .iter()
+        .filter_map(|def| match def {
+            Definition::View(view) => Some((view.name.as_str(), view)),
+            _ => None,
+        })
+        .collect();
+    let consts = collect_consts(program, enums)?;
+    let themes = collect_themes(program, &consts)?;
+    let style_defs = collect_styles(program, &view_defs, catalog)?;
+    let named_styles = lower_named_styles(&style_defs, &consts, &themes, enums)?;
+    let style_json: HashMap<&str, &JsonValue> = named_styles
+        .iter()
+        .map(|style| (style.name.as_str(), &style.style))
+        .collect();
+
     let mut out = Vec::new();
     for glyph in glyphs {
         let store_name = glyph.store.as_deref().expect("UI glyph has store");
@@ -199,10 +264,14 @@ pub(crate) fn lower_ui_glyphs(
                 ))
             })?;
 
-        let view_stores: HashMap<&str, Option<&str>> = views
-            .iter()
-            .map(|v| (v.name.as_str(), v.store.as_deref()))
-            .collect();
+        if let Some(theme) = &glyph.theme
+            && !themes.iter().any(|item| &item.name == theme)
+        {
+            return Err(type_error(format!(
+                "glyph '{}' uses theme '{theme}', which is not declared",
+                glyph.name
+            )));
+        }
 
         let root_el = glyph.root.as_ref().ok_or_else(|| {
             type_error(format!(
@@ -211,9 +280,12 @@ pub(crate) fn lower_ui_glyphs(
             ))
         })?;
 
-        let root_view = if is_bare_view_ref(root_el, &view_stores) {
+        let root_view = if is_bare_view_ref(root_el, &view_defs) {
             let referred = root_el.kind.as_str();
-            match view_stores.get(referred).copied().flatten() {
+            match view_defs
+                .get(referred)
+                .and_then(|view| view.store.as_deref())
+            {
                 Some(other) if other != store_name => {
                     return Err(type_error(format!(
                         "glyph '{}' on {store_name} roots '{referred}', which is on {other}",
@@ -237,19 +309,28 @@ pub(crate) fn lower_ui_glyphs(
             let synthetic = ViewDef {
                 name: glyph.name.clone(),
                 store: Some(store_name.to_string()),
+                params: Vec::new(),
+                slots: Vec::new(),
                 root: root_el.clone(),
             };
             let ctx = Ctx {
                 view: &synthetic,
                 store: Some(store),
-                views: &view_stores,
+                views: &view_defs,
                 executables,
                 enums,
+                structs,
+                consts: &consts,
+                themes: &themes,
+                styles: &style_json,
                 catalog,
+                preferred_theme: glyph.theme.as_deref(),
             };
             let mir = MirView {
                 name: glyph.name.clone(),
                 store: Some(store_name.to_string()),
+                params: Vec::new(),
+                slots: Vec::new(),
                 root: ctx.lower_element(&synthetic.root, glyph.name.clone(), &[])?,
             };
             let name = mir.name.clone();
@@ -321,6 +402,7 @@ pub(crate) fn lower_ui_glyphs(
             store: store_name.to_string(),
             root: root_view,
             expose,
+            theme: glyph.theme.clone(),
         });
     }
     Ok(out)
@@ -329,10 +411,22 @@ pub(crate) fn lower_ui_glyphs(
 struct Ctx<'a> {
     view: &'a ViewDef,
     store: Option<&'a HirStore>,
-    views: &'a HashMap<&'a str, Option<&'a str>>,
+    views: &'a HashMap<&'a str, &'a ViewDef>,
     executables: &'a [HirExecutable],
     enums: &'a [HirEnumDef],
+    structs: &'a [HirStructDef],
+    consts: &'a [ConstDef],
+    themes: &'a [ThemeDef],
+    styles: &'a HashMap<&'a str, &'a JsonValue>,
     catalog: &'a ElementCatalog,
+    /// Glyph `theme Name`, used when this view is the glyph's own tree.
+    preferred_theme: Option<&'a str>,
+}
+
+#[derive(Clone)]
+struct Bind {
+    name: String,
+    ty: Option<TypeRef>,
 }
 
 impl Ctx<'_> {
@@ -347,7 +441,7 @@ impl Ctx<'_> {
         &self,
         element: &ViewElement,
         key: String,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<MirViewNode, GraphemeError> {
         let _span = element.span.map(SpanGuard::for_pos);
         if element.kind == "if" {
@@ -356,9 +450,12 @@ impl Ctx<'_> {
         if element.kind == "for" {
             return self.lower_for(element, key, items);
         }
+        if self.view.slots.iter().any(|slot| slot == &element.kind) {
+            return self.lower_slot_hole(element, key);
+        }
         let Some(prim) = self.catalog.element(&element.kind) else {
             if self.views.contains_key(element.kind.as_str()) {
-                return self.lower_view_ref(element, key);
+                return self.lower_view_ref(element, key, items);
             }
             return Err(self.error(
                 &key,
@@ -427,8 +524,8 @@ impl Ctx<'_> {
                 return Err(self.error(&key, format!("prop '{}' is required", declared.name)));
             }
         }
-        if let Some(style) = &element.style {
-            let style = self.lower_style(&key, style, items)?;
+        if element.style.is_some() || element.style_ref.is_some() {
+            let style = self.lower_merged_style(&key, element, items)?;
             if style.as_object().is_some_and(|map| !map.is_empty()) {
                 props.insert("style".to_string(), style);
             }
@@ -474,6 +571,8 @@ impl Ctx<'_> {
             props,
             events,
             children,
+            slot: None,
+            fills: None,
             span: node_span(element),
         })
     }
@@ -482,7 +581,7 @@ impl Ctx<'_> {
         &self,
         element: &ViewElement,
         key: String,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<MirViewNode, GraphemeError> {
         let Some(cond) = &element.condition else {
             return Err(self.error(&key, "if is missing a condition".to_string()));
@@ -516,6 +615,8 @@ impl Ctx<'_> {
             props: Map::new(),
             events: BTreeMap::new(),
             children,
+            slot: None,
+            fills: None,
             span: node_span(element),
         })
     }
@@ -524,7 +625,7 @@ impl Ctx<'_> {
         &self,
         element: &ViewElement,
         key: String,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<MirViewNode, GraphemeError> {
         let Some(repeat) = &element.repeat else {
             return Err(self.error(&key, "for is missing its bindings".to_string()));
@@ -551,9 +652,16 @@ impl Ctx<'_> {
         }
         let source = self.lower_value(&key, &repeat.source, items)?;
         let mut inner = items.to_vec();
-        inner.push(repeat.item.clone());
+        let item_ty = self.repeat_item_type(&key, &repeat.source, items)?;
+        inner.push(Bind {
+            name: repeat.item.clone(),
+            ty: item_ty,
+        });
         if let Some(index) = &repeat.index {
-            inner.push(index.clone());
+            inner.push(Bind {
+                name: index.clone(),
+                ty: Some(TypeRef::Scalar(ScalarKind::Int, false)),
+            });
         }
         let key_expr = self.lower_value(&key, &repeat.key, &inner)?;
         let children = self.lower_children(&element.children, &key, &inner)?;
@@ -573,6 +681,8 @@ impl Ctx<'_> {
             props: Map::new(),
             events: BTreeMap::new(),
             children,
+            slot: None,
+            fills: None,
             span: node_span(element),
         })
     }
@@ -591,7 +701,7 @@ impl Ctx<'_> {
         &self,
         key: &str,
         name: &str,
-        items: &[String],
+        items: &[Bind],
         role: &str,
     ) -> Result<(), GraphemeError> {
         if self
@@ -603,7 +713,7 @@ impl Ctx<'_> {
                 format!("for {role} '${name}' has the same name as a field of the store"),
             ));
         }
-        if items.iter().any(|item| item == name) {
+        if items.iter().any(|item| item.name == name) {
             return Err(self.error(
                 key,
                 format!("for {role} '${name}' shadows an outer for binding"),
@@ -616,7 +726,7 @@ impl Ctx<'_> {
         &self,
         elements: &[ViewElement],
         key: &str,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<Vec<MirViewNode>, GraphemeError> {
         let mut children = Vec::new();
         let mut named = HashSet::new();
@@ -641,6 +751,7 @@ impl Ctx<'_> {
                     for_count += 1;
                     segment
                 }
+                None if self.is_slot_hole(child) => child.kind.clone(),
                 None => {
                     let segment = ordinal.to_string();
                     ordinal += 1;
@@ -656,36 +767,37 @@ impl Ctx<'_> {
         &self,
         element: &ViewElement,
         key: String,
+        items: &[Bind],
     ) -> Result<MirViewNode, GraphemeError> {
-        if element.content.is_some() || !element.props.is_empty() {
+        if element.content.is_some() {
             return Err(self.error(
                 &key,
                 format!(
-                    "view '{}' takes no arguments yet (view params are not supported)",
+                    "view '{}' takes named arguments, not positional content",
                     element.kind
                 ),
             ));
         }
-        if element.style.is_some() {
+        if element.style.is_some() || element.style_ref.is_some() {
             return Err(self.error(
                 &key,
                 format!(
-                    "view '{}' takes no style yet (style on a view reference is not supported)",
+                    "view '{}' takes no style; put style on an element inside it",
                     element.kind
                 ),
             ));
         }
-        if !element.events.is_empty() || !element.children.is_empty() {
+        if !element.events.is_empty() {
             return Err(self.error(
                 &key,
-                format!(
-                    "view '{}' takes no body yet (slots and event params are not supported)",
-                    element.kind
-                ),
+                format!("view '{}' takes no event bindings", element.kind),
             ));
         }
-        if let Some(Some(other)) = self.views.get(element.kind.as_str())
-            && self.view.store.as_deref() != Some(*other)
+        let Some(callee) = self.views.get(element.kind.as_str()).copied() else {
+            return Err(self.error(&key, format!("view '{}' is not declared", element.kind)));
+        };
+        if let Some(other) = callee.store.as_deref()
+            && self.view.store.as_deref() != Some(other)
         {
             return Err(self.error(
                 &key,
@@ -695,6 +807,75 @@ impl Ctx<'_> {
                 ),
             ));
         }
+        let mut props = Map::new();
+        let mut seen = HashSet::new();
+        for (name, value) in &element.props {
+            if !seen.insert(name.as_str()) {
+                return Err(self.error(&key, format!("argument '{name}' is given more than once")));
+            }
+            let Some(param) = callee.params.iter().find(|param| &param.name == name) else {
+                let names = callee
+                    .params
+                    .iter()
+                    .map(|param| param.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(self.error(
+                    &key,
+                    format!(
+                        "view '{}' has no parameter '{name}'; its parameters are: {names}",
+                        element.kind
+                    ),
+                ));
+            };
+            self.ensure_type(&key, &param.type_ref, value, items, &param.name)?;
+            props.insert(name.clone(), self.lower_value(&key, value, items)?);
+        }
+        for param in &callee.params {
+            if props.contains_key(&param.name) {
+                continue;
+            }
+            let Some(default) = &param.default else {
+                return Err(self.error(
+                    &key,
+                    format!("view '{}' needs argument '{}'", element.kind, param.name),
+                ));
+            };
+            props.insert(param.name.clone(), self.lower_value(&key, default, &[])?);
+        }
+        let mut filled = HashSet::new();
+        let mut children = Vec::new();
+        for child in &element.children {
+            let Some(slot) = child.child_name.as_deref() else {
+                return Err(self.error(
+                    &key,
+                    format!(
+                        "view '{}' children fill slots by name; write `slotName: Element`",
+                        element.kind
+                    ),
+                ));
+            };
+            if !callee.slots.iter().any(|declared| declared == slot) {
+                return Err(self.error(
+                    &key,
+                    format!("view '{}' has no slot '{slot}'", element.kind),
+                ));
+            }
+            if !filled.insert(slot) {
+                return Err(self.error(&key, format!("slot '{slot}' is filled more than once")));
+            }
+            let mut node = self.lower_element(child, format!("{key}/{slot}"), items)?;
+            node.fills = Some(slot.to_string());
+            children.push(node);
+        }
+        for slot in &callee.slots {
+            if !filled.contains(slot.as_str()) {
+                return Err(self.error(
+                    &key,
+                    format!("view '{}' slot '{slot}' is not filled", element.kind),
+                ));
+            }
+        }
         Ok(MirViewNode {
             prim: None,
             view: Some(element.kind.clone()),
@@ -703,9 +884,11 @@ impl Ctx<'_> {
             repeat: None,
             key,
             role: None,
-            props: Map::new(),
+            props,
             events: BTreeMap::new(),
-            children: Vec::new(),
+            children,
+            slot: None,
+            fills: None,
             span: node_span(element),
         })
     }
@@ -714,11 +897,11 @@ impl Ctx<'_> {
         &self,
         key: &str,
         style: &crate::ast::ViewStyle,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<JsonValue, GraphemeError> {
         crate::style::lower_style_block(
             style,
-            |value| self.lower_value(key, value, items),
+            |value| self.lower_value_raw(key, value, items),
             |value| self.static_type(value),
         )
         .map_err(|err| match err {
@@ -733,7 +916,7 @@ impl Ctx<'_> {
         name: &str,
         ty: &PropType,
         value: &Value,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<JsonValue, GraphemeError> {
         self.ensure_prop(key, name, ty, value, items)?;
         self.lower_value(key, value, items)
@@ -751,7 +934,7 @@ impl Ctx<'_> {
         name: &str,
         ty: &PropType,
         value: &Value,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<(), GraphemeError> {
         match ty {
             PropType::Text => Ok(()),
@@ -776,7 +959,7 @@ impl Ctx<'_> {
         ty: &PropType,
         variants: &[String],
         value: &Value,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<(), GraphemeError> {
         match value {
             Value::Symbol(variant) => {
@@ -813,7 +996,7 @@ impl Ctx<'_> {
         ty: &PropType,
         variants: &[String],
         path: &str,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<(), GraphemeError> {
         match self.field_type(path, items) {
             FieldType::Known(type_ref) => match source_enum(self.enums, type_ref) {
@@ -839,7 +1022,7 @@ impl Ctx<'_> {
     /// lowering strips. A `for` binding or any remaining dotted path is
     /// [`FieldType::Unchecked`]. A name that is not a field is
     /// [`FieldType::Defer`].
-    fn field_type<'b>(&'b self, path: &str, items: &[String]) -> FieldType<'b> {
+    fn field_type<'b>(&'b self, path: &str, items: &[Bind]) -> FieldType<'b> {
         if item_in_scope(items, path) {
             return FieldType::Unchecked;
         }
@@ -863,7 +1046,7 @@ impl Ctx<'_> {
         ty: &PropType,
         item: &PropType,
         value: &Value,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<(), GraphemeError> {
         match value {
             Value::List(elements) => {
@@ -895,7 +1078,7 @@ impl Ctx<'_> {
         ty: &PropType,
         item: &PropType,
         path: &str,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<(), GraphemeError> {
         if item_in_scope(items, path) || path.contains('.') {
             return Ok(());
@@ -931,7 +1114,7 @@ impl Ctx<'_> {
         target: &str,
         args: &[(String, Value)],
         event_payload: &[(&str, &str)],
-        items: &[String],
+        items: &[Bind],
     ) -> Result<MirViewBinding, GraphemeError> {
         let Some(exec) = self.executables.iter().find(|e| e.name == target) else {
             return Err(self.error(key, format!("binding target '{target}' is not declared")));
@@ -1038,35 +1221,51 @@ impl Ctx<'_> {
         })
     }
 
-    /// Lowers a prop or argument, resolving `$field` and `{$field}` against the view's store.
-    /// Inside a `for $item`, `$item` / `$item.x` stay as `$var` paths for runtime.
+    /// Lowers a prop or argument. `$field` still reads the store. Bare names read
+    /// params, consts, theme keys and store fields. Theme refs keep `$light`
+    /// until [`Self::lower_value`] strips it; style checking uses the raw form.
     fn lower_value(
         &self,
         key: &str,
         value: &Value,
-        items: &[String],
+        items: &[Bind],
     ) -> Result<JsonValue, GraphemeError> {
-        let mut json = value_to_json(value);
-        let mut error = None;
-        rewrite_vars(&mut json, &mut |path| {
-            let path = path.strip_prefix("state.").unwrap_or(path);
-            if item_in_scope(items, path) {
-                return Some(plain_var(path));
+        let mut json = self.lower_value_raw(key, value, items)?;
+        strip_light(&mut json);
+        Ok(json)
+    }
+
+    fn lower_value_raw(
+        &self,
+        key: &str,
+        value: &Value,
+        items: &[Bind],
+    ) -> Result<JsonValue, GraphemeError> {
+        let mut json = match value {
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null | Value::String(_) => {
+                value_to_json(value)
             }
-            match self.field_path(path) {
-                Ok(path) => Some(state_var(&path)),
-                Err(message) => {
-                    error.get_or_insert(message);
-                    None
+            Value::List(entries) => JsonValue::Array(
+                entries
+                    .iter()
+                    .map(|entry| self.lower_value_raw(key, entry, items))
+                    .collect::<Result<_, _>>()?,
+            ),
+            Value::Object(fields) => {
+                let mut object = Map::new();
+                for (name, entry) in fields {
+                    object.insert(name.clone(), self.lower_value_raw(key, entry, items)?);
                 }
+                JsonValue::Object(object)
             }
-        });
-        if let Some(message) = error {
-            return Err(self.error(key, message));
-        }
-        rewrite_strings(&mut json, &mut |s| {
-            self.rewrite_interpolation(s, items)
-                .map_err(|m| self.error(key, m))
+            Value::Variable(path) => self.lower_dollar(key, path, items)?,
+            Value::Symbol(name) => self.lower_bare(key, name, items)?,
+            Value::Path(path) => self.lower_path(key, path, items)?,
+            Value::Expr(expr) => self.lower_expr(key, expr, items)?,
+        };
+        rewrite_strings(&mut json, &mut |text| {
+            self.rewrite_interpolation(text, items)
+                .map_err(|message| self.error(key, message))
         })?;
         Ok(json)
     }
@@ -1086,7 +1285,7 @@ impl Ctx<'_> {
         }
     }
 
-    fn rewrite_interpolation(&self, s: &str, items: &[String]) -> Result<String, String> {
+    fn rewrite_interpolation(&self, s: &str, items: &[Bind]) -> Result<String, String> {
         if !s.contains("{$") {
             return Ok(s.to_string());
         }
@@ -1130,15 +1329,975 @@ impl Ctx<'_> {
             JsonValue::Bool(_) => Some("Bool"),
             JsonValue::Number(n) if n.is_i64() || n.is_u64() => Some("Int"),
             JsonValue::Number(_) => Some("Float"),
+            JsonValue::Object(map) if map.contains_key("$theme") => self.theme_static_type(map),
             JsonValue::Object(map) if map.len() == 1 => {
-                let path = map.get("$var")?.as_str()?.strip_prefix("state.")?;
+                let path = map.get("$var")?.as_str()?;
+                if let Some(path) = path.strip_prefix("state.") {
+                    if path.contains('.') {
+                        return None;
+                    }
+                    return scalar_name(&find_field(self.store?, path)?.type_ref);
+                }
                 if path.contains('.') {
                     return None;
                 }
-                scalar_name(&find_field(self.store?, path)?.type_ref)
+                self.view
+                    .params
+                    .iter()
+                    .find(|param| param.name == path)
+                    .and_then(|param| scalar_name(&param.type_ref))
             }
             _ => None,
         }
+    }
+
+    fn theme_static_type(&self, map: &Map<String, JsonValue>) -> Option<&'static str> {
+        if let Some(light) = map.get("$light") {
+            return self.static_type(light);
+        }
+        let theme = map.get("$theme")?.as_str()?;
+        let key = map.get("$key")?.as_str()?;
+        let token = self
+            .themes
+            .iter()
+            .find(|item| item.name == theme)?
+            .tokens
+            .iter()
+            .find(|token| token.name == key)?;
+        literal_type_name(&token.value)
+    }
+
+    fn check_view_decl(&self) -> Result<(), GraphemeError> {
+        let mut slots = HashSet::new();
+        for slot in &self.view.slots {
+            if !slots.insert(slot.as_str()) {
+                return Err(self.decl(format!("slot '{slot}' is declared more than once")));
+            }
+            if self.view.params.iter().any(|param| &param.name == slot) {
+                return Err(self.decl(format!("slot '{slot}' has the same name as a parameter")));
+            }
+            if self.catalog.element(slot).is_some() || self.views.contains_key(slot.as_str()) {
+                return Err(self.decl(format!(
+                    "slot '{slot}' has the same name as an element or view"
+                )));
+            }
+        }
+        for param in &self.view.params {
+            self.require_known_type(&param.type_ref, &param.name)?;
+            if self
+                .store
+                .is_some_and(|store| find_field(store, &param.name).is_some())
+            {
+                return Err(self.decl(format!(
+                    "parameter '{}' has the same name as a field of the store",
+                    param.name
+                )));
+            }
+            if self.consts.iter().any(|item| item.name == param.name)
+                || self.theme_key_owners(&param.name).len() == 1 && self.preferred_theme.is_none()
+                || self
+                    .preferred_theme
+                    .is_some_and(|theme| self.theme_has(theme, &param.name))
+            {
+                return Err(self.decl(format!(
+                    "parameter '{}' has the same name as a const or theme key",
+                    param.name
+                )));
+            }
+            if let Some(default) = &param.default {
+                self.ensure_type(&self.view.name, &param.type_ref, default, &[], &param.name)?;
+            }
+        }
+        let mut placed = HashSet::new();
+        self.walk_placements(&self.view.root, &mut placed)?;
+        for slot in &self.view.slots {
+            if !placed.contains(slot) {
+                return Err(self.decl(format!("declares slot '{slot}' but never places it")));
+            }
+        }
+        Ok(())
+    }
+
+    fn walk_placements(
+        &self,
+        element: &ViewElement,
+        placed: &mut HashSet<String>,
+    ) -> Result<(), GraphemeError> {
+        if self.view.slots.iter().any(|slot| slot == &element.kind) {
+            if !is_bare_hole(element) {
+                return Err(self.decl(format!(
+                    "slot '{}' is placed by its bare name",
+                    element.kind
+                )));
+            }
+            if !placed.insert(element.kind.clone()) {
+                return Err(self.decl(format!("places slot '{}' more than once", element.kind)));
+            }
+        }
+        for child in element.children.iter().chain(element.else_children.iter()) {
+            self.walk_placements(child, placed)?;
+        }
+        Ok(())
+    }
+
+    fn lower_params(&self) -> Result<Vec<MirViewParam>, GraphemeError> {
+        self.view
+            .params
+            .iter()
+            .map(|param| {
+                let default = param
+                    .default
+                    .as_ref()
+                    .map(|value| self.lower_value(&self.view.name, value, &[]))
+                    .transpose()?;
+                Ok(MirViewParam {
+                    name: param.name.clone(),
+                    type_name: type_ref_label(&param.type_ref),
+                    default,
+                })
+            })
+            .collect()
+    }
+
+    fn lower_merged_style(
+        &self,
+        key: &str,
+        element: &ViewElement,
+        items: &[Bind],
+    ) -> Result<JsonValue, GraphemeError> {
+        let mut base = Map::new();
+        if let Some(name) = &element.style_ref {
+            let Some(style) = self.styles.get(name.as_str()) else {
+                return Err(self.error(key, format!("style '{name}' is not declared")));
+            };
+            if let Some(object) = style.as_object() {
+                base = object.clone();
+            }
+        }
+        if let Some(style) = &element.style {
+            let inline = self.lower_style(key, style, items)?;
+            if let Some(object) = inline.as_object() {
+                crate::style::merge_style(&mut base, object.clone());
+            }
+        }
+        Ok(JsonValue::Object(base))
+    }
+
+    fn is_slot_hole(&self, element: &ViewElement) -> bool {
+        self.view.slots.iter().any(|slot| slot == &element.kind) && is_bare_hole(element)
+    }
+
+    fn lower_slot_hole(
+        &self,
+        element: &ViewElement,
+        key: String,
+    ) -> Result<MirViewNode, GraphemeError> {
+        if !is_bare_hole(element) {
+            return Err(self.error(
+                &key,
+                format!("slot '{}' is placed by its bare name", element.kind),
+            ));
+        }
+        Ok(MirViewNode {
+            prim: None,
+            view: None,
+            when: None,
+            else_children: Vec::new(),
+            repeat: None,
+            key,
+            role: None,
+            props: Map::new(),
+            events: BTreeMap::new(),
+            children: Vec::new(),
+            slot: Some(element.kind.clone()),
+            fills: None,
+            span: node_span(element),
+        })
+    }
+
+    fn repeat_item_type(
+        &self,
+        key: &str,
+        source: &Value,
+        items: &[Bind],
+    ) -> Result<Option<TypeRef>, GraphemeError> {
+        match self.value_type(source, items)? {
+            Some(TypeRef::List(inner, _)) => Ok(Some(*inner)),
+            Some(ty) if is_unchecked_type(&ty) => Ok(None),
+            Some(ty) => Err(self.error(
+                key,
+                format!("for source must be a list, found {}", type_ref_label(&ty)),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    fn ensure_type(
+        &self,
+        key: &str,
+        expected: &TypeRef,
+        value: &Value,
+        items: &[Bind],
+        what: &str,
+    ) -> Result<(), GraphemeError> {
+        match self.value_type(value, items)? {
+            Some(actual) if !types_compatible(expected, &actual) => Err(self.error(
+                key,
+                format!(
+                    "'{what}' expects {}, found {}",
+                    type_ref_label(expected),
+                    type_ref_label(&actual)
+                ),
+            )),
+            Some(_) => Ok(()),
+            None => match value {
+                Value::Symbol(name) if symbol_fits(self.enums, name, expected) => Ok(()),
+                Value::Symbol(name) if !matches!(expected, TypeRef::Named(_, _)) => Err(self
+                    .error(
+                        key,
+                        format!(
+                            "'{what}' expects {}, found '{name}'",
+                            type_ref_label(expected)
+                        ),
+                    )),
+                Value::Expr(_) => Ok(()),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    fn value_type(&self, value: &Value, items: &[Bind]) -> Result<Option<TypeRef>, GraphemeError> {
+        match value {
+            Value::Int(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Int, false))),
+            Value::Float(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Float, false))),
+            Value::Bool(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Bool, false))),
+            Value::String(_) => Ok(Some(TypeRef::Scalar(ScalarKind::String, false))),
+            Value::Null => Ok(None),
+            Value::Symbol(name) => self.bare_type(name, items),
+            Value::Path(path) => self.path_type(path, items),
+            Value::Variable(path) => self.dollar_type(path, items),
+            Value::List(entries) => {
+                let mut element = None;
+                for entry in entries {
+                    if let Some(ty) = self.value_type(entry, items)? {
+                        element = Some(match element {
+                            None => ty,
+                            Some(current) if types_compatible(&current, &ty) => current,
+                            Some(_) => TypeRef::Scalar(ScalarKind::Any, false),
+                        });
+                    }
+                }
+                Ok(Some(TypeRef::List(
+                    Box::new(element.unwrap_or(TypeRef::Scalar(ScalarKind::Any, false))),
+                    false,
+                )))
+            }
+            Value::Object(_) | Value::Expr(_) => Ok(None),
+        }
+    }
+
+    fn bare_type(&self, name: &str, items: &[Bind]) -> Result<Option<TypeRef>, GraphemeError> {
+        if let Some(bind) = items.iter().find(|bind| bind.name == name) {
+            return Ok(bind.ty.clone());
+        }
+        if let Some(param) = self.view.params.iter().find(|param| param.name == name) {
+            return Ok(Some(param.type_ref.clone()));
+        }
+        let as_const = self.consts.iter().find(|item| item.name == name);
+        let as_field = self
+            .store
+            .and_then(|store| find_field(store, name))
+            .map(|field| &field.type_ref);
+        let themes = self.theme_key_owners(name);
+        let as_enum = self.is_enum_member(name);
+        if as_enum && as_const.is_none() && as_field.is_none() && themes.is_empty() {
+            return Ok(None);
+        }
+        let hits = [
+            as_const.is_some(),
+            as_field.is_some(),
+            !themes.is_empty(),
+            as_enum,
+        ]
+        .into_iter()
+        .filter(|hit| *hit)
+        .count();
+        if hits > 1 {
+            return Err(self.error(
+                name,
+                format!("'{name}' is ambiguous; qualify a theme key as 'Theme.{name}'"),
+            ));
+        }
+        if let Some(item) = as_const {
+            return Ok(literal_type(&item.value));
+        }
+        if let Some(ty) = as_field {
+            return Ok(Some(ty.clone()));
+        }
+        if let Some(token) = self.unique_token(name) {
+            return Ok(literal_type(&token.value));
+        }
+        Ok(None)
+    }
+
+    fn path_type(&self, path: &str, items: &[Bind]) -> Result<Option<TypeRef>, GraphemeError> {
+        let (head, rest) = split_path(path);
+        let Some(rest) = rest else {
+            return self.bare_type(head, items);
+        };
+        if self.themes.iter().any(|theme| theme.name == head) {
+            let token = self.theme_token(head, rest)?;
+            return Ok(literal_type(&token.value));
+        }
+        let Some(base) = self.bare_type(head, items)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.project(path, &base, rest)?))
+    }
+
+    fn dollar_type(&self, path: &str, items: &[Bind]) -> Result<Option<TypeRef>, GraphemeError> {
+        let (head, rest) = split_path(path);
+        if item_in_scope(items, head) {
+            let Some(base) = items
+                .iter()
+                .find(|bind| bind.name == head)
+                .and_then(|b| b.ty.clone())
+            else {
+                return Ok(None);
+            };
+            return match rest {
+                Some(rest) => Ok(Some(self.project(path, &base, rest)?)),
+                None => Ok(Some(base)),
+            };
+        }
+        let Some(store) = self.store else {
+            return Ok(None);
+        };
+        let Some(field) = find_field(store, head) else {
+            return Ok(None);
+        };
+        match rest {
+            Some(rest) => Ok(Some(self.project(path, &field.type_ref, rest)?)),
+            None => Ok(Some(field.type_ref.clone())),
+        }
+    }
+
+    fn project(&self, path: &str, ty: &TypeRef, rest: &str) -> Result<TypeRef, GraphemeError> {
+        if is_unchecked_type(ty) {
+            return Ok(ty.clone());
+        }
+        let (field, more) = split_path(rest);
+        let next = match ty {
+            TypeRef::Named(name, _) => {
+                let Some(record) = self.structs.iter().find(|item| &item.name == name) else {
+                    return Err(self.error(
+                        path,
+                        format!("cannot read '{field}' on {}", type_ref_label(ty)),
+                    ));
+                };
+                let Some(found) = record.fields.iter().find(|item| item.name == field) else {
+                    return Err(self.error(path, format!("'{name}' has no field '{field}'")));
+                };
+                found.type_ref.clone()
+            }
+            _ => {
+                return Err(self.error(
+                    path,
+                    format!("cannot read '{field}' on {}", type_ref_label(ty)),
+                ));
+            }
+        };
+        match more {
+            Some(more) => self.project(path, &next, more),
+            None => Ok(next),
+        }
+    }
+
+    fn lower_dollar(
+        &self,
+        key: &str,
+        path: &str,
+        items: &[Bind],
+    ) -> Result<JsonValue, GraphemeError> {
+        let (head, _) = split_path(path);
+        if self.themes.iter().any(|theme| theme.name == head) {
+            return Err(self.error(
+                key,
+                format!("'${path}' uses '$' for a theme; write '{path}'"),
+            ));
+        }
+        if self.consts.iter().any(|item| item.name == head) && !path.contains('.') {
+            return Err(self.error(
+                key,
+                format!("'${path}' uses '$' for a const; write '{path}'"),
+            ));
+        }
+        if !path.contains('.')
+            && !self.theme_key_owners(head).is_empty()
+            && self
+                .store
+                .and_then(|store| find_field(store, head))
+                .is_none()
+            && !item_in_scope(items, head)
+        {
+            return Err(self.error(
+                key,
+                format!("'${path}' uses '$' for a theme key; write '{path}' or 'Theme.{path}'"),
+            ));
+        }
+        if item_in_scope(items, path) {
+            return Ok(plain_var(path));
+        }
+        self.field_path(path)
+            .map(|path| state_var(&path))
+            .map_err(|message| self.error(key, message))
+    }
+
+    fn lower_bare(
+        &self,
+        key: &str,
+        name: &str,
+        items: &[Bind],
+    ) -> Result<JsonValue, GraphemeError> {
+        if item_in_scope(items, name) {
+            return Ok(plain_var(name));
+        }
+        if self.view.params.iter().any(|param| param.name == name) {
+            return Ok(plain_var(name));
+        }
+        let as_const = self.consts.iter().find(|item| item.name == name);
+        let as_field = self.store.and_then(|store| find_field(store, name));
+        let themes = self.theme_key_owners(name);
+        let as_enum = self.is_enum_member(name);
+        if as_enum && as_const.is_none() && as_field.is_none() && themes.is_empty() {
+            return Ok(symbol_json(name));
+        }
+        let mut kinds = Vec::new();
+        if as_const.is_some() {
+            kinds.push("const");
+        }
+        if as_field.is_some() {
+            kinds.push("store field");
+        }
+        if !themes.is_empty() {
+            kinds.push("theme key");
+        }
+        if as_enum {
+            kinds.push("enum member");
+        }
+        if kinds.len() > 1 {
+            return Err(self.error(
+                key,
+                format!(
+                    "'{name}' is ambiguous ({}); qualify a theme key as 'Theme.{name}'",
+                    kinds.join(", ")
+                ),
+            ));
+        }
+        if let Some(item) = as_const {
+            return Ok(value_to_json(&item.value));
+        }
+        if themes.len() > 1 {
+            let names = themes
+                .iter()
+                .map(|theme| format!("{}.{}", theme.name, name))
+                .collect::<Vec<_>>()
+                .join(" or ");
+            return Err(self.error(
+                key,
+                format!("theme key '{name}' is ambiguous; write {names}"),
+            ));
+        }
+        if let Some(theme) = themes.first() {
+            let token = theme
+                .tokens
+                .iter()
+                .find(|token| token.name == name)
+                .expect("owner has key");
+            return Ok(theme_ref_json(theme, token));
+        }
+        if as_field.is_some() {
+            return Ok(state_var(name));
+        }
+        Ok(symbol_json(name))
+    }
+
+    fn lower_path(
+        &self,
+        key: &str,
+        path: &str,
+        items: &[Bind],
+    ) -> Result<JsonValue, GraphemeError> {
+        let (head, rest) = split_path(path);
+        let Some(rest) = rest else {
+            return self.lower_bare(key, head, items);
+        };
+        if let Some(theme) = self.themes.iter().find(|theme| theme.name == head) {
+            if rest.contains('.') {
+                return Err(self.error(key, format!("theme '{head}' has no nested key '{rest}'")));
+            }
+            let token = self
+                .theme_token(head, rest)
+                .map_err(|err| self.error(key, err.to_string()))?;
+            return Ok(theme_ref_json(theme, token));
+        }
+        if item_in_scope(items, head) || self.view.params.iter().any(|param| param.name == head) {
+            if let Some(ty) = self.bare_type(head, items)? {
+                self.project(path, &ty, rest)?;
+            }
+            return Ok(plain_var(path));
+        }
+        if self
+            .store
+            .and_then(|store| find_field(store, head))
+            .is_some()
+        {
+            if let Some(ty) = self.bare_type(head, items)? {
+                self.project(path, &ty, rest)?;
+            }
+            return Ok(state_var(path));
+        }
+        Err(self.error(key, format!("'{path}' is not in scope")))
+    }
+
+    fn lower_expr(
+        &self,
+        key: &str,
+        expr: &ValueExpr,
+        items: &[Bind],
+    ) -> Result<JsonValue, GraphemeError> {
+        let operand = |value: &Value| -> Result<JsonValue, GraphemeError> {
+            match value {
+                Value::Symbol(name)
+                    if self.bare_type(name, items)?.is_none()
+                        && !item_in_scope(items, name)
+                        && self.view.params.iter().all(|param| param.name != *name) =>
+                {
+                    Ok(JsonValue::from(name.clone()))
+                }
+                other => self.lower_value_raw(key, other, items),
+            }
+        };
+        let (op, args) = match expr {
+            ValueExpr::Unary(op, value) => (op.as_str(), vec![operand(value)?]),
+            ValueExpr::Binary(op, left, right) => {
+                (op.as_str(), vec![operand(left)?, operand(right)?])
+            }
+            ValueExpr::If(cond, then_value, else_value) => (
+                "if",
+                vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
+            ),
+        };
+        Ok(serde_json::json!({ "$expr": { "op": op, "args": args } }))
+    }
+
+    fn require_known_type(&self, ty: &TypeRef, what: &str) -> Result<(), GraphemeError> {
+        match ty {
+            TypeRef::Scalar(_, _) => Ok(()),
+            TypeRef::List(inner, _) => self.require_known_type(inner, what),
+            TypeRef::Named(name, _) => {
+                if self.structs.iter().any(|item| &item.name == name)
+                    || self.enums.iter().any(|item| &item.name == name)
+                    || matches!(
+                        name.as_str(),
+                        "String" | "Int" | "Float" | "Bool" | "Any" | "Json"
+                    )
+                {
+                    Ok(())
+                } else {
+                    Err(self.decl(format!("parameter '{what}' has unknown type '{name}'")))
+                }
+            }
+        }
+    }
+
+    fn theme_key_owners(&self, key: &str) -> Vec<&ThemeDef> {
+        if let Some(name) = self.preferred_theme
+            && self.theme_has(name, key)
+        {
+            return self
+                .themes
+                .iter()
+                .filter(|theme| theme.name == name)
+                .collect();
+        }
+        self.themes
+            .iter()
+            .filter(|theme| self.theme_has(&theme.name, key))
+            .collect()
+    }
+
+    fn theme_has(&self, theme: &str, key: &str) -> bool {
+        self.themes
+            .iter()
+            .any(|item| item.name == theme && item.tokens.iter().any(|token| token.name == key))
+    }
+
+    fn unique_token(&self, key: &str) -> Option<&ThemeToken> {
+        let owners = self.theme_key_owners(key);
+        if owners.len() != 1 {
+            return None;
+        }
+        owners[0].tokens.iter().find(|token| token.name == key)
+    }
+
+    fn theme_token(&self, theme: &str, key: &str) -> Result<&ThemeToken, GraphemeError> {
+        let Some(found) = self.themes.iter().find(|item| item.name == theme) else {
+            return Err(type_error(format!("theme '{theme}' is not declared")));
+        };
+        found
+            .tokens
+            .iter()
+            .find(|token| token.name == key)
+            .ok_or_else(|| type_error(format!("theme '{theme}' has no key '{key}'")))
+    }
+
+    fn is_enum_member(&self, name: &str) -> bool {
+        self.enums
+            .iter()
+            .any(|item| item.members.iter().any(|member| member == name))
+    }
+
+    fn decl(&self, message: String) -> GraphemeError {
+        type_error(format!("view '{}': {message}", self.view.name))
+    }
+}
+
+fn is_bare_hole(element: &ViewElement) -> bool {
+    element.content.is_none()
+        && element.props.is_empty()
+        && element.events.is_empty()
+        && element.children.is_empty()
+        && element.else_children.is_empty()
+        && element.style.is_none()
+        && element.style_ref.is_none()
+        && element.condition.is_none()
+        && element.repeat.is_none()
+}
+
+fn symbol_json(name: &str) -> JsonValue {
+    let mut object = Map::new();
+    object.insert("$symbol".to_string(), JsonValue::from(name));
+    JsonValue::Object(object)
+}
+
+fn theme_ref_json(theme: &ThemeDef, token: &ThemeToken) -> JsonValue {
+    serde_json::json!({
+        "$theme": theme.name,
+        "$key": token.name,
+        "$light": value_to_json(&token.value),
+    })
+}
+
+fn strip_light(value: &mut JsonValue) {
+    match value {
+        JsonValue::Array(items) => items.iter_mut().for_each(strip_light),
+        JsonValue::Object(map) => {
+            if map.contains_key("$theme") {
+                map.remove("$light");
+            }
+            for nested in map.values_mut() {
+                strip_light(nested);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn literal_type(value: &Value) -> Option<TypeRef> {
+    match value {
+        Value::Int(_) => Some(TypeRef::Scalar(ScalarKind::Int, false)),
+        Value::Float(_) => Some(TypeRef::Scalar(ScalarKind::Float, false)),
+        Value::String(_) => Some(TypeRef::Scalar(ScalarKind::String, false)),
+        Value::Bool(_) => Some(TypeRef::Scalar(ScalarKind::Bool, false)),
+        _ => None,
+    }
+}
+
+fn literal_type_name(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Int(_) => Some("Int"),
+        Value::Float(_) => Some("Float"),
+        Value::String(_) => Some("String"),
+        Value::Bool(_) => Some("Bool"),
+        Value::Null => Some("Null"),
+        _ => None,
+    }
+}
+
+fn types_compatible(expected: &TypeRef, actual: &TypeRef) -> bool {
+    if is_unchecked_type(expected) || is_unchecked_type(actual) {
+        return true;
+    }
+    match (expected, actual) {
+        (TypeRef::Scalar(ScalarKind::Float, _), TypeRef::Scalar(ScalarKind::Int, _)) => true,
+        (TypeRef::Scalar(left, _), TypeRef::Scalar(right, _)) => {
+            std::mem::discriminant(left) == std::mem::discriminant(right)
+        }
+        (TypeRef::List(left, _), TypeRef::List(right, _)) => types_compatible(left, right),
+        (TypeRef::Named(left, _), TypeRef::Named(right, _)) => left == right,
+        _ => false,
+    }
+}
+
+fn symbol_fits(enums: &[HirEnumDef], name: &str, expected: &TypeRef) -> bool {
+    let TypeRef::Named(type_name, _) = expected else {
+        return false;
+    };
+    enums
+        .iter()
+        .any(|item| &item.name == type_name && item.members.iter().any(|member| member == name))
+}
+
+fn collect_consts(program: &Program, enums: &[HirEnumDef]) -> Result<Vec<ConstDef>, GraphemeError> {
+    let mut consts = Vec::new();
+    for def in &program.definitions {
+        let Definition::Const(item) = def else {
+            continue;
+        };
+        if consts.iter().any(|seen: &ConstDef| seen.name == item.name) {
+            return Err(type_error(format!(
+                "const '{}' is declared more than once",
+                item.name
+            )));
+        }
+        if literal_type(&item.value).is_none() {
+            return Err(type_error(format!(
+                "const '{}' must be a literal",
+                item.name
+            )));
+        }
+        if enums
+            .iter()
+            .any(|enum_def| enum_def.members.iter().any(|member| member == &item.name))
+        {
+            return Err(type_error(format!(
+                "const '{}' has the same name as an enum member",
+                item.name
+            )));
+        }
+        consts.push(item.clone());
+    }
+    Ok(consts)
+}
+
+fn collect_themes(program: &Program, consts: &[ConstDef]) -> Result<Vec<ThemeDef>, GraphemeError> {
+    let mut themes = Vec::new();
+    for def in &program.definitions {
+        let Definition::Theme(theme) = def else {
+            continue;
+        };
+        if themes.iter().any(|seen: &ThemeDef| seen.name == theme.name) {
+            return Err(type_error(format!(
+                "theme '{}' is declared more than once",
+                theme.name
+            )));
+        }
+        if consts.iter().any(|item| item.name == theme.name) {
+            return Err(type_error(format!(
+                "theme '{}' has the same name as const '{}'",
+                theme.name, theme.name
+            )));
+        }
+        if theme.tokens.is_empty() {
+            return Err(type_error(format!("theme '{}' has no tokens", theme.name)));
+        }
+        for token in &theme.tokens {
+            let Some(base) = literal_type(&token.value) else {
+                return Err(type_error(format!(
+                    "theme '{}' token '{}' must be a literal",
+                    theme.name, token.name
+                )));
+            };
+            if let Some(dark) = &token.dark {
+                let Some(dark_ty) = literal_type(dark) else {
+                    return Err(type_error(format!(
+                        "theme '{}' dark token '{}' must be a literal",
+                        theme.name, token.name
+                    )));
+                };
+                if !types_compatible(&base, &dark_ty) {
+                    return Err(type_error(format!(
+                        "theme '{}' dark token '{}' expects {}, found {}",
+                        theme.name,
+                        token.name,
+                        type_ref_label(&base),
+                        type_ref_label(&dark_ty)
+                    )));
+                }
+            }
+        }
+        themes.push(theme.clone());
+    }
+    Ok(themes)
+}
+
+fn collect_styles<'a>(
+    program: &'a Program,
+    views: &HashMap<&str, &ViewDef>,
+    catalog: &ElementCatalog,
+) -> Result<Vec<&'a NamedStyleDef>, GraphemeError> {
+    let mut styles = Vec::new();
+    for def in &program.definitions {
+        let Definition::NamedStyle(style) = def else {
+            continue;
+        };
+        if styles
+            .iter()
+            .any(|seen: &&NamedStyleDef| seen.name == style.name)
+        {
+            return Err(type_error(format!(
+                "style '{}' is declared more than once",
+                style.name
+            )));
+        }
+        if views.contains_key(style.name.as_str()) || catalog.element(&style.name).is_some() {
+            return Err(type_error(format!(
+                "style '{}' has the same name as a view or element",
+                style.name
+            )));
+        }
+        styles.push(style);
+    }
+    Ok(styles)
+}
+
+fn lower_named_styles(
+    styles: &[&NamedStyleDef],
+    consts: &[ConstDef],
+    themes: &[ThemeDef],
+    enums: &[HirEnumDef],
+) -> Result<Vec<MirNamedStyle>, GraphemeError> {
+    let _ = enums;
+    styles
+        .iter()
+        .map(|style| {
+            let lowered = crate::style::lower_style_block(
+                &style.style,
+                |value| closed_value(value, consts, themes),
+                |_| None,
+            )
+            .map_err(|err| match err {
+                crate::style::StyleError::Style(message) => {
+                    type_error(format!("style '{}': {message}", style.name))
+                }
+                crate::style::StyleError::Value(err) => err,
+            })?;
+            Ok(MirNamedStyle {
+                name: style.name.clone(),
+                style: lowered,
+            })
+        })
+        .collect()
+}
+
+fn closed_value(
+    value: &Value,
+    consts: &[ConstDef],
+    themes: &[ThemeDef],
+) -> Result<JsonValue, GraphemeError> {
+    match value {
+        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null | Value::String(_) => {
+            Ok(value_to_json(value))
+        }
+        Value::List(entries) => Ok(JsonValue::Array(
+            entries
+                .iter()
+                .map(|entry| closed_value(entry, consts, themes))
+                .collect::<Result<_, _>>()?,
+        )),
+        Value::Object(fields) => {
+            let mut object = Map::new();
+            for (name, entry) in fields {
+                object.insert(name.clone(), closed_value(entry, consts, themes)?);
+            }
+            Ok(JsonValue::Object(object))
+        }
+        Value::Symbol(name) => {
+            if let Some(item) = consts.iter().find(|item| &item.name == name) {
+                return Ok(value_to_json(&item.value));
+            }
+            let owners: Vec<&ThemeDef> = themes
+                .iter()
+                .filter(|theme| theme.tokens.iter().any(|token| &token.name == name))
+                .collect();
+            if owners.len() > 1 {
+                return Err(type_error(format!(
+                    "theme key '{name}' is ambiguous; write Theme.{name}"
+                )));
+            }
+            if let Some(theme) = owners.first() {
+                let token = theme
+                    .tokens
+                    .iter()
+                    .find(|token| &token.name == name)
+                    .expect("owner has key");
+                return Ok(theme_ref_json(theme, token));
+            }
+            Ok(symbol_json(name))
+        }
+        Value::Path(path) => {
+            let (head, rest) = split_path(path);
+            let Some(rest) = rest else {
+                return closed_value(&Value::Symbol(head.to_string()), consts, themes);
+            };
+            let Some(theme) = themes.iter().find(|theme| theme.name == head) else {
+                return Err(type_error(format!("'{path}' is not a theme key")));
+            };
+            let Some(token) = theme.tokens.iter().find(|token| token.name == rest) else {
+                return Err(type_error(format!("theme '{head}' has no key '{rest}'")));
+            };
+            Ok(theme_ref_json(theme, token))
+        }
+        Value::Variable(path) => {
+            let (head, _) = split_path(path);
+            if themes.iter().any(|theme| theme.name == head)
+                || themes
+                    .iter()
+                    .any(|theme| theme.tokens.iter().any(|token| token.name == head))
+            {
+                return Err(type_error(format!(
+                    "'${path}' uses '$' for a theme; write '{path}'"
+                )));
+            }
+            if consts.iter().any(|item| item.name == head) {
+                return Err(type_error(format!(
+                    "'${path}' uses '$' for a const; write '{path}'"
+                )));
+            }
+            Err(type_error(format!(
+                "'${path}' is not in scope in a named style"
+            )))
+        }
+        Value::Expr(expr) => {
+            let operand = |entry: &Value| closed_value(entry, consts, themes);
+            let (op, args) = match expr.as_ref() {
+                ValueExpr::Unary(op, entry) => (op.as_str(), vec![operand(entry)?]),
+                ValueExpr::Binary(op, left, right) => {
+                    (op.as_str(), vec![operand(left)?, operand(right)?])
+                }
+                ValueExpr::If(cond, then_value, else_value) => (
+                    "if",
+                    vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
+                ),
+            };
+            Ok(serde_json::json!({ "$expr": { "op": op, "args": args } }))
+        }
+    }
+}
+
+fn theme_to_mir(theme: &ThemeDef) -> MirTheme {
+    MirTheme {
+        name: theme.name.clone(),
+        tokens: theme
+            .tokens
+            .iter()
+            .map(|token| MirThemeToken {
+                name: token.name.clone(),
+                value: value_to_json(&token.value),
+                dark: token.dark.as_ref().map(value_to_json),
+            })
+            .collect(),
     }
 }
 
@@ -1167,6 +2326,7 @@ fn describe_value(value: &Value) -> String {
         Value::String(_) => "String".to_string(),
         Value::Variable(path) => format!("a field '${path}'"),
         Value::Symbol(name) => format!("'{name}'"),
+        Value::Path(path) => format!("'{path}'"),
         Value::List(_) => "List".to_string(),
         Value::Object(_) => "an object".to_string(),
         Value::Expr(_) => "an expression".to_string(),
@@ -1323,10 +2483,10 @@ fn scalar_name(type_ref: &TypeRef) -> Option<&'static str> {
     }
 }
 
-fn item_in_scope(items: &[String], path: &str) -> bool {
+fn item_in_scope(items: &[Bind], path: &str) -> bool {
     items
         .iter()
-        .any(|item| path == item || path.starts_with(&format!("{item}.")))
+        .any(|item| path == item.name || path.starts_with(&format!("{}.", item.name)))
 }
 
 fn state_var(path: &str) -> JsonValue {

@@ -30,6 +30,55 @@ pub fn verify_hir(hir: &HirProgram) -> Result<(), GraphemeError> {
     Ok(())
 }
 
+/// `Name.key` is a view/theme path. Outside a view it used to be a parse error;
+/// reject the lowered `{"$path"}` so a pipeline does not keep an unresolved path.
+fn reject_bare_paths_outside_views(hir: &HirProgram) -> Result<(), GraphemeError> {
+    for store in &hir.stores {
+        for field in &store.fields {
+            reject_path(
+                &field.value,
+                &format!("state '{}' field '{}'", store.name, field.name),
+            )?;
+        }
+    }
+    for def in &hir.executable_defs {
+        for (pipeline_idx, pipeline) in def.pipelines.iter().enumerate() {
+            for (step_idx, step) in pipeline.steps.iter().enumerate() {
+                reject_path(
+                    &step.args,
+                    &format!(
+                        "definition '{}', pipeline {pipeline_idx}, step {step_idx}",
+                        def.name
+                    ),
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_path(value: &JsonValue, where_: &str) -> Result<(), GraphemeError> {
+    match value {
+        JsonValue::Object(map) => {
+            if let Some(path) = map.get("$path").and_then(JsonValue::as_str) {
+                return Err(GraphemeError::type_error(format!(
+                    "{where_}: '{path}' is only valid in a view"
+                )));
+            }
+            for child in map.values() {
+                reject_path(child, where_)?;
+            }
+        }
+        JsonValue::Array(items) => {
+            for item in items {
+                reject_path(item, where_)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn verify_hir_with_lints(hir: &HirProgram) -> Result<Vec<LintWarning>, GraphemeError> {
     verify_hir_with_lints_mode(hir, ExecutableKindPolicyMode::Compatibility)
 }
@@ -51,6 +100,7 @@ pub(crate) fn verify_hir_with_lints_mode_catalog(
             "program contains no executable definitions".to_string(),
         ));
     }
+    reject_bare_paths_outside_views(hir)?;
 
     let mut lint_warnings = Vec::new();
     for view in &hir.views {

@@ -15,8 +15,10 @@ pub enum Value {
     Bool(bool),
     Null,
     String(String),
-    Variable(String), // $name
+    Variable(String), // $name or $name.field
     Symbol(String),   // unquoted symbol target
+    /// `Name.key` or `item.field` — a bare path with at least one dot. `$` is not part of it.
+    Path(String),
     List(Vec<Value>),
     Object(Vec<(String, Value)>),
     Expr(Box<ValueExpr>), // pure expression over values
@@ -180,6 +182,36 @@ pub struct StoreFieldDef {
     pub span: Option<SourcePos>,
 }
 
+/// `const NAME = literal`. The name is referenced bare. The value is a scalar literal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConstDef {
+    pub name: String,
+    pub value: Value,
+}
+
+/// One `theme` token. `dark` is the optional adaptive override.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeToken {
+    pub name: String,
+    pub value: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<Value>,
+}
+
+/// `theme Name { key: literal … dark { … } }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeDef {
+    pub name: String,
+    pub tokens: Vec<ThemeToken>,
+}
+
+/// Top-level `style Name { … }`, applied in an element body as `style Name`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NamedStyleDef {
+    pub name: String,
+    pub style: ViewStyle,
+}
+
 /// `state Name { ... }`: a typed, revisioned state store (RFC-0007 Part A).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreDef {
@@ -200,11 +232,27 @@ pub struct SourcePos {
     pub column: u32,
 }
 
-/// `view Name [on Store] { Element }`: a declarative element tree (RFC-0007 Parts C, D).
+/// One `view Name(a: T, b: T = default)` parameter. Names are bare.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewParam {
+    pub name: String,
+    pub type_ref: TypeRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+}
+
+/// `view Name(params) [on Store] { slot … Element }`: a declarative element tree
+/// (RFC-0007 Parts C, D; params and slots adopted 2026-12-17).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewDef {
     pub name: String,
     pub store: Option<String>,
+    /// Bare typed parameters. Empty when the view takes none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<ViewParam>,
+    /// `slot name` declarations. Each name is placed once by writing that bare name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<String>,
     pub root: ViewElement,
 }
 
@@ -229,6 +277,9 @@ pub struct ViewElement {
     /// `style { … }` on this element (RFC-0007 C.5). Absent when the body has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<ViewStyle>,
+    /// `style Name` — a top-level named style. Inline [`Self::style`] keys override it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_ref: Option<String>,
     /// `if <cond> { … }` — condition expression when `kind == "if"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<Value>,
@@ -267,6 +318,15 @@ pub enum ViewStyleItem {
     Prop(String, Value),
     /// `hover { fill: accent }`.
     State(ViewStyleState),
+    /// `below(760) { … }`. The body holds props and interaction states, not another `below`.
+    Below(ViewStyleBelow),
+}
+
+/// A responsive override inside `style`. `px` is the max width in pixels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ViewStyleBelow {
+    pub px: i64,
+    pub items: Vec<ViewStyleItem>,
 }
 
 /// An interaction-state block inside `style`.
@@ -608,6 +668,9 @@ pub struct GlyphDef {
     pub name: String,
     /// When set, this is a UI glyph: the body is [`root`], not [`pipelines`].
     pub store: Option<String>,
+    /// `glyph Name on Store theme ThemeName`. The theme's tokens are in scope as `ThemeName.key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     /// `expose Name, …` — store executables and views reachable outside the tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expose: Vec<String>,
@@ -700,6 +763,9 @@ pub enum Definition {
     Enum(EnumDef),
     StateMachine(StateMachineDef),
     Store(StoreDef),
+    Const(ConstDef),
+    Theme(ThemeDef),
+    NamedStyle(NamedStyleDef),
     View(ViewDef),
     Tag(TagDef),
     Using(UsingDecl),

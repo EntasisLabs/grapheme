@@ -34,6 +34,47 @@ pub struct MirProgram {
     /// User `error` declarations. Absent on artifacts that predate `throws`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<MirErrorDef>,
+    /// Top-level `const NAME = literal` (adopted 2026-12-17).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consts: Vec<MirConst>,
+    /// `theme Name { … }` blocks, including optional dark overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub themes: Vec<MirTheme>,
+    /// Top-level `style Name { … }` blocks, already type-checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_styles: Vec<MirNamedStyle>,
+}
+
+/// A static `const` literal. View IR inlines the value and also records it here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirConst {
+    pub name: String,
+    pub type_name: String,
+    pub value: JsonValue,
+}
+
+/// One theme token. `dark`, when set, replaces `value` in the adaptive override.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirThemeToken {
+    pub name: String,
+    pub value: JsonValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<JsonValue>,
+}
+
+/// `theme Name`. Keys are referenced as `Name.key` (`{ "$theme", "$key" }`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirTheme {
+    pub name: String,
+    pub tokens: Vec<MirThemeToken>,
+}
+
+/// A named style after type-checking. Element `style Name` merges this object
+/// under an inline `style { … }`, with inline keys winning.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirNamedStyle {
+    pub name: String,
+    pub style: JsonValue,
 }
 
 /// A record-shaped `error` type. `message` is always one of the fields.
@@ -60,6 +101,9 @@ pub struct MirUiGlyph {
     /// Executables and views reachable outside the rendered tree via `expose`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expose: Vec<String>,
+    /// `glyph Name on Store theme ThemeName`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 /// Expanded runtime View IR (render / mount). `if` and `for` are already gone.
@@ -79,7 +123,23 @@ pub struct MirView {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
+    /// `view Name(a: T, b: T = default)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<MirViewParam>,
+    /// `slot name` declarations, in source order. Each is placed by a `$slot` node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<String>,
     pub root: MirViewNode,
+}
+
+/// A bare typed view parameter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirViewParam {
+    pub name: String,
+    /// Scalar name, list form such as `[String]`, or a declared struct or enum.
+    pub type_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<JsonValue>,
 }
 
 /// One View IR node: a primitive (`$prim`) or a reference to another view (`$view`).
@@ -109,6 +169,12 @@ pub struct MirViewNode {
     pub events: BTreeMap<String, MirViewBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<MirViewNode>,
+    /// This node is the hole where slot `name` is placed. The caller's `$fills` child replaces it.
+    #[serde(rename = "$slot", default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    /// On a child of a view call: the slot name this subtree fills.
+    #[serde(rename = "$fills", default, skip_serializing_if = "Option::is_none")]
+    pub fills: Option<String>,
     /// Position of this element in the source, when the compiler recorded one.
     /// Not part of the serialized view IR. A JSON round trip leaves it unset.
     #[serde(skip)]

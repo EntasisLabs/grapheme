@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **UI syntax adopted 2026-12-17 (RFC-0007 C.8).** No version bump. `const NAME = literal` is a top-level scalar, referenced by its bare name. `theme Name { key: literal … dark { … } }` holds adaptive tokens; `glyph X on Store theme Name` attaches one. A token is `Name.key`, or the bare key when that spelling is unambiguous. `$` on a const or a theme is a compile error. `style Name { … }` is a top-level block applied as `style Name`; an inline `style { … }` on the same element overrides matching keys. `below(px) { … }` is a max-width block inside `style`. New style keys, checked as data: `font`, `line_height`, `letter_spacing`, `transform`, `radius`, `border`, `decoration`, `whitespace`, `opacity`, `margin` (padding's shape, plus `x: auto`), `position`, `top`, `wrap`, `columns`, and `direction`. `view Name(a: T, b: T = default)` takes bare typed parameters; `on Store` stays optional. `slot name` is declared on the view, placed by that bare name, and filled by a same-named child at the call. View IR stays `grapheme-ui/2`. New artifact fields are additive and omitted when empty (`consts`, `themes`, `named_styles`, `MirUiGlyph.theme`, `MirView.params`, `MirView.slots`, `$slot`, `$fills`). `Grid` and `Link` children are not compiler builtins. See `docs/SPEC.md`.
+
 ## [0.12.1] - 2026-12-15
 
 Patch of `grapheme-runtime` only. No user-visible CLI, SDK, LSP, or language behavior changes, so the 0.12.0 docs snapshot in `docs/internal/` still applies (`docs/internal/release/release-gates-and-doc-versioning.md` §4.3).

@@ -892,10 +892,12 @@ impl FnCheck<'_> {
             Value::Null => Ok(Ty::plain(Success::Null)),
             Value::Variable(path) => self.tag(path),
             Value::Symbol(name) => self.lookup(name, None),
-            Value::List(_) | Value::Object(_) | Value::Expr(_) => Err(GraphemeError::type_error(
-                "error[type_mismatch]: this expression is not supported in a statement body"
-                    .to_string(),
-            )),
+            Value::List(_) | Value::Object(_) | Value::Expr(_) | Value::Path(_) => {
+                Err(GraphemeError::type_error(
+                    "error[type_mismatch]: this expression is not supported in a statement body"
+                        .to_string(),
+                ))
+            }
         }
     }
 

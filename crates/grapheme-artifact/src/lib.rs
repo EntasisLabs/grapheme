@@ -16,9 +16,10 @@ pub use artifact::{
 };
 pub use capability::{Capability, CapabilityPolicy};
 pub use mir::{
-    MirBlock, MirCompareOp, MirErrorDef, MirErrorField, MirFunction, MirFunctionKind, MirInst,
-    MirIntentConfig, MirLifecycle, MirLoopConfig, MirLoopMergeMode, MirLoopUntil, MirMatchCase,
-    MirMatchTarget, MirParam, MirProgram, MirRetryConfig, MirSpan, MirStore, MirStoreField,
-    MirStoreFieldKind, MirTerminator, MirTimeoutConfig, MirUiGlyph, MirView, MirViewBinding,
-    MirViewFor, MirViewNode, VIEW_IR_COMPILER_VERSION, VIEW_IR_VERSION, view_ir_document,
+    MirBlock, MirCompareOp, MirConst, MirErrorDef, MirErrorField, MirFunction, MirFunctionKind,
+    MirInst, MirIntentConfig, MirLifecycle, MirLoopConfig, MirLoopMergeMode, MirLoopUntil,
+    MirMatchCase, MirMatchTarget, MirNamedStyle, MirParam, MirProgram, MirRetryConfig, MirSpan,
+    MirStore, MirStoreField, MirStoreFieldKind, MirTerminator, MirTheme, MirThemeToken,
+    MirTimeoutConfig, MirUiGlyph, MirView, MirViewBinding, MirViewFor, MirViewNode, MirViewParam,
+    VIEW_IR_COMPILER_VERSION, VIEW_IR_VERSION, view_ir_document,
 };
