@@ -661,6 +661,12 @@ Style keys added here, in addition to the C.5 set:
 | `columns` | non-empty list of fr shares >= 0 (`Int` stays an int) |
 | `direction` | `row`, `column` |
 
+### C.5 lengths (adopted 2026-12-18)
+
+Style keys stay flat. A length value may be a bare number (px), `Npx`, or `N` with `rem`, `em`, `vw`, `vh`, or `ch`. `clamp(a, b, c)` takes three lengths. `min` and `max` take two or more. Calls nest. `+` does not combine lengths. Bare numbers and `Npx` lower to a JSON number. Any other length lowers to `{ "$length": { "value", "unit" } }` or `{ "$length": { "op", "args" } }` with `op` of `clamp`, `min`, or `max`. Core type-checks and carries that data. It does not resolve viewport units or emit CSS.
+
+`width`, `height`, `min`, `max`, `padding`, `margin`, `gap`, `size`, `radius`, `border.width`, and `top` accept these lengths. `line_height` stays a ratio or an integer px length. `letter_spacing` stays a bare em ratio. `radius` and `border.width` stay integers when the value is px. `top` may be negative.
+
 `Grid` and `Link` are not compiler builtins. grapheme-ui's catalog owns `Grid(columns: [fr…])` and `Link` with optional children (`children: true`), where `label` is the accessible name when children are present. Core only type-checks whatever catalog the host loads, and it records `columns` as style data.
 
 Compiler view IR stays `grapheme-ui/2`. The new fields are additive and omitted when empty: `MirProgram.consts`, `themes`, `named_styles`; `MirUiGlyph.theme`; `MirView.params`, `slots`; `MirViewNode.$slot`, `$fills`.

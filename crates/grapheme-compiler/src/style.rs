@@ -5,8 +5,8 @@
 //! The compiler records the choice (`"fill"`, `{ "$role": "bg" }`) and does
 //! not know how a renderer paints it.
 //!
-//! Properties: `width`, `height` (`fill`, `hug`, or a length in px; `full` is
-//! `fill`), `min`, `max` (`{ width, height }` in px), `padding` (a length, or
+//! Properties: `width`, `height` (`fill`, `hug`, or a length; `full` is
+//! `fill`), `min`, `max` (`{ width, height }` lengths), `padding` (a length, or
 //! `{ x, y, top, right, bottom, left }`), `gap`, `align` (`start`, `center`,
 //! `end`, `stretch`), `justify` (`start`, `center`, `end`, `space_between`,
 //! `space_around`, `space_evenly`), `fill` and `color` (a theme role or
@@ -18,9 +18,14 @@
 //! `none`), `radius` (int px), `border` (`{ width, color }`), `decoration`
 //! (`none`, `underline`), `whitespace` (`normal`, `pre`, `pre_wrap`, `nowrap`),
 //! `opacity` (float 0 through 1), `margin` (same shape as padding, plus
-//! `x: auto`), `position` (`static`, `sticky`), `top` (int px), `wrap` (bool),
+//! `x: auto`), `position` (`static`, `sticky`), `top` (a length), `wrap` (bool),
 //! `columns` (list of fr shares) and `direction` (`row`, `column`).
 //! `below(px) { … }` nests those keys under a max-width breakpoint.
+//!
+//! A length is a bare number (px), `Npx`, or `N` plus `rem`, `em`, `vw`, `vh`,
+//! or `ch`. `clamp(a, b, c)`, `min(a, b, …)` and `max(a, b, …)` combine
+//! lengths. Bare numbers and `Npx` lower to a JSON number. Any other length
+//! lowers to `{ "$length": … }`. `+` does not combine lengths.
 //!
 //! Theme roles: `bg`, `text`, `text_secondary`, `accent`, `separator`,
 //! `selection`, `transparent`, `control_off`, `hover`, `press`, `pressed`,
@@ -30,7 +35,10 @@
 
 use serde_json::{Map, Value as JsonValue};
 
-use crate::ast::{Value, ValueExpr, ViewStyle, ViewStyleBelow, ViewStyleItem, ViewStyleState};
+use crate::ast::{
+    LengthExpr, LengthNum, LengthUnit, Value, ValueExpr, ViewStyle, ViewStyleBelow, ViewStyleItem,
+    ViewStyleState,
+};
 use crate::error::GraphemeError;
 
 /// A style failure. [`StyleError::Value`] is already a view error from
@@ -434,6 +442,7 @@ fn lower_slot(
         }
         Value::Int(n) => accept_number(prop, slot, JsonValue::from(*n)),
         Value::Float(n) => accept_number(prop, slot, JsonValue::from(*n)),
+        Value::Length(length) => lower_length(prop, slot, length),
         Value::Bool(flag) => accept_bool(prop, slot, *flag),
         Value::String(text) => accept_string(prop, slot, text),
         Value::List(items) => lower_list(prop, slot, items, lower_value, static_type),
@@ -1016,10 +1025,10 @@ fn found_word(name: &str) -> String {
 
 fn expects(slot: Slot) -> &'static str {
     match slot {
-        Slot::Size => "fill, hug, or a length in px",
-        Slot::Length => "a length in px",
+        Slot::Size => "fill, hug, or a length in px, rem, em, vw, vh, or ch",
+        Slot::Length => "a length in px, rem, em, vw, vh, or ch",
         Slot::Padding => "a length, or { x, y, top, right, bottom, left }",
-        Slot::Edges => "{ width, height } in px",
+        Slot::Edges => "{ width, height } lengths",
         Slot::Align => "start, center, end, or stretch",
         Slot::Justify => "start, center, end, space_between, space_around, or space_evenly",
         Slot::Color => "a theme role (bg, text, text_secondary, accent, …) or a #rrggbb color",
@@ -1028,14 +1037,14 @@ fn expects(slot: Slot) -> &'static str {
         Slot::LineHeight => "a float ratio or an integer length in px",
         Slot::LetterSpacing => "an em ratio",
         Slot::Transform => "uppercase, lowercase, capitalize, or none",
-        Slot::Radius => "an integer length in px",
+        Slot::Radius => "an integer px length, or a length in rem, em, vw, vh, or ch",
         Slot::Border => "{ width, color }",
         Slot::Decoration => "none or underline",
         Slot::Whitespace => "normal, pre, pre_wrap, or nowrap",
         Slot::Opacity => "a float from 0 to 1",
         Slot::Margin => "a length, or { x, y, top, right, bottom, left } (x may be auto)",
         Slot::Position => "static or sticky",
-        Slot::Top => "an integer length in px",
+        Slot::Top => "an integer px length, or a length in rem, em, vw, vh, or ch",
         Slot::Wrap => "true or false",
         Slot::Columns => "a list of fr shares",
         Slot::Direction => "row or column",
@@ -1055,6 +1064,113 @@ fn value_kind(value: &Value) -> &'static str {
         Value::Symbol(_) => "an identifier",
         Value::Path(_) => "a path",
         Value::Expr(_) => "an expression",
+        Value::Length(_) => "a length",
+    }
+}
+
+fn lower_length(prop: &str, slot: Slot, length: &LengthExpr) -> Result<JsonValue, StyleError> {
+    if let Some(number) = plain_px(length) {
+        return accept_number(prop, slot, number);
+    }
+    if !slot_accepts_fluid(slot) {
+        return Err(style(format!(
+            "style property '{prop}' expects {}, found a length",
+            expects(slot)
+        )));
+    }
+    if let Some(offender) = negative_literal(length)
+        && slot_non_negative(slot)
+    {
+        return Err(style(format!(
+            "style property '{prop}' expects a length >= 0, found {offender}"
+        )));
+    }
+    let json = length_to_json(length);
+    if matches!(slot, Slot::Padding | Slot::Margin) {
+        return Ok(uniform_edges(json));
+    }
+    Ok(json)
+}
+
+fn slot_accepts_fluid(slot: Slot) -> bool {
+    matches!(
+        slot,
+        Slot::Size | Slot::Length | Slot::Padding | Slot::Margin | Slot::Radius | Slot::Top
+    )
+}
+
+fn slot_non_negative(slot: Slot) -> bool {
+    !matches!(slot, Slot::Top)
+}
+
+fn plain_px(length: &LengthExpr) -> Option<JsonValue> {
+    match length {
+        LengthExpr::Unit(number, LengthUnit::Px) => Some(number_json(number)),
+        _ => None,
+    }
+}
+
+fn uniform_edges(value: JsonValue) -> JsonValue {
+    serde_json::json!({
+        "top": value,
+        "right": value,
+        "bottom": value,
+        "left": value,
+    })
+}
+
+fn negative_literal(length: &LengthExpr) -> Option<String> {
+    match length {
+        LengthExpr::Unit(number, unit) => {
+            let magnitude = match number {
+                LengthNum::Int(value) => *value as f64,
+                LengthNum::Float(value) => *value,
+            };
+            if !magnitude.is_finite() || magnitude < 0.0 {
+                Some(format!("{}{}", spell_number(number), unit.as_str()))
+            } else {
+                None
+            }
+        }
+        LengthExpr::Clamp(min, preferred, max) => negative_literal(min)
+            .or_else(|| negative_literal(preferred))
+            .or_else(|| negative_literal(max)),
+        LengthExpr::Min(args) | LengthExpr::Max(args) => args.iter().find_map(negative_literal),
+    }
+}
+
+fn spell_number(number: &LengthNum) -> String {
+    match number {
+        LengthNum::Int(value) => value.to_string(),
+        LengthNum::Float(value) => value.to_string(),
+    }
+}
+
+pub(crate) fn length_to_json(length: &LengthExpr) -> JsonValue {
+    match length {
+        LengthExpr::Unit(number, LengthUnit::Px) => number_json(number),
+        LengthExpr::Unit(number, unit) => serde_json::json!({
+            "$length": { "value": number_json(number), "unit": unit.as_str() }
+        }),
+        LengthExpr::Clamp(min, preferred, max) => serde_json::json!({
+            "$length": {
+                "op": "clamp",
+                "args": [length_to_json(min), length_to_json(preferred), length_to_json(max)]
+            }
+        }),
+        LengthExpr::Min(args) => serde_json::json!({
+            "$length": { "op": "min", "args": args.iter().map(length_to_json).collect::<Vec<_>>() }
+        }),
+        LengthExpr::Max(args) => serde_json::json!({
+            "$length": { "op": "max", "args": args.iter().map(length_to_json).collect::<Vec<_>>() }
+        }),
+    }
+}
+
+fn number_json(number: &LengthNum) -> JsonValue {
+    match number {
+        LengthNum::Int(value) => JsonValue::from(*value),
+        LengthNum::Float(value) => JsonValue::from(*value),
     }
 }
 

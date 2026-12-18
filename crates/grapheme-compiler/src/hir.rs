@@ -1081,6 +1081,7 @@ pub(crate) fn value_to_json(value: &Value) -> JsonValue {
             JsonValue::Object(object)
         }
         Value::Expr(expr) => expr_to_json(expr),
+        Value::Length(length) => crate::style::length_to_json(length),
     }
 }
 

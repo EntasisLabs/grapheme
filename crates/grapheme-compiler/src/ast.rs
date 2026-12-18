@@ -22,6 +22,51 @@ pub enum Value {
     List(Vec<Value>),
     Object(Vec<(String, Value)>),
     Expr(Box<ValueExpr>), // pure expression over values
+    /// A style length: `16px`, `4vw`, `60ch`, `1rem`, `1em`, or `clamp` / `min` / `max`.
+    /// Only valid inside `style`.
+    Length(LengthExpr),
+}
+
+/// A length written in `style`. Plain px (`16` or `16px`) is [`LengthUnit::Px`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LengthExpr {
+    Unit(LengthNum, LengthUnit),
+    Clamp(Box<LengthExpr>, Box<LengthExpr>, Box<LengthExpr>),
+    /// Two or more lengths.
+    Min(Vec<LengthExpr>),
+    /// Two or more lengths.
+    Max(Vec<LengthExpr>),
+}
+
+/// The number in a length literal. Integers stay integers in the IR.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LengthNum {
+    Int(i64),
+    Float(f64),
+}
+
+/// Unit suffix on a style length. `px` is also the unit of a bare number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LengthUnit {
+    Px,
+    Rem,
+    Em,
+    Vw,
+    Vh,
+    Ch,
+}
+
+impl LengthUnit {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Px => "px",
+            Self::Rem => "rem",
+            Self::Em => "em",
+            Self::Vw => "vw",
+            Self::Vh => "vh",
+            Self::Ch => "ch",
+        }
+    }
 }
 
 /// A pure value expression. Evaluated at runtime against the current scope.

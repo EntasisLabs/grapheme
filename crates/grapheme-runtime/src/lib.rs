@@ -25,8 +25,10 @@ pub mod wasix_backend;
 
 pub use error::RuntimeError;
 pub use eval_tree::{
-    Color, EvalNode, EvalTree, EventBinding, FieldSet, Interned, NodeId, PropMap, PropValue, Rgba,
-    StringInterner, StyleEdges, StyleNumber, StylePadding, StyleSize, StyleSlots, StyleWeight,
+    Color, EvalNode, EvalTree, EventBinding, FieldSet, FluidBorder, FluidEdges, FluidLength,
+    FluidMargin, FluidMarginEdge, FluidPadding, Interned, LengthUnit, NodeId, PropMap, PropValue,
+    Rgba, StringInterner, StyleEdges, StyleFluid, StyleNumber, StylePadding, StyleSize, StyleSlots,
+    StyleWeight,
 };
 pub use fuel::{FuelBudget, FuelExhausted, FuelSpan, FuelStop};
 pub use host::{CapabilityCall, CapabilityHost, HostCallError};

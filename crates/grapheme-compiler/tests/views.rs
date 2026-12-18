@@ -1086,7 +1086,7 @@ fn style_resolves_identifiers_by_expected_type() {
     for (source, expected) in [
         (
             r#"view V on Counter { Text("a") { style { width: bg } } }"#,
-            "expects fill, hug, or a length in px, found theme role 'bg'",
+            "expects fill, hug, or a length in px, rem, em, vw, vh, or ch, found theme role 'bg'",
         ),
         (
             r#"view V on Counter { Text("a") { style { fill: center } } }"#,
