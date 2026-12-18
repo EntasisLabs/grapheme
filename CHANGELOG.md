@@ -7,9 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-18
+
+Every publishable workspace crate is **0.13.0**, including `grapheme-artifact` (was 0.6.0) and `grapheme-aot-container` / `grapheme-runtime` (were 0.12.1). Intra-workspace dependency requirements match. The VS Code extension is **0.13.0** (not published to a marketplace).
+
+`grapheme-cli`'s `ui` feature still depends on crates.io **grapheme-ui 0.4.0**. That release requires `grapheme-runtime` and `grapheme-sdk` **^0.12.0** (`slim`) and `grapheme-artifact` **0.6.0**. Those ranges do not include 0.13.0, so the workspace `[patch.crates-io]` does not apply and `--features ui` links both generations: crates.io `grapheme-artifact` 0.6.0, `grapheme-runtime` 0.12.1, and `grapheme-sdk`, `grapheme-compiler`, `grapheme-stdlib`, and `grapheme-signatures` 0.12.0, beside the workspace 0.13.0 crates. `grapheme-aot-container` is only the workspace 0.13.0 copy. Publish the library crates first (`grapheme-signatures`, `grapheme-artifact`, `grapheme-stdlib`, `grapheme-aot-container`, `grapheme-runtime`, `grapheme-compiler`, `grapheme-wasm`, `grapheme-sdk`). After grapheme-ui is published against grapheme **^0.13** and `grapheme-artifact` **0.13.0**, change this line in `crates/grapheme-cli/Cargo.toml`, then publish `grapheme-cli` and `grapheme-lsp`:
+
+```toml
+grapheme-ui = { version = "0.4.0", optional = true }
+```
+
+Replace `0.4.0` with that grapheme-ui release. Leave the line on `0.4.0` until the release is on crates.io.
+
 ### Added
 
-- **UI syntax adopted 2026-12-17 (RFC-0007 C.8).** No version bump. `const NAME = literal` is a top-level scalar, referenced by its bare name. `theme Name { key: literal … dark { … } }` holds adaptive tokens; `glyph X on Store theme Name` attaches one. A token is `Name.key`, or the bare key when that spelling is unambiguous. `$` on a const or a theme is a compile error. `style Name { … }` is a top-level block applied as `style Name`; an inline `style { … }` on the same element overrides matching keys. `below(px) { … }` is a max-width block inside `style`. New style keys, checked as data: `font`, `line_height`, `letter_spacing`, `transform`, `radius`, `border`, `decoration`, `whitespace`, `opacity`, `margin` (padding's shape, plus `x: auto`), `position`, `top`, `wrap`, `columns`, and `direction`. `view Name(a: T, b: T = default)` takes bare typed parameters; `on Store` stays optional. `slot name` is declared on the view, placed by that bare name, and filled by a same-named child at the call. View IR stays `grapheme-ui/2`. New artifact fields are additive and omitted when empty (`consts`, `themes`, `named_styles`, `MirUiGlyph.theme`, `MirView.params`, `MirView.slots`, `$slot`, `$fills`). `Grid` and `Link` children are not compiler builtins. See `docs/SPEC.md`.
+- **UI syntax adopted 2026-12-17 (#72, RFC-0007 C.8).** `const NAME = literal` is a top-level scalar, referenced by its bare name. `theme Name { key: literal … dark { … } }` holds adaptive tokens; `glyph X on Store theme Name` attaches one. A token is `Name.key`, or the bare key when that spelling is unambiguous. `$` on a const or a theme is a compile error. `style Name { … }` is a top-level block applied as `style Name`; an inline `style { … }` on the same element overrides matching keys. `below(px) { … }` is a max-width block inside `style` (an integer greater than 0; the body is style keys). New style keys, checked as data: `font`, `line_height`, `letter_spacing`, `transform`, `radius`, `border`, `decoration`, `whitespace`, `opacity`, `margin` (padding's shape, plus `x: auto`), `position`, `top`, `wrap`, `columns`, and `direction`. `view Name(a: T, b: T = default)` takes bare typed parameters; `on Store` stays optional. `slot name` is declared on the view, placed by that bare name, and filled by a same-named child at the call. View IR stays `grapheme-ui/2`. New artifact fields are additive and omitted when empty (`consts`, `themes`, `named_styles`, `MirUiGlyph.theme`, `MirView.params`, `MirView.slots`, `$slot`, `$fills`), so older artifacts still load. `Grid` and `Link` children are not compiler builtins. See `docs/SPEC.md`.
+
+### Compatibility
+
+- **`Color` stays `Rgba | Role`.** A theme colour is `ThemePaint` (`theme`, `key`) on `StyleSlots` (`fill_theme`, `color_theme`) and on `StyleBorder.theme`. Hosts that match `Color` exhaustively, including grapheme-ui 0.4, still build. View IR records the token as `{ "$theme", "$key" }`.
+- **Legacy `$field` and `$item` are still accepted.** In a view, `$field` still reads the store and lowers to `$state.field`. `for` still accepts `$item` and `$index`. A bare name is the same binding. `$` on a const or a theme token is a compile error.
+
+### Changed
+
+- **wasmer 7.4.2 and sqlx 0.9.1, carried forward from 0.12.1 (#71).** No further dependency change. `grapheme-runtime`'s `wasix-runtime` still requires `wasmer` ^7.4 and `wasmer-wasix` ^0.704 (lockfile 7.4.2 / 0.704.2, ruzstd 0.9.1, Rust 1.95). `grapheme-stdlib` still requires `sqlx` ^0.9; the lockfile selects 0.9.1 and `libsqlite3-sys` 0.40.0. The 0.12.1 notes below record the same pins.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.13.0 |
+| `grapheme-stdlib` | 0.13.0 |
+| `grapheme-aot-container` | 0.13.0 |
+| `grapheme-runtime` | 0.13.0 |
+| `grapheme-compiler` | 0.13.0 |
+| `grapheme-sdk` | 0.13.0 |
+| `grapheme-wasm` | 0.13.0 |
+| `grapheme-lsp` | 0.13.0 |
+| `grapheme-cli` | 0.13.0 |
+| `grapheme-artifact` | 0.13.0 |
 
 ## [0.12.1] - 2026-12-15
 

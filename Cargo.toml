@@ -16,10 +16,14 @@ default-members = ["crates/grapheme-cli"]
 resolver = "2"
 
 # grapheme-cli's optional `ui` feature depends on grapheme-ui, which depends on
-# grapheme-runtime and grapheme-sdk from crates.io. Point those back at the
-# workspace crates so the CLI links a single copy of the runtime. Cargo applies
-# the patch only while the workspace versions satisfy grapheme-ui's requirement.
-# grapheme-ui 0.4.0 requires ^0.12.0, so the patch applies.
+# grapheme-runtime, grapheme-sdk, and grapheme-artifact from crates.io. Point
+# those back at the workspace crates so the CLI links a single copy of the
+# runtime. Cargo applies the patch only while the workspace versions satisfy
+# grapheme-ui's requirement. grapheme-ui 0.4.0 requires grapheme ^0.12.0 and
+# grapheme-artifact 0.6.0, which do not include 0.13.0, so `--features ui`
+# links the published 0.12 crates beside these 0.13 crates until grapheme-ui
+# is released against this minor. The line to change is `grapheme-ui` in
+# crates/grapheme-cli/Cargo.toml.
 [patch.crates-io]
 grapheme-artifact = { path = "crates/grapheme-artifact" }
 grapheme-signatures = { path = "crates/grapheme-signatures" }
