@@ -3284,8 +3284,81 @@ fn parse_stmt_path(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
 // ── Helpers ───────────────────────────────────────────────────
 
 fn parse_string_lit(pair: Pair<Rule>) -> String {
-    let raw = pair.as_str();
-    serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw[1..raw.len() - 1].to_string())
+    decode_string_literal(pair.as_str())
+}
+
+/// Decode one `"..."` literal.
+///
+/// The grammar has a single string form, and it may contain raw line breaks.
+/// Single-line literals go through JSON, which is the escape set already
+/// covered by the parser tests (`\"` `\\` `\/` `\b` `\f` `\n` `\r` `\t`
+/// `\uXXXX`, including surrogate pairs). JSON rejects raw controls, so a
+/// multiline literal used to miss that decode and keep the backslashes.
+/// An unknown escape still leaves the interior undecoded, matching a one-line
+/// literal that JSON rejects. There is no raw-string form.
+fn decode_string_literal(raw: &str) -> String {
+    if let Ok(decoded) = serde_json::from_str::<String>(raw) {
+        return decoded;
+    }
+    let interior = raw
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(raw);
+    unescape_string_body(interior).unwrap_or_else(|| interior.to_string())
+}
+
+fn unescape_string_body(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => out.push(decode_unicode_escape(&mut chars)?),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn decode_unicode_escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    let unit = read_hex4(chars)?;
+    if (0xD800..=0xDBFF).contains(&unit) {
+        let mut rest = chars.clone();
+        if rest.next() == Some('\\')
+            && rest.next() == Some('u')
+            && let Some(low) = read_hex4(&mut rest)
+            && (0xDC00..=0xDFFF).contains(&low)
+        {
+            *chars = rest;
+            let cp = 0x10000 + (((unit - 0xD800) << 10) | (low - 0xDC00));
+            return char::from_u32(cp);
+        }
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        return None;
+    }
+    char::from_u32(unit)
+}
+
+fn read_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        let digit = chars.next()?.to_digit(16)?;
+        value = (value << 4) | digit;
+    }
+    Some(value)
 }
 
 #[cfg(test)]
@@ -3442,5 +3515,89 @@ query Route on Request {
 }
 "#;
         parse(source).expect("existing step syntax should still parse");
+    }
+
+    fn message_value(source: &str) -> Value {
+        first_call_arg(source, "message")
+    }
+
+    #[test]
+    fn string_literal_escapes_match_across_line_breaks() {
+        let single = r#"
+query Escapes {
+  core.echo(message: "A\u0041 slash\/ bs\b ff\f cr\r tab\t nl\n quote\" back\\ smile\uD83D\uDE00\ntail")
+}
+"#;
+        let multiline = r#"
+query Escapes {
+  core.echo(message: "A\u0041 slash\/ bs\b ff\f cr\r tab\t nl\n quote\" back\\ smile\uD83D\uDE00
+tail")
+}
+"#;
+        let expected = Value::String(format!(
+            "AA slash/ bs{bs} ff{ff} cr\r tab\t nl\n quote\" back\\ smile{smile}\ntail",
+            bs = '\u{0008}',
+            ff = '\u{000c}',
+            smile = '\u{1F600}',
+        ));
+        assert_eq!(message_value(single), expected);
+        assert_eq!(message_value(multiline), expected);
+    }
+
+    #[test]
+    fn string_literal_escapes_decode_code_block_quotes() {
+        let source = r#"
+query Escapes {
+  core.echo(message: "import core from \"grapheme/core\"
+
+query NeedsHttp {
+  http.get(url: \"https://example.com\")
+}
+")
+}
+"#;
+        assert_eq!(
+            message_value(source),
+            Value::String(
+                "import core from \"grapheme/core\"\n\nquery NeedsHttp {\n  http.get(url: \"https://example.com\")\n}\n"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn string_literal_escapes_reject_unknown_sequences() {
+        assert_eq!(
+            message_value(r#"query Q { core.echo(message: "line\n\q") }"#),
+            Value::String("line\\n\\q".to_string())
+        );
+        let multiline = "query Q {\n  core.echo(message: \"keep \\\"q\\\" and \\q\nraw\")\n}\n";
+        assert_eq!(
+            message_value(multiline),
+            Value::String("keep \\\"q\\\" and \\q\nraw".to_string())
+        );
+    }
+
+    #[test]
+    fn string_literal_escapes_reach_view_ir() {
+        let source = r#"
+query Ping { 1 }
+view Sample {
+  Text(content: "import core from \"grapheme/core\"
+query NeedsHttp {
+  http.get(url: \"https://example.com\")
+}
+")
+}
+"#;
+        let artifact = crate::compile(source).expect("view should compile");
+        let content = artifact.mir.views[0].root.props["content"]
+            .as_str()
+            .expect("text content");
+        assert_eq!(
+            content,
+            "import core from \"grapheme/core\"\nquery NeedsHttp {\n  http.get(url: \"https://example.com\")\n}\n"
+        );
+        assert!(!content.contains("\\\""));
     }
 }

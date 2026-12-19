@@ -415,7 +415,72 @@ fn parse_directive(pair: Pair<Rule>) -> Result<Directive, GraphemeError> {
 // ── Helpers ───────────────────────────────────────────────────
 
 fn parse_string_lit(pair: Pair<Rule>) -> String {
-    let raw = pair.as_str();
-    serde_json::from_str::<String>(raw)
-        .unwrap_or_else(|_| raw[1..raw.len()-1].to_string())
+    decode_string_literal(pair.as_str())
+}
+
+// Same decoder as `crates/grapheme-compiler/src/parser.rs`. JSON rejects raw
+// controls, so a multiline literal must not fall back to the undecoded text.
+fn decode_string_literal(raw: &str) -> String {
+    if let Ok(decoded) = serde_json::from_str::<String>(raw) {
+        return decoded;
+    }
+    let interior = raw
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(raw);
+    unescape_string_body(interior).unwrap_or_else(|| interior.to_string())
+}
+
+fn unescape_string_body(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => out.push(decode_unicode_escape(&mut chars)?),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn decode_unicode_escape(chars: &mut std::str::Chars<'_>) -> Option<char> {
+    let unit = read_hex4(chars)?;
+    if (0xD800..=0xDBFF).contains(&unit) {
+        let mut rest = chars.clone();
+        if rest.next() == Some('\\')
+            && rest.next() == Some('u')
+            && let Some(low) = read_hex4(&mut rest)
+            && (0xDC00..=0xDFFF).contains(&low)
+        {
+            *chars = rest;
+            let cp = 0x10000 + (((unit - 0xD800) << 10) | (low - 0xDC00));
+            return char::from_u32(cp);
+        }
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&unit) {
+        return None;
+    }
+    char::from_u32(unit)
+}
+
+fn read_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let mut value = 0u32;
+    for _ in 0..4 {
+        let digit = chars.next()?.to_digit(16)?;
+        value = (value << 4) | digit;
+    }
+    Some(value)
 }

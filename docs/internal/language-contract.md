@@ -156,6 +156,20 @@ A body that starts with `fail Name { ... }` is the statement, not a pipeline ste
 
 Canonical examples: `examples/params-call-bind.gr`, `examples/tag-using-scope.gr`.
 
+## String literals
+
+A string is one double-quoted literal. It may contain line breaks. There is no raw-string form, and a line break does not change escaping. The escape set is the JSON string set:
+
+| Escape | Value |
+| --- | --- |
+| `\"` | `"` |
+| `\\` | `\` |
+| `\/` | `/` |
+| `\b` `\f` `\n` `\r` `\t` | backspace, form feed, line feed, carriage return, tab |
+| `\uXXXX` | Unicode code unit, including a surrogate pair |
+
+A line break, tab, or other control written directly in the source is that character. An unknown escape such as `\q`, or a `\u` escape that is not a scalar (a short sequence or a lone surrogate), leaves the whole literal undecoded: the quotes are removed and the source text is kept. That is the same rule on one line and across lines.
+
 ## Value Expressions (RFC-0007 Part B)
 
 Any value position (step args, `set`/`apply` fields, list items, defaults) accepts a pure expression:
