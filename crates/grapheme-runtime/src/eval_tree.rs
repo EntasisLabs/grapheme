@@ -1235,6 +1235,8 @@ pub struct StyleSlots {
     pub position: Option<Interned>,
     pub top: Option<StyleNumber>,
     pub wrap: Option<bool>,
+    /// `visible: true` or `visible: false`. Absent when the key was not set.
+    pub visible: Option<bool>,
     pub columns: Option<Vec<StyleNumber>>,
     pub direction: Option<Interned>,
     pub below: Vec<StyleBelow>,
@@ -1444,6 +1446,9 @@ impl StyleSlots {
         if let Some(wrap) = self.wrap {
             map.insert("wrap".to_string(), JsonValue::from(wrap));
         }
+        if let Some(visible) = self.visible {
+            map.insert("visible".to_string(), JsonValue::from(visible));
+        }
         JsonValue::Object(map)
     }
 }
@@ -1635,6 +1640,7 @@ fn try_style_inner(
             "position" => style.position = Some(intern.intern(value.as_str()?)),
             "top" => assign_number(&mut style.top, &mut style.fluid.top, value)?,
             "wrap" => style.wrap = Some(value.as_bool()?),
+            "visible" => style.visible = Some(value.as_bool()?),
             "columns" => style.columns = Some(parse_columns(value)?),
             "direction" => style.direction = Some(intern.intern(value.as_str()?)),
             "below" if allow_below => style.below = parse_below(value, intern)?,
@@ -2270,12 +2276,59 @@ mod tests {
             "position": "sticky",
             "top": 0,
             "wrap": true,
+            "visible": false,
             "columns": [1.4, 1],
             "direction": "column",
             "color": { "$theme": "SiteTheme", "$key": "ink" },
             "below": [{ "px": 760, "width": "fill" }]
         });
         assert_eq!(round_trip(&style), style);
+    }
+
+    #[test]
+    fn visible_bool_round_trips_and_below_overrides_it() {
+        let hidden_until = json!({
+            "visible": false,
+            "below": [{ "px": 720, "visible": true }]
+        });
+        let shown_until = json!({
+            "direction": "row",
+            "visible": true,
+            "hover": { "visible": false },
+            "below": [{ "px": 720, "direction": "column", "visible": false }]
+        });
+        assert_eq!(round_trip(&hidden_until), hidden_until);
+        assert_eq!(round_trip(&shown_until), shown_until);
+
+        let mut intern = StringInterner::default();
+        let PropValue::Style(hidden) = classify_value(&hidden_until, &mut intern) else {
+            panic!("hidden style");
+        };
+        assert_eq!(hidden.visible, Some(false));
+        assert_eq!(hidden.below.len(), 1);
+        assert_eq!(hidden.below[0].px, 720);
+        assert_eq!(hidden.below[0].style.visible, Some(true));
+
+        let PropValue::Style(shown) = classify_value(&shown_until, &mut intern) else {
+            panic!("shown style");
+        };
+        assert_eq!(shown.visible, Some(true));
+        assert_eq!(
+            shown.hover.as_ref().and_then(|state| state.visible),
+            Some(false)
+        );
+        assert_eq!(shown.below[0].style.visible, Some(false));
+
+        let PropValue::Style(unset) = classify_value(&json!({"gap": 4}), &mut intern) else {
+            panic!("gap style");
+        };
+        assert_eq!(unset.visible, None);
+
+        let rejected = classify_value(&json!({"visible": "none", "gap": 4}), &mut intern);
+        assert!(
+            matches!(rejected, PropValue::Record(_)),
+            "a non-bool visible stays a record, got {rejected:?}"
+        );
     }
 
     #[test]

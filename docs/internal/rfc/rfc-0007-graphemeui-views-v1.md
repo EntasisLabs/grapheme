@@ -35,6 +35,7 @@ This RFC adds:
 
 ## Revision history
 
+- **2026-12-19.** Donato approved Option A for responsive visibility. The style key is `visible: true` / `visible: false` (a bool), in `style { … }`, `style Name { … }`, and `below(px) { … }`. A `below` entry overrides that key. View IR stores a JSON bool. `StyleSlots.visible` is `Option<bool>` and is absent when the key was omitted. Core and the SDK record the bool as data (C.5).
 - **r5 (2026-12-17).** Donato delegated the final choice; every item below is Option A, adopted as written. Normative examples are also in [`docs/SPEC.md`](../../SPEC.md). Core parses, type-checks, and records the data. It does not render, and it does not add catalog elements (`Grid`, `Link` children, aria-label) — those stay in grapheme-ui.
   - Top-level `const NAME = literal`, referenced by the bare name. `$NAME` is an error.
   - `theme Name { key: literal … dark { key: literal … } }`, attached with `glyph X on Store theme Name`. Referenced as `Name.key` or, when the key is unambiguous, the bare key. Never `$`.
@@ -658,8 +659,11 @@ Style keys added here, in addition to the C.5 set:
 | `position` | `static`, `sticky` |
 | `top` | int px |
 | `wrap` | bool |
+| `visible` | `true` or `false`. Absent when omitted. A `below(px)` entry overrides it with the other bool. Recorded as a JSON bool, including inside `{ "px", "visible" }` |
 | `columns` | non-empty list of fr shares >= 0 (`Int` stays an int) |
 | `direction` | `row`, `column` |
+
+`visible` is legal wherever the other flat keys are legal, including an interaction state. `style { visible: false, below(720) { visible: true } }` lowers to `{ "visible": false, "below": [{ "px": 720, "visible": true }] }`. The reverse lowers the same way with the bools swapped. A named style contributes the key, and an inline style replaces it.
 
 ### C.5 lengths (adopted 2026-12-18)
 
@@ -667,7 +671,7 @@ Style keys stay flat. A length value may be a bare number (px), `Npx`, or `N` wi
 
 `width`, `height`, `min`, `max`, `padding`, `margin`, `gap`, `size`, `radius`, `border.width`, and `top` accept these lengths. `line_height` stays a ratio or an integer px length. `letter_spacing` stays a bare em ratio. `radius` and `border.width` stay integers when the value is px. `top` may be negative.
 
-`Grid` and `Link` are not compiler builtins. grapheme-ui's catalog owns `Grid(columns: [fr…])` and `Link` with optional children (`children: true`), where `label` is the accessible name when children are present. Core only type-checks whatever catalog the host loads, and it records `columns` as style data.
+`Grid` and `Link` are not compiler builtins. grapheme-ui's catalog owns `Grid(columns: [fr…])` and `Link` with optional children (`children: true`), where `label` is the accessible name when children are present. Core only type-checks whatever catalog the host loads, and it records `columns` and `visible` as style data.
 
 Compiler view IR stays `grapheme-ui/2`. The new fields are additive and omitted when empty: `MirProgram.consts`, `themes`, `named_styles`; `MirUiGlyph.theme`; `MirView.params`, `slots`; `MirViewNode.$slot`, `$fills`.
 

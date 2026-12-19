@@ -95,9 +95,12 @@ view SiteFoot on Site {
 
 bar: Column { style { width: fill, position: sticky, top: 0, fill: "#f5f2ea" } }
 links: Row  { style { gap: 24, wrap: true } }
+
+menu: Row { style { visible: false, below(720) { visible: true } } }
+desktop: Row { style { visible: true, below(720) { visible: false } } }
 ```
 
-`below(px)` takes an integer greater than 0. Its body is style keys, not another `below`.
+`below(px)` takes an integer greater than 0. Its body is style keys, not another `below`. `visible` is a bool. `below(720) { visible: true }` overrides a `visible: false` on the same style, and the other way around. The key is data on the style object (`"visible": true` or `"visible": false`). A named `style Name` carries it the same way; an inline `style { … }` overrides it.
 
 ```grapheme
 title: Text(content: "A typed workflow language...", role: "title") {
@@ -146,6 +149,7 @@ main:   Column { style { width: fill, max: { width: 1216 }, margin: { x: auto } 
 | `position` | `static`, `sticky` |
 | `top` | int px |
 | `wrap` | bool |
+| `visible` | `true` or `false`. Absent when omitted. `below(px)` may set the other bool |
 | `columns` | non-empty list of fr shares >= 0 |
 | `direction` | `row`, `column` |
 
