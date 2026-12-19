@@ -19,8 +19,9 @@
 //! (`none`, `underline`), `whitespace` (`normal`, `pre`, `pre_wrap`, `nowrap`),
 //! `opacity` (float 0 through 1), `margin` (same shape as padding, plus
 //! `x: auto`), `position` (`static`, `sticky`), `top` (int px), `wrap` (bool),
-//! `columns` (list of fr shares) and `direction` (`row`, `column`).
-//! `below(px) { … }` nests those keys under a max-width breakpoint.
+//! `visible` (bool), `columns` (list of fr shares) and `direction` (`row`,
+//! `column`). `below(px) { … }` nests those keys under a max-width breakpoint.
+//! `visible` is data: `true` or `false`, overridable at a breakpoint.
 //!
 //! Theme roles: `bg`, `text`, `text_secondary`, `accent`, `separator`,
 //! `selection`, `transparent`, `control_off`, `hover`, `press`, `pressed`,
@@ -64,6 +65,7 @@ enum Slot {
     Position,
     Top,
     Wrap,
+    Visible,
     Columns,
     Direction,
     /// One share in `columns: [fr…]`. Not a property name.
@@ -96,6 +98,7 @@ const PROPERTIES: &[&str] = &[
     "position",
     "top",
     "wrap",
+    "visible",
     "columns",
     "direction",
 ];
@@ -388,6 +391,7 @@ fn slot_of(name: &str) -> Option<Slot> {
         "position" => Slot::Position,
         "top" => Slot::Top,
         "wrap" => Slot::Wrap,
+        "visible" => Slot::Visible,
         "columns" => Slot::Columns,
         "direction" => Slot::Direction,
         _ => return None,
@@ -722,7 +726,7 @@ fn lower_border(
 
 fn accept_bool(prop: &str, slot: Slot, value: bool) -> Result<JsonValue, StyleError> {
     match slot {
-        Slot::Wrap => Ok(JsonValue::from(value)),
+        Slot::Wrap | Slot::Visible => Ok(JsonValue::from(value)),
         _ => Err(style(format!(
             "style property '{prop}' expects {}, found Bool",
             expects(slot)
@@ -767,6 +771,7 @@ fn accept_dynamic(
         return accept_expr(prop, slot, value.clone());
     }
     match value {
+        JsonValue::Bool(flag) => accept_bool(prop, slot, *flag),
         JsonValue::Number(_) => accept_number(prop, slot, value.clone()),
         JsonValue::String(text) => accept_string(prop, slot, text),
         JsonValue::Object(_) => match static_type(value) {
@@ -789,7 +794,7 @@ fn accept_dynamic(
                 Ok(value.clone())
             }
             Some("String") if matches!(slot, Slot::Color | Slot::Font) => Ok(value.clone()),
-            Some("Bool") if matches!(slot, Slot::Wrap) => Ok(value.clone()),
+            Some("Bool") if matches!(slot, Slot::Wrap | Slot::Visible) => Ok(value.clone()),
             Some(found) => Err(style(format!(
                 "style property '{prop}' expects {}, found {found}",
                 expects(slot)
@@ -828,6 +833,7 @@ fn accept_expr(prop: &str, slot: Slot, value: JsonValue) -> Result<JsonValue, St
         | Slot::Whitespace
         | Slot::Position
         | Slot::Wrap
+        | Slot::Visible
         | Slot::Columns
         | Slot::Direction => Err(style(format!(
             "style property '{prop}' expects {}, found an expression",
@@ -1036,7 +1042,7 @@ fn expects(slot: Slot) -> &'static str {
         Slot::Margin => "a length, or { x, y, top, right, bottom, left } (x may be auto)",
         Slot::Position => "static or sticky",
         Slot::Top => "an integer length in px",
-        Slot::Wrap => "true or false",
+        Slot::Wrap | Slot::Visible => "true or false",
         Slot::Columns => "a list of fr shares",
         Slot::Direction => "row or column",
         Slot::Fr => "an fr share >= 0",

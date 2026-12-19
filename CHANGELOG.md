@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`visible` style key (RFC-0007 C.5).** `style { … }`, `style Name { … }`, and `below(px) { … }` accept `visible: true` or `visible: false`. View IR records the JSON bool `"visible": true` or `"visible": false` on the style object, and the same field inside a `below` entry (`{ "px": 720, "visible": true }`). `StyleSlots.visible` is `Some(true)` or `Some(false)` after the SDK loads that IR, and stays unset when the key is absent. `below(720) { visible: true }` overrides a top-level `visible: false`, and the reverse. A non-bool is a type error. The value stays data in core and the SDK.
+
 ### Fixed
 
 - **Multiline strings decode escapes.** A double-quoted string may span lines. Decoding went through JSON, which rejects a raw line break, so the fallback kept `\"`, `\\`, `\n`, and the other escapes as source text. A multiline literal now decodes the same JSON escape set as a single-line literal. An unknown escape still leaves the literal undecoded.
