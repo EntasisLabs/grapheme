@@ -2838,7 +2838,7 @@ dependencies = [
 
 [[package]]
 name = "grapheme-aot-container"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "grapheme-artifact",
  "grapheme-stdlib",
@@ -2848,7 +2848,7 @@ dependencies = [
 
 [[package]]
 name = "grapheme-artifact"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "hex",
  "serde",
@@ -2859,7 +2859,7 @@ dependencies = [
 
 [[package]]
 name = "grapheme-cli"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "grapheme-aot-container",
  "grapheme-artifact",
@@ -2876,7 +2876,7 @@ dependencies = [
 
 [[package]]
 name = "grapheme-compiler"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "grapheme-aot-container",
  "grapheme-artifact",
@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "grapheme-lsp"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "grapheme-compiler",
  "grapheme-signatures",
@@ -2900,7 +2900,7 @@ dependencies = [
 
 [[package]]
 name = "grapheme-runtime"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "grapheme-aot-container",
  "grapheme-artifact",
@@ -2923,7 +2923,7 @@ dependencies = [
 
 [[package]]
 name = "grapheme-sdk"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "grapheme-aot-container",
  "grapheme-artifact",
@@ -2939,11 +2939,11 @@ dependencies = [
 
 [[package]]
 name = "grapheme-signatures"
-version = "0.13.0"
+version = "0.13.1"
 
 [[package]]
 name = "grapheme-stdlib"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "csv",
  "ehttp",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "grapheme-wasm"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "grapheme-artifact",
  "grapheme-compiler",

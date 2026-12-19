@@ -7,13 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-19
+
+Every publishable workspace crate is **0.13.1**. Intra-workspace dependency requirements match. The VS Code extension is **0.13.1** (not published to a marketplace).
+
+This is a compatible patch of 0.13.0. `grapheme-cli`'s `ui` feature still uses grapheme-ui **0.5.0**, which depends on `grapheme-runtime`, `grapheme-sdk`, and `grapheme-artifact` **^0.13.0**. 0.13.1 satisfies that range, so `[patch.crates-io]` still maps those crates onto the workspace and `--features ui` links one copy of each. Dependency requirements are unchanged, including SurrealDB 4.1.0. Publish all ten crates in one pass (`grapheme-signatures`, `grapheme-artifact`, `grapheme-stdlib`, `grapheme-aot-container`, `grapheme-runtime`, `grapheme-compiler`, `grapheme-wasm`, `grapheme-sdk`, then `grapheme-cli`, then `grapheme-lsp`).
+
 ### Added
 
-- **`visible` style key (RFC-0007 C.5).** `style { … }`, `style Name { … }`, and `below(px) { … }` accept `visible: true` or `visible: false`. View IR records the JSON bool `"visible": true` or `"visible": false` on the style object, and the same field inside a `below` entry (`{ "px": 720, "visible": true }`). `StyleSlots.visible` is `Some(true)` or `Some(false)` after the SDK loads that IR, and stays unset when the key is absent. `below(720) { visible: true }` overrides a top-level `visible: false`, and the reverse. A non-bool is a type error. The value stays data in core and the SDK.
+- **Fluid length values (#76).** A style length is a bare number or `Npx` (px), or `N` with unit `rem`, `em`, `vw`, `vh`, or `ch`. `clamp(a, b, c)` takes three lengths. `min` and `max` take two or more. Calls nest. `+` and `-` combine lengths, including inside those calls, and associate to the left (`1rem + 2vw - 1px`). A unitless sum such as `4 + 4` stays a number expression. `width`, `height`, `min`, `max`, `padding`, `margin`, `gap`, `size`, `radius`, `border.width`, and `top` accept these lengths. `radius`, `border.width`, and `top` still require an integer when the value is px. `top` may be negative. Bare px stays a JSON number, so existing renderers keep working. Any other length is `{ "$length": … }`: `unit` is `rem`, `em`, `vw`, `vh`, or `ch`, and `op` is `clamp`, `min`, `max`, `add`, or `sub`. A px length inside one of those is a JSON number. `2.6vw + 0.6rem` is `{ "$length": { "op": "add", "args": […vw, …rem] } }`. The px fields on `StyleSlots` stay unset for a fluid value; it is stored on `StyleSlots::fluid` (`FluidLength::Add` / `FluidLength::Sub` for `+` / `-`). Core records the data. It does not resolve it to pixels. See `docs/SPEC.md`.
+
+- **`visible` style key (#77, RFC-0007 C.5).** `style { … }`, `style Name { … }`, and `below(px) { … }` accept `visible: true` or `visible: false`. View IR records the JSON bool `"visible": true` or `"visible": false` on the style object, and the same field inside a `below` entry (`{ "px": 720, "visible": true }`). `StyleSlots.visible` is `Some(true)` or `Some(false)` after the SDK loads that IR, and stays unset when the key is absent. `below(720) { visible: true }` overrides a top-level `visible: false`, and the reverse. A non-bool is a type error. A const bool inlines to that JSON bool on `visible` and on `wrap`. A `Bool` field and a bool `if` are accepted on both keys. The value stays data in core and the SDK.
 
 ### Fixed
 
-- **Multiline strings decode escapes.** A double-quoted string may span lines. Decoding went through JSON, which rejects a raw line break, so the fallback kept `\"`, `\\`, `\n`, and the other escapes as source text. A multiline literal now decodes the same JSON escape set as a single-line literal. An unknown escape still leaves the literal undecoded.
+- **Multiline strings decode escapes (#75).** A double-quoted string may span lines. Decoding went through JSON, which rejects a raw line break, so the fallback kept `\"`, `\\`, `\n`, and the other escapes as source text. A multiline literal now decodes the same JSON escape set as a single-line literal. An unknown escape still leaves the literal undecoded.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.13.1 |
+| `grapheme-stdlib` | 0.13.1 |
+| `grapheme-aot-container` | 0.13.1 |
+| `grapheme-runtime` | 0.13.1 |
+| `grapheme-compiler` | 0.13.1 |
+| `grapheme-sdk` | 0.13.1 |
+| `grapheme-wasm` | 0.13.1 |
+| `grapheme-lsp` | 0.13.1 |
+| `grapheme-cli` | 0.13.1 |
+| `grapheme-artifact` | 0.13.1 |
 
 ## [0.13.0] - 2026-12-18
 
