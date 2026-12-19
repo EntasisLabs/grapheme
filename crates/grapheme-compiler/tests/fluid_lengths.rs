@@ -118,6 +118,49 @@ fn artifact_child_style(source: &str) -> serde_json::Value {
 }
 
 #[test]
+fn length_addition_and_subtraction_lower_to_ops() {
+    let style = style_of(&view(
+        r#"
+  Text("a") {
+    style {
+      size: clamp(1.7rem, 2.6vw + 0.6rem, 2.4rem)
+      gap: 2rem - 0.5rem
+      padding: 1rem + 2vw - 1px
+    }
+  }
+"#,
+    ));
+    let preferred = &style["size"]["$length"]["args"][1];
+    assert_eq!(preferred["$length"]["op"], "add");
+    assert_eq!(preferred["$length"]["args"][0]["$length"]["unit"], "vw");
+    assert_eq!(preferred["$length"]["args"][0]["$length"]["value"], 2.6);
+    assert_eq!(preferred["$length"]["args"][1]["$length"]["unit"], "rem");
+    assert_eq!(preferred["$length"]["args"][1]["$length"]["value"], 0.6);
+    assert_eq!(style["size"]["$length"]["args"][0]["$length"]["value"], 1.7);
+    assert_eq!(style["size"]["$length"]["args"][2]["$length"]["value"], 2.4);
+
+    assert_eq!(style["gap"]["$length"]["op"], "sub");
+    assert_eq!(style["gap"]["$length"]["args"][0]["$length"]["value"], 2);
+    assert_eq!(style["gap"]["$length"]["args"][1]["$length"]["value"], 0.5);
+
+    let padding = &style["padding"]["top"]["$length"];
+    assert_eq!(padding["op"], "sub");
+    assert_eq!(padding["args"][0]["$length"]["op"], "add");
+    assert_eq!(
+        padding["args"][1], 1,
+        "a px term inside a sum stays a number"
+    );
+
+    let numbers = style_of(&view(
+        r#"
+  Text("a") { style { gap: 4 + 4 } }
+"#,
+    ));
+    assert_eq!(numbers["gap"]["$expr"]["op"], "+");
+    assert_eq!(numbers["gap"]["$expr"]["args"], json!([4, 4]));
+}
+
+#[test]
 fn if_branches_can_be_lengths() {
     let style = style_of(&view(
         r#"
@@ -141,14 +184,6 @@ fn rejects_bad_lengths() {
         (
             r#"view V on Counter { Text("a") { style { gap: min(4vw) } } }"#,
             "min() takes at least 2 lengths, found 1",
-        ),
-        (
-            r#"view V on Counter { Text("a") { style { padding: 1rem + 2px } } }"#,
-            "lengths cannot be added or subtracted",
-        ),
-        (
-            r#"view V on Counter { Text("a") { style { size: clamp(1rem, 2.6vw + 0.6rem, 2rem) } } }"#,
-            "lengths cannot be added or subtracted",
         ),
         (
             r#"view V on Counter { Text("a") { style { padding: -1rem } } }"#,

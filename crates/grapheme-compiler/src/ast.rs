@@ -22,12 +22,13 @@ pub enum Value {
     List(Vec<Value>),
     Object(Vec<(String, Value)>),
     Expr(Box<ValueExpr>), // pure expression over values
-    /// A style length: `16px`, `4vw`, `60ch`, `1rem`, `1em`, or `clamp` / `min` / `max`.
-    /// Only valid inside `style`.
+    /// A style length: `16px`, `4vw`, `60ch`, `1rem`, `1em`, `clamp` / `min` / `max`,
+    /// or `+` / `-` of those. Only valid inside `style`.
     Length(LengthExpr),
 }
 
 /// A length written in `style`. Plain px (`16` or `16px`) is [`LengthUnit::Px`].
+/// `Add` and `Sub` are left-associative.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LengthExpr {
     Unit(LengthNum, LengthUnit),
@@ -36,6 +37,8 @@ pub enum LengthExpr {
     Min(Vec<LengthExpr>),
     /// Two or more lengths.
     Max(Vec<LengthExpr>),
+    Add(Box<LengthExpr>, Box<LengthExpr>),
+    Sub(Box<LengthExpr>, Box<LengthExpr>),
 }
 
 /// The number in a length literal. Integers stay integers in the IR.

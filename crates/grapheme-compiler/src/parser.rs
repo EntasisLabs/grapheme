@@ -800,7 +800,7 @@ fn parse_style_value(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
             ))))
         }
         Rule::length_call => Ok(Value::Length(parse_length_call(inner)?)),
-        Rule::length_sum => Err(length_sum_error()),
+        Rule::style_length_sum => Ok(Value::Length(parse_length_binop(inner)?)),
         Rule::length_lit => Ok(Value::Length(parse_length_lit(inner)?)),
         Rule::style_object => {
             let fields = inner
@@ -871,24 +871,62 @@ fn parse_length_call(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, Graphem
 
 fn parse_length_arg(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, GraphemeError> {
     let inner = pair.into_inner().next().unwrap();
-    match inner.as_rule() {
-        Rule::length_call => parse_length_call(inner),
-        Rule::length_plus => Err(length_sum_error()),
-        Rule::length_lit => parse_length_lit(inner),
+    parse_length_piece(inner)
+}
+
+fn parse_length_piece(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, GraphemeError> {
+    match pair.as_rule() {
+        Rule::length_sum | Rule::style_length_sum => parse_length_binop(pair),
+        Rule::length_head | Rule::length_term => {
+            parse_length_piece(pair.into_inner().next().unwrap())
+        }
+        Rule::length_paren => parse_length_arg(pair.into_inner().next().unwrap()),
+        Rule::length_call => parse_length_call(pair),
+        Rule::length_lit => parse_length_lit(pair),
         Rule::float_lit => Ok(crate::ast::LengthExpr::Unit(
-            crate::ast::LengthNum::Float(inner.as_str().parse().map_err(|_| {
-                GraphemeError::parse_error(format!("invalid float '{}'", inner.as_str()))
+            crate::ast::LengthNum::Float(pair.as_str().parse().map_err(|_| {
+                GraphemeError::parse_error(format!("invalid float '{}'", pair.as_str()))
             })?),
             crate::ast::LengthUnit::Px,
         )),
         Rule::int_lit => Ok(crate::ast::LengthExpr::Unit(
-            crate::ast::LengthNum::Int(inner.as_str().parse().map_err(|_| {
-                GraphemeError::parse_error(format!("invalid integer '{}'", inner.as_str()))
+            crate::ast::LengthNum::Int(pair.as_str().parse().map_err(|_| {
+                GraphemeError::parse_error(format!("invalid integer '{}'", pair.as_str()))
             })?),
             crate::ast::LengthUnit::Px,
         )),
         other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
     }
+}
+
+/// `a + b - c` is `sub(add(a, b), c)`.
+fn parse_length_binop(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, GraphemeError> {
+    let mut expr = None;
+    let mut op = None;
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::length_op => op = Some(part.as_str().to_string()),
+            Rule::length_head | Rule::length_term => {
+                let term = parse_length_piece(part)?;
+                expr = Some(match (expr.take(), op.take()) {
+                    (None, _) => term,
+                    (Some(left), Some(sign)) if sign == "+" => {
+                        crate::ast::LengthExpr::Add(Box::new(left), Box::new(term))
+                    }
+                    (Some(left), Some(sign)) if sign == "-" => {
+                        crate::ast::LengthExpr::Sub(Box::new(left), Box::new(term))
+                    }
+                    _ => {
+                        return Err(GraphemeError::parse_error(
+                            "length sum is missing an operand".to_string(),
+                        ));
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+    expr.ok_or_else(|| GraphemeError::parse_error("length sum is empty".to_string()))
 }
 
 fn parse_length_lit(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, GraphemeError> {
@@ -912,12 +950,6 @@ fn parse_length_lit(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, Grapheme
         )
     };
     Ok(crate::ast::LengthExpr::Unit(num, unit))
-}
-
-fn length_sum_error() -> GraphemeError {
-    GraphemeError::parse_error(
-        "lengths cannot be added or subtracted; use clamp(), min(), or max()".to_string(),
-    )
 }
 
 fn split_length_unit(text: &str) -> Option<(&str, crate::ast::LengthUnit)> {

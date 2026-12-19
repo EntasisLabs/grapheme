@@ -169,11 +169,12 @@ kw_below = @{ "below" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_slot  = @{ "slot" ~ !(ASCII_ALPHANUMERIC | "_") }
 style_state_name = @{ ("hover" | "pressed" | "focused" | "disabled") ~ !(ASCII_ALPHANUMERIC | "_") }
 style_prop = { ident ~ ":" ~ style_value }
-// Lengths (`16px`, `4vw`, `clamp(1rem, 4vw, 3rem)`) are style values. They are
-// not general expression primaries, so `+` does not combine them.
-style_value = { style_if | length_call | length_sum | length_lit | style_paren | style_object | style_list | value }
-// `1rem + 2px` is rejected here so `+` is not a silent parse failure.
-length_sum = { length_lit ~ ("+" | "-") ~ style_value }
+// Lengths (`16px`, `4vw`, `clamp(1rem, 4vw, 3rem)`, `2.6vw + 0.6rem`) are style
+// values. A sum here starts with a unit or a call, so `4 + 4` stays a number
+// expression. `+` and `-` are left-associative and do not apply to general values.
+style_value = { style_if | style_length_sum | length_call | length_lit | style_paren | style_object | style_list | value }
+style_length_sum = { length_head ~ (length_op ~ length_term)+ }
+length_head = { length_call | length_lit }
 style_if = { kw_if ~ style_value ~ kw_then ~ style_value ~ kw_else ~ style_value }
 style_paren = { "(" ~ style_value ~ ")" }
 style_list = { "[" ~ (style_value ~ ("," ~ style_value)*)? ~ "]" }
@@ -186,8 +187,11 @@ length_fn = { kw_clamp | kw_min | kw_max }
 length_unit = @{ "rem" | "px" | "em" | "vw" | "vh" | "ch" }
 length_number = @{ float_lit | int_lit }
 length_lit = @{ length_number ~ length_unit }
-length_plus = { length_lit ~ ("+" | "-") ~ length_arg }
-length_arg = { length_call | length_plus | length_lit | float_lit | int_lit }
+length_op = { "+" | "-" }
+length_paren = { "(" ~ length_arg ~ ")" }
+length_term = { length_paren | length_call | length_lit | float_lit | int_lit }
+length_sum = { length_term ~ (length_op ~ length_term)+ }
+length_arg = { length_sum | length_paren | length_call | length_lit | float_lit | int_lit }
 length_call = { length_fn ~ "(" ~ length_arg ~ ("," ~ length_arg)* ~ ")" }
 style_state = { style_state_name ~ "{" ~ (style_prop ~ ","?)* ~ "}" }
 // `below(760) { … }` is a breakpoint block. Its body is style keys, not another below.

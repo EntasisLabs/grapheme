@@ -663,7 +663,7 @@ Style keys added here, in addition to the C.5 set:
 
 ### C.5 lengths (adopted 2026-12-18)
 
-Style keys stay flat. A length value may be a bare number (px), `Npx`, or `N` with `rem`, `em`, `vw`, `vh`, or `ch`. `clamp(a, b, c)` takes three lengths. `min` and `max` take two or more. Calls nest. `+` does not combine lengths. Bare numbers and `Npx` lower to a JSON number. Any other length lowers to `{ "$length": { "value", "unit" } }` or `{ "$length": { "op", "args" } }` with `op` of `clamp`, `min`, or `max`. Core type-checks and carries that data. It does not resolve viewport units or emit CSS.
+Style keys stay flat. A length value may be a bare number (px), `Npx`, or `N` with `rem`, `em`, `vw`, `vh`, or `ch`. `clamp(a, b, c)` takes three lengths. `min` and `max` take two or more. Calls nest. `+` and `-` combine lengths, including inside those calls, and associate to the left. A sum with no units (`4 + 4`) stays a number expression. Bare numbers and `Npx` lower to a JSON number. Any other length lowers to `{ "$length": { "value", "unit" } }` or `{ "$length": { "op", "args" } }` with `op` of `clamp`, `min`, `max`, `add`, or `sub`. Core type-checks and carries that data. It does not resolve viewport units or emit CSS.
 
 `width`, `height`, `min`, `max`, `padding`, `margin`, `gap`, `size`, `radius`, `border.width`, and `top` accept these lengths. `line_height` stays a ratio or an integer px length. `letter_spacing` stays a bare em ratio. `radius` and `border.width` stay integers when the value is px. `top` may be negative.
 

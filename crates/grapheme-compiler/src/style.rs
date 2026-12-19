@@ -25,7 +25,9 @@
 //! A length is a bare number (px), `Npx`, or `N` plus `rem`, `em`, `vw`, `vh`,
 //! or `ch`. `clamp(a, b, c)`, `min(a, b, …)` and `max(a, b, …)` combine
 //! lengths. Bare numbers and `Npx` lower to a JSON number. Any other length
-//! lowers to `{ "$length": … }`. `+` does not combine lengths.
+//! lowers to `{ "$length": … }`. `+` and `-` combine lengths (`2.6vw + 0.6rem`)
+//! and lower to `{ "$length": { "op": "add"|"sub", "args" } }`. A bare
+//! `4 + 4` stays a number expression.
 //!
 //! Theme roles: `bg`, `text`, `text_secondary`, `accent`, `separator`,
 //! `selection`, `transparent`, `control_off`, `hover`, `press`, `pressed`,
@@ -1136,6 +1138,9 @@ fn negative_literal(length: &LengthExpr) -> Option<String> {
             .or_else(|| negative_literal(preferred))
             .or_else(|| negative_literal(max)),
         LengthExpr::Min(args) | LengthExpr::Max(args) => args.iter().find_map(negative_literal),
+        LengthExpr::Add(left, right) | LengthExpr::Sub(left, right) => {
+            negative_literal(left).or_else(|| negative_literal(right))
+        }
     }
 }
 
@@ -1163,6 +1168,12 @@ pub(crate) fn length_to_json(length: &LengthExpr) -> JsonValue {
         }),
         LengthExpr::Max(args) => serde_json::json!({
             "$length": { "op": "max", "args": args.iter().map(length_to_json).collect::<Vec<_>>() }
+        }),
+        LengthExpr::Add(left, right) => serde_json::json!({
+            "$length": { "op": "add", "args": [length_to_json(left), length_to_json(right)] }
+        }),
+        LengthExpr::Sub(left, right) => serde_json::json!({
+            "$length": { "op": "sub", "args": [length_to_json(left), length_to_json(right)] }
         }),
     }
 }

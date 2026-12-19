@@ -805,8 +805,8 @@ impl LengthUnit {
 /// A style length that is not stored as a bare px number.
 ///
 /// `16` and `16px` stay a JSON number on the existing px fields. Anything else
-/// — another unit, or `clamp` / `min` / `max` — is `{ "$length": … }` and is
-/// carried here. A px argument inside `clamp` / `min` / `max` is
+/// — another unit, `clamp` / `min` / `max`, or `+` / `-` of those — is
+/// `{ "$length": … }` and is carried here. A px argument inside a length is
 /// [`FluidLength::Unit`] with [`LengthUnit::Px`]; its JSON form is still a number.
 /// Renderers interpret the value. Core does not resolve it to pixels.
 #[derive(Debug, Clone, PartialEq)]
@@ -826,6 +826,16 @@ pub enum FluidLength {
     Min(Vec<FluidLength>),
     /// `max` of two or more lengths.
     Max(Vec<FluidLength>),
+    /// `left + right`. Chains are left-associative.
+    Add {
+        left: Box<FluidLength>,
+        right: Box<FluidLength>,
+    },
+    /// `left - right`. Chains are left-associative.
+    Sub {
+        left: Box<FluidLength>,
+        right: Box<FluidLength>,
+    },
 }
 
 impl FluidLength {
@@ -865,6 +875,24 @@ impl FluidLength {
                 }
                 "min" if parsed.len() >= 2 => Some(Self::Min(parsed)),
                 "max" if parsed.len() >= 2 => Some(Self::Max(parsed)),
+                "add" if parsed.len() == 2 => {
+                    let mut parsed = parsed;
+                    let right = parsed.pop()?;
+                    let left = parsed.pop()?;
+                    Some(Self::Add {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    })
+                }
+                "sub" if parsed.len() == 2 => {
+                    let mut parsed = parsed;
+                    let right = parsed.pop()?;
+                    let left = parsed.pop()?;
+                    Some(Self::Sub {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    })
+                }
                 _ => None,
             };
         }
@@ -913,6 +941,12 @@ impl FluidLength {
             }),
             Self::Max(args) => serde_json::json!({
                 "$length": { "op": "max", "args": args.iter().map(Self::to_json).collect::<Vec<_>>() }
+            }),
+            Self::Add { left, right } => serde_json::json!({
+                "$length": { "op": "add", "args": [left.to_json(), right.to_json()] }
+            }),
+            Self::Sub { left, right } => serde_json::json!({
+                "$length": { "op": "sub", "args": [left.to_json(), right.to_json()] }
             }),
         }
     }
@@ -2311,6 +2345,51 @@ mod tests {
         ));
         assert!(slots.top.is_none());
         assert!(slots.fluid.top.is_some());
+    }
+
+    #[test]
+    fn length_addition_and_subtraction_round_trip() {
+        let style = json!({
+            "gap": { "$length": { "op": "sub", "args": [
+                { "$length": { "value": 2, "unit": "rem" } },
+                { "$length": { "value": 0.5, "unit": "rem" } }
+            ]}},
+            "size": { "$length": { "op": "clamp", "args": [
+                { "$length": { "value": 1.7, "unit": "rem" } },
+                { "$length": { "op": "add", "args": [
+                    { "$length": { "value": 2.6, "unit": "vw" } },
+                    { "$length": { "value": 0.6, "unit": "rem" } }
+                ]}},
+                { "$length": { "value": 2.4, "unit": "rem" } }
+            ]}}
+        });
+        assert_eq!(round_trip(&style), style);
+
+        let mut intern = StringInterner::default();
+        let PropValue::Style(slots) = classify_value(&style, &mut intern) else {
+            panic!("style");
+        };
+        let Some(FluidLength::Sub { left, right }) = &slots.fluid.gap else {
+            panic!("sub gap");
+        };
+        assert!(matches!(
+            left.as_ref(),
+            FluidLength::Unit {
+                unit: LengthUnit::Rem,
+                ..
+            }
+        ));
+        assert!(matches!(
+            right.as_ref(),
+            FluidLength::Unit {
+                unit: LengthUnit::Rem,
+                ..
+            }
+        ));
+        let Some(FluidLength::Clamp { preferred, .. }) = &slots.fluid.size else {
+            panic!("clamp size");
+        };
+        assert!(matches!(preferred.as_ref(), FluidLength::Add { .. }));
     }
 
     #[test]

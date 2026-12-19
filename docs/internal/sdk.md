@@ -487,7 +487,7 @@ fn main() {
 
 `grapheme_sdk` re-exports the runtime types a renderer reads from an evaluated style slot: `LengthUnit`, `FluidLength`, `FluidEdges`, `FluidPadding`, `FluidMargin`, `FluidMarginEdge`, `FluidBorder`, and `StyleFluid`.
 
-A bare number and `Npx` stay on the existing px fields (`StyleSlots::size`, `padding`, `width`, …). A `rem` / `em` / `vw` / `vh` / `ch` length, or `clamp` / `min` / `max`, leaves that px field unset and is stored on `StyleSlots::fluid`. The view IR for those values is `{ "$length": … }`. See `docs/SPEC.md`.
+A bare number and `Npx` stay on the existing px fields (`StyleSlots::size`, `padding`, `width`, …). A `rem` / `em` / `vw` / `vh` / `ch` length, `clamp` / `min` / `max`, or `+` / `-` of lengths leaves that px field unset and is stored on `StyleSlots::fluid`. The view IR for those values is `{ "$length": … }`. Addition is `FluidLength::Add` and `{ "op": "add" }`; subtraction is `FluidLength::Sub` and `{ "op": "sub" }`. See `docs/SPEC.md`.
 
 ## Custom Host Factory
 
