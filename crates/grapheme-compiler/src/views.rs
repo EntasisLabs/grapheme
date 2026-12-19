@@ -1262,6 +1262,9 @@ impl Ctx<'_> {
             Value::Symbol(name) => self.lower_bare(key, name, items)?,
             Value::Path(path) => self.lower_path(key, path, items)?,
             Value::Expr(expr) => self.lower_expr(key, expr, items)?,
+            Value::Length(_) => {
+                return Err(self.error(key, "a length is only valid in style".to_string()));
+            }
         };
         rewrite_strings(&mut json, &mut |text| {
             self.rewrite_interpolation(text, items)
@@ -1592,7 +1595,7 @@ impl Ctx<'_> {
                     false,
                 )))
             }
-            Value::Object(_) | Value::Expr(_) => Ok(None),
+            Value::Object(_) | Value::Expr(_) | Value::Length(_) => Ok(None),
         }
     }
 
@@ -2269,6 +2272,7 @@ fn closed_value(
                 "'${path}' is not in scope in a named style"
             )))
         }
+        Value::Length(length) => Ok(crate::style::length_to_json(length)),
         Value::Expr(expr) => {
             let operand = |entry: &Value| closed_value(entry, consts, themes);
             let (op, args) = match expr.as_ref() {
@@ -2330,6 +2334,7 @@ fn describe_value(value: &Value) -> String {
         Value::List(_) => "List".to_string(),
         Value::Object(_) => "an object".to_string(),
         Value::Expr(_) => "an expression".to_string(),
+        Value::Length(_) => "a length".to_string(),
     }
 }
 
