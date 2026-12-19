@@ -758,6 +758,351 @@ impl StyleNumber {
     }
 }
 
+/// A length unit. Bare numbers and `Npx` are px and stay JSON numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LengthUnit {
+    /// `px`. JSON number when it is the whole value; `{ "$length": { "unit": "px" } }` is accepted and canonicalized to that number.
+    Px,
+    /// `rem`.
+    Rem,
+    /// `em`.
+    Em,
+    /// `vw`, 1% of the viewport width.
+    Vw,
+    /// `vh`, 1% of the viewport height.
+    Vh,
+    /// `ch`, the width of the `0` glyph.
+    Ch,
+}
+
+impl LengthUnit {
+    /// The source suffix: `px`, `rem`, `em`, `vw`, `vh`, or `ch`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Px => "px",
+            Self::Rem => "rem",
+            Self::Em => "em",
+            Self::Vw => "vw",
+            Self::Vh => "vh",
+            Self::Ch => "ch",
+        }
+    }
+
+    /// Parses a unit suffix.
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "px" => Self::Px,
+            "rem" => Self::Rem,
+            "em" => Self::Em,
+            "vw" => Self::Vw,
+            "vh" => Self::Vh,
+            "ch" => Self::Ch,
+            _ => return None,
+        })
+    }
+}
+
+/// A style length that is not stored as a bare px number.
+///
+/// `16` and `16px` stay a JSON number on the existing px fields. Anything else
+/// — another unit, `clamp` / `min` / `max`, or `+` / `-` of those — is
+/// `{ "$length": … }` and is carried here. A px argument inside a length is
+/// [`FluidLength::Unit`] with [`LengthUnit::Px`]; its JSON form is still a number.
+/// Renderers interpret the value. Core does not resolve it to pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FluidLength {
+    /// One number and a unit.
+    Unit {
+        value: StyleNumber,
+        unit: LengthUnit,
+    },
+    /// `clamp(min, preferred, max)`.
+    Clamp {
+        min: Box<FluidLength>,
+        preferred: Box<FluidLength>,
+        max: Box<FluidLength>,
+    },
+    /// `min` of two or more lengths.
+    Min(Vec<FluidLength>),
+    /// `max` of two or more lengths.
+    Max(Vec<FluidLength>),
+    /// `left + right`. Chains are left-associative.
+    Add {
+        left: Box<FluidLength>,
+        right: Box<FluidLength>,
+    },
+    /// `left - right`. Chains are left-associative.
+    Sub {
+        left: Box<FluidLength>,
+        right: Box<FluidLength>,
+    },
+}
+
+impl FluidLength {
+    /// Parses a length: a JSON number (px) or `{ "$length": … }`.
+    pub fn from_json(value: &JsonValue) -> Option<Self> {
+        if let Some(number) = StyleNumber::from_json(value) {
+            return Some(Self::Unit {
+                value: number,
+                unit: LengthUnit::Px,
+            });
+        }
+        let map = value.as_object()?;
+        if map.len() != 1 {
+            return None;
+        }
+        let body = map.get("$length")?.as_object()?;
+        if let Some(op) = body.get("op").and_then(JsonValue::as_str) {
+            if body.len() != 2 || body.get("args").is_none() {
+                return None;
+            }
+            let args = body.get("args")?.as_array()?;
+            let parsed = args
+                .iter()
+                .map(Self::from_json)
+                .collect::<Option<Vec<_>>>()?;
+            return match op {
+                "clamp" if parsed.len() == 3 => {
+                    let mut parsed = parsed;
+                    let max = parsed.pop()?;
+                    let preferred = parsed.pop()?;
+                    let min = parsed.pop()?;
+                    Some(Self::Clamp {
+                        min: Box::new(min),
+                        preferred: Box::new(preferred),
+                        max: Box::new(max),
+                    })
+                }
+                "min" if parsed.len() >= 2 => Some(Self::Min(parsed)),
+                "max" if parsed.len() >= 2 => Some(Self::Max(parsed)),
+                "add" if parsed.len() == 2 => {
+                    let mut parsed = parsed;
+                    let right = parsed.pop()?;
+                    let left = parsed.pop()?;
+                    Some(Self::Add {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    })
+                }
+                "sub" if parsed.len() == 2 => {
+                    let mut parsed = parsed;
+                    let right = parsed.pop()?;
+                    let left = parsed.pop()?;
+                    Some(Self::Sub {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    })
+                }
+                _ => None,
+            };
+        }
+        if body.len() != 2 {
+            return None;
+        }
+        let unit = LengthUnit::parse(body.get("unit")?.as_str()?)?;
+        let number = StyleNumber::from_json(body.get("value")?)?;
+        Some(Self::Unit {
+            value: number,
+            unit,
+        })
+    }
+
+    /// `Some` when `value` is a `{ "$length": … }` object, not a bare px number.
+    pub fn from_fluid_json(value: &JsonValue) -> Option<Self> {
+        let map = value.as_object()?;
+        if !map.contains_key("$length") {
+            return None;
+        }
+        Self::from_json(value)
+    }
+
+    /// Canonical JSON. Px units are numbers. Other units and functions are `{ "$length": … }`.
+    pub fn to_json(&self) -> JsonValue {
+        match self {
+            Self::Unit {
+                value,
+                unit: LengthUnit::Px,
+            } => value.to_json(),
+            Self::Unit { value, unit } => serde_json::json!({
+                "$length": { "value": value.to_json(), "unit": unit.as_str() }
+            }),
+            Self::Clamp {
+                min,
+                preferred,
+                max,
+            } => serde_json::json!({
+                "$length": {
+                    "op": "clamp",
+                    "args": [min.to_json(), preferred.to_json(), max.to_json()]
+                }
+            }),
+            Self::Min(args) => serde_json::json!({
+                "$length": { "op": "min", "args": args.iter().map(Self::to_json).collect::<Vec<_>>() }
+            }),
+            Self::Max(args) => serde_json::json!({
+                "$length": { "op": "max", "args": args.iter().map(Self::to_json).collect::<Vec<_>>() }
+            }),
+            Self::Add { left, right } => serde_json::json!({
+                "$length": { "op": "add", "args": [left.to_json(), right.to_json()] }
+            }),
+            Self::Sub { left, right } => serde_json::json!({
+                "$length": { "op": "sub", "args": [left.to_json(), right.to_json()] }
+            }),
+        }
+    }
+}
+
+/// `min` / `max` when at least one axis is not a bare px number.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FluidEdges {
+    /// Horizontal axis.
+    pub width: Option<FluidLength>,
+    /// Vertical axis.
+    pub height: Option<FluidLength>,
+}
+
+impl FluidEdges {
+    fn to_json(&self) -> JsonValue {
+        let mut map = Map::new();
+        if let Some(width) = &self.width {
+            map.insert("width".to_string(), width.to_json());
+        }
+        if let Some(height) = &self.height {
+            map.insert("height".to_string(), height.to_json());
+        }
+        JsonValue::Object(map)
+    }
+}
+
+/// `padding` when at least one edge is not a bare px number.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FluidPadding {
+    /// Top edge.
+    pub top: Option<FluidLength>,
+    /// Right edge.
+    pub right: Option<FluidLength>,
+    /// Bottom edge.
+    pub bottom: Option<FluidLength>,
+    /// Left edge.
+    pub left: Option<FluidLength>,
+}
+
+impl FluidPadding {
+    fn to_json(&self) -> JsonValue {
+        let mut map = Map::new();
+        let mut put = |name: &str, value: &Option<FluidLength>| {
+            if let Some(value) = value {
+                map.insert(name.to_string(), value.to_json());
+            }
+        };
+        put("top", &self.top);
+        put("right", &self.right);
+        put("bottom", &self.bottom);
+        put("left", &self.left);
+        JsonValue::Object(map)
+    }
+}
+
+/// One edge of a fluid `margin`. `auto` is horizontal centering data, not a length.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FluidMarginEdge {
+    /// A length.
+    Length(FluidLength),
+    /// `auto`.
+    Auto,
+}
+
+impl FluidMarginEdge {
+    fn to_json(&self) -> JsonValue {
+        match self {
+            Self::Length(length) => length.to_json(),
+            Self::Auto => JsonValue::from("auto"),
+        }
+    }
+}
+
+/// `margin` when at least one edge is not a bare px number or `auto`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FluidMargin {
+    /// Top edge.
+    pub top: Option<FluidMarginEdge>,
+    /// Right edge.
+    pub right: Option<FluidMarginEdge>,
+    /// Bottom edge.
+    pub bottom: Option<FluidMarginEdge>,
+    /// Left edge.
+    pub left: Option<FluidMarginEdge>,
+}
+
+impl FluidMargin {
+    fn to_json(&self) -> JsonValue {
+        let mut map = Map::new();
+        let mut put = |name: &str, value: &Option<FluidMarginEdge>| {
+            if let Some(value) = value {
+                map.insert(name.to_string(), value.to_json());
+            }
+        };
+        put("top", &self.top);
+        put("right", &self.right);
+        put("bottom", &self.bottom);
+        put("left", &self.left);
+        JsonValue::Object(map)
+    }
+}
+
+/// `border` when `width` is not a bare px number.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FluidBorder {
+    /// Border width.
+    pub width: FluidLength,
+    /// Authored colour, when the colour is a role or a hex literal.
+    pub color: Option<Color>,
+    /// Theme token colour, when the colour is `{ "$theme", "$key" }`.
+    pub theme: Option<ThemePaint>,
+}
+
+impl FluidBorder {
+    fn to_json(&self, intern: &StringInterner) -> JsonValue {
+        serde_json::json!({
+            "width": self.width.to_json(),
+            "color": self.theme.as_ref().map(|theme| theme.to_json(intern)).unwrap_or_else(|| {
+                self.color.as_ref().map(|color| color.to_json(intern)).unwrap_or(JsonValue::Null)
+            }),
+        })
+    }
+}
+
+/// Lengths on one element that are not bare px numbers.
+///
+/// The matching px field (`size`, `padding`, `width`, …) is unset when the
+/// value lives here. A compound property moves as a whole when any part is
+/// fluid, so a px sibling is [`FluidLength`] with [`LengthUnit::Px`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StyleFluid {
+    /// `width`, when it is not `fill`, `hug`, or a px number.
+    pub width: Option<FluidLength>,
+    /// `height`, when it is not `fill`, `hug`, or a px number.
+    pub height: Option<FluidLength>,
+    /// `min`, when an axis is not a px number.
+    pub min: Option<FluidEdges>,
+    /// `max`, when an axis is not a px number.
+    pub max: Option<FluidEdges>,
+    /// `padding`, when an edge is not a px number.
+    pub padding: Option<FluidPadding>,
+    /// `gap`, when it is not a px number.
+    pub gap: Option<FluidLength>,
+    /// `size`, when it is not a px number.
+    pub size: Option<FluidLength>,
+    /// `radius`, when it is not an integer px number.
+    pub radius: Option<FluidLength>,
+    /// `top`, when it is not an integer px number.
+    pub top: Option<FluidLength>,
+    /// `margin`, when an edge is not a px number or `auto`.
+    pub margin: Option<FluidMargin>,
+    /// `border`, when `width` is not an integer px number.
+    pub border: Option<FluidBorder>,
+}
+
 /// `width` or `height`: `fill`, `hug`, or a length in px.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StyleSize {
@@ -895,6 +1240,8 @@ pub struct StyleSlots {
     pub columns: Option<Vec<StyleNumber>>,
     pub direction: Option<Interned>,
     pub below: Vec<StyleBelow>,
+    /// Lengths that are not bare px numbers. See [`StyleFluid`].
+    pub fluid: StyleFluid,
 }
 
 /// `border: { width, color }`.
@@ -952,8 +1299,12 @@ impl StyleSlots {
         }
         if let Some(gap) = self.gap {
             map.insert("gap".to_string(), gap.to_json());
+        } else if let Some(gap) = &self.fluid.gap {
+            map.insert("gap".to_string(), gap.to_json());
         }
         if let Some(height) = self.height {
+            map.insert("height".to_string(), height.to_json());
+        } else if let Some(height) = &self.fluid.height {
             map.insert("height".to_string(), height.to_json());
         }
         if let Some(hover) = &self.hover {
@@ -967,11 +1318,17 @@ impl StyleSlots {
         }
         if let Some(max) = self.max {
             map.insert("max".to_string(), max.to_json());
+        } else if let Some(max) = &self.fluid.max {
+            map.insert("max".to_string(), max.to_json());
         }
         if let Some(min) = self.min {
             map.insert("min".to_string(), min.to_json());
+        } else if let Some(min) = &self.fluid.min {
+            map.insert("min".to_string(), min.to_json());
         }
         if let Some(padding) = self.padding {
+            map.insert("padding".to_string(), padding.to_json());
+        } else if let Some(padding) = &self.fluid.padding {
             map.insert("padding".to_string(), padding.to_json());
         }
         if let Some(pressed) = &self.pressed {
@@ -979,11 +1336,15 @@ impl StyleSlots {
         }
         if let Some(size) = self.size {
             map.insert("size".to_string(), size.to_json());
+        } else if let Some(size) = &self.fluid.size {
+            map.insert("size".to_string(), size.to_json());
         }
         if let Some(weight) = self.weight {
             map.insert("weight".to_string(), weight.to_json(intern));
         }
         if let Some(width) = self.width {
+            map.insert("width".to_string(), width.to_json());
+        } else if let Some(width) = &self.fluid.width {
             map.insert("width".to_string(), width.to_json());
         }
         if !self.below.is_empty() {
@@ -1016,6 +1377,8 @@ impl StyleSlots {
                     }),
                 }),
             );
+        } else if let Some(border) = &self.fluid.border {
+            map.insert("border".to_string(), border.to_json(intern));
         }
         if let Some(columns) = &self.columns {
             map.insert(
@@ -1046,6 +1409,8 @@ impl StyleSlots {
         }
         if let Some(margin) = self.margin {
             map.insert("margin".to_string(), margin.to_json());
+        } else if let Some(margin) = &self.fluid.margin {
+            map.insert("margin".to_string(), margin.to_json());
         }
         if let Some(opacity) = self.opacity {
             map.insert("opacity".to_string(), opacity.to_json());
@@ -1058,8 +1423,12 @@ impl StyleSlots {
         }
         if let Some(radius) = self.radius {
             map.insert("radius".to_string(), radius.to_json());
+        } else if let Some(radius) = &self.fluid.radius {
+            map.insert("radius".to_string(), radius.to_json());
         }
         if let Some(top) = self.top {
+            map.insert("top".to_string(), top.to_json());
+        } else if let Some(top) = &self.fluid.top {
             map.insert("top".to_string(), top.to_json());
         }
         if let Some(transform) = self.transform {
@@ -1218,17 +1587,17 @@ fn try_style_inner(
     let mut style = StyleSlots::default();
     for (key, value) in map {
         match key.as_str() {
-            "width" => style.width = Some(parse_size(value)?),
-            "height" => style.height = Some(parse_size(value)?),
-            "min" => style.min = Some(parse_edges(value)?),
-            "max" => style.max = Some(parse_edges(value)?),
-            "padding" => style.padding = Some(parse_padding(value)?),
-            "gap" => style.gap = Some(StyleNumber::from_json(value)?),
+            "width" => assign_size(&mut style.width, &mut style.fluid.width, value)?,
+            "height" => assign_size(&mut style.height, &mut style.fluid.height, value)?,
+            "min" => assign_edges(&mut style.min, &mut style.fluid.min, value)?,
+            "max" => assign_edges(&mut style.max, &mut style.fluid.max, value)?,
+            "padding" => assign_padding(&mut style.padding, &mut style.fluid.padding, value)?,
+            "gap" => assign_number(&mut style.gap, &mut style.fluid.gap, value)?,
             "align" => style.align = Some(intern.intern(value.as_str()?)),
             "justify" => style.justify = Some(intern.intern(value.as_str()?)),
             "fill" => assign_paint(&mut style.fill, &mut style.fill_theme, value, intern)?,
             "color" => assign_paint(&mut style.color, &mut style.color_theme, value, intern)?,
-            "size" => style.size = Some(StyleNumber::from_json(value)?),
+            "size" => assign_number(&mut style.size, &mut style.fluid.size, value)?,
             "weight" => style.weight = Some(parse_weight(value, intern)?),
             "hover" => {
                 style.hover = Some(Box::new(try_style_inner(
@@ -1262,14 +1631,14 @@ fn try_style_inner(
             "line_height" => style.line_height = Some(StyleNumber::from_json(value)?),
             "letter_spacing" => style.letter_spacing = Some(StyleNumber::from_json(value)?),
             "transform" => style.transform = Some(intern.intern(value.as_str()?)),
-            "radius" => style.radius = Some(StyleNumber::from_json(value)?),
-            "border" => style.border = Some(parse_border(value, intern)?),
+            "radius" => assign_number(&mut style.radius, &mut style.fluid.radius, value)?,
+            "border" => assign_border(&mut style.border, &mut style.fluid.border, value, intern)?,
             "decoration" => style.decoration = Some(intern.intern(value.as_str()?)),
             "whitespace" => style.whitespace = Some(intern.intern(value.as_str()?)),
             "opacity" => style.opacity = Some(StyleNumber::from_json(value)?),
-            "margin" => style.margin = Some(parse_margin(value)?),
+            "margin" => assign_margin(&mut style.margin, &mut style.fluid.margin, value)?,
             "position" => style.position = Some(intern.intern(value.as_str()?)),
-            "top" => style.top = Some(StyleNumber::from_json(value)?),
+            "top" => assign_number(&mut style.top, &mut style.fluid.top, value)?,
             "wrap" => style.wrap = Some(value.as_bool()?),
             "visible" => style.visible = Some(value.as_bool()?),
             "columns" => style.columns = Some(parse_columns(value)?),
@@ -1279,6 +1648,189 @@ fn try_style_inner(
         }
     }
     Some(style)
+}
+
+fn json_has_length(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Object(map) => map.contains_key("$length") || map.values().any(json_has_length),
+        JsonValue::Array(items) => items.iter().any(json_has_length),
+        _ => false,
+    }
+}
+
+fn assign_number(
+    slot: &mut Option<StyleNumber>,
+    fluid: &mut Option<FluidLength>,
+    value: &JsonValue,
+) -> Option<()> {
+    if let Some(length) = FluidLength::from_fluid_json(value) {
+        *fluid = Some(length);
+        return Some(());
+    }
+    *slot = Some(StyleNumber::from_json(value)?);
+    Some(())
+}
+
+fn assign_size(
+    slot: &mut Option<StyleSize>,
+    fluid: &mut Option<FluidLength>,
+    value: &JsonValue,
+) -> Option<()> {
+    if let Some(length) = FluidLength::from_fluid_json(value) {
+        *fluid = Some(length);
+        return Some(());
+    }
+    *slot = Some(parse_size(value)?);
+    Some(())
+}
+
+fn assign_edges(
+    slot: &mut Option<StyleEdges>,
+    fluid: &mut Option<FluidEdges>,
+    value: &JsonValue,
+) -> Option<()> {
+    if json_has_length(value) {
+        *fluid = Some(parse_fluid_edges(value)?);
+        return Some(());
+    }
+    *slot = Some(parse_edges(value)?);
+    Some(())
+}
+
+fn parse_fluid_edges(value: &JsonValue) -> Option<FluidEdges> {
+    let map = value.as_object()?;
+    let mut edges = FluidEdges::default();
+    for (key, value) in map {
+        let length = FluidLength::from_json(value)?;
+        match key.as_str() {
+            "width" => edges.width = Some(length),
+            "height" => edges.height = Some(length),
+            _ => return None,
+        }
+    }
+    if edges.width.is_none() && edges.height.is_none() {
+        return None;
+    }
+    Some(edges)
+}
+
+fn assign_padding(
+    slot: &mut Option<StylePadding>,
+    fluid: &mut Option<FluidPadding>,
+    value: &JsonValue,
+) -> Option<()> {
+    if json_has_length(value) {
+        *fluid = Some(parse_fluid_padding(value)?);
+        return Some(());
+    }
+    *slot = Some(parse_padding(value)?);
+    Some(())
+}
+
+fn parse_fluid_padding(value: &JsonValue) -> Option<FluidPadding> {
+    if let Some(length) = FluidLength::from_fluid_json(value) {
+        return Some(FluidPadding {
+            top: Some(length.clone()),
+            right: Some(length.clone()),
+            bottom: Some(length.clone()),
+            left: Some(length),
+        });
+    }
+    let map = value.as_object()?;
+    let mut padding = FluidPadding::default();
+    for (key, value) in map {
+        let length = FluidLength::from_json(value)?;
+        match key.as_str() {
+            "top" => padding.top = Some(length),
+            "right" => padding.right = Some(length),
+            "bottom" => padding.bottom = Some(length),
+            "left" => padding.left = Some(length),
+            _ => return None,
+        }
+    }
+    if padding.top.is_none()
+        && padding.right.is_none()
+        && padding.bottom.is_none()
+        && padding.left.is_none()
+    {
+        return None;
+    }
+    Some(padding)
+}
+
+fn assign_margin(
+    slot: &mut Option<StyleMargin>,
+    fluid: &mut Option<FluidMargin>,
+    value: &JsonValue,
+) -> Option<()> {
+    if json_has_length(value) {
+        *fluid = Some(parse_fluid_margin(value)?);
+        return Some(());
+    }
+    *slot = Some(parse_margin(value)?);
+    Some(())
+}
+
+fn parse_fluid_margin(value: &JsonValue) -> Option<FluidMargin> {
+    let edge = |value: &JsonValue| -> Option<FluidMarginEdge> {
+        if value.as_str() == Some("auto") {
+            return Some(FluidMarginEdge::Auto);
+        }
+        Some(FluidMarginEdge::Length(FluidLength::from_json(value)?))
+    };
+    if let Some(length) = FluidLength::from_fluid_json(value) {
+        let edge = FluidMarginEdge::Length(length);
+        return Some(FluidMargin {
+            top: Some(edge.clone()),
+            right: Some(edge.clone()),
+            bottom: Some(edge.clone()),
+            left: Some(edge),
+        });
+    }
+    let map = value.as_object()?;
+    let mut margin = FluidMargin::default();
+    for (key, value) in map {
+        let length = edge(value)?;
+        match key.as_str() {
+            "top" => margin.top = Some(length),
+            "right" => margin.right = Some(length),
+            "bottom" => margin.bottom = Some(length),
+            "left" => margin.left = Some(length),
+            _ => return None,
+        }
+    }
+    if margin.top.is_none()
+        && margin.right.is_none()
+        && margin.bottom.is_none()
+        && margin.left.is_none()
+    {
+        return None;
+    }
+    Some(margin)
+}
+
+fn assign_border(
+    slot: &mut Option<StyleBorder>,
+    fluid: &mut Option<FluidBorder>,
+    value: &JsonValue,
+    intern: &mut StringInterner,
+) -> Option<()> {
+    let map = value.as_object()?;
+    if map.get("width").is_some_and(json_has_length) {
+        let width = FluidLength::from_json(map.get("width")?)?;
+        let color_value = map.get("color")?;
+        let mut color = None;
+        let mut theme = None;
+        assign_paint(&mut color, &mut theme, color_value, intern)?;
+        *fluid = Some(FluidBorder {
+            width,
+            color,
+            theme,
+        });
+        return Some(());
+    }
+    *slot = Some(parse_border(value, intern)?);
+    Some(())
 }
 
 fn parse_border(value: &JsonValue, intern: &mut StringInterner) -> Option<StyleBorder> {
@@ -1777,6 +2329,120 @@ mod tests {
             matches!(rejected, PropValue::Record(_)),
             "a non-bool visible stays a record, got {rejected:?}"
         );
+    }
+
+    #[test]
+    fn fluid_lengths_round_trip() {
+        let clamp = json!({
+            "$length": {
+                "op": "clamp",
+                "args": [
+                    { "$length": { "value": 1, "unit": "rem" } },
+                    { "$length": { "value": 4, "unit": "vw" } },
+                    { "$length": { "value": 3, "unit": "rem" } }
+                ]
+            }
+        });
+        let style = json!({
+            "gap": { "$length": { "op": "min", "args": [
+                { "$length": { "value": 4, "unit": "vw" } },
+                { "$length": { "value": 2, "unit": "rem" } }
+            ]}},
+            "max": { "width": { "$length": { "value": 60, "unit": "ch" } }, "height": 100 },
+            "padding": { "right": clamp, "left": clamp },
+            "size": { "$length": { "op": "max", "args": [
+                { "$length": { "value": 1.75, "unit": "rem" } },
+                16
+            ]}},
+            "border": { "width": { "$length": { "value": 0.25, "unit": "rem" } }, "color": "#1f3528" },
+            "margin": { "top": { "$length": { "value": 1, "unit": "em" } }, "left": "auto" },
+            "top": { "$length": { "value": -2, "unit": "vh" } }
+        });
+        assert_eq!(round_trip(&style), style);
+
+        let mut intern = StringInterner::default();
+        let PropValue::Style(slots) = classify_value(&style, &mut intern) else {
+            panic!("style");
+        };
+        assert!(slots.gap.is_none());
+        let Some(FluidLength::Min(args)) = &slots.fluid.gap else {
+            panic!("min gap");
+        };
+        assert_eq!(args.len(), 2);
+        assert!(slots.max.is_none());
+        let max = slots.fluid.max.as_ref().expect("max");
+        assert!(matches!(
+            max.width,
+            Some(FluidLength::Unit {
+                unit: LengthUnit::Ch,
+                ..
+            })
+        ));
+        assert!(matches!(
+            max.height,
+            Some(FluidLength::Unit {
+                unit: LengthUnit::Px,
+                ..
+            })
+        ));
+        assert!(slots.padding.is_none());
+        assert!(slots.fluid.padding.as_ref().unwrap().left.is_some());
+        assert!(slots.size.is_none());
+        assert!(matches!(slots.fluid.size, Some(FluidLength::Max(_))));
+        assert!(slots.border.is_none());
+        assert!(slots.fluid.border.is_some());
+        assert!(slots.margin.is_none());
+        assert!(matches!(
+            slots.fluid.margin.as_ref().unwrap().left,
+            Some(FluidMarginEdge::Auto)
+        ));
+        assert!(slots.top.is_none());
+        assert!(slots.fluid.top.is_some());
+    }
+
+    #[test]
+    fn length_addition_and_subtraction_round_trip() {
+        let style = json!({
+            "gap": { "$length": { "op": "sub", "args": [
+                { "$length": { "value": 2, "unit": "rem" } },
+                { "$length": { "value": 0.5, "unit": "rem" } }
+            ]}},
+            "size": { "$length": { "op": "clamp", "args": [
+                { "$length": { "value": 1.7, "unit": "rem" } },
+                { "$length": { "op": "add", "args": [
+                    { "$length": { "value": 2.6, "unit": "vw" } },
+                    { "$length": { "value": 0.6, "unit": "rem" } }
+                ]}},
+                { "$length": { "value": 2.4, "unit": "rem" } }
+            ]}}
+        });
+        assert_eq!(round_trip(&style), style);
+
+        let mut intern = StringInterner::default();
+        let PropValue::Style(slots) = classify_value(&style, &mut intern) else {
+            panic!("style");
+        };
+        let Some(FluidLength::Sub { left, right }) = &slots.fluid.gap else {
+            panic!("sub gap");
+        };
+        assert!(matches!(
+            left.as_ref(),
+            FluidLength::Unit {
+                unit: LengthUnit::Rem,
+                ..
+            }
+        ));
+        assert!(matches!(
+            right.as_ref(),
+            FluidLength::Unit {
+                unit: LengthUnit::Rem,
+                ..
+            }
+        ));
+        let Some(FluidLength::Clamp { preferred, .. }) = &slots.fluid.size else {
+            panic!("clamp size");
+        };
+        assert!(matches!(preferred.as_ref(), FluidLength::Add { .. }));
     }
 
     #[test]

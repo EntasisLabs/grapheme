@@ -768,7 +768,7 @@ fn parse_style_prop(pair: Pair<Rule>) -> Result<(String, Value), GraphemeError> 
     for item in pair.into_inner() {
         match item.as_rule() {
             Rule::ident => name = Some(item.as_str().to_string()),
-            Rule::value => value = Some(parse_value(item)?),
+            Rule::style_value => value = Some(parse_style_value(item)?),
             _ => {}
         }
     }
@@ -778,6 +778,196 @@ fn parse_style_prop(pair: Pair<Rule>) -> Result<(String, Value), GraphemeError> 
             "style property is missing a name or a value".to_string(),
         )),
     }
+}
+
+fn parse_style_value(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
+    let inner = match pair.as_rule() {
+        Rule::style_value | Rule::style_paren => pair.into_inner().next().unwrap(),
+        _ => pair,
+    };
+    match inner.as_rule() {
+        Rule::style_value | Rule::style_paren => parse_style_value(inner),
+        Rule::style_if => {
+            let mut operands = inner
+                .into_inner()
+                .filter(|part| part.as_rule() == Rule::style_value)
+                .map(parse_style_value);
+            let cond = operands.next().unwrap()?;
+            let then_value = operands.next().unwrap()?;
+            let else_value = operands.next().unwrap()?;
+            Ok(Value::Expr(Box::new(ValueExpr::If(
+                cond, then_value, else_value,
+            ))))
+        }
+        Rule::length_call => Ok(Value::Length(parse_length_call(inner)?)),
+        Rule::style_length_sum => Ok(Value::Length(parse_length_binop(inner)?)),
+        Rule::length_lit => Ok(Value::Length(parse_length_lit(inner)?)),
+        Rule::style_object => {
+            let fields = inner
+                .into_inner()
+                .map(|field| {
+                    let mut parts = field.into_inner();
+                    let key = parts.next().unwrap().as_str().to_string();
+                    let val = parse_style_value(parts.next().unwrap())?;
+                    Ok((key, val))
+                })
+                .collect::<Result<_, GraphemeError>>()?;
+            Ok(Value::Object(fields))
+        }
+        Rule::style_list => {
+            let items = inner
+                .into_inner()
+                .map(parse_style_value)
+                .collect::<Result<_, _>>()?;
+            Ok(Value::List(items))
+        }
+        Rule::value => parse_value(inner),
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_length_call(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, GraphemeError> {
+    let mut name = None;
+    let mut args = Vec::new();
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::length_fn => name = Some(part.as_str().to_string()),
+            Rule::length_arg => args.push(parse_length_arg(part)?),
+            _ => {}
+        }
+    }
+    let name = name.unwrap_or_default();
+    match name.as_str() {
+        "clamp" if args.len() == 3 => {
+            let mut args = args;
+            let max = args.pop().unwrap();
+            let preferred = args.pop().unwrap();
+            let min = args.pop().unwrap();
+            Ok(crate::ast::LengthExpr::Clamp(
+                Box::new(min),
+                Box::new(preferred),
+                Box::new(max),
+            ))
+        }
+        "clamp" => Err(GraphemeError::parse_error(format!(
+            "clamp() takes 3 lengths, found {}",
+            args.len()
+        ))),
+        "min" if args.len() >= 2 => Ok(crate::ast::LengthExpr::Min(args)),
+        "min" => Err(GraphemeError::parse_error(format!(
+            "min() takes at least 2 lengths, found {}",
+            args.len()
+        ))),
+        "max" if args.len() >= 2 => Ok(crate::ast::LengthExpr::Max(args)),
+        "max" => Err(GraphemeError::parse_error(format!(
+            "max() takes at least 2 lengths, found {}",
+            args.len()
+        ))),
+        other => Err(GraphemeError::parse_error(format!(
+            "unknown length function '{other}'"
+        ))),
+    }
+}
+
+fn parse_length_arg(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, GraphemeError> {
+    let inner = pair.into_inner().next().unwrap();
+    parse_length_piece(inner)
+}
+
+fn parse_length_piece(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, GraphemeError> {
+    match pair.as_rule() {
+        Rule::length_sum | Rule::style_length_sum => parse_length_binop(pair),
+        Rule::length_head | Rule::length_term => {
+            parse_length_piece(pair.into_inner().next().unwrap())
+        }
+        Rule::length_paren => parse_length_arg(pair.into_inner().next().unwrap()),
+        Rule::length_call => parse_length_call(pair),
+        Rule::length_lit => parse_length_lit(pair),
+        Rule::float_lit => Ok(crate::ast::LengthExpr::Unit(
+            crate::ast::LengthNum::Float(pair.as_str().parse().map_err(|_| {
+                GraphemeError::parse_error(format!("invalid float '{}'", pair.as_str()))
+            })?),
+            crate::ast::LengthUnit::Px,
+        )),
+        Rule::int_lit => Ok(crate::ast::LengthExpr::Unit(
+            crate::ast::LengthNum::Int(pair.as_str().parse().map_err(|_| {
+                GraphemeError::parse_error(format!("invalid integer '{}'", pair.as_str()))
+            })?),
+            crate::ast::LengthUnit::Px,
+        )),
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+/// `a + b - c` is `sub(add(a, b), c)`.
+fn parse_length_binop(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, GraphemeError> {
+    let mut expr = None;
+    let mut op = None;
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::length_op => op = Some(part.as_str().to_string()),
+            Rule::length_head | Rule::length_term => {
+                let term = parse_length_piece(part)?;
+                expr = Some(match (expr.take(), op.take()) {
+                    (None, _) => term,
+                    (Some(left), Some(sign)) if sign == "+" => {
+                        crate::ast::LengthExpr::Add(Box::new(left), Box::new(term))
+                    }
+                    (Some(left), Some(sign)) if sign == "-" => {
+                        crate::ast::LengthExpr::Sub(Box::new(left), Box::new(term))
+                    }
+                    _ => {
+                        return Err(GraphemeError::parse_error(
+                            "length sum is missing an operand".to_string(),
+                        ));
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+    expr.ok_or_else(|| GraphemeError::parse_error("length sum is empty".to_string()))
+}
+
+fn parse_length_lit(pair: Pair<Rule>) -> Result<crate::ast::LengthExpr, GraphemeError> {
+    let text = pair.as_str();
+    let (number, unit) = split_length_unit(text).ok_or_else(|| {
+        GraphemeError::parse_error(format!(
+            "'{text}' is not a length; units are px, rem, em, vw, vh, ch"
+        ))
+    })?;
+    let num = if number.contains('.') {
+        crate::ast::LengthNum::Float(
+            number
+                .parse()
+                .map_err(|_| GraphemeError::parse_error(format!("invalid length '{text}'")))?,
+        )
+    } else {
+        crate::ast::LengthNum::Int(
+            number
+                .parse()
+                .map_err(|_| GraphemeError::parse_error(format!("invalid length '{text}'")))?,
+        )
+    };
+    Ok(crate::ast::LengthExpr::Unit(num, unit))
+}
+
+fn split_length_unit(text: &str) -> Option<(&str, crate::ast::LengthUnit)> {
+    for (suffix, unit) in [
+        ("rem", crate::ast::LengthUnit::Rem),
+        ("px", crate::ast::LengthUnit::Px),
+        ("em", crate::ast::LengthUnit::Em),
+        ("vw", crate::ast::LengthUnit::Vw),
+        ("vh", crate::ast::LengthUnit::Vh),
+        ("ch", crate::ast::LengthUnit::Ch),
+    ] {
+        if let Some(number) = text.strip_suffix(suffix)
+            && !number.is_empty()
+        {
+            return Some((number, unit));
+        }
+    }
+    None
 }
 
 fn parse_view_prim(pair: Pair<Rule>) -> Result<ViewElement, GraphemeError> {

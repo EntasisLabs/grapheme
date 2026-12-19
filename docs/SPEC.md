@@ -153,6 +153,38 @@ main:   Column { style { width: fill, max: { width: 1216 }, margin: { x: auto } 
 | `columns` | non-empty list of fr shares >= 0 |
 | `direction` | `row`, `column` |
 
+## Lengths
+
+A length is a bare number (px), `Npx`, or `N` with unit `rem`, `em`, `vw`, `vh`, or `ch`. `clamp(a, b, c)` takes three lengths. `min(a, b, …)` and `max(a, b, …)` take two or more. Calls nest. `+` and `-` combine lengths, including inside those calls, and associate to the left: `1rem + 2vw - 1px` is `(1rem + 2vw) - 1px`. A bare number and `Npx` are the same px value. A sum written with no units, such as `4 + 4`, stays a number expression.
+
+`width`, `height`, `min`, `max`, `padding`, `margin`, `gap`, `size`, `radius`, `border.width`, and `top` accept these lengths. `radius`, `border.width`, and `top` still require an integer when the value is px. `top` may be negative. `line_height` stays a ratio or an integer px length (`20px` is `20`). `letter_spacing` stays a bare em ratio.
+
+```grapheme
+shell: Column {
+  style {
+    width: fill
+    max: { width: 60ch }
+    padding: { x: clamp(1rem, 4vw, 3rem), top: clamp(2.5rem, 7vh, 4.5rem) }
+  }
+}
+title: Text(content: "A typed workflow language...") {
+  style { size: clamp(1.7rem, 2.6vw + 0.6rem, 2.4rem) }
+}
+```
+
+Bare px stays a JSON number. Any other length is `{ "$length": … }`:
+
+```json
+{ "$length": { "value": 60, "unit": "ch" } }
+{ "$length": { "op": "clamp", "args": [
+  { "$length": { "value": 1, "unit": "rem" } },
+  { "$length": { "value": 4, "unit": "vw" } },
+  { "$length": { "value": 3, "unit": "rem" } }
+] } }
+```
+
+`op` is `clamp`, `min`, `max`, `add`, or `sub`. `unit` is `rem`, `em`, `vw`, `vh`, or `ch`. A px length inside any of those is a JSON number. `2.6vw + 0.6rem` is `{ "$length": { "op": "add", "args": […vw, …rem] } }`. Core records that data. It does not resolve it to pixels.
+
 `Grid` and `Link` are grapheme-ui catalog elements, not compiler builtins. Core records `columns` as style data. A host catalog that sets `Link` `children: true` is what makes the rich form type-check; `label` as the accessible name of that form is grapheme-ui's reading of the prop.
 
 ## View parameters and slots

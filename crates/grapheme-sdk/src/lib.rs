@@ -19,7 +19,10 @@ use grapheme_runtime::{
     discover_wasm_modules, discovered_module_to_load_request, load_hotload_store,
     save_hotload_store,
 };
-pub use grapheme_runtime::{FuelBudget, FuelExhausted, FuelSpan, FuelStop};
+pub use grapheme_runtime::{
+    FluidBorder, FluidEdges, FluidLength, FluidMargin, FluidMarginEdge, FluidPadding, FuelBudget,
+    FuelExhausted, FuelSpan, FuelStop, LengthUnit, StyleFluid,
+};
 use grapheme_signatures::{
     ArgType, find_op_spec, op_output_object_fields, op_output_type, op_stability,
     op_stability_label,
