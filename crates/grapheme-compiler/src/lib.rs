@@ -4,6 +4,7 @@
 //! then emits verified artifact and AOT envelopes.
 
 pub mod ast;
+mod capability_catalog;
 mod catalog;
 pub mod compiler_api;
 mod edges;
@@ -26,6 +27,10 @@ use grapheme_artifact::{
     AotEnvelope, ArtifactEnvelope, build_aot_from_artifact, build_artifact_from_mir,
 };
 
+pub use capability_catalog::{
+    CAPABILITY_MANIFEST_SCHEMA, CapabilityArgSpec, CapabilityCatalog, CapabilityModuleSpec,
+    CapabilityOpSpec,
+};
 pub use catalog::ElementCatalog;
 pub use compiler_api::{CompiledAotScript, CompiledScript, Compiler, CompilerOptions};
 pub use error::{CompilerError, Diagnostic, SourceSpan};

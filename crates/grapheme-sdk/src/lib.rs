@@ -10,8 +10,13 @@ use grapheme_artifact::{AotEnvelope, ArtifactEnvelope, CapabilityPolicy, Executi
 use grapheme_compiler::ast::{ScalarKind, TypeRef};
 use grapheme_compiler::hir::HirExecutableKind;
 use grapheme_compiler::verifier::LintWarning;
-use grapheme_compiler::{CompiledScript, Compiler, CompilerError, CompilerOptions, ElementCatalog};
-pub use grapheme_compiler::{Diagnostic, SourceSpan};
+pub use grapheme_compiler::{
+    CAPABILITY_MANIFEST_SCHEMA, CapabilityArgSpec, CapabilityModuleSpec, CapabilityOpSpec,
+    Diagnostic, SourceSpan,
+};
+use grapheme_compiler::{
+    CapabilityCatalog, CompiledScript, Compiler, CompilerError, CompilerOptions, ElementCatalog,
+};
 use grapheme_runtime::{
     ActivationResult, CapabilityCall, CapabilityHost, HostCallError, HotloadError,
     LoadModuleRequest, ModuleLifecycleEvent, ModuleLoadError, PolicyGuard, RuntimeEngine,
@@ -190,6 +195,29 @@ impl GraphemeEngineBuilder {
     pub fn element_catalog(mut self, json: impl AsRef<str>) -> Result<Self, GraphemeSdkError> {
         self.compiler_options.compile_options.element_catalog =
             ElementCatalog::parse(json.as_ref())?;
+        Ok(self)
+    }
+
+    /// Check externally mounted capability ops against a data-only capability
+    /// signature catalog or `grapheme.capability/v1` manifest.
+    pub fn capability_catalog(mut self, json: impl AsRef<str>) -> Result<Self, GraphemeSdkError> {
+        let parsed = CapabilityCatalog::parse(json.as_ref())?;
+        self.compiler_options
+            .compile_options
+            .capability_catalog
+            .merge(&parsed)?;
+        Ok(self)
+    }
+
+    /// Merge a pre-parsed [`CapabilityCatalog`] into this builder's compiler options.
+    pub fn with_capability_catalog(
+        mut self,
+        catalog: CapabilityCatalog,
+    ) -> Result<Self, GraphemeSdkError> {
+        self.compiler_options
+            .compile_options
+            .capability_catalog
+            .merge(&catalog)?;
         Ok(self)
     }
 

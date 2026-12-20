@@ -1,0 +1,1155 @@
+//! Generic external capability mount resolution and execution for `grapheme-cli`.
+//!
+//! Resolves `grapheme <cap> [args…]` from `[capabilities.<name>]` in
+//! `grapheme.toml` or installed capability search directories, enforces
+//! declared grants fail-closed via `PolicyGuard`, wires mounted compiler
+//! catalogs (`ElementCatalog` + `CapabilityCatalog`), and executes `.gr`,
+//! `.wasm`, `hybrid`, or `native` capabilities.
+
+use std::collections::{BTreeMap, HashMap};
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use grapheme_artifact::build_artifact_from_mir;
+use grapheme_compiler::{
+    CapabilityCatalog, CompileOptions, CompiledScript, Compiler, CompilerError, CompilerOptions,
+    ElementCatalog,
+};
+use grapheme_runtime::{
+    CapabilityCall, CapabilityRuntimeKind, HostCallError, HttpRequest, HttpResponse,
+    HttpServeConfig, LoadedCapabilityMount, ModuleAbi, PolicyGuard, ResolvedModuleCall,
+    WasixBackend, check_required_grants, fs_list_dir, fs_read_base64, fs_read_file, fs_stat,
+    host_primitive_capability_catalog_json, host_primitive_module_manifests,
+    load_capability_manifest, net_http_serve, resolve_capability_manifest_path,
+};
+use grapheme_sdk::GraphemeEngine;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as JsonValue, json};
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub(crate) struct CapabilityMountConfig {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub config: Option<toml::Value>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedCliCapability {
+    pub command: String,
+    pub mount_key: String,
+    pub loaded: LoadedCapabilityMount,
+    pub project_root: PathBuf,
+    pub allow: Vec<String>,
+    pub config: JsonValue,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct MountedCapabilitySummary {
+    pub name: String,
+    pub id: String,
+    pub version: String,
+    pub kind: String,
+    pub command: Option<String>,
+    pub summary: Option<String>,
+    pub manifest_path: String,
+    pub required_grants: Vec<String>,
+    pub allowed_grants: Vec<String>,
+}
+
+/// Search directories for globally installed capabilities:
+/// `$GRAPHEME_CAPABILITY_PATH` (path-list separated) and `~/.grapheme/capabilities`.
+pub(crate) fn capability_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = env::var_os("GRAPHEME_CAPABILITY_PATH") {
+        for dir in env::split_paths(&raw) {
+            if !dir.as_os_str().is_empty() {
+                dirs.push(dir);
+            }
+        }
+    }
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        dirs.push(PathBuf::from(home).join(".grapheme").join("capabilities"));
+    }
+    dirs
+}
+
+/// Load merged `ElementCatalog` (if any mounted capability provides one) and
+/// `CapabilityCatalog` across all capabilities configured in `grapheme.toml`.
+pub(crate) fn load_project_mounted_catalogs(
+    project_root: &Path,
+    capabilities: &BTreeMap<String, CapabilityMountConfig>,
+) -> Result<(Option<ElementCatalog>, CapabilityCatalog), CompilerError> {
+    let search_dirs = capability_search_dirs();
+    let mut element_catalog: Option<ElementCatalog> = None;
+    let mut capability_catalog = CapabilityCatalog::empty();
+
+    for (name, cfg) in capabilities {
+        let Some(manifest_path) = resolve_capability_manifest_path(
+            name,
+            Some(project_root),
+            cfg.source.as_deref(),
+            &search_dirs,
+        ) else {
+            continue;
+        };
+
+        let loaded = load_capability_manifest(&manifest_path)
+            .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+
+        let parsed_caps = CapabilityCatalog::parse(&loaded.raw_json)?;
+        capability_catalog.merge(&parsed_caps)?;
+
+        if element_catalog.is_none()
+            && let Some(cat_path) = loaded.element_catalog_path.as_ref()
+        {
+            let raw = fs::read_to_string(cat_path).map_err(|e| {
+                CompilerError::RuntimeError(format!(
+                    "read mounted element catalog '{}': {e}",
+                    cat_path.display()
+                ))
+            })?;
+            element_catalog = Some(ElementCatalog::parse(&raw)?);
+        }
+    }
+
+    Ok((element_catalog, capability_catalog))
+}
+
+/// Resolve an unknown CLI subcommand `command` to a mounted capability.
+pub(crate) fn resolve_cli_capability(
+    command: &str,
+    project_root: Option<&Path>,
+    capabilities: &BTreeMap<String, CapabilityMountConfig>,
+) -> Result<Option<ResolvedCliCapability>, CompilerError> {
+    let search_dirs = capability_search_dirs();
+    let effective_root = match project_root {
+        Some(root) => root.to_path_buf(),
+        None => env::current_dir()
+            .map_err(|e| CompilerError::RuntimeError(format!("resolve current directory: {e}")))?,
+    };
+
+    // 1. Direct match by table key `[capabilities.<command>]` in grapheme.toml.
+    if let Some(cfg) = capabilities.get(command) {
+        let manifest_path = resolve_capability_manifest_path(
+            command,
+            Some(&effective_root),
+            cfg.source.as_deref(),
+            &search_dirs,
+        )
+        .ok_or_else(|| {
+            CompilerError::RuntimeError(format!(
+                "capability '{}' configured in grapheme.toml could not be found (checked source={:?} and search dirs)",
+                command, cfg.source
+            ))
+        })?;
+        let loaded = load_capability_manifest(&manifest_path)
+            .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+        return Ok(Some(ResolvedCliCapability {
+            command: command.to_string(),
+            mount_key: command.to_string(),
+            loaded,
+            project_root: effective_root,
+            allow: cfg.allow.clone(),
+            config: toml_opt_to_json(cfg.config.as_ref()),
+        }));
+    }
+
+    // 2. Match any `[capabilities.<alias>]` whose manifest declares `cli.command == command`.
+    for (mount_key, cfg) in capabilities {
+        let Some(manifest_path) = resolve_capability_manifest_path(
+            mount_key,
+            Some(&effective_root),
+            cfg.source.as_deref(),
+            &search_dirs,
+        ) else {
+            continue;
+        };
+        let loaded = load_capability_manifest(&manifest_path)
+            .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+        if loaded
+            .manifest
+            .cli
+            .as_ref()
+            .is_some_and(|cli| cli.command == command)
+        {
+            return Ok(Some(ResolvedCliCapability {
+                command: command.to_string(),
+                mount_key: mount_key.clone(),
+                loaded,
+                project_root: effective_root,
+                allow: cfg.allow.clone(),
+                config: toml_opt_to_json(cfg.config.as_ref()),
+            }));
+        }
+    }
+
+    // 3. Fallback: installed globally in `$GRAPHEME_CAPABILITY_PATH` or `~/.grapheme/capabilities`.
+    if let Some(manifest_path) =
+        resolve_capability_manifest_path(command, Some(&effective_root), None, &search_dirs)
+    {
+        let loaded = load_capability_manifest(&manifest_path)
+            .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+        return Ok(Some(ResolvedCliCapability {
+            command: command.to_string(),
+            mount_key: command.to_string(),
+            loaded,
+            project_root: effective_root,
+            allow: Vec::new(),
+            config: json!({}),
+        }));
+    }
+
+    Ok(None)
+}
+
+/// Collect summary metadata for all configured capabilities in a project.
+pub(crate) fn list_mounted_capabilities(
+    project_root: &Path,
+    capabilities: &BTreeMap<String, CapabilityMountConfig>,
+) -> Vec<MountedCapabilitySummary> {
+    let search_dirs = capability_search_dirs();
+    let mut out = Vec::new();
+
+    for (name, cfg) in capabilities {
+        let Some(manifest_path) = resolve_capability_manifest_path(
+            name,
+            Some(project_root),
+            cfg.source.as_deref(),
+            &search_dirs,
+        ) else {
+            continue;
+        };
+        let Ok(loaded) = load_capability_manifest(&manifest_path) else {
+            continue;
+        };
+        let kind = match loaded.manifest.runtime.kind {
+            CapabilityRuntimeKind::Gr => "gr",
+            CapabilityRuntimeKind::Wasm => "wasm",
+            CapabilityRuntimeKind::Hybrid => "hybrid",
+            CapabilityRuntimeKind::Native => "native",
+        };
+        out.push(MountedCapabilitySummary {
+            name: name.clone(),
+            id: loaded.manifest.id,
+            version: loaded.manifest.version,
+            kind: kind.to_string(),
+            command: loaded.manifest.cli.as_ref().map(|c| c.command.clone()),
+            summary: loaded.manifest.cli.and_then(|c| c.summary),
+            manifest_path: loaded.manifest_path.display().to_string(),
+            required_grants: loaded.manifest.grants.requires,
+            allowed_grants: cfg.allow.clone(),
+        });
+    }
+
+    out
+}
+
+struct MountRuntimeEnv {
+    compiled: CompiledScript,
+    loaded: LoadedCapabilityMount,
+    policy_guard: PolicyGuard,
+    project_root: PathBuf,
+    project_element_catalog: ElementCatalog,
+    project_capability_catalog: CapabilityCatalog,
+    mount_context: JsonValue,
+    wasm_modules: HashMap<String, PathBuf>,
+    wasix: Arc<WasixBackend>,
+}
+
+/// Execute a resolved mounted capability (`grapheme <cap> [args…]`).
+pub(crate) fn execute_mounted_capability(
+    resolved: ResolvedCliCapability,
+    cli_args: &[String],
+) -> Result<(), CompilerError> {
+    // 1. Fail-closed grant admission check before touching any OS resource.
+    if let Err(missing) =
+        check_required_grants(&resolved.loaded.manifest.grants.requires, &resolved.allow)
+    {
+        return Err(CompilerError::RuntimeError(format!(
+            "capability '{}' requires grants [{}] which are not allowed in grapheme.toml.\nAdd under [capabilities.{}]:\n  allow = [{}]",
+            resolved.loaded.manifest.id,
+            missing.join(", "),
+            resolved.mount_key,
+            missing
+                .iter()
+                .map(|g| format!("\"{g}\""))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )));
+    }
+
+    let policy_guard = PolicyGuard::from_grants(&resolved.project_root, &resolved.allow);
+
+    let mount_context = json!({
+        "command": resolved.command,
+        "capability_id": resolved.loaded.manifest.id,
+        "capability_dir": resolved.loaded.root_dir.display().to_string(),
+        "project_root": resolved.project_root.display().to_string(),
+        "config": resolved.config,
+        "cli_args": cli_args,
+        "grants": resolved.allow,
+    });
+
+    match resolved.loaded.manifest.runtime.kind {
+        CapabilityRuntimeKind::Native => {
+            execute_native_capability(&resolved, &policy_guard, &mount_context, cli_args)
+        }
+        CapabilityRuntimeKind::Wasm => execute_wasm_capability(&resolved, &mount_context),
+        CapabilityRuntimeKind::Gr | CapabilityRuntimeKind::Hybrid => {
+            execute_gr_capability(resolved, policy_guard, mount_context)
+        }
+    }
+}
+
+fn execute_native_capability(
+    resolved: &ResolvedCliCapability,
+    policy_guard: &PolicyGuard,
+    mount_context: &JsonValue,
+    cli_args: &[String],
+) -> Result<(), CompilerError> {
+    policy_guard
+        .check_native_exec()
+        .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+
+    let bin_path = resolved.loaded.native_bin_path.as_ref().ok_or_else(|| {
+        CompilerError::RuntimeError(format!(
+            "capability '{}' missing runtime.native_bin",
+            resolved.loaded.manifest.id
+        ))
+    })?;
+
+    let context_json = serde_json::to_string(mount_context)
+        .map_err(|e| CompilerError::RuntimeError(format!("serialize mount context: {e}")))?;
+
+    let mut child = Command::new(bin_path)
+        .args(cli_args)
+        .current_dir(&resolved.project_root)
+        .env("GRAPHEME_MOUNT_CONTEXT", &context_json)
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            CompilerError::RuntimeError(format!(
+                "spawn native capability '{}': {e}",
+                bin_path.display()
+            ))
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(context_json.as_bytes());
+    }
+
+    let status = child.wait().map_err(|e| {
+        CompilerError::RuntimeError(format!(
+            "wait native capability '{}': {e}",
+            bin_path.display()
+        ))
+    })?;
+
+    if !status.success() {
+        return Err(CompilerError::RuntimeError(format!(
+            "native capability '{}' exited with status {}",
+            resolved.loaded.manifest.id, status
+        )));
+    }
+
+    Ok(())
+}
+
+fn execute_wasm_capability(
+    resolved: &ResolvedCliCapability,
+    mount_context: &JsonValue,
+) -> Result<(), CompilerError> {
+    let wasm_path = resolved.loaded.wasm_path.as_ref().ok_or_else(|| {
+        CompilerError::RuntimeError(format!(
+            "capability '{}' missing runtime.wasm",
+            resolved.loaded.manifest.id
+        ))
+    })?;
+    let entry_op = resolved
+        .loaded
+        .manifest
+        .cli
+        .as_ref()
+        .and_then(|c| c.entry.clone())
+        .unwrap_or_else(|| "main".to_string());
+
+    let call = ResolvedModuleCall {
+        module_id: resolved.loaded.manifest.id.to_ascii_lowercase(),
+        op: entry_op,
+        abi: ModuleAbi::WasixV1,
+        wasm_path: Some(wasm_path.clone()),
+        generation_id: None,
+        content_hash: None,
+    };
+
+    let backend = WasixBackend::new();
+    let result = backend
+        .execute_call(wasm_path, &call, mount_context)
+        .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+
+    if let Some(err) = result.get("error").and_then(JsonValue::as_str) {
+        return Err(CompilerError::RuntimeError(format!(
+            "capability '{}' failed: {err}",
+            resolved.loaded.manifest.id
+        )));
+    }
+    if let Some(data) = result.get("data")
+        && !data.is_null()
+    {
+        if let Some(s) = data.as_str() {
+            println!("{s}");
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string())
+            );
+        }
+    }
+    Ok(())
+}
+
+fn execute_gr_capability(
+    resolved: ResolvedCliCapability,
+    policy_guard: PolicyGuard,
+    mount_context: JsonValue,
+) -> Result<(), CompilerError> {
+    let entry_gr_path = resolved.loaded.entry_gr_path.as_ref().ok_or_else(|| {
+        CompilerError::RuntimeError(format!(
+            "capability '{}' missing runtime.entry_gr",
+            resolved.loaded.manifest.id
+        ))
+    })?;
+    let entry_source = fs::read_to_string(entry_gr_path).map_err(|e| {
+        CompilerError::RuntimeError(format!(
+            "read capability entry '{}': {e}",
+            entry_gr_path.display()
+        ))
+    })?;
+
+    // Build compiler catalog for compiling the capability's own `.gr` source:
+    // host primitives (`net.*`, `fs.*`, `compiler.*`) + capability's own declared modules.
+    let mut cap_entry_catalog = CapabilityCatalog::parse(host_primitive_capability_catalog_json())?;
+    let declared_catalog = CapabilityCatalog::parse(&resolved.loaded.raw_json)?;
+    cap_entry_catalog.merge(&declared_catalog)?;
+
+    let cli_entry = resolved
+        .loaded
+        .manifest
+        .cli
+        .as_ref()
+        .and_then(|c| c.entry.clone());
+
+    let compiled = Compiler::compile_source(
+        &entry_source,
+        CompilerOptions {
+            compile_options: CompileOptions {
+                capability_catalog: cap_entry_catalog,
+                ..CompileOptions::default()
+            },
+            entrypoint: cli_entry.clone(),
+        },
+    )?;
+
+    let project_element_catalog = match resolved.loaded.element_catalog_path.as_ref() {
+        Some(path) => {
+            let raw = fs::read_to_string(path).map_err(|e| {
+                CompilerError::RuntimeError(format!(
+                    "read element catalog '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            ElementCatalog::parse(&raw)?
+        }
+        None => ElementCatalog::builtin(),
+    };
+
+    let mut wasm_modules = HashMap::new();
+    for (manifest, maybe_wasm) in resolved.loaded.to_module_manifests() {
+        if let Some(wasm_path) = maybe_wasm {
+            wasm_modules.insert(manifest.module_id, wasm_path);
+        }
+    }
+
+    let env = Arc::new(MountRuntimeEnv {
+        compiled,
+        loaded: resolved.loaded,
+        policy_guard,
+        project_root: resolved.project_root,
+        project_element_catalog,
+        project_capability_catalog: declared_catalog,
+        mount_context: mount_context.clone(),
+        wasm_modules,
+        wasix: Arc::new(WasixBackend::new()),
+    });
+
+    let result = run_capability_entrypoint(
+        Arc::clone(&env),
+        cli_entry.as_deref(),
+        json!({ "context": mount_context }),
+    )?;
+
+    if let Some(current) = result.get("current")
+        && let Some(msg) = current.get("message").and_then(JsonValue::as_str)
+    {
+        println!("{msg}");
+    }
+
+    Ok(())
+}
+
+fn run_capability_entrypoint(
+    env: Arc<MountRuntimeEnv>,
+    entrypoint: Option<&str>,
+    entrypoint_args: JsonValue,
+) -> Result<JsonValue, CompilerError> {
+    let artifact = match entrypoint {
+        Some(name) => build_artifact_from_mir(&env.compiled.compilation.mir, Some(name))
+            .map_err(|e| CompilerError::RuntimeError(format!("select entrypoint '{name}': {e}")))?,
+        None => env.compiled.artifact.clone(),
+    };
+
+    let loaded_manifests = env.loaded.to_module_manifests();
+    let env_for_interceptor = Arc::clone(&env);
+
+    let engine = GraphemeEngine::builder()
+        .with_policy_guard(env.policy_guard.clone())
+        .with_entrypoint_args(entrypoint_args)
+        .configure_module_registry(move |registry| {
+            for host_manifest in host_primitive_module_manifests() {
+                registry.register_host_module(host_manifest);
+            }
+            for (manifest, _wasm_path) in loaded_manifests {
+                // Registered as MirV1 in registry; the interceptor routes declared
+                // Wasm modules through the shared cached `WasixBackend`.
+                let mut host_manifest = manifest;
+                host_manifest.abi = ModuleAbi::MirV1;
+                registry.register_host_module(host_manifest);
+            }
+        })
+        .with_capability_interceptor(move |call| intercept_mount_call(&env_for_interceptor, call))
+        .build();
+
+    let payload = engine
+        .execute_artifact(&artifact)
+        .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+
+    if !matches!(
+        payload.execution.outcome,
+        grapheme_artifact::ExecutionOutcome::Succeeded
+    ) {
+        let detail = payload
+            .execution
+            .message
+            .unwrap_or_else(|| format!("{:?}", payload.execution.outcome));
+        return Err(CompilerError::RuntimeError(detail));
+    }
+
+    Ok(payload.final_state)
+}
+
+fn intercept_mount_call(
+    env: &Arc<MountRuntimeEnv>,
+    call: &CapabilityCall,
+) -> Option<Result<JsonValue, HostCallError>> {
+    let module = call
+        .module
+        .as_deref()
+        .or_else(|| call.capability.split('.').next())?
+        .to_ascii_lowercase();
+    let op = call.op.as_str();
+
+    // Route declared `.wasm` modules through the shared warm `WasixBackend`,
+    // unwrapping the `{ data, meta, error }` host envelope so `.gr` steps can
+    // read fields directly on `$state`.
+    if let Some(wasm_path) = env.wasm_modules.get(&module) {
+        let resolved_call = ResolvedModuleCall {
+            module_id: module,
+            op: op.to_string(),
+            abi: ModuleAbi::WasixV1,
+            wasm_path: Some(wasm_path.clone()),
+            generation_id: None,
+            content_hash: None,
+        };
+        let outcome = env
+            .wasix
+            .execute_call(wasm_path, &resolved_call, &call.args)
+            .map_err(|e| HostCallError::Fatal(e.to_string()))
+            .and_then(|envelope| {
+                if let Some(obj) = envelope.as_object()
+                    && obj.contains_key("data")
+                    && obj.contains_key("meta")
+                    && obj.contains_key("error")
+                {
+                    if let Some(err) = obj.get("error").and_then(JsonValue::as_str) {
+                        return Err(HostCallError::Fatal(err.to_string()));
+                    }
+                    return Ok(obj.get("data").cloned().unwrap_or(JsonValue::Null));
+                }
+                Ok(envelope)
+            });
+        return Some(outcome);
+    }
+
+    match (module.as_str(), op) {
+        ("fs", "read_file") => Some(handle_fs_read_file(env, &call.args)),
+        ("fs", "read_base64") => Some(handle_fs_read_base64(env, &call.args)),
+        ("fs", "list_dir") => Some(handle_fs_list_dir(env, &call.args)),
+        ("fs", "stat") => Some(handle_fs_stat(env, &call.args)),
+        ("compiler", "compile") => Some(handle_compiler_compile(env, &call.args)),
+        ("compiler", "eval_store") => Some(handle_compiler_eval_store(env, &call.args)),
+        ("net", "http_serve") => Some(handle_net_http_serve(env, &call.args)),
+        _ => None,
+    }
+}
+
+fn resolve_project_path(env: &MountRuntimeEnv, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env.project_root.join(path)
+    }
+}
+
+fn handle_fs_read_file(
+    env: &MountRuntimeEnv,
+    args: &JsonValue,
+) -> Result<JsonValue, HostCallError> {
+    let path = args
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("fs.read_file requires 'path'".into()))?;
+    let target = resolve_project_path(env, path);
+    fs_read_file(&env.policy_guard, &target).map_err(|e| HostCallError::Fatal(e.to_string()))
+}
+
+fn handle_fs_read_base64(
+    env: &MountRuntimeEnv,
+    args: &JsonValue,
+) -> Result<JsonValue, HostCallError> {
+    let path = args
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("fs.read_base64 requires 'path'".into()))?;
+    let target = resolve_project_path(env, path);
+    fs_read_base64(&env.policy_guard, &target).map_err(|e| HostCallError::Fatal(e.to_string()))
+}
+
+fn handle_fs_stat(env: &MountRuntimeEnv, args: &JsonValue) -> Result<JsonValue, HostCallError> {
+    let path = args
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("fs.stat requires 'path'".into()))?;
+    let target = resolve_project_path(env, path);
+    fs_stat(&env.policy_guard, &target).map_err(|e| HostCallError::Fatal(e.to_string()))
+}
+
+fn handle_fs_list_dir(env: &MountRuntimeEnv, args: &JsonValue) -> Result<JsonValue, HostCallError> {
+    let path = args
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("fs.list_dir requires 'path'".into()))?;
+    let recursive = args
+        .get("recursive")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let target = resolve_project_path(env, path);
+    fs_list_dir(&env.policy_guard, &target, recursive)
+        .map_err(|e| HostCallError::Fatal(e.to_string()))
+}
+
+fn read_source_from_compiler_args(
+    env: &MountRuntimeEnv,
+    args: &JsonValue,
+) -> Result<(String, Option<String>), HostCallError> {
+    if let Some(source) = args.get("source").and_then(JsonValue::as_str) {
+        return Ok((source.to_string(), None));
+    }
+    if let Some(path) = args.get("path").and_then(JsonValue::as_str) {
+        let target = resolve_project_path(env, path);
+        let resolved = env
+            .policy_guard
+            .check_fs_read(&target)
+            .map_err(|e| HostCallError::Fatal(e.to_string()))?;
+        let source = fs::read_to_string(&resolved)
+            .map_err(|e| HostCallError::Fatal(format!("read '{}': {e}", resolved.display())))?;
+        return Ok((source, Some(resolved.display().to_string())));
+    }
+    Err(HostCallError::Fatal(
+        "compiler op requires either 'source' or 'path'".to_string(),
+    ))
+}
+
+fn handle_compiler_compile(
+    env: &MountRuntimeEnv,
+    args: &JsonValue,
+) -> Result<JsonValue, HostCallError> {
+    env.policy_guard
+        .check_compiler_compile()
+        .map_err(|e| HostCallError::Fatal(e.to_string()))?;
+
+    let (source, path_label) = read_source_from_compiler_args(env, args)?;
+    let compiler_options = CompilerOptions {
+        compile_options: CompileOptions {
+            element_catalog: env.project_element_catalog.clone(),
+            capability_catalog: env.project_capability_catalog.clone(),
+            ..CompileOptions::default()
+        },
+        ..CompilerOptions::default()
+    };
+
+    match Compiler::compile_source(&source, compiler_options) {
+        Ok(compiled) => {
+            let ui_glyphs: Vec<String> = compiled
+                .compilation
+                .mir
+                .ui_glyphs
+                .iter()
+                .map(|g| g.name.clone())
+                .collect();
+            let stores: Vec<String> = compiled
+                .compilation
+                .mir
+                .stores
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            let functions: Vec<String> = compiled
+                .compilation
+                .mir
+                .functions
+                .iter()
+                .map(|f| f.name.clone())
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "path": path_label,
+                "artifact_id": compiled.artifact.artifact_id,
+                "ui_glyphs": ui_glyphs,
+                "stores": stores,
+                "functions": functions,
+                "source": source,
+            }))
+        }
+        Err(err) => Ok(json!({
+            "ok": false,
+            "path": path_label,
+            "diagnostic": err.to_string(),
+            "diagnostics": err.diagnostics().iter().map(|d| json!({
+                "message": d.message,
+                "line": d.span.as_ref().map(|s| s.line),
+                "column": d.span.as_ref().map(|s| s.column),
+            })).collect::<Vec<_>>(),
+        })),
+    }
+}
+
+fn handle_compiler_eval_store(
+    env: &MountRuntimeEnv,
+    args: &JsonValue,
+) -> Result<JsonValue, HostCallError> {
+    env.policy_guard
+        .check_compiler_compile()
+        .map_err(|e| HostCallError::Fatal(e.to_string()))?;
+
+    let (source, path_label) = read_source_from_compiler_args(env, args)?;
+    let requested_glyph = args.get("glyph").and_then(JsonValue::as_str);
+    let requested_loader = args.get("loader").and_then(JsonValue::as_str);
+    let loader_args = args.get("loader_args").cloned();
+    let pass = args.get("pass").cloned().unwrap_or(JsonValue::Null);
+
+    let compiler_options = CompilerOptions {
+        compile_options: CompileOptions {
+            element_catalog: env.project_element_catalog.clone(),
+            capability_catalog: env.project_capability_catalog.clone(),
+            ..CompileOptions::default()
+        },
+        ..CompilerOptions::default()
+    };
+
+    let compiled = match Compiler::compile_source(&source, compiler_options.clone()) {
+        Ok(c) => c,
+        Err(err) => {
+            return Ok(json!({
+                "ok": false,
+                "stage": "compile",
+                "path": path_label,
+                "diagnostic": err.to_string(),
+                "pass": pass,
+                "diagnostics": err.diagnostics().iter().map(|d| json!({
+                    "message": d.message,
+                    "line": d.span.as_ref().map(|s| s.line),
+                    "column": d.span.as_ref().map(|s| s.column),
+                })).collect::<Vec<_>>(),
+            }));
+        }
+    };
+
+    let engine = GraphemeEngine::builder()
+        .with_policy_guard(env.policy_guard.clone())
+        .with_compiler_options(compiler_options)
+        .build();
+
+    let mut session = match engine.store_session_for_artifact(compiled.artifact.clone()) {
+        Ok(s) => s,
+        Err(err) => {
+            return Ok(json!({
+                "ok": false,
+                "stage": "open_store",
+                "path": path_label,
+                "diagnostic": err.to_string(),
+                "pass": pass,
+            }));
+        }
+    };
+
+    // Determine whether a store-bound loader mutation/task exists (`Load` by default).
+    let loader_candidate = requested_loader.unwrap_or("Load");
+    let has_loader = compiled
+        .compilation
+        .mir
+        .functions
+        .iter()
+        .any(|f| f.name == loader_candidate);
+
+    if has_loader && let Err(err) = session.invoke(loader_candidate, loader_args.clone()) {
+        return Ok(json!({
+            "ok": false,
+            "stage": "loader",
+            "path": path_label,
+            "loader": loader_candidate,
+            "diagnostic": err.to_string(),
+            "pass": pass,
+        }));
+    }
+
+    let snapshot = match session.mount(requested_glyph) {
+        Ok(s) => s,
+        Err(err) => {
+            return Ok(json!({
+                "ok": false,
+                "stage": "mount",
+                "path": path_label,
+                "diagnostic": err.to_string(),
+                "pass": pass,
+            }));
+        }
+    };
+
+    let store_state = session
+        .snapshot(&snapshot.store)
+        .unwrap_or_else(|_| json!({}));
+
+    Ok(json!({
+        "ok": true,
+        "path": path_label,
+        "artifact_id": compiled.artifact.artifact_id,
+        "glyph": snapshot.glyph,
+        "store": snapshot.store,
+        "state": store_state,
+        "has_loader": has_loader,
+        "loader": if has_loader { JsonValue::String(loader_candidate.to_string()) } else { JsonValue::Null },
+        "loader_args": if has_loader { loader_args.unwrap_or_else(|| json!({})) } else { JsonValue::Null },
+        "source": source,
+        "pass": pass,
+    }))
+}
+
+fn handle_net_http_serve(
+    env: &Arc<MountRuntimeEnv>,
+    args: &JsonValue,
+) -> Result<JsonValue, HostCallError> {
+    let bind = args
+        .get("bind")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("net.http_serve requires 'bind'".into()))?
+        .to_string();
+    let handler_name = args
+        .get("handler")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("net.http_serve requires 'handler'".into()))?
+        .to_string();
+    let hmr_path = args
+        .get("hmr_path")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string);
+    let max_requests = args
+        .get("max_requests")
+        .and_then(JsonValue::as_u64)
+        .map(|n| n as usize);
+
+    let mut watch_paths = Vec::new();
+    if let Some(arr) = args.get("watch_paths").and_then(JsonValue::as_array) {
+        for item in arr {
+            if let Some(p) = item.as_str() {
+                watch_paths.push(resolve_project_path(env, p));
+            }
+        }
+    }
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let announce = std::thread::spawn(move || {
+        if let Ok(addr) = ready_rx.recv() {
+            eprintln!("grapheme: listening on http://{addr}");
+        }
+    });
+
+    let config = HttpServeConfig {
+        bind,
+        hmr_path,
+        watch_paths,
+        watch_interval_ms: 250,
+        max_requests,
+        ready_addr_tx: Some(ready_tx),
+        shutdown: None,
+    };
+
+    let env_for_req = Arc::clone(env);
+    let result = net_http_serve(&env.policy_guard, config, move |req: HttpRequest| {
+        let req_json = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+        let final_state = run_capability_entrypoint(
+            Arc::clone(&env_for_req),
+            Some(&handler_name),
+            json!({
+                "request": req_json,
+                "context": env_for_req.mount_context,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+
+        extract_http_response(&final_state)
+    })
+    .map_err(|e| HostCallError::Fatal(e.to_string()));
+
+    let _ = announce.join();
+    result
+}
+
+fn extract_http_response(final_state: &JsonValue) -> Result<HttpResponse, String> {
+    let raw = final_state.get("current").unwrap_or(final_state);
+    // Unwrap Wasix host envelope `{ data, meta, error }` if the final step was a Wasm op.
+    let candidate = if let Some(obj) = raw.as_object()
+        && obj.contains_key("data")
+        && obj.contains_key("meta")
+        && obj.contains_key("error")
+    {
+        if let Some(err) = obj.get("error").and_then(JsonValue::as_str) {
+            return Err(err.to_string());
+        }
+        obj.get("data").unwrap_or(raw)
+    } else {
+        raw
+    };
+
+    let looks_like_http_response = candidate.as_object().is_some_and(|obj| {
+        obj.contains_key("status") || obj.contains_key("body") || obj.contains_key("body_base64")
+    });
+    if looks_like_http_response
+        && let Ok(resp) = serde_json::from_value::<HttpResponse>(candidate.clone())
+    {
+        return Ok(resp);
+    }
+
+    if let Some(html) = candidate.get("html").and_then(JsonValue::as_str) {
+        let status = candidate
+            .get("status")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(200) as u16;
+        return Ok(HttpResponse {
+            status,
+            headers: BTreeMap::from([(
+                "content-type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            )]),
+            body: html.to_string(),
+            body_base64: None,
+        });
+    }
+
+    if let Some(text) = candidate.as_str() {
+        return Ok(HttpResponse {
+            status: 200,
+            headers: BTreeMap::from([(
+                "content-type".to_string(),
+                "text/plain; charset=utf-8".to_string(),
+            )]),
+            body: text.to_string(),
+            body_base64: None,
+        });
+    }
+
+    Ok(HttpResponse {
+        status: 200,
+        headers: BTreeMap::from([(
+            "content-type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        )]),
+        body: candidate.to_string(),
+        body_base64: None,
+    })
+}
+
+fn toml_opt_to_json(val: Option<&toml::Value>) -> JsonValue {
+    match val {
+        Some(v) => serde_json::to_value(v).unwrap_or_else(|_| json!({})),
+        None => json!({}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write as IoWrite};
+    use std::net::TcpStream;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn mounted_capability_fails_closed_when_grants_are_missing() {
+        let dir = temp_dir("grapheme_mount_denied");
+        fs::write(
+            dir.join("cap.gr"),
+            "query Run($context: Any) {\n  core.echo(message: \"hi\")\n}\n",
+        )
+        .expect("write gr");
+        let manifest_path = dir.join("capability.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+              "$schema": "grapheme.capability/v1",
+              "id": "demo",
+              "version": "0.1.0",
+              "runtime": { "kind": "gr", "entry_gr": "cap.gr" },
+              "cli": { "command": "demo", "entry": "Run" },
+              "grants": { "requires": ["net.listen", "fs.read"] }
+            }"#,
+        )
+        .expect("write manifest");
+
+        let loaded = load_capability_manifest(&manifest_path).expect("load");
+        let resolved = ResolvedCliCapability {
+            command: "demo".to_string(),
+            mount_key: "demo".to_string(),
+            loaded,
+            project_root: dir.clone(),
+            allow: vec!["fs.read:./".to_string()],
+            config: json!({}),
+        };
+
+        let err = execute_mounted_capability(resolved, &[])
+            .expect_err("missing net.listen must fail closed")
+            .to_string();
+        assert!(err.contains("net.listen"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mounted_gr_capability_runs_http_serve_and_fs_read_end_to_end() {
+        let dir = temp_dir("grapheme_mount_e2e");
+        fs::write(dir.join("hello.txt"), "hello from mounted gr capability").expect("write file");
+        fs::write(
+            dir.join("cap.gr"),
+            r#"
+query ServeCli($context: Any) {
+  net.http_serve(bind: "127.0.0.1:0", handler: "HandleRequest", max_requests: 1)
+}
+
+query HandleRequest($request: Any, $context: Any) {
+  fs.read_file(path: "hello.txt")
+}
+"#,
+        )
+        .expect("write gr");
+        let manifest_path = dir.join("capability.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+              "$schema": "grapheme.capability/v1",
+              "id": "demo-http",
+              "version": "0.1.0",
+              "runtime": { "kind": "gr", "entry_gr": "cap.gr" },
+              "cli": { "command": "demo-http", "entry": "ServeCli" },
+              "grants": { "requires": ["net.listen", "fs.read"] }
+            }"#,
+        )
+        .expect("write manifest");
+
+        // Use a dedicated ephemeral port picked via TcpListener so we know where to connect.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+        let port = probe.local_addr().expect("addr").port();
+        drop(probe);
+
+        let bind_addr = format!("127.0.0.1:{port}");
+        fs::write(
+            dir.join("cap.gr"),
+            format!(
+                r#"
+query ServeCli($context: Any) {{
+  net.http_serve(bind: "{bind_addr}", handler: "HandleRequest", max_requests: 1)
+}}
+
+query HandleRequest($request: Any, $context: Any) {{
+  fs.read_file(path: "hello.txt")
+}}
+"#
+            ),
+        )
+        .expect("write gr with port");
+
+        let loaded = load_capability_manifest(&manifest_path).expect("load");
+        let resolved = ResolvedCliCapability {
+            command: "demo-http".to_string(),
+            mount_key: "demo-http".to_string(),
+            loaded,
+            project_root: dir.clone(),
+            allow: vec![
+                "net.listen:127.0.0.1:*".to_string(),
+                "fs.read:./".to_string(),
+            ],
+            config: json!({}),
+        };
+
+        let server = std::thread::spawn(move || execute_mounted_capability(resolved, &[]));
+
+        let mut response = String::new();
+        for _ in 0..50 {
+            if let Ok(mut stream) = TcpStream::connect(&bind_addr) {
+                stream
+                    .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .expect("write");
+                stream.read_to_string(&mut response).expect("read");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        server
+            .join()
+            .expect("join server")
+            .expect("capability server succeeded");
+        assert!(response.contains("HTTP/1.1 200 OK"), "{response}");
+        assert!(
+            response.contains("hello from mounted gr capability"),
+            "{response}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
