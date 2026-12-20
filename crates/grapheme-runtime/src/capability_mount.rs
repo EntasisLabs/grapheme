@@ -394,28 +394,50 @@ pub fn resolve_capability_manifest_path_versioned(
         }
     }
 
+    let wanted_ver = version.map(str::trim).filter(|s| !s.is_empty());
+
     for dir in extra_search_dirs {
-        if let Some(ver) = version.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ver) = wanted_ver {
             let versioned = dir.join(name).join(ver).join("capability.json");
             if versioned.is_file() {
                 return Some(versioned);
             }
         }
-        let current = dir.join(name).join("current").join("capability.json");
-        if current.is_file() {
-            return Some(current);
-        }
-        let direct = dir.join(name).join("capability.json");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        let flat = dir.join(format!("{name}.capability.json"));
-        if flat.is_file() {
-            return Some(flat);
+        let candidates = [
+            dir.join(name).join("current").join("capability.json"),
+            dir.join(name).join("capability.json"),
+            dir.join(format!("{name}.capability.json")),
+        ];
+        for candidate in candidates {
+            if !candidate.is_file() {
+                continue;
+            }
+            if let Some(ver) = wanted_ver
+                && !manifest_version_matches(&candidate, ver)
+            {
+                continue;
+            }
+            return Some(candidate);
         }
     }
 
     None
+}
+
+fn manifest_version_matches(manifest_path: &Path, wanted: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(actual) = val.get("version").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    if actual.trim() == wanted.trim() {
+        return true;
+    }
+    matches!(check_grapheme_version_compat(wanted, actual), Ok(true))
 }
 
 /// Discover all installed `capability.json` manifests across `search_dirs`
@@ -882,6 +904,42 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("requires Grapheme >=99.0.0"), "{msg}");
         assert!(msg.contains("upgrade"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_pin_matches_unversioned_install_dir_and_rejects_mismatch() {
+        let dir = unique_temp_dir("grapheme_cap_ver_pin");
+        let cap_dir = dir.join("serve");
+        fs::create_dir_all(&cap_dir).unwrap();
+        fs::write(
+            cap_dir.join("capability.json"),
+            r#"{ "$schema": "grapheme.capability/v1", "id": "serve", "version": "0.6.0", "runtime": { "kind": "gr", "entry_gr": "serve.gr" } }"#,
+        )
+        .unwrap();
+
+        let search = vec![dir.clone()];
+        assert!(
+            resolve_capability_manifest_path_versioned("serve", None, None, Some("0.6.0"), &search)
+                .is_some(),
+            "exact version pin should match <dir>/serve/capability.json"
+        );
+        assert!(
+            resolve_capability_manifest_path_versioned(
+                "serve",
+                None,
+                None,
+                Some("^0.6.0"),
+                &search
+            )
+            .is_some(),
+            "semver range pin should match <dir>/serve/capability.json"
+        );
+        assert!(
+            resolve_capability_manifest_path_versioned("serve", None, None, Some("0.7.0"), &search)
+                .is_none(),
+            "mismatched version pin must not match 0.6.0"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

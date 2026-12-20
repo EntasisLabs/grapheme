@@ -1238,7 +1238,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -2838,10 +2838,10 @@ dependencies = [
 
 [[package]]
 name = "grapheme-aot-container"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
- "grapheme-artifact",
- "grapheme-stdlib",
+ "grapheme-artifact 0.14.0",
+ "grapheme-stdlib 0.14.0",
  "serde",
  "serde_json",
 ]
@@ -2849,6 +2849,19 @@ dependencies = [
 [[package]]
 name = "grapheme-artifact"
 version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab78c495e1b27fc793d6087abbb8c68346257412d1cef48bb362be0c45e9e676"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "grapheme-artifact"
+version = "0.14.0"
 dependencies = [
  "hex",
  "serde",
@@ -2859,15 +2872,15 @@ dependencies = [
 
 [[package]]
 name = "grapheme-cli"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "flate2",
  "grapheme-aot-container",
- "grapheme-artifact",
- "grapheme-compiler",
- "grapheme-runtime",
- "grapheme-sdk",
- "grapheme-stdlib",
+ "grapheme-artifact 0.14.0",
+ "grapheme-compiler 0.14.0",
+ "grapheme-runtime 0.14.0",
+ "grapheme-sdk 0.14.0",
+ "grapheme-stdlib 0.14.0",
  "grapheme-ui",
  "hex",
  "serde",
@@ -2882,10 +2895,25 @@ dependencies = [
 [[package]]
 name = "grapheme-compiler"
 version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05b044365c85d37e3ab369e05303d6c9e3eea3cbb404393ab0bc68a4cc29b2e1"
+dependencies = [
+ "grapheme-artifact 0.13.1",
+ "grapheme-signatures 0.13.1",
+ "pest",
+ "pest_derive",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "grapheme-compiler"
+version = "0.14.0"
 dependencies = [
  "grapheme-aot-container",
- "grapheme-artifact",
- "grapheme-signatures",
+ "grapheme-artifact 0.14.0",
+ "grapheme-signatures 0.14.0",
  "pest",
  "pest_derive",
  "serde",
@@ -2895,11 +2923,11 @@ dependencies = [
 
 [[package]]
 name = "grapheme-lsp"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
- "grapheme-compiler",
- "grapheme-runtime",
- "grapheme-signatures",
+ "grapheme-compiler 0.14.0",
+ "grapheme-runtime 0.14.0",
+ "grapheme-signatures 0.14.0",
  "tokio",
  "toml 0.8.23",
  "tower-lsp",
@@ -2908,11 +2936,26 @@ dependencies = [
 [[package]]
 name = "grapheme-runtime"
 version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c83c27ff35a49d73b0a7e15b5405fa3840c3230618807db3c1ffbe40ae3b5653"
+dependencies = [
+ "grapheme-artifact 0.13.1",
+ "grapheme-signatures 0.13.1",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "grapheme-runtime"
+version = "0.14.0"
 dependencies = [
  "grapheme-aot-container",
- "grapheme-artifact",
- "grapheme-signatures",
- "grapheme-stdlib",
+ "grapheme-artifact 0.14.0",
+ "grapheme-signatures 0.14.0",
+ "grapheme-stdlib 0.14.0",
  "hex",
  "rustls",
  "rustls-webpki",
@@ -2931,13 +2974,30 @@ dependencies = [
 [[package]]
 name = "grapheme-sdk"
 version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8bee9fc83adca67f6efc118dfaf93b38fdf0ef0a420cbed9afbaac7602498114"
+dependencies = [
+ "grapheme-artifact 0.13.1",
+ "grapheme-compiler 0.13.1",
+ "grapheme-runtime 0.13.1",
+ "grapheme-signatures 0.13.1",
+ "grapheme-stdlib 0.13.1",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "grapheme-sdk"
+version = "0.14.0"
 dependencies = [
  "grapheme-aot-container",
- "grapheme-artifact",
- "grapheme-compiler",
- "grapheme-runtime",
- "grapheme-signatures",
- "grapheme-stdlib",
+ "grapheme-artifact 0.14.0",
+ "grapheme-compiler 0.14.0",
+ "grapheme-runtime 0.14.0",
+ "grapheme-signatures 0.14.0",
+ "grapheme-stdlib 0.14.0",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2947,14 +3007,29 @@ dependencies = [
 [[package]]
 name = "grapheme-signatures"
 version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc820687f981b139ba1eb52317dd4d0cb572adccbf63cc9c053ba9b6a490653f"
+
+[[package]]
+name = "grapheme-signatures"
+version = "0.14.0"
 
 [[package]]
 name = "grapheme-stdlib"
 version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "004f433ffd5af6756af9c02d06f3396102fd4588b8890cd7daaeabcf6f79429a"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "grapheme-stdlib"
+version = "0.14.0"
 dependencies = [
  "csv",
  "ehttp",
- "grapheme-signatures",
+ "grapheme-signatures 0.14.0",
  "html-to-markdown-rs",
  "lettre",
  "polars",
@@ -2979,9 +3054,9 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b507db3d8d50d1ba930fcaff442a9752fb889b18fe30970736466abf99cb6c3"
 dependencies = [
- "grapheme-artifact",
- "grapheme-runtime",
- "grapheme-sdk",
+ "grapheme-artifact 0.13.1",
+ "grapheme-runtime 0.13.1",
+ "grapheme-sdk 0.13.1",
  "notify",
  "rndr",
  "rndr_core",
@@ -2998,12 +3073,12 @@ dependencies = [
 
 [[package]]
 name = "grapheme-wasm"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
- "grapheme-artifact",
- "grapheme-compiler",
- "grapheme-runtime",
- "grapheme-stdlib",
+ "grapheme-artifact 0.14.0",
+ "grapheme-compiler 0.14.0",
+ "grapheme-runtime 0.14.0",
+ "grapheme-stdlib 0.14.0",
  "serde",
  "serde_json",
 ]
@@ -5154,7 +5229,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -10563,7 +10638,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]

@@ -510,6 +510,7 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
             }
 
             // Support positional project directory: `grapheme serve my-site [--dev]`.
+            let mut missing_positional: Option<&str> = None;
             let (search_dir, forwarded_args): (PathBuf, &[String]) = if let Some(first) =
                 cap_args.first()
                 && !first.starts_with('-')
@@ -524,22 +525,39 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
                 };
                 if candidate.is_dir() {
                     (candidate, &cap_args[1..])
+                } else if candidate.exists() {
+                    return Err(CompilerError::RuntimeError(format!(
+                        "project path '{first}' is not a directory"
+                    )));
                 } else {
+                    missing_positional = Some(first.as_str());
                     (cwd.clone(), cap_args)
                 }
             } else {
                 (cwd.clone(), cap_args)
             };
 
-            let (project_root, capabilities) = match discover_project_config(&search_dir)? {
-                Some((cfg_path, cfg)) => {
-                    (cfg_path.parent().map(Path::to_path_buf), cfg.capabilities)
-                }
-                None => (Some(search_dir), BTreeMap::new()),
-            };
+            let (project_root, capabilities, found_config) =
+                match discover_project_config(&search_dir)? {
+                    Some((cfg_path, cfg)) => (
+                        cfg_path.parent().map(Path::to_path_buf),
+                        cfg.capabilities,
+                        true,
+                    ),
+                    None => (Some(search_dir), BTreeMap::new(), false),
+                };
             if let Some(resolved) =
                 mount::resolve_cli_capability(unknown, project_root.as_deref(), &capabilities)?
             {
+                if let Some(missing) = missing_positional {
+                    let looks_like_path =
+                        missing.contains('/') || missing.contains('\\') || missing.starts_with('.');
+                    if looks_like_path || !found_config {
+                        return Err(CompilerError::RuntimeError(format!(
+                            "project directory '{missing}' does not exist"
+                        )));
+                    }
+                }
                 return mount::execute_mounted_capability(resolved, forwarded_args);
             }
             print_usage();

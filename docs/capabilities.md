@@ -13,7 +13,7 @@ Install a capability or `.gr` package globally (`~/.grapheme/capabilities/`) or 
 grapheme install serve
 
 # GitHub release shorthand
-grapheme install github:EntasisLabs/grapheme-ui@v0.6.0
+grapheme install github:EntasisLabs/grapheme-ui@serve-v0.6.0
 
 # Direct release tarball URL with SHA-256 verification
 grapheme install https://example.com/grapheme-serve-0.6.0.tar.gz --sha256 <hex>
@@ -31,7 +31,7 @@ grapheme remove serve               # Remove an installed capability
 grapheme --help                     # Shows built-in commands + currently mounted CLI commands
 ```
 
-Every install verifies SHA-256 checksums, validates `grapheme_version` compatibility constraints against the running `grapheme` CLI version, and records the resolved source, version, and digest in `~/.grapheme/capabilities/lock.toml` (global) or `grapheme.lock` (project-local).
+Remote installs (`https://`, `github:`, and named registry packages) **fail closed** unless a SHA-256 checksum is verified via `--sha256`, the registry index, or a companion `SHA256SUMS` release asset (pass `--allow-unverified` only to explicitly opt out). Local directory/archive installs verify `--sha256` when supplied and compute/record the digest. Every install checks `grapheme_version` compatibility against the running `grapheme` CLI and records the resolved source, version, and digest in `~/.grapheme/capabilities/lock.toml` (global) or `grapheme.lock` (project-local).
 
 ## Project Scaffolding & Templates (`grapheme new` / `grapheme <cap> init`)
 
@@ -77,8 +77,8 @@ public_dir = "public"
 Optional fields on `[capabilities.<name>]` (also documented in `grapheme.schema.json`):
 
 - `source`: Optional local directory path (overrides global `~/.grapheme/capabilities/<name>`).
-- `version`: Optional installed version pin (e.g. `"0.6.0"`).
-- `sha256`: Optional expected digest pin verified against `capability.json` / lockfile.
+- `version`: Optional installed version pin or semver range (e.g. `"0.6.0"` or `"^0.6.0"`), matched against both `<dir>/<name>/<ver>/capability.json` and `<dir>/<name>/capability.json`.
+- `sha256`: Optional expected digest pin verified against the installed directory / archive checksum.
 - `allow`: Explicit host grant patterns (`net.listen:<addr>`, `fs.read:<path>`, `fs.write:<path>`, `fs.watch:<path>`, `compiler.compile`, `exec.native`). Every host primitive fails closed unless matched by an `allow` entry.
 - `config`: Arbitrary TOML table passed to the capability's CLI entrypoint as `$context.config`.
 
@@ -95,7 +95,7 @@ A capability package directory contains a `capability.json` manifest:
   "$schema": "grapheme.capability/v1",
   "id": "serve",
   "version": "0.6.0",
-  "grapheme_version": ">=0.13.1",
+  "grapheme_version": ">=0.14.0",
   "assets_dir": "assets",
   "runtime": {
     "kind": "hybrid",
@@ -141,3 +141,5 @@ grapheme serve my-site
 # Development mode (HMR live reload on routes/ and public/)
 grapheme serve my-site --dev --port 4173
 ```
+
+> **Security note on server action `client_state`:** When `compiler.invoke_action` runs a server action, optional `client_state` from the browser is hydrated onto mutable store fields **after** `Load` so server actions can read interactive UI state (form inputs, counters, selections). Treat `client_state` as untrusted user input — **never** rely on client-writable store fields for authentication, roles, or authorization decisions. Verify identity and permissions server-side (e.g. from signed `HttpOnly` cookies or server-owned data).

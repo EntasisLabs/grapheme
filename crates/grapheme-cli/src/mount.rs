@@ -170,6 +170,21 @@ pub(crate) fn resolve_cli_capability(
             &search_dirs,
         )
         .ok_or_else(|| {
+            if let Some(wanted) = cfg.version.as_deref()
+                && let Some(other) = resolve_capability_manifest_path_versioned(
+                    command,
+                    Some(&effective_root),
+                    cfg.source.as_deref(),
+                    None,
+                    &search_dirs,
+                )
+                && let Ok(installed) = load_capability_manifest(&other)
+            {
+                return CompilerError::RuntimeError(format!(
+                    "capability '{}' version '{}' is pinned in grapheme.toml, but installed version is '{}' (run `grapheme install {}@{}`)",
+                    command, wanted, installed.manifest.version, command, wanted
+                ));
+            }
             CompilerError::RuntimeError(format!(
                 "capability '{}' configured in grapheme.toml could not be found (run `grapheme install {}` or set `source = \"...\"`)",
                 command, command

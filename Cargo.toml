@@ -19,8 +19,9 @@ resolver = "2"
 # grapheme-runtime, grapheme-sdk, and grapheme-artifact from crates.io. Point
 # those back at the workspace crates so the CLI links a single copy of the
 # runtime. Cargo applies the patch only while the workspace versions satisfy
-# grapheme-ui's requirement. grapheme-ui 0.5.0 requires ^0.13.0, so the patch
-# applies.
+# grapheme-ui's requirement. grapheme-ui 0.5.0 requires ^0.13.0, which does not
+# include 0.14.0, so `--features ui` links the published 0.13 crates beside
+# these 0.14 crates until grapheme-ui publishes against 0.14.0.
 [patch.crates-io]
 grapheme-artifact = { path = "crates/grapheme-artifact" }
 grapheme-signatures = { path = "crates/grapheme-signatures" }
