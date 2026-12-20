@@ -98,6 +98,12 @@ pub fn host_primitive_module_manifests() -> Vec<ModuleManifest> {
                     output_schema_ref: None,
                     effect: EffectKind::Pure,
                 },
+                ExportedOp {
+                    op: "invoke_action".to_string(),
+                    input_schema_ref: None,
+                    output_schema_ref: None,
+                    effect: EffectKind::Io,
+                },
             ],
             required_capabilities: Vec::new(),
             limits,
@@ -180,7 +186,21 @@ pub fn host_primitive_capability_catalog_json() -> &'static str {
             { "name": "glyph", "type": "String", "required": false },
             { "name": "loader", "type": "String", "required": false },
             { "name": "loader_args", "type": "Object", "required": false },
+            { "name": "include_artifact", "type": "Bool", "required": false },
             { "name": "pass", "type": "Any", "required": false }
+          ]
+        },
+        {
+          "op": "invoke_action",
+          "effect": "io",
+          "args": [
+            { "name": "source", "type": "String", "required": false },
+            { "name": "path", "type": "String", "required": false },
+            { "name": "action", "type": "String", "required": true },
+            { "name": "payload", "type": "Object", "required": false },
+            { "name": "glyph", "type": "String", "required": false },
+            { "name": "loader", "type": "String", "required": false },
+            { "name": "loader_args", "type": "Object", "required": false }
           ]
         }
       ]
