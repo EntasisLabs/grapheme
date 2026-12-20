@@ -604,6 +604,7 @@ fn intercept_mount_call(
         ("fs", "stat") => Some(handle_fs_stat(env, &call.args)),
         ("compiler", "compile") => Some(handle_compiler_compile(env, &call.args)),
         ("compiler", "eval_store") => Some(handle_compiler_eval_store(env, &call.args)),
+        ("compiler", "invoke_action") => Some(handle_compiler_invoke_action(env, &call.args)),
         ("net", "http_serve") => Some(handle_net_http_serve(env, &call.args)),
         _ => None,
     }
@@ -751,8 +752,59 @@ fn handle_compiler_compile(
     }
 }
 
+fn route_compiler_options(env: &MountRuntimeEnv) -> CompilerOptions {
+    let mut route_cap_catalog = env.project_capability_catalog.clone();
+    if let Ok(host_cat) = CapabilityCatalog::parse(host_primitive_capability_catalog_json()) {
+        for module in host_cat.modules() {
+            if module.module_id == "fs" {
+                let _ = route_cap_catalog.insert_module(module.clone());
+            }
+        }
+    }
+    CompilerOptions {
+        compile_options: CompileOptions {
+            element_catalog: env.project_element_catalog.clone(),
+            capability_catalog: route_cap_catalog,
+            ..CompileOptions::default()
+        },
+        ..CompilerOptions::default()
+    }
+}
+
+fn route_store_engine(
+    env: &Arc<MountRuntimeEnv>,
+    compiler_options: CompilerOptions,
+) -> GraphemeEngine {
+    let env_for_fs = Arc::clone(env);
+    GraphemeEngine::builder()
+        .with_policy_guard(env.policy_guard.clone())
+        .with_compiler_options(compiler_options)
+        .configure_module_registry(|registry| {
+            for host_manifest in host_primitive_module_manifests() {
+                if host_manifest.module_id == "fs" {
+                    registry.register_host_module(host_manifest);
+                }
+            }
+        })
+        .with_capability_interceptor(move |call| {
+            let module = call
+                .module
+                .as_deref()
+                .or_else(|| call.capability.split('.').next())?
+                .to_ascii_lowercase();
+            match (module.as_str(), call.op.as_str()) {
+                ("fs", "read_file") => Some(handle_fs_read_file(&env_for_fs, &call.args)),
+                ("fs", "read_base64") => Some(handle_fs_read_base64(&env_for_fs, &call.args)),
+                ("fs", "list_dir") => Some(handle_fs_list_dir(&env_for_fs, &call.args)),
+                ("fs", "stat") => Some(handle_fs_stat(&env_for_fs, &call.args)),
+                _ => None,
+            }
+        })
+        .build()
+}
+
 fn handle_compiler_eval_store(
-    env: &MountRuntimeEnv,
+    env: &Arc<MountRuntimeEnv>,
     args: &JsonValue,
 ) -> Result<JsonValue, HostCallError> {
     env.policy_guard
@@ -765,14 +817,7 @@ fn handle_compiler_eval_store(
     let loader_args = args.get("loader_args").cloned();
     let pass = args.get("pass").cloned().unwrap_or(JsonValue::Null);
 
-    let compiler_options = CompilerOptions {
-        compile_options: CompileOptions {
-            element_catalog: env.project_element_catalog.clone(),
-            capability_catalog: env.project_capability_catalog.clone(),
-            ..CompileOptions::default()
-        },
-        ..CompilerOptions::default()
-    };
+    let compiler_options = route_compiler_options(env);
 
     let compiled = match Compiler::compile_source(&source, compiler_options.clone()) {
         Ok(c) => c,
@@ -792,10 +837,7 @@ fn handle_compiler_eval_store(
         }
     };
 
-    let engine = GraphemeEngine::builder()
-        .with_policy_guard(env.policy_guard.clone())
-        .with_compiler_options(compiler_options)
-        .build();
+    let engine = route_store_engine(env, compiler_options);
 
     let mut session = match engine.store_session_for_artifact(compiled.artifact.clone()) {
         Ok(s) => s,
@@ -847,10 +889,21 @@ fn handle_compiler_eval_store(
         .snapshot(&snapshot.store)
         .unwrap_or_else(|_| json!({}));
 
+    let include_artifact = args
+        .get("include_artifact")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let artifact_json = if include_artifact {
+        serde_json::to_value(&compiled.artifact).unwrap_or(JsonValue::Null)
+    } else {
+        JsonValue::Null
+    };
+
     Ok(json!({
         "ok": true,
         "path": path_label,
         "artifact_id": compiled.artifact.artifact_id,
+        "artifact": artifact_json,
         "glyph": snapshot.glyph,
         "store": snapshot.store,
         "state": store_state,
@@ -860,6 +913,174 @@ fn handle_compiler_eval_store(
         "source": source,
         "pass": pass,
     }))
+}
+
+fn handle_compiler_invoke_action(
+    env: &Arc<MountRuntimeEnv>,
+    args: &JsonValue,
+) -> Result<JsonValue, HostCallError> {
+    env.policy_guard
+        .check_compiler_compile()
+        .map_err(|e| HostCallError::Fatal(e.to_string()))?;
+
+    let action = args
+        .get("action")
+        .and_then(JsonValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HostCallError::Fatal("compiler.invoke_action requires 'action'".into()))?;
+    let payload = args.get("payload").cloned().filter(|v| !v.is_null());
+    let requested_glyph = args.get("glyph").and_then(JsonValue::as_str);
+    let requested_loader = args.get("loader").and_then(JsonValue::as_str);
+    let loader_args = args.get("loader_args").cloned().filter(|v| !v.is_null());
+
+    let (source, path_label) = read_source_from_compiler_args(env, args)?;
+
+    let compiler_options = route_compiler_options(env);
+
+    let compiled = match Compiler::compile_source(&source, compiler_options.clone()) {
+        Ok(c) => c,
+        Err(err) => {
+            return Ok(json!({
+                "ok": false,
+                "status": 500,
+                "refused": false,
+                "reason": "compile_error",
+                "action": action,
+                "path": path_label,
+                "diagnostic": err.to_string(),
+            }));
+        }
+    };
+
+    // Fail-closed exposure gate: only mutations/tasks explicitly listed under
+    // `expose` on the target UI glyph may be invoked from an external boundary.
+    let target_glyph = match requested_glyph {
+        Some(name) => compiled
+            .compilation
+            .mir
+            .ui_glyphs
+            .iter()
+            .find(|g| g.name == name),
+        None if compiled.compilation.mir.ui_glyphs.len() == 1 => {
+            compiled.compilation.mir.ui_glyphs.first()
+        }
+        None => None,
+    };
+    let Some(ui_glyph) = target_glyph else {
+        return Ok(json!({
+            "ok": false,
+            "status": 400,
+            "refused": true,
+            "reason": "missing_glyph",
+            "action": action,
+            "path": path_label,
+            "diagnostic": "route does not declare a unique UI glyph",
+        }));
+    };
+
+    if !ui_glyph.expose.iter().any(|name| name == action) {
+        return Ok(json!({
+            "ok": false,
+            "status": 403,
+            "refused": true,
+            "reason": "not_exposed",
+            "action": action,
+            "glyph": ui_glyph.name,
+            "diagnostic": format!(
+                "action '{}' is not exposed by glyph '{}' (add `expose {}` to allow server invocation)",
+                action, ui_glyph.name, action
+            ),
+        }));
+    }
+
+    let engine = route_store_engine(env, compiler_options);
+
+    let mut session = match engine.store_session_for_artifact(compiled.artifact.clone()) {
+        Ok(s) => s,
+        Err(err) => {
+            return Ok(json!({
+                "ok": false,
+                "status": 500,
+                "refused": false,
+                "reason": "open_store",
+                "action": action,
+                "diagnostic": err.to_string(),
+            }));
+        }
+    };
+
+    let loader_candidate = requested_loader.unwrap_or("Load");
+    let loader_fn = compiled
+        .compilation
+        .mir
+        .functions
+        .iter()
+        .find(|f| f.name == loader_candidate);
+    let should_run_loader = match loader_fn {
+        Some(f) => requested_loader.is_some() || loader_args.is_some() || f.params.is_empty(),
+        None => false,
+    };
+    if should_run_loader && let Err(err) = session.invoke(loader_candidate, loader_args) {
+        return Ok(json!({
+            "ok": false,
+            "status": 500,
+            "refused": false,
+            "reason": "loader_failed",
+            "action": action,
+            "diagnostic": err.to_string(),
+        }));
+    }
+
+    match session.invoke(action, payload) {
+        Ok(commit) => {
+            let store_state = session
+                .snapshot(&ui_glyph.store)
+                .unwrap_or_else(|_| json!({}));
+            Ok(json!({
+                "ok": true,
+                "status": 200,
+                "refused": false,
+                "action": action,
+                "store": ui_glyph.store,
+                "revision": commit.revision,
+                "state": store_state,
+            }))
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let effects = err.task_effects().unwrap_or_default();
+            let is_refusal = msg.contains("policy:")
+                || msg.contains("denied")
+                || msg.contains("not allowed")
+                || msg.contains("disabled")
+                || msg.contains("refused")
+                || effects.iter().any(|e| {
+                    e.status == "failed"
+                        && e.error.as_deref().is_some_and(|d| {
+                            d.contains("policy:")
+                                || d.contains("denied")
+                                || d.contains("not allowed")
+                                || d.contains("disabled")
+                        })
+                });
+            let status = if is_refusal { 403 } else { 400 };
+            let reason = if is_refusal {
+                "capability_refused"
+            } else {
+                "action_failed"
+            };
+            Ok(json!({
+                "ok": false,
+                "status": status,
+                "refused": is_refusal,
+                "reason": reason,
+                "action": action,
+                "diagnostic": msg,
+                "effects": effects,
+            }))
+        }
+    }
 }
 
 fn handle_net_http_serve(
@@ -1149,6 +1370,135 @@ query HandleRequest($request: Any, $context: Any) {{
             response.contains("hello from mounted gr capability"),
             "{response}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compiler_invoke_action_enforces_expose_and_policy_refusals() {
+        let dir = temp_dir("grapheme_mount_action");
+        fs::write(
+            dir.join("cap.gr"),
+            "query Run($context: Any) { core.echo(message: \"ok\") }\n",
+        )
+        .expect("write cap");
+        let manifest_path = dir.join("capability.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+              "$schema": "grapheme.capability/v1",
+              "id": "demo-action",
+              "version": "0.1.0",
+              "runtime": { "kind": "gr", "entry_gr": "cap.gr" },
+              "cli": { "command": "demo-action", "entry": "Run" },
+              "grants": { "requires": ["fs.read", "compiler.compile"] }
+            }"#,
+        )
+        .expect("write manifest");
+
+        let route_source = r#"
+state PostState {
+  current_slug: String = "unset"
+  note: String = ""
+}
+
+mutation Load($slug: String) on PostState {
+  apply { current_slug: $slug }
+}
+
+mutation SaveNote($text: String) on PostState {
+  apply { note: $text }
+}
+
+mutation SecretReset on PostState {
+  apply { note: "wiped" }
+}
+
+task ForbiddenSql on PostState {
+  sql.query(connection: "prod", sql: "select 1")
+  |> apply { note: "ran" }
+}
+
+view PostView on PostState {
+  Column {
+    heading: Text("{$current_slug}: {$note}")
+  }
+}
+
+glyph PostPage on PostState {
+  expose SaveNote, ForbiddenSql
+  PostView
+}
+"#;
+        let route_path = dir.join("route.gr");
+        fs::write(&route_path, route_source).expect("write route");
+
+        let loaded = load_capability_manifest(&manifest_path).expect("load");
+        let compiled = Compiler::compile_source(
+            "query Run($context: Any) { core.echo(message: \"ok\") }\n",
+            CompilerOptions::default(),
+        )
+        .expect("compile cap");
+        let policy_guard = PolicyGuard::from_grants(
+            &dir,
+            &["fs.read:./".to_string(), "compiler.compile".to_string()],
+        );
+        let env = Arc::new(MountRuntimeEnv {
+            compiled,
+            loaded,
+            policy_guard,
+            project_root: dir.clone(),
+            project_element_catalog: ElementCatalog::builtin(),
+            project_capability_catalog: CapabilityCatalog::empty(),
+            mount_context: json!({}),
+            wasm_modules: HashMap::new(),
+            wasix: Arc::new(WasixBackend::new()),
+        });
+
+        // 1. Exposed action succeeds and runs Load($slug) first.
+        let ok = handle_compiler_invoke_action(
+            &env,
+            &json!({
+                "path": "route.gr",
+                "action": "SaveNote",
+                "payload": { "text": "hello server action" },
+                "loader": "Load",
+                "loader_args": { "slug": "my-post" },
+            }),
+        )
+        .expect("invoke ok");
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["status"], 200, "{ok}");
+        assert_eq!(ok["state"]["current_slug"], "my-post", "{ok}");
+        assert_eq!(ok["state"]["note"], "hello server action", "{ok}");
+
+        // 2. Unexposed action fails closed with 403.
+        let unexposed = handle_compiler_invoke_action(
+            &env,
+            &json!({
+                "path": "route.gr",
+                "action": "SecretReset",
+            }),
+        )
+        .expect("unexposed response");
+        assert_eq!(unexposed["ok"], false, "{unexposed}");
+        assert_eq!(unexposed["status"], 403, "{unexposed}");
+        assert_eq!(unexposed["refused"], true, "{unexposed}");
+        assert_eq!(unexposed["reason"], "not_exposed", "{unexposed}");
+
+        // 3. Exposed task calling ungranted sql.query is refused by PolicyGuard with 403.
+        let refused = handle_compiler_invoke_action(
+            &env,
+            &json!({
+                "path": "route.gr",
+                "action": "ForbiddenSql",
+            }),
+        )
+        .expect("refused response");
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["status"], 403, "{refused}");
+        assert_eq!(refused["refused"], true, "{refused}");
+        assert_eq!(refused["reason"], "capability_refused", "{refused}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -124,9 +124,8 @@ impl PolicyGuard {
                 })?;
                 self.check_fs_watch(Path::new(path)).map(|_| ())
             }
-            ("compiler", "compile" | "eval_store") | ("runtime", "compile" | "eval_store") => {
-                self.check_compiler_compile()
-            }
+            ("compiler", "compile" | "eval_store" | "invoke_action")
+            | ("runtime", "compile" | "eval_store") => self.check_compiler_compile(),
             _ => Ok(()),
         }
     }
