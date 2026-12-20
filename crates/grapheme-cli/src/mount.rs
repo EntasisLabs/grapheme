@@ -1224,22 +1224,46 @@ fn handle_compiler_eval_store(
         }));
     }
 
-    let snapshot = match session.mount(requested_glyph) {
-        Ok(s) => s,
+    let ui_glyph = if let Some(name) = requested_glyph {
+        compiled
+            .compilation
+            .mir
+            .ui_glyphs
+            .iter()
+            .find(|g| g.name == name)
+            .ok_or_else(|| format!("no UI glyph named '{name}'"))
+    } else if compiled.compilation.mir.ui_glyphs.len() == 1 {
+        Ok(&compiled.compilation.mir.ui_glyphs[0])
+    } else if compiled.compilation.mir.ui_glyphs.is_empty() {
+        Err("program defines no UI glyph".to_string())
+    } else {
+        let names: Vec<&str> = compiled
+            .compilation
+            .mir
+            .ui_glyphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        Err(format!(
+            "program defines multiple UI glyphs ({}); pass 'glyph'",
+            names.join(", ")
+        ))
+    };
+
+    let (glyph_name, store_name) = match ui_glyph {
+        Ok(g) => (g.name.clone(), g.store.clone()),
         Err(err) => {
             return Ok(json!({
                 "ok": false,
                 "stage": "mount",
                 "path": path_label,
-                "diagnostic": err.to_string(),
+                "diagnostic": err,
                 "pass": pass,
             }));
         }
     };
 
-    let store_state = session
-        .snapshot(&snapshot.store)
-        .unwrap_or_else(|_| json!({}));
+    let store_state = session.snapshot(&store_name).unwrap_or_else(|_| json!({}));
 
     let include_artifact = args
         .get("include_artifact")
@@ -1256,8 +1280,8 @@ fn handle_compiler_eval_store(
         "path": path_label,
         "artifact_id": compiled.artifact.artifact_id,
         "artifact": artifact_json,
-        "glyph": snapshot.glyph,
-        "store": snapshot.store,
+        "glyph": glyph_name,
+        "store": store_name,
         "state": store_state,
         "has_loader": has_loader,
         "loader": if has_loader { JsonValue::String(loader_candidate.to_string()) } else { JsonValue::Null },
