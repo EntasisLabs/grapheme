@@ -20,7 +20,9 @@
 use grapheme_artifact::{ExecutionOutcome, ExecutionResult, MirFunctionKind, MirInst};
 use grapheme_compiler::ast::Definition;
 use grapheme_compiler::verifier::{ExecutableKindPolicyMode, LintWarning};
-use grapheme_compiler::{Compiler, CompilerError, CompilerOptions, ElementCatalog};
+use grapheme_compiler::{
+    CapabilityCatalog, Compiler, CompilerError, CompilerOptions, ElementCatalog,
+};
 use grapheme_runtime::ModuleLoadError;
 use grapheme_runtime::{
     HotloadError, ModuleLifecycleEvent, ModuleLifecycleEventKind, PolicyGuard, RuntimeEngine,
@@ -45,6 +47,7 @@ use std::process::{self, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod dev;
+mod mount;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunOutputMode {
@@ -185,11 +188,14 @@ struct GraphemeProjectToml {
     examples: Option<GraphemeExamplesSection>,
     #[serde(default)]
     modules: Option<GraphemeModulesSection>,
+    #[serde(default)]
+    capabilities: BTreeMap<String, mount::CapabilityMountConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct GraphemeProjectSection {
     name: String,
+    #[serde(default)]
     main: String,
 }
 
@@ -436,6 +442,9 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
     }
 
     // Backwards-compatible mode: `grapheme file.gr` maps to parse.
+    // Only treat a single positional arg as a file path when it ends in `.gr`
+    // or exists as a regular file on disk, so mounted CLI capabilities such as
+    // `grapheme serve` dispatch through the mount resolver below.
     if args.len() == 2
         && args[1] != "parse"
         && args[1] != "compile"
@@ -444,9 +453,11 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
         && args[1] != "plugins"
         && args[1] != "examples"
         && args[1] != "modules"
+        && args[1] != "capabilities"
         && args[1] != "telemetry"
         && args[1] != "session"
         && args[1] != "dev"
+        && (args[1].ends_with(".gr") || Path::new(&args[1]).is_file())
     {
         return emit_parse(&args[1], DiscoveryOutputMode::Yaml);
     }
@@ -464,15 +475,74 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
         "session" => emit_session_cmd(&args[2..]),
         "dev" => dev::dev_command(&args[2..]),
         "modules" => emit_modules_cmd(&args[2..]),
+        "capabilities" => emit_capabilities_cmd(&args[2..]),
         "telemetry" => emit_telemetry_cmd(&args[2..]),
-        _ => {
+        unknown => {
+            let cwd = env::current_dir().map_err(|e| {
+                CompilerError::RuntimeError(format!("resolve current directory: {e}"))
+            })?;
+            let (project_root, capabilities) = match discover_project_config(&cwd)? {
+                Some((cfg_path, cfg)) => {
+                    (cfg_path.parent().map(Path::to_path_buf), cfg.capabilities)
+                }
+                None => (None, BTreeMap::new()),
+            };
+            if let Some(resolved) =
+                mount::resolve_cli_capability(unknown, project_root.as_deref(), &capabilities)?
+            {
+                return mount::execute_mounted_capability(resolved, &args[2..]);
+            }
             print_usage();
             Err(CompilerError::RuntimeError(format!(
                 "unknown command '{}'",
-                args[1]
+                unknown
             )))
         }
     }
+}
+
+fn emit_capabilities_cmd(args: &[String]) -> Result<(), CompilerError> {
+    let mut output_mode = DiscoveryOutputMode::Yaml;
+    let mut subcommand = "list";
+    for arg in args {
+        if let Some(mode) = parse_structured_output_flag(arg) {
+            output_mode = mode;
+        } else {
+            subcommand = arg.as_str();
+        }
+    }
+    if subcommand != "list" {
+        return Err(CompilerError::RuntimeError(format!(
+            "unknown capabilities subcommand '{}'; expected list",
+            subcommand
+        )));
+    }
+    let cwd = env::current_dir()
+        .map_err(|e| CompilerError::RuntimeError(format!("resolve current directory: {e}")))?;
+    let summaries = match discover_project_config(&cwd)? {
+        Some((cfg_path, cfg)) => {
+            let root = cfg_path.parent().unwrap_or(cwd.as_path());
+            mount::list_mounted_capabilities(root, &cfg.capabilities)
+        }
+        None => Vec::new(),
+    };
+    let payload = json!({
+        "count": summaries.len(),
+        "capabilities": summaries,
+    });
+    match output_mode {
+        DiscoveryOutputMode::Json => {
+            let rendered = serde_json::to_string_pretty(&payload)
+                .map_err(|e| CompilerError::RuntimeError(format!("serialize capabilities: {e}")))?;
+            println!("{rendered}");
+        }
+        DiscoveryOutputMode::Yaml => {
+            let rendered = serde_yaml::to_string(&payload)
+                .map_err(|e| CompilerError::RuntimeError(format!("serialize capabilities: {e}")))?;
+            print!("{rendered}");
+        }
+    }
+    Ok(())
 }
 
 fn emit_plugins(args: &[String]) -> Result<(), CompilerError> {
@@ -1935,9 +2005,14 @@ struct CliRunOutput {
 
 fn run_program(file_path: &str, run_options: RunOptions) -> Result<(), CompilerError> {
     let source = read_source(file_path)?;
+    let (mounted_elements, mounted_capabilities) = discover_mounted_catalogs_for_file(file_path)?;
     let mut compiler_options = CompilerOptions::default();
     compiler_options.compile_options.executable_kind_policy_mode =
         run_options.executable_kind_policy_mode;
+    if let Some(elements) = mounted_elements {
+        compiler_options.compile_options.element_catalog = elements;
+    }
+    compiler_options.compile_options.capability_catalog = mounted_capabilities;
     let compiled = Compiler::compile_source(&source, compiler_options.clone())?;
     if ui_glyph_without_workflow(&compiled.artifact) {
         let glyph = resolve_run_glyph(&compiled.artifact, run_options.glyph.as_deref())?;
@@ -2297,6 +2372,13 @@ fn resolve_project_main_path_from_dir(start_dir: &Path) -> Result<String, Compil
         .parent()
         .ok_or_else(|| CompilerError::RuntimeError("resolve project root".to_string()))?;
 
+    if config.project.main.trim().is_empty() {
+        return Err(CompilerError::RuntimeError(format!(
+            "project.main is not configured in '{}'",
+            config_path.display()
+        )));
+    }
+
     enforce_project_glyph_uniqueness(project_root, &config, &config_path)?;
 
     let main_path = project_root.join(&config.project.main);
@@ -2309,7 +2391,9 @@ fn enforce_project_glyph_uniqueness(
     config_path: &Path,
 ) -> Result<(), CompilerError> {
     let mut scan_roots = BTreeSet::new();
-    scan_roots.insert(project_root.join(&config.project.main));
+    if !config.project.main.trim().is_empty() {
+        scan_roots.insert(project_root.join(&config.project.main));
+    }
 
     if let Some(examples) = &config.examples {
         for path in examples.namespaces.values() {
@@ -2431,6 +2515,31 @@ fn discover_project_config(
     Ok(None)
 }
 
+fn discover_mounted_catalogs_for_file(
+    file_path: &str,
+) -> Result<(Option<ElementCatalog>, CapabilityCatalog), CompilerError> {
+    let path = Path::new(file_path);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let start_dir = abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some((cfg_path, cfg)) = discover_project_config(start_dir)? else {
+        return Ok((None, CapabilityCatalog::empty()));
+    };
+    if cfg.capabilities.is_empty() {
+        return Ok((None, CapabilityCatalog::empty()));
+    }
+    let project_root = cfg_path.parent().unwrap_or(start_dir);
+    mount::load_project_mounted_catalogs(project_root, &cfg.capabilities)
+}
+
 fn is_echo_step(op: &str) -> bool {
     op.eq_ignore_ascii_case("echo") || op.eq_ignore_ascii_case("core.echo")
 }
@@ -2483,6 +2592,7 @@ fn policy_guard_from_env() -> PolicyGuard {
         allowed_secret_names: parse_csv_env("GRAPHEME_ALLOWED_SECRETS"),
         allowed_sql_connections: parse_csv_env("GRAPHEME_ALLOWED_SQL_CONNECTIONS"),
         allowed_surreal_connections: parse_csv_env("GRAPHEME_ALLOWED_SURREAL_CONNECTIONS"),
+        ..PolicyGuard::default()
     }
 }
 
@@ -3098,10 +3208,14 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
     }
 
     let source = read_source(&file_path)?;
+    let (mounted_elements, mounted_capabilities) = discover_mounted_catalogs_for_file(&file_path)?;
     let compiler_options = CompilerOptions {
         compile_options: grapheme_compiler::CompileOptions {
             executable_kind_policy_mode,
-            element_catalog: element_catalog.unwrap_or_else(ElementCatalog::builtin),
+            element_catalog: element_catalog
+                .or(mounted_elements)
+                .unwrap_or_else(ElementCatalog::builtin),
+            capability_catalog: mounted_capabilities,
             ..grapheme_compiler::CompileOptions::default()
         },
         ..CompilerOptions::default()

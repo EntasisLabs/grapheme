@@ -3,10 +3,13 @@
 //! This crate executes verified artifact/AOT envelopes against a capability host,
 //! enforces runtime policy, and tracks module lifecycle events.
 
+pub mod capability_mount;
 pub mod error;
 pub mod eval_tree;
 pub mod fuel;
 pub mod host;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod host_primitives;
 pub mod module_discovery;
 pub mod module_hotload;
 pub mod module_manager;
@@ -23,6 +26,12 @@ mod store_value;
 #[cfg(feature = "wasix-runtime")]
 pub mod wasix_backend;
 
+pub use capability_mount::{
+    CAPABILITY_MOUNT_SCHEMA, CapabilityArgDecl, CapabilityCliSpec, CapabilityCompilerSpec,
+    CapabilityGrantsSpec, CapabilityModuleDecl, CapabilityMountError, CapabilityMountManifest,
+    CapabilityOpDecl, CapabilityRuntimeKind, CapabilityRuntimeSpec, LoadedCapabilityMount,
+    check_required_grants, load_capability_manifest, resolve_capability_manifest_path,
+};
 pub use error::RuntimeError;
 pub use eval_tree::{
     Color, EvalNode, EvalTree, EventBinding, FieldSet, FluidBorder, FluidEdges, FluidLength,
@@ -32,6 +41,12 @@ pub use eval_tree::{
 };
 pub use fuel::{FuelBudget, FuelExhausted, FuelSpan, FuelStop};
 pub use host::{CapabilityCall, CapabilityHost, HostCallError};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host_primitives::{
+    HttpRequest, HttpResponse, HttpServeConfig, base64_decode, base64_encode, fs_list_dir,
+    fs_read_base64, fs_read_file, fs_stat, host_primitive_capability_catalog_json,
+    host_primitive_module_manifests, net_http_serve,
+};
 pub use module_discovery::{
     DiscoveredWasmModule, MANIFEST_SCHEMA, WasmDiscoveryReport, WasmModuleManifest,
     discover_wasm_modules, discovered_module_to_load_request,

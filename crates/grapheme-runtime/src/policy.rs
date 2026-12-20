@@ -1,3 +1,5 @@
+use std::path::{Component, Path, PathBuf};
+
 use serde_json::Value as JsonValue;
 
 use crate::error::RuntimeError;
@@ -11,9 +13,87 @@ pub struct PolicyGuard {
     pub allowed_secret_names: Vec<String>,
     pub allowed_sql_connections: Vec<String>,
     pub allowed_surreal_connections: Vec<String>,
+    /// Optional project root used to resolve relative paths in `check_fs_read`
+    /// and `check_fs_watch`.
+    pub project_root: Option<PathBuf>,
+    /// Bind address allowlist for `net.http_serve` (e.g. `127.0.0.1:*`, `localhost:4173`).
+    /// Empty means `net.listen` is denied (fail-closed).
+    pub allowed_listen_addrs: Vec<String>,
+    /// Canonical/normalized directory roots permitted for host `fs.*` reads.
+    /// Empty means `fs.read` is denied (fail-closed).
+    pub allowed_fs_read_roots: Vec<PathBuf>,
+    /// Canonical/normalized directory roots permitted for host `fs.watch`.
+    /// Empty means `fs.watch` is denied (fail-closed).
+    pub allowed_fs_watch_roots: Vec<PathBuf>,
+    /// Whether `runtime.compile` / `runtime.eval_store` host primitives are permitted.
+    pub allow_compiler_compile: bool,
+    /// Whether executing a `kind = "native"` capability binary is permitted.
+    pub allow_native_exec: bool,
 }
 
 impl PolicyGuard {
+    /// Construct a fail-closed `PolicyGuard` from capability grant strings
+    /// (e.g. `net.listen:127.0.0.1:*`, `fs.read:./`, `fs.watch:./routes`,
+    /// `compiler.compile`, `exec.native`).
+    pub fn from_grants(project_root: &Path, grants: &[String]) -> Self {
+        let mut guard = Self {
+            project_root: Some(canonicalize_or_normalize(project_root)),
+            ..Self::default()
+        };
+        for raw in grants {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed == "net.listen" {
+                guard.allowed_listen_addrs.push("127.0.0.1:*".to_string());
+                guard.allowed_listen_addrs.push("localhost:*".to_string());
+            } else if let Some(pattern) = trimmed.strip_prefix("net.listen:") {
+                let pattern = pattern.trim();
+                if !pattern.is_empty() {
+                    guard.allowed_listen_addrs.push(pattern.to_string());
+                }
+            } else if trimmed == "fs.read" {
+                guard
+                    .allowed_fs_read_roots
+                    .push(resolve_grant_root(project_root, "."));
+            } else if let Some(root) = trimmed.strip_prefix("fs.read:") {
+                let root = root.trim();
+                if !root.is_empty() {
+                    guard
+                        .allowed_fs_read_roots
+                        .push(resolve_grant_root(project_root, root));
+                }
+            } else if trimmed == "fs.watch" {
+                guard
+                    .allowed_fs_watch_roots
+                    .push(resolve_grant_root(project_root, "."));
+            } else if let Some(root) = trimmed.strip_prefix("fs.watch:") {
+                let root = root.trim();
+                if !root.is_empty() {
+                    guard
+                        .allowed_fs_watch_roots
+                        .push(resolve_grant_root(project_root, root));
+                }
+            } else if trimmed == "compiler.compile" || trimmed.starts_with("compiler.compile:") {
+                guard.allow_compiler_compile = true;
+            } else if trimmed == "exec.native" || trimmed.starts_with("exec.native:") {
+                guard.allow_native_exec = true;
+            } else if let Some(domain) = trimmed.strip_prefix("http:") {
+                let domain = domain.trim();
+                if !domain.is_empty() {
+                    guard.allowed_http_domains.push(domain.to_string());
+                }
+            } else if let Some(target) = trimmed.strip_prefix("tcp:") {
+                let target = target.trim();
+                if !target.is_empty() {
+                    guard.allowed_tcp_targets.push(target.to_string());
+                }
+            }
+        }
+        guard
+    }
+
     pub fn check(&self, call: &ResolvedModuleCall, args: &JsonValue) -> Result<(), RuntimeError> {
         match (call.module_id.as_str(), call.op.as_str()) {
             ("http", "get") | ("http", "post") => self.check_http(args),
@@ -24,7 +104,109 @@ impl PolicyGuard {
             }
             ("sql", _) => self.check_sql(args),
             ("surreal", _) => self.check_surreal(args),
+            ("net", "http_serve") => {
+                let bind = args.get("bind").and_then(|v| v.as_str()).ok_or_else(|| {
+                    RuntimeError::RuntimeError(
+                        "policy: missing net.http_serve bind arg".to_string(),
+                    )
+                })?;
+                self.check_listen(bind)
+            }
+            ("fs", "read_file" | "read_base64" | "list_dir" | "stat") => {
+                let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                    RuntimeError::RuntimeError("policy: missing fs path arg".to_string())
+                })?;
+                self.check_fs_read(Path::new(path)).map(|_| ())
+            }
+            ("fs", "watch") => {
+                let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                    RuntimeError::RuntimeError("policy: missing fs.watch path arg".to_string())
+                })?;
+                self.check_fs_watch(Path::new(path)).map(|_| ())
+            }
+            ("compiler", "compile" | "eval_store") | ("runtime", "compile" | "eval_store") => {
+                self.check_compiler_compile()
+            }
             _ => Ok(()),
+        }
+    }
+
+    /// Verify that `bind_addr` (e.g. `127.0.0.1:4173`) is allowed by `allowed_listen_addrs`.
+    pub fn check_listen(&self, bind_addr: &str) -> Result<(), RuntimeError> {
+        if self.allowed_listen_addrs.is_empty() {
+            return Err(RuntimeError::RuntimeError(
+                "policy: net.listen is denied (no allowed listen addresses configured)".to_string(),
+            ));
+        }
+
+        let trimmed = bind_addr.trim();
+        let (host, port) = split_host_port(trimmed).ok_or_else(|| {
+            RuntimeError::RuntimeError(format!(
+                "policy: invalid listen address '{trimmed}' (expected host:port)"
+            ))
+        })?;
+        if port.parse::<u16>().is_err() {
+            return Err(RuntimeError::RuntimeError(format!(
+                "policy: invalid listen port '{port}' in '{trimmed}'"
+            )));
+        }
+
+        for pattern in &self.allowed_listen_addrs {
+            if listen_pattern_matches(pattern.trim(), host, port) {
+                return Ok(());
+            }
+        }
+
+        Err(RuntimeError::RuntimeError(format!(
+            "policy: listen address '{trimmed}' is not allowed (allowed: {})",
+            self.allowed_listen_addrs.join(", ")
+        )))
+    }
+
+    /// Verify that `path` stays inside one of `allowed_fs_read_roots`.
+    pub fn check_fs_read(&self, path: &Path) -> Result<PathBuf, RuntimeError> {
+        let candidate = if path.is_relative()
+            && let Some(root) = self.project_root.as_ref()
+        {
+            root.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        check_path_under_roots(&candidate, &self.allowed_fs_read_roots, "fs.read")
+    }
+
+    /// Verify that `path` stays inside one of `allowed_fs_watch_roots`.
+    pub fn check_fs_watch(&self, path: &Path) -> Result<PathBuf, RuntimeError> {
+        let candidate = if path.is_relative()
+            && let Some(root) = self.project_root.as_ref()
+        {
+            root.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        check_path_under_roots(&candidate, &self.allowed_fs_watch_roots, "fs.watch")
+    }
+
+    /// Verify that `compiler.compile` has been granted.
+    pub fn check_compiler_compile(&self) -> Result<(), RuntimeError> {
+        if self.allow_compiler_compile {
+            Ok(())
+        } else {
+            Err(RuntimeError::RuntimeError(
+                "policy: compiler.compile is denied (grant 'compiler.compile' in grapheme.toml)"
+                    .to_string(),
+            ))
+        }
+    }
+
+    /// Verify that executing a native capability binary has been granted.
+    pub fn check_native_exec(&self) -> Result<(), RuntimeError> {
+        if self.allow_native_exec {
+            Ok(())
+        } else {
+            Err(RuntimeError::RuntimeError(
+                "policy: exec.native is denied (grant 'exec.native' in grapheme.toml)".to_string(),
+            ))
         }
     }
 
@@ -190,6 +372,90 @@ fn extract_host(url: &str) -> Option<String> {
     }
 }
 
+fn split_host_port(addr: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, after) = rest.split_once("]:")?;
+        if host.is_empty() || after.is_empty() {
+            return None;
+        }
+        return Some((host, after));
+    }
+    let (host, port) = addr.rsplit_once(':')?;
+    if host.is_empty() || port.is_empty() {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn listen_pattern_matches(pattern: &str, host: &str, port: &str) -> bool {
+    let Some((pat_host, pat_port)) = split_host_port(pattern) else {
+        return false;
+    };
+    let host_ok = pat_host == "*" || pat_host.eq_ignore_ascii_case(host);
+    let port_ok = pat_port == "*" || pat_port == port;
+    host_ok && port_ok
+}
+
+fn resolve_grant_root(project_root: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        project_root.join(path)
+    };
+    canonicalize_or_normalize(&joined)
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        #[cfg(target_arch = "wasm32")]
+        let cwd = PathBuf::from("/");
+        cwd.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn check_path_under_roots(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    grant_name: &str,
+) -> Result<PathBuf, RuntimeError> {
+    if allowed_roots.is_empty() {
+        return Err(RuntimeError::RuntimeError(format!(
+            "policy: {grant_name} is denied (no allowed roots configured)"
+        )));
+    }
+    let resolved = canonicalize_or_normalize(path);
+    for root in allowed_roots {
+        let canon_root = canonicalize_or_normalize(root);
+        if resolved.starts_with(&canon_root) {
+            return Ok(resolved);
+        }
+    }
+    Err(RuntimeError::RuntimeError(format!(
+        "policy: {grant_name} denied for '{}' (outside allowed roots)",
+        path.display()
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +543,36 @@ mod tests {
                 &json!({"connection": "local", "query": "return true;"}),
             )
             .expect("allowlisted surreal connection should pass");
+    }
+
+    #[test]
+    fn mount_grants_fail_closed_and_enforce_scope() {
+        let default_guard = PolicyGuard::default();
+        assert!(default_guard.check_listen("127.0.0.1:4173").is_err());
+        assert!(default_guard.check_fs_read(Path::new("/tmp")).is_err());
+        assert!(default_guard.check_fs_watch(Path::new("/tmp")).is_err());
+        assert!(default_guard.check_compiler_compile().is_err());
+        assert!(default_guard.check_native_exec().is_err());
+
+        let root = std::env::temp_dir().join("grapheme_policy_mount_test");
+        let guard = PolicyGuard::from_grants(
+            &root,
+            &[
+                "net.listen:127.0.0.1:*".to_string(),
+                "fs.read:./".to_string(),
+                "fs.watch:./routes".to_string(),
+                "compiler.compile".to_string(),
+            ],
+        );
+
+        assert!(guard.check_listen("127.0.0.1:4173").is_ok());
+        assert!(guard.check_listen("127.0.0.1:0").is_ok());
+        assert!(guard.check_listen("0.0.0.0:4173").is_err());
+        assert!(guard.check_fs_read(&root.join("routes/index.gr")).is_ok());
+        assert!(guard.check_fs_read(&root.join("../etc/passwd")).is_err());
+        assert!(guard.check_fs_watch(&root.join("routes")).is_ok());
+        assert!(guard.check_fs_watch(&root.join("public")).is_err());
+        assert!(guard.check_compiler_compile().is_ok());
+        assert!(guard.check_native_exec().is_err());
     }
 }

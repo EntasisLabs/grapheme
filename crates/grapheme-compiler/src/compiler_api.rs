@@ -49,7 +49,7 @@ impl Compiler {
         options: CompilerOptions,
     ) -> Result<CompiledScript, CompilerError> {
         let ast = parser::parse(source)?;
-        let implicit_entrypoint = glyph_entrypoint(&ast)?;
+        let implicit_entrypoint = glyph_entrypoint(&ast, options.entrypoint.is_some())?;
         let compilation = pipeline::compile_program(ast, options.compile_options)?;
         let explicit_entrypoint = options.entrypoint.clone();
         let artifact_entrypoint = explicit_entrypoint
@@ -111,7 +111,10 @@ impl Compiler {
     }
 }
 
-fn glyph_entrypoint(ast: &Program) -> Result<Option<String>, CompilerError> {
+fn glyph_entrypoint(
+    ast: &Program,
+    has_explicit_entrypoint: bool,
+) -> Result<Option<String>, CompilerError> {
     let all_glyphs = ast
         .definitions
         .iter()
@@ -140,7 +143,7 @@ fn glyph_entrypoint(ast: &Program) -> Result<Option<String>, CompilerError> {
     }
     let workflow = workflow_glyphs.first().map(|g| g.name.clone());
 
-    if workflow.is_none() {
+    if !has_explicit_entrypoint && workflow.is_none() {
         let executable_roots = ast
             .definitions
             .iter()

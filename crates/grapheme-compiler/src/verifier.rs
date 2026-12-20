@@ -95,6 +95,20 @@ pub(crate) fn verify_hir_with_lints_mode_catalog(
     policy_mode: ExecutableKindPolicyMode,
     catalog: &crate::ElementCatalog,
 ) -> Result<Vec<LintWarning>, GraphemeError> {
+    verify_hir_with_lints_mode_catalogs(
+        hir,
+        policy_mode,
+        catalog,
+        &crate::CapabilityCatalog::empty(),
+    )
+}
+
+pub(crate) fn verify_hir_with_lints_mode_catalogs(
+    hir: &HirProgram,
+    policy_mode: ExecutableKindPolicyMode,
+    catalog: &crate::ElementCatalog,
+    capability_catalog: &crate::CapabilityCatalog,
+) -> Result<Vec<LintWarning>, GraphemeError> {
     if hir.executable_defs.is_empty() {
         return Err(GraphemeError::VerificationError(
             "program contains no executable definitions".to_string(),
@@ -230,7 +244,7 @@ pub(crate) fn verify_hir_with_lints_mode_catalog(
                 enum_members: &enum_members_by_name,
             };
             for (step_idx, step) in pipeline.steps.iter().enumerate() {
-                verify_step_types(&def.name, i, step_idx, step)?;
+                verify_step_types(&def.name, i, step_idx, step, capability_catalog)?;
                 verify_call_step(
                     &def.name,
                     i,
@@ -1465,6 +1479,7 @@ fn verify_step_types(
     pipeline_idx: usize,
     step_idx: usize,
     step: &HirStep,
+    capability_catalog: &crate::CapabilityCatalog,
 ) -> Result<(), GraphemeError> {
     let Some(module_raw) = step.module.as_deref() else {
         return Ok(());
@@ -1478,21 +1493,31 @@ fn verify_step_types(
     }
 
     let module = module_raw.to_lowercase();
-    let maybe_spec = find_op_spec(&module, &step.op);
+    let expected_args: Vec<(&str, ArgType, bool)> =
+        if let Some(spec) = find_op_spec(&module, &step.op) {
+            spec.args
+                .iter()
+                .map(|arg| (arg.name, arg.ty, arg.required))
+                .collect()
+        } else if let Some(ext_spec) = capability_catalog.find_op(&module, &step.op) {
+            ext_spec
+                .args
+                .iter()
+                .map(|arg| (arg.name.as_str(), arg.ty, arg.required))
+                .collect()
+        } else {
+            let module_known = op_specs().iter().any(|spec| spec.module == module)
+                || capability_catalog.has_module(&module);
+            if module_known {
+                return Err(GraphemeError::type_error(format!(
+                    "definition '{}', pipeline {}, step {}: unknown op '{}.{}'",
+                    def_name, pipeline_idx, step_idx, module_raw, step.op
+                )));
+            }
 
-    if maybe_spec.is_none() {
-        let module_known = op_specs().iter().any(|spec| spec.module == module);
-        if module_known {
-            return Err(GraphemeError::type_error(format!(
-                "definition '{}', pipeline {}, step {}: unknown op '{}.{}'",
-                def_name, pipeline_idx, step_idx, module_raw, step.op
-            )));
-        }
+            return Ok(());
+        };
 
-        return Ok(());
-    }
-
-    let spec = maybe_spec.unwrap();
     let args = step.args.as_object().ok_or_else(|| {
         GraphemeError::type_error(format!(
             "definition '{}', pipeline {}, step {}: args for '{}.{}' must be an object",
@@ -1500,14 +1525,14 @@ fn verify_step_types(
         ))
     })?;
 
-    for arg_spec in spec.args {
-        match args.get(arg_spec.name) {
+    for (arg_name, arg_ty, required) in &expected_args {
+        match args.get(*arg_name) {
             Some(value) => {
                 if is_variable_placeholder(value) {
                     continue;
                 }
 
-                if !value_matches_arg_type(value, arg_spec.ty) {
+                if !value_matches_arg_type(value, *arg_ty) {
                     return Err(GraphemeError::type_error(format!(
                         "definition '{}', pipeline {}, step {}: '{}.{}' arg '{}' expected {}, got {}",
                         def_name,
@@ -1515,24 +1540,27 @@ fn verify_step_types(
                         step_idx,
                         module_raw,
                         step.op,
-                        arg_spec.name,
-                        arg_type_label(arg_spec.ty),
+                        arg_name,
+                        arg_type_label(*arg_ty),
                         json_type_label(value)
                     )));
                 }
             }
             None => {
-                if arg_spec.required {
+                if *required {
                     return Err(GraphemeError::type_error(format!(
                         "definition '{}', pipeline {}, step {}: '{}.{}' missing required arg '{}'",
-                        def_name, pipeline_idx, step_idx, module_raw, step.op, arg_spec.name
+                        def_name, pipeline_idx, step_idx, module_raw, step.op, arg_name
                     )));
                 }
             }
         }
     }
 
-    let mut allowed_args = spec.args.iter().map(|arg| arg.name).collect::<Vec<_>>();
+    let mut allowed_args = expected_args
+        .iter()
+        .map(|(name, _, _)| *name)
+        .collect::<Vec<_>>();
     allowed_args.sort_unstable();
     for arg_name in args.keys() {
         if !allowed_args.contains(&arg_name.as_str()) {
