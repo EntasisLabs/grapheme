@@ -76,6 +76,18 @@ pub fn host_primitive_module_manifests() -> Vec<ModuleManifest> {
                     output_schema_ref: None,
                     effect: EffectKind::Io,
                 },
+                ExportedOp {
+                    op: "write_file".to_string(),
+                    input_schema_ref: None,
+                    output_schema_ref: None,
+                    effect: EffectKind::Io,
+                },
+                ExportedOp {
+                    op: "write_base64".to_string(),
+                    input_schema_ref: None,
+                    output_schema_ref: None,
+                    effect: EffectKind::Io,
+                },
             ],
             required_capabilities: Vec::new(),
             limits: limits.clone(),
@@ -139,14 +151,16 @@ pub fn host_primitive_capability_catalog_json() -> &'static str {
           "op": "read_file",
           "effect": "io",
           "args": [
-            { "name": "path", "type": "String", "required": true }
+            { "name": "path", "type": "String", "required": true },
+            { "name": "pass", "type": "Any", "required": false }
           ]
         },
         {
           "op": "read_base64",
           "effect": "io",
           "args": [
-            { "name": "path", "type": "String", "required": true }
+            { "name": "path", "type": "String", "required": true },
+            { "name": "pass", "type": "Any", "required": false }
           ]
         },
         {
@@ -155,14 +169,34 @@ pub fn host_primitive_capability_catalog_json() -> &'static str {
           "args": [
             { "name": "path", "type": "String", "required": true },
             { "name": "paths", "type": "Array", "required": false },
-            { "name": "recursive", "type": "Bool", "required": false }
+            { "name": "recursive", "type": "Bool", "required": false },
+            { "name": "pass", "type": "Any", "required": false }
           ]
         },
         {
           "op": "stat",
           "effect": "io",
           "args": [
-            { "name": "path", "type": "String", "required": true }
+            { "name": "path", "type": "String", "required": true },
+            { "name": "pass", "type": "Any", "required": false }
+          ]
+        },
+        {
+          "op": "write_file",
+          "effect": "io",
+          "args": [
+            { "name": "path", "type": "String", "required": true },
+            { "name": "content", "type": "String", "required": true },
+            { "name": "pass", "type": "Any", "required": false }
+          ]
+        },
+        {
+          "op": "write_base64",
+          "effect": "io",
+          "args": [
+            { "name": "path", "type": "String", "required": true },
+            { "name": "content_base64", "type": "String", "required": true },
+            { "name": "pass", "type": "Any", "required": false }
           ]
         }
       ]
@@ -233,6 +267,54 @@ pub fn fs_read_base64(guard: &PolicyGuard, path: &Path) -> Result<JsonValue, Run
         "path": resolved.display().to_string(),
         "size": bytes.len(),
         "content_base64": base64_encode(&bytes),
+    }))
+}
+
+/// Policy-gated UTF-8 file write (`fs.write_file`). Creates missing parent
+/// directories within the granted `fs.write` root before writing.
+pub fn fs_write_file(
+    guard: &PolicyGuard,
+    path: &Path,
+    content: &str,
+) -> Result<JsonValue, RuntimeError> {
+    let resolved = guard.check_fs_write(path)?;
+    if let Some(parent) = resolved.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            RuntimeError::RuntimeError(format!("fs.write_file mkdir '{}': {e}", parent.display()))
+        })?;
+    }
+    let verified = guard.check_fs_write(&resolved)?;
+    fs::write(&verified, content.as_bytes()).map_err(|e| {
+        RuntimeError::RuntimeError(format!("fs.write_file '{}': {e}", verified.display()))
+    })?;
+    Ok(json!({
+        "path": verified.display().to_string(),
+        "bytes": content.len(),
+    }))
+}
+
+/// Policy-gated binary file write from standard base64 (`fs.write_base64`).
+/// Creates missing parent directories within the granted `fs.write` root.
+pub fn fs_write_base64(
+    guard: &PolicyGuard,
+    path: &Path,
+    content_base64: &str,
+) -> Result<JsonValue, RuntimeError> {
+    let bytes = base64_decode(content_base64)
+        .ok_or_else(|| RuntimeError::RuntimeError("fs.write_base64: invalid base64".to_string()))?;
+    let resolved = guard.check_fs_write(path)?;
+    if let Some(parent) = resolved.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            RuntimeError::RuntimeError(format!("fs.write_base64 mkdir '{}': {e}", parent.display()))
+        })?;
+    }
+    let verified = guard.check_fs_write(&resolved)?;
+    fs::write(&verified, &bytes).map_err(|e| {
+        RuntimeError::RuntimeError(format!("fs.write_base64 '{}': {e}", verified.display()))
+    })?;
+    Ok(json!({
+        "path": verified.display().to_string(),
+        "bytes": bytes.len(),
     }))
 }
 
@@ -1001,5 +1083,59 @@ mod tests {
             let dec = base64_decode(&enc).expect("decode");
             assert_eq!(dec, input);
         }
+    }
+
+    #[test]
+    fn fs_write_enforces_grant_and_creates_nested_parents() {
+        let tmp =
+            std::env::temp_dir().join(format!("grapheme_fs_write_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        let deny_guard = PolicyGuard::from_grants(&tmp, &["fs.read:./".to_string()]);
+        let denied = fs_write_file(&deny_guard, &tmp.join("out/hello.txt"), "nope")
+            .expect_err("write without fs.write must fail closed");
+        assert!(
+            denied.to_string().contains("fs.write is denied"),
+            "{denied}"
+        );
+
+        let write_guard = PolicyGuard::from_grants(
+            &tmp,
+            &["fs.read:./".to_string(), "fs.write:./out".to_string()],
+        );
+        let escape = fs_write_file(&write_guard, &tmp.join("outside.txt"), "escape")
+            .expect_err("write outside fs.write root must fail");
+        assert!(
+            escape.to_string().contains("outside allowed roots"),
+            "{escape}"
+        );
+
+        let res = fs_write_file(
+            &write_guard,
+            &tmp.join("out/nested/page.html"),
+            "<h1>ok</h1>",
+        )
+        .expect("nested write inside allowed root");
+        assert_eq!(res["bytes"], 11);
+        assert_eq!(
+            fs::read_to_string(tmp.join("out/nested/page.html")).expect("read back"),
+            "<h1>ok</h1>"
+        );
+
+        let bin = b"\x89PNG\r\n\x1a\n\x00\x01";
+        let b64_res = fs_write_base64(
+            &write_guard,
+            &tmp.join("out/assets/logo.png"),
+            &base64_encode(bin),
+        )
+        .expect("binary base64 write");
+        assert_eq!(b64_res["bytes"], bin.len());
+        assert_eq!(
+            fs::read(tmp.join("out/assets/logo.png")).expect("read bin"),
+            bin
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -63,13 +63,18 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown,wasm32-wasip1
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: grapheme-ui
+          workspaces: |
+            . -> target
+            grapheme-ui -> target
           key: pages-grapheme-ui
+
+      - name: Build grapheme CLI
+        run: cargo build --locked --release -p grapheme-cli --bin grapheme
 
       - name: Install wasm-bindgen-cli
         run: |
@@ -80,7 +85,7 @@ jobs:
 
       - name: Build site
         run: |
-          DOCS_DIR="$GITHUB_WORKSPACE/docs" OUT="$GITHUB_WORKSPACE/site-out" ./grapheme-ui/scripts/site-build.sh
+          GRAPHEME_BIN="$GITHUB_WORKSPACE/target/release/grapheme" DOCS_DIR="$GITHUB_WORKSPACE/docs" OUT="$GITHUB_WORKSPACE/site-out" ./grapheme-ui/scripts/site-build.sh
 
       - name: Verify build output
         run: |
