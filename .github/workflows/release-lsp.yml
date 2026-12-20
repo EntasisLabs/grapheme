@@ -78,11 +78,12 @@ jobs:
           fi
 
           tag_version="${tag#v}"
+          cli_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/grapheme-cli/Cargo.toml | head -n 1)"
           lsp_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/grapheme-lsp/Cargo.toml | head -n 1)"
           extension_version="$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)".*/\1/p' extensions/grapheme-vscode/package.json | head -n 1)"
 
-          if [[ "$tag_version" != "$lsp_version" || "$tag_version" != "$extension_version" ]]; then
-            echo "Tag version $tag_version does not match grapheme-lsp ($lsp_version) and grapheme-vscode ($extension_version)" >&2
+          if [[ "$tag_version" != "$cli_version" || "$tag_version" != "$lsp_version" || "$tag_version" != "$extension_version" ]]; then
+            echo "Tag version $tag_version does not match grapheme-cli ($cli_version), grapheme-lsp ($lsp_version), and grapheme-vscode ($extension_version)" >&2
             exit 1
           fi
 
@@ -187,6 +188,67 @@ jobs:
           path: extensions/grapheme-vscode/*.vsix
           if-no-files-found: error
 
+  build-cli:
+    name: Build ${{ matrix.asset }}
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: grapheme-linux-x64
+            exe: ""
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: grapheme-linux-arm64
+            exe: ""
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: grapheme-macos-x64
+            exe: ""
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            asset: grapheme-macos-arm64
+            exe: ""
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: grapheme-windows-x64.exe
+            exe: ".exe"
+          - runner: windows-latest
+            target: aarch64-pc-windows-msvc
+            asset: grapheme-windows-arm64.exe
+            exe: ".exe"
+
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI
+        run: cargo build -p grapheme-cli --bin grapheme --release --locked --target ${{ matrix.target }}
+
+      - name: Package asset
+        shell: bash
+        run: cp "target/${{ matrix.target }}/release/grapheme${{ matrix.exe }}" "${{ matrix.asset }}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub release
     if: |
@@ -195,6 +257,7 @@ jobs:
     needs:
       - validate
       - build-lsp
+      - build-cli
       - build-vsix
     runs-on: ubuntu-latest
     steps:
@@ -203,6 +266,11 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        shell: bash
+        run: sha256sum * > SHA256SUMS
 
       - name: Create GitHub release if needed
         env:

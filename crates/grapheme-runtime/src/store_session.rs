@@ -837,6 +837,38 @@ impl StoreSession {
         Ok(JsonValue::Object(fields.to_json()))
     }
 
+    /// Hydrate mutable stored fields of `store` from a JSON object (such as
+    /// pre-evaluated server loader state or client state passed into a server
+    /// action). Unknown keys, `const` fields, and `derive` fields are ignored
+    /// so callers can pass a full `snapshot()` object safely.
+    pub fn hydrate_state(
+        &mut self,
+        store: &str,
+        values: &Map<String, JsonValue>,
+    ) -> Result<(), RuntimeError> {
+        let mut stores = self.stores.borrow_mut();
+        let instance = stores
+            .get_mut(store)
+            .ok_or_else(|| session_error(format!("no state named '{store}'")))?;
+        let mut changed = false;
+        for field in stored_fields(&instance.schema) {
+            if field.kind == MirStoreFieldKind::Const {
+                continue;
+            }
+            if let Some(raw) = values.get(&field.name) {
+                instance
+                    .fields
+                    .insert(field.name.clone(), StoreValue::from_json(raw));
+                changed = true;
+            }
+        }
+        if changed {
+            instance.revision += 1;
+            self.snapshot_stamp.borrow_mut().take();
+        }
+        Ok(())
+    }
+
     /// Stored fields plus derives, still typed. Derives read the stored fields,
     /// not each other.
     fn snapshot_fields(&self, store: &str) -> Result<StoreFields, RuntimeError> {

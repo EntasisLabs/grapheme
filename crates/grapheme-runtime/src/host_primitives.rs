@@ -154,6 +154,7 @@ pub fn host_primitive_capability_catalog_json() -> &'static str {
           "effect": "io",
           "args": [
             { "name": "path", "type": "String", "required": true },
+            { "name": "paths", "type": "Array", "required": false },
             { "name": "recursive", "type": "Bool", "required": false }
           ]
         },
@@ -200,7 +201,8 @@ pub fn host_primitive_capability_catalog_json() -> &'static str {
             { "name": "payload", "type": "Object", "required": false },
             { "name": "glyph", "type": "String", "required": false },
             { "name": "loader", "type": "String", "required": false },
-            { "name": "loader_args", "type": "Object", "required": false }
+            { "name": "loader_args", "type": "Object", "required": false },
+            { "name": "client_state", "type": "Object", "required": false }
           ]
         }
       ]

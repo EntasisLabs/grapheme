@@ -118,6 +118,17 @@ pub struct CapabilityGrantsSpec {
     pub requires: Vec<String>,
 }
 
+/// Project scaffolding template shipped inside a capability package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityTemplateDecl {
+    /// Short template identifier (e.g. `"starter"`, `"fullstack"`).
+    pub id: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Relative directory inside the capability package containing template files.
+    pub dir: String,
+}
+
 /// On-disk `capability.json` (`grapheme.capability/v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityMountManifest {
@@ -125,6 +136,12 @@ pub struct CapabilityMountManifest {
     pub schema: String,
     pub id: String,
     pub version: String,
+    /// Optional Grapheme compatibility constraint (e.g. `">=0.13.1"`, `"^0.14"`).
+    #[serde(default)]
+    pub grapheme_version: Option<String>,
+    /// Optional relative directory of static assets bundled inside the package.
+    #[serde(default)]
+    pub assets_dir: Option<String>,
     pub runtime: CapabilityRuntimeSpec,
     #[serde(default)]
     pub cli: Option<CapabilityCliSpec>,
@@ -132,6 +149,9 @@ pub struct CapabilityMountManifest {
     pub compiler: Option<CapabilityCompilerSpec>,
     #[serde(default)]
     pub grants: CapabilityGrantsSpec,
+    /// Optional reusable project templates shipped by this capability.
+    #[serde(default)]
+    pub templates: Vec<CapabilityTemplateDecl>,
 }
 
 /// Validated, path-resolved capability mount ready for CLI/compiler/runtime wiring.
@@ -157,6 +177,14 @@ pub enum CapabilityMountError {
     },
     #[error("invalid capability manifest '{path}': {reason}")]
     InvalidManifest { path: String, reason: String },
+    #[error(
+        "capability '{id}' requires Grapheme {required}, but this binary is Grapheme {current} — please upgrade `grapheme` or install a compatible version of '{id}'"
+    )]
+    IncompatibleVersion {
+        id: String,
+        required: String,
+        current: String,
+    },
     #[error("capability '{id}' references missing file '{file}' (from '{manifest}')")]
     MissingAsset {
         id: String,
@@ -329,6 +357,25 @@ pub fn resolve_capability_manifest_path(
     configured_source: Option<&str>,
     extra_search_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
+    resolve_capability_manifest_path_versioned(
+        name,
+        project_root,
+        configured_source,
+        None,
+        extra_search_dirs,
+    )
+}
+
+/// Like [`resolve_capability_manifest_path`], also honoring an optional exact
+/// `version` subdirectory (`<dir>/<name>/<version>/capability.json`) and
+/// `<dir>/<name>/current/capability.json`.
+pub fn resolve_capability_manifest_path_versioned(
+    name: &str,
+    project_root: Option<&Path>,
+    configured_source: Option<&str>,
+    version: Option<&str>,
+    extra_search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
     if let Some(source) = configured_source {
         let source_path = Path::new(source);
         let candidate = if source_path.is_absolute() {
@@ -348,6 +395,16 @@ pub fn resolve_capability_manifest_path(
     }
 
     for dir in extra_search_dirs {
+        if let Some(ver) = version.map(str::trim).filter(|s| !s.is_empty()) {
+            let versioned = dir.join(name).join(ver).join("capability.json");
+            if versioned.is_file() {
+                return Some(versioned);
+            }
+        }
+        let current = dir.join(name).join("current").join("capability.json");
+        if current.is_file() {
+            return Some(current);
+        }
         let direct = dir.join(name).join("capability.json");
         if direct.is_file() {
             return Some(direct);
@@ -359,6 +416,112 @@ pub fn resolve_capability_manifest_path(
     }
 
     None
+}
+
+/// Discover all installed `capability.json` manifests across `search_dirs`
+/// (deduplicated by capability `id`, keeping the first search dir match).
+pub fn discover_installed_capabilities(search_dirs: &[PathBuf]) -> Vec<LoadedCapabilityMount> {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for dir in search_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        paths.sort();
+        for path in paths {
+            let candidate = if path.is_dir() {
+                let current = path.join("current").join("capability.json");
+                if current.is_file() {
+                    current
+                } else {
+                    path.join("capability.json")
+                }
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".capability.json"))
+            {
+                path
+            } else {
+                continue;
+            };
+            if !candidate.is_file() {
+                continue;
+            }
+            if let Ok(loaded) = load_capability_manifest(&candidate)
+                && seen_ids.insert(loaded.manifest.id.clone())
+            {
+                out.push(loaded);
+            }
+        }
+    }
+    out
+}
+
+/// Check whether `current` (e.g. `"0.13.1"`) satisfies a semver constraint
+/// expression `required` (comma-separated clauses supporting `>=`, `>`, `<=`,
+/// `<`, `=`, `^`, `~`, or exact `"0.13.1"`).
+pub fn check_grapheme_version_compat(required: &str, current: &str) -> Result<bool, String> {
+    let cur = parse_semver_tuple(current)
+        .ok_or_else(|| format!("invalid current version '{current}'"))?;
+    let trimmed = required.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return Ok(true);
+    }
+    for raw_clause in trimmed.split(',') {
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let ok = if let Some(rest) = clause.strip_prefix(">=") {
+            let v = parse_semver_partial(rest)?;
+            cur >= v
+        } else if let Some(rest) = clause.strip_prefix("<=") {
+            let v = parse_semver_partial(rest)?;
+            cur <= v
+        } else if let Some(rest) = clause.strip_prefix('>') {
+            let v = parse_semver_partial(rest)?;
+            cur > v
+        } else if let Some(rest) = clause.strip_prefix('<') {
+            let v = parse_semver_partial(rest)?;
+            cur < v
+        } else if let Some(rest) = clause.strip_prefix('^') {
+            let v = parse_semver_partial(rest)?;
+            let upper = if v.0 > 0 {
+                (v.0 + 1, 0, 0)
+            } else if v.1 > 0 {
+                (0, v.1 + 1, 0)
+            } else {
+                (0, 0, v.2 + 1)
+            };
+            cur >= v && cur < upper
+        } else if let Some(rest) = clause.strip_prefix('~') {
+            let v = parse_semver_partial(rest)?;
+            cur >= v && cur < (v.0, v.1 + 1, 0)
+        } else {
+            let rest = clause.strip_prefix('=').unwrap_or(clause);
+            let v = parse_semver_partial(rest)?;
+            cur == v
+        };
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let core = raw.trim().trim_start_matches('v').split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn parse_semver_partial(raw: &str) -> Result<(u64, u64, u64), String> {
+    parse_semver_tuple(raw).ok_or_else(|| format!("invalid version constraint '{raw}'"))
 }
 
 /// Verify that every grant required by a capability manifest is satisfied by
@@ -425,6 +588,26 @@ fn validate_manifest(
             path: path_str,
             reason: "version cannot be empty".to_string(),
         });
+    }
+
+    if let Some(required) = manifest.grapheme_version.as_deref() {
+        let current = env!("CARGO_PKG_VERSION");
+        match check_grapheme_version_compat(required, current) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(CapabilityMountError::IncompatibleVersion {
+                    id: manifest.id.clone(),
+                    required: required.to_string(),
+                    current: current.to_string(),
+                });
+            }
+            Err(reason) => {
+                return Err(CapabilityMountError::InvalidManifest {
+                    path: path_str,
+                    reason: format!("invalid grapheme_version '{required}': {reason}"),
+                });
+            }
+        }
     }
 
     match manifest.runtime.kind {
@@ -660,6 +843,45 @@ mod tests {
             .to_string();
         assert!(err.contains("exec.native"), "{err}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grapheme_version_constraint_checks_and_rejects_incompatible_manifests() {
+        assert!(check_grapheme_version_compat(">=0.13.0", "0.13.1").unwrap());
+        assert!(check_grapheme_version_compat(">=0.13.1, <0.15.0", "0.14.0").unwrap());
+        assert!(check_grapheme_version_compat("^0.13.1", "0.13.9").unwrap());
+        assert!(!check_grapheme_version_compat("^0.13.1", "0.14.0").unwrap());
+        assert!(!check_grapheme_version_compat(">=99.0.0", "0.13.1").unwrap());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("grapheme_cap_ver_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("cap.gr"),
+            "query Run { core.echo(message: \"ok\") }",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("capability.json"),
+            r#"{
+              "$schema": "grapheme.capability/v1",
+              "id": "future-cap",
+              "version": "1.0.0",
+              "grapheme_version": ">=99.0.0",
+              "runtime": { "kind": "gr", "entry_gr": "cap.gr" },
+              "grants": { "requires": [] }
+            }"#,
+        )
+        .unwrap();
+        let err = load_capability_manifest(&dir.join("capability.json"))
+            .expect_err("incompatible version must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("requires Grapheme >=99.0.0"), "{msg}");
+        assert!(msg.contains("upgrade"), "{msg}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

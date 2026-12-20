@@ -22,7 +22,8 @@ This directory is the product track: outcome-first, language-first, and operator
 4. hero-workflow.md
 5. language-tour.md
 6. playbooks.md
-7. faq.md
+7. capabilities.md
+8. faq.md
 
 ## Who This Is For
 

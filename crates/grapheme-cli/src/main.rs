@@ -48,6 +48,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod dev;
 mod mount;
+mod pkg;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunOutputMode {
@@ -454,6 +455,11 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
         && args[1] != "examples"
         && args[1] != "modules"
         && args[1] != "capabilities"
+        && args[1] != "install"
+        && args[1] != "remove"
+        && args[1] != "uninstall"
+        && args[1] != "update"
+        && args[1] != "new"
         && args[1] != "telemetry"
         && args[1] != "session"
         && args[1] != "dev"
@@ -476,21 +482,65 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
         "dev" => dev::dev_command(&args[2..]),
         "modules" => emit_modules_cmd(&args[2..]),
         "capabilities" => emit_capabilities_cmd(&args[2..]),
+        "install" => pkg::install_command(&args[2..]),
+        "remove" | "uninstall" => pkg::remove_command(&args[2..]),
+        "update" => pkg::update_command(&args[2..]),
+        "new" => pkg::new_command(&args[2..]),
         "telemetry" => emit_telemetry_cmd(&args[2..]),
         unknown => {
             let cwd = env::current_dir().map_err(|e| {
                 CompilerError::RuntimeError(format!("resolve current directory: {e}"))
             })?;
-            let (project_root, capabilities) = match discover_project_config(&cwd)? {
+            let cap_args = &args[2..];
+
+            // Support `grapheme <cap> init <dir> [--template ...]` directly via
+            // templates shipped inside the capability manifest (no write grants needed).
+            if cap_args.first().map(String::as_str) == Some("init") {
+                let (project_root, capabilities) = match discover_project_config(&cwd)? {
+                    Some((cfg_path, cfg)) => {
+                        (cfg_path.parent().map(Path::to_path_buf), cfg.capabilities)
+                    }
+                    None => (None, BTreeMap::new()),
+                };
+                if let Some(resolved) =
+                    mount::resolve_cli_capability(unknown, project_root.as_deref(), &capabilities)?
+                {
+                    return pkg::scaffold_from_capability(&resolved.loaded, &cap_args[1..]);
+                }
+            }
+
+            // Support positional project directory: `grapheme serve my-site [--dev]`.
+            let (search_dir, forwarded_args): (PathBuf, &[String]) = if let Some(first) =
+                cap_args.first()
+                && !first.starts_with('-')
+            {
+                let candidate = {
+                    let p = Path::new(first);
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        cwd.join(p)
+                    }
+                };
+                if candidate.is_dir() {
+                    (candidate, &cap_args[1..])
+                } else {
+                    (cwd.clone(), cap_args)
+                }
+            } else {
+                (cwd.clone(), cap_args)
+            };
+
+            let (project_root, capabilities) = match discover_project_config(&search_dir)? {
                 Some((cfg_path, cfg)) => {
                     (cfg_path.parent().map(Path::to_path_buf), cfg.capabilities)
                 }
-                None => (None, BTreeMap::new()),
+                None => (Some(search_dir), BTreeMap::new()),
             };
             if let Some(resolved) =
                 mount::resolve_cli_capability(unknown, project_root.as_deref(), &capabilities)?
             {
-                return mount::execute_mounted_capability(resolved, &args[2..]);
+                return mount::execute_mounted_capability(resolved, forwarded_args);
             }
             print_usage();
             Err(CompilerError::RuntimeError(format!(
@@ -502,6 +552,14 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
 }
 
 fn emit_capabilities_cmd(args: &[String]) -> Result<(), CompilerError> {
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "install" => return pkg::install_command(&args[1..]),
+            "remove" | "uninstall" => return pkg::remove_command(&args[1..]),
+            "update" => return pkg::update_command(&args[1..]),
+            _ => {}
+        }
+    }
     let mut output_mode = DiscoveryOutputMode::Yaml;
     let mut subcommand = "list";
     for arg in args {
@@ -513,7 +571,7 @@ fn emit_capabilities_cmd(args: &[String]) -> Result<(), CompilerError> {
     }
     if subcommand != "list" {
         return Err(CompilerError::RuntimeError(format!(
-            "unknown capabilities subcommand '{}'; expected list",
+            "unknown capabilities subcommand '{}'; expected list, install, update, or remove",
             subcommand
         )));
     }
@@ -524,7 +582,7 @@ fn emit_capabilities_cmd(args: &[String]) -> Result<(), CompilerError> {
             let root = cfg_path.parent().unwrap_or(cwd.as_path());
             mount::list_mounted_capabilities(root, &cfg.capabilities)
         }
-        None => Vec::new(),
+        None => mount::list_mounted_capabilities(&cwd, &BTreeMap::new()),
     };
     let payload = json!({
         "count": summaries.len(),
@@ -3491,8 +3549,30 @@ fn print_usage() {
     eprintln!("  grapheme modules activate <module> [--yaml|--json]");
     eprintln!("  grapheme modules rollback <module> [--yaml|--json]");
     eprintln!("  grapheme modules status [--yaml|--json]");
+    eprintln!(
+        "  grapheme install <name[@ver]|github:owner/repo[@tag]|url|path> [--global|--local] [--sha256 <hex>]"
+    );
+    eprintln!("  grapheme update [name] [--global|--local]");
+    eprintln!("  grapheme remove <name> [--global|--local]");
+    eprintln!("  grapheme new <dir> [--template <name>] [--force] | --list-templates");
+    eprintln!("  grapheme capabilities [list|install|update|remove] [--yaml|--json]");
     eprintln!("  grapheme telemetry [summarize|export] [--out path] [--yaml|--json]");
     eprintln!("  grapheme help");
+    if let Ok(cwd) = env::current_dir() {
+        let (root, caps) = match discover_project_config(&cwd) {
+            Ok(Some((cfg_path, cfg))) => {
+                (cfg_path.parent().map(Path::to_path_buf), cfg.capabilities)
+            }
+            _ => (None, BTreeMap::new()),
+        };
+        let mounted = mount::list_installed_cli_commands(root.as_deref(), &caps);
+        if !mounted.is_empty() {
+            eprintln!("\nmounted capabilities:");
+            for (cmd, summary, version) in mounted {
+                eprintln!("  grapheme {cmd:<14} {summary} (v{version})");
+            }
+        }
+    }
 }
 
 fn print_modules_usage() {

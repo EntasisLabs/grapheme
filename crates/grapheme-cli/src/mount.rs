@@ -6,13 +6,14 @@
 //! catalogs (`ElementCatalog` + `CapabilityCatalog`), and executes `.gr`,
 //! `.wasm`, `hybrid`, or `native` capabilities.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use grapheme_artifact::build_artifact_from_mir;
 use grapheme_compiler::{
@@ -22,9 +23,10 @@ use grapheme_compiler::{
 use grapheme_runtime::{
     CapabilityCall, CapabilityRuntimeKind, HostCallError, HttpRequest, HttpResponse,
     HttpServeConfig, LoadedCapabilityMount, ModuleAbi, PolicyGuard, ResolvedModuleCall,
-    WasixBackend, check_required_grants, fs_list_dir, fs_read_base64, fs_read_file, fs_stat,
-    host_primitive_capability_catalog_json, host_primitive_module_manifests,
-    load_capability_manifest, net_http_serve, resolve_capability_manifest_path,
+    WasixBackend, base64_encode, check_required_grants, discover_installed_capabilities,
+    fs_list_dir, fs_read_base64, fs_read_file, fs_stat, host_primitive_capability_catalog_json,
+    host_primitive_module_manifests, load_capability_manifest, net_http_serve,
+    resolve_capability_manifest_path_versioned,
 };
 use grapheme_sdk::GraphemeEngine;
 use serde::{Deserialize, Serialize};
@@ -34,6 +36,10 @@ use serde_json::{Value as JsonValue, json};
 pub(crate) struct CapabilityMountConfig {
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
     #[serde(default)]
     pub allow: Vec<String>,
     #[serde(default)]
@@ -63,10 +69,28 @@ pub(crate) struct MountedCapabilitySummary {
     pub allowed_grants: Vec<String>,
 }
 
-/// Search directories for globally installed capabilities:
-/// `$GRAPHEME_CAPABILITY_PATH` (path-list separated) and `~/.grapheme/capabilities`.
-pub(crate) fn capability_search_dirs() -> Vec<PathBuf> {
+/// Grapheme home directory (`$GRAPHEME_HOME` or `~/.grapheme`).
+pub(crate) fn grapheme_home_dir() -> Result<PathBuf, CompilerError> {
+    if let Some(explicit) = env::var_os("GRAPHEME_HOME")
+        && !explicit.is_empty()
+    {
+        return Ok(PathBuf::from(explicit));
+    }
+    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
+        return Ok(PathBuf::from(home).join(".grapheme"));
+    }
+    Err(CompilerError::RuntimeError(
+        "cannot determine Grapheme home directory (set $GRAPHEME_HOME or $HOME)".to_string(),
+    ))
+}
+
+/// Search directories for capabilities including optional project-local
+/// `<project_root>/.grapheme/capabilities`.
+pub(crate) fn capability_search_dirs_for_project(project_root: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    if let Some(root) = project_root {
+        dirs.push(root.join(".grapheme").join("capabilities"));
+    }
     if let Some(raw) = env::var_os("GRAPHEME_CAPABILITY_PATH") {
         for dir in env::split_paths(&raw) {
             if !dir.as_os_str().is_empty() {
@@ -74,8 +98,8 @@ pub(crate) fn capability_search_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
-        dirs.push(PathBuf::from(home).join(".grapheme").join("capabilities"));
+    if let Ok(home) = grapheme_home_dir() {
+        dirs.push(home.join("capabilities"));
     }
     dirs
 }
@@ -86,15 +110,16 @@ pub(crate) fn load_project_mounted_catalogs(
     project_root: &Path,
     capabilities: &BTreeMap<String, CapabilityMountConfig>,
 ) -> Result<(Option<ElementCatalog>, CapabilityCatalog), CompilerError> {
-    let search_dirs = capability_search_dirs();
+    let search_dirs = capability_search_dirs_for_project(Some(project_root));
     let mut element_catalog: Option<ElementCatalog> = None;
     let mut capability_catalog = CapabilityCatalog::empty();
 
     for (name, cfg) in capabilities {
-        let Some(manifest_path) = resolve_capability_manifest_path(
+        let Some(manifest_path) = resolve_capability_manifest_path_versioned(
             name,
             Some(project_root),
             cfg.source.as_deref(),
+            cfg.version.as_deref(),
             &search_dirs,
         ) else {
             continue;
@@ -128,29 +153,33 @@ pub(crate) fn resolve_cli_capability(
     project_root: Option<&Path>,
     capabilities: &BTreeMap<String, CapabilityMountConfig>,
 ) -> Result<Option<ResolvedCliCapability>, CompilerError> {
-    let search_dirs = capability_search_dirs();
     let effective_root = match project_root {
         Some(root) => root.to_path_buf(),
         None => env::current_dir()
             .map_err(|e| CompilerError::RuntimeError(format!("resolve current directory: {e}")))?,
     };
+    let search_dirs = capability_search_dirs_for_project(Some(&effective_root));
 
     // 1. Direct match by table key `[capabilities.<command>]` in grapheme.toml.
     if let Some(cfg) = capabilities.get(command) {
-        let manifest_path = resolve_capability_manifest_path(
+        let manifest_path = resolve_capability_manifest_path_versioned(
             command,
             Some(&effective_root),
             cfg.source.as_deref(),
+            cfg.version.as_deref(),
             &search_dirs,
         )
         .ok_or_else(|| {
             CompilerError::RuntimeError(format!(
-                "capability '{}' configured in grapheme.toml could not be found (checked source={:?} and search dirs)",
-                command, cfg.source
+                "capability '{}' configured in grapheme.toml could not be found (run `grapheme install {}` or set `source = \"...\"`)",
+                command, command
             ))
         })?;
         let loaded = load_capability_manifest(&manifest_path)
             .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+        if let Some(sha) = cfg.sha256.as_deref() {
+            crate::pkg::verify_pinned_sha256(&loaded.manifest.id, &loaded.root_dir, sha)?;
+        }
         return Ok(Some(ResolvedCliCapability {
             command: command.to_string(),
             mount_key: command.to_string(),
@@ -163,10 +192,11 @@ pub(crate) fn resolve_cli_capability(
 
     // 2. Match any `[capabilities.<alias>]` whose manifest declares `cli.command == command`.
     for (mount_key, cfg) in capabilities {
-        let Some(manifest_path) = resolve_capability_manifest_path(
+        let Some(manifest_path) = resolve_capability_manifest_path_versioned(
             mount_key,
             Some(&effective_root),
             cfg.source.as_deref(),
+            cfg.version.as_deref(),
             &search_dirs,
         ) else {
             continue;
@@ -179,6 +209,9 @@ pub(crate) fn resolve_cli_capability(
             .as_ref()
             .is_some_and(|cli| cli.command == command)
         {
+            if let Some(sha) = cfg.sha256.as_deref() {
+                crate::pkg::verify_pinned_sha256(&loaded.manifest.id, &loaded.root_dir, sha)?;
+            }
             return Ok(Some(ResolvedCliCapability {
                 command: command.to_string(),
                 mount_key: mount_key.clone(),
@@ -190,10 +223,14 @@ pub(crate) fn resolve_cli_capability(
         }
     }
 
-    // 3. Fallback: installed globally in `$GRAPHEME_CAPABILITY_PATH` or `~/.grapheme/capabilities`.
-    if let Some(manifest_path) =
-        resolve_capability_manifest_path(command, Some(&effective_root), None, &search_dirs)
-    {
+    // 3. Fallback: installed globally/locally in search directories.
+    if let Some(manifest_path) = resolve_capability_manifest_path_versioned(
+        command,
+        Some(&effective_root),
+        None,
+        None,
+        &search_dirs,
+    ) {
         let loaded = load_capability_manifest(&manifest_path)
             .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
         return Ok(Some(ResolvedCliCapability {
@@ -209,19 +246,22 @@ pub(crate) fn resolve_cli_capability(
     Ok(None)
 }
 
-/// Collect summary metadata for all configured capabilities in a project.
-pub(crate) fn list_mounted_capabilities(
-    project_root: &Path,
+/// Collect `(command, summary, version)` for mounted/installed CLI commands so
+/// `grapheme --help` can surface them dynamically.
+pub(crate) fn list_installed_cli_commands(
+    project_root: Option<&Path>,
     capabilities: &BTreeMap<String, CapabilityMountConfig>,
-) -> Vec<MountedCapabilitySummary> {
-    let search_dirs = capability_search_dirs();
+) -> Vec<(String, String, String)> {
+    let mut seen = BTreeSet::new();
     let mut out = Vec::new();
+    let search_dirs = capability_search_dirs_for_project(project_root);
 
     for (name, cfg) in capabilities {
-        let Some(manifest_path) = resolve_capability_manifest_path(
+        let Some(manifest_path) = resolve_capability_manifest_path_versioned(
             name,
-            Some(project_root),
+            project_root,
             cfg.source.as_deref(),
+            cfg.version.as_deref(),
             &search_dirs,
         ) else {
             continue;
@@ -229,6 +269,57 @@ pub(crate) fn list_mounted_capabilities(
         let Ok(loaded) = load_capability_manifest(&manifest_path) else {
             continue;
         };
+        if let Some(cli) = loaded.manifest.cli
+            && seen.insert(cli.command.clone())
+        {
+            out.push((
+                cli.command,
+                cli.summary
+                    .unwrap_or_else(|| format!("Mounted capability '{}'", loaded.manifest.id)),
+                loaded.manifest.version,
+            ));
+        }
+    }
+
+    for loaded in discover_installed_capabilities(&search_dirs) {
+        if let Some(cli) = loaded.manifest.cli
+            && seen.insert(cli.command.clone())
+        {
+            out.push((
+                cli.command,
+                cli.summary
+                    .unwrap_or_else(|| format!("Installed capability '{}'", loaded.manifest.id)),
+                loaded.manifest.version,
+            ));
+        }
+    }
+
+    out
+}
+
+/// Collect summary metadata for all configured and installed capabilities.
+pub(crate) fn list_mounted_capabilities(
+    project_root: &Path,
+    capabilities: &BTreeMap<String, CapabilityMountConfig>,
+) -> Vec<MountedCapabilitySummary> {
+    let search_dirs = capability_search_dirs_for_project(Some(project_root));
+    let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for (name, cfg) in capabilities {
+        let Some(manifest_path) = resolve_capability_manifest_path_versioned(
+            name,
+            Some(project_root),
+            cfg.source.as_deref(),
+            cfg.version.as_deref(),
+            &search_dirs,
+        ) else {
+            continue;
+        };
+        let Ok(loaded) = load_capability_manifest(&manifest_path) else {
+            continue;
+        };
+        seen_ids.insert(loaded.manifest.id.clone());
         let kind = match loaded.manifest.runtime.kind {
             CapabilityRuntimeKind::Gr => "gr",
             CapabilityRuntimeKind::Wasm => "wasm",
@@ -248,7 +339,38 @@ pub(crate) fn list_mounted_capabilities(
         });
     }
 
+    for loaded in discover_installed_capabilities(&search_dirs) {
+        if !seen_ids.insert(loaded.manifest.id.clone()) {
+            continue;
+        }
+        let kind = match loaded.manifest.runtime.kind {
+            CapabilityRuntimeKind::Gr => "gr",
+            CapabilityRuntimeKind::Wasm => "wasm",
+            CapabilityRuntimeKind::Hybrid => "hybrid",
+            CapabilityRuntimeKind::Native => "native",
+        };
+        out.push(MountedCapabilitySummary {
+            name: loaded.manifest.id.clone(),
+            id: loaded.manifest.id,
+            version: loaded.manifest.version,
+            kind: kind.to_string(),
+            command: loaded.manifest.cli.as_ref().map(|c| c.command.clone()),
+            summary: loaded.manifest.cli.and_then(|c| c.summary),
+            manifest_path: loaded.manifest_path.display().to_string(),
+            required_grants: loaded.manifest.grants.requires,
+            allowed_grants: Vec::new(),
+        });
+    }
+
     out
+}
+
+#[derive(Clone)]
+struct CachedCompiledRoute {
+    mtime_nanos: u128,
+    byte_len: u64,
+    source: String,
+    compiled: CompiledScript,
 }
 
 struct MountRuntimeEnv {
@@ -261,6 +383,7 @@ struct MountRuntimeEnv {
     mount_context: JsonValue,
     wasm_modules: HashMap<String, PathBuf>,
     wasix: Arc<WasixBackend>,
+    route_compile_cache: Mutex<HashMap<PathBuf, CachedCompiledRoute>>,
 }
 
 /// Execute a resolved mounted capability (`grapheme <cap> [args…]`).
@@ -487,6 +610,7 @@ fn execute_gr_capability(
         mount_context: mount_context.clone(),
         wasm_modules,
         wasix: Arc::new(WasixBackend::new()),
+        route_compile_cache: Mutex::new(HashMap::new()),
     });
 
     let result = run_capability_entrypoint(
@@ -619,6 +743,25 @@ fn resolve_project_path(env: &MountRuntimeEnv, raw: &str) -> PathBuf {
     }
 }
 
+fn resolve_package_asset_path(env: &MountRuntimeEnv, rel: &str) -> Result<PathBuf, HostCallError> {
+    let trimmed = rel.trim_start_matches('/');
+    let root = fs::canonicalize(&env.loaded.root_dir).map_err(|e| {
+        HostCallError::Fatal(format!(
+            "resolve capability root '{}': {e}",
+            env.loaded.root_dir.display()
+        ))
+    })?;
+    let candidate = root.join(trimmed);
+    let canonical = fs::canonicalize(&candidate)
+        .map_err(|e| HostCallError::Fatal(format!("package asset '{trimmed}' not found: {e}")))?;
+    if !canonical.starts_with(&root) {
+        return Err(HostCallError::Fatal(format!(
+            "policy: package asset '{trimmed}' escapes capability root"
+        )));
+    }
+    Ok(canonical)
+}
+
 fn handle_fs_read_file(
     env: &MountRuntimeEnv,
     args: &JsonValue,
@@ -627,6 +770,16 @@ fn handle_fs_read_file(
         .get("path")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| HostCallError::Fatal("fs.read_file requires 'path'".into()))?;
+    if let Some(pkg_rel) = path.strip_prefix("package:") {
+        let resolved = resolve_package_asset_path(env, pkg_rel)?;
+        let content = fs::read_to_string(&resolved)
+            .map_err(|e| HostCallError::Fatal(format!("read package asset '{pkg_rel}': {e}")))?;
+        return Ok(json!({
+            "path": resolved.display().to_string(),
+            "bytes": content.len(),
+            "content": content,
+        }));
+    }
     let target = resolve_project_path(env, path);
     fs_read_file(&env.policy_guard, &target).map_err(|e| HostCallError::Fatal(e.to_string()))
 }
@@ -639,6 +792,16 @@ fn handle_fs_read_base64(
         .get("path")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| HostCallError::Fatal("fs.read_base64 requires 'path'".into()))?;
+    if let Some(pkg_rel) = path.strip_prefix("package:") {
+        let resolved = resolve_package_asset_path(env, pkg_rel)?;
+        let bytes = fs::read(&resolved)
+            .map_err(|e| HostCallError::Fatal(format!("read package asset '{pkg_rel}': {e}")))?;
+        return Ok(json!({
+            "path": resolved.display().to_string(),
+            "bytes": bytes.len(),
+            "content_base64": base64_encode(&bytes),
+        }));
+    }
     let target = resolve_project_path(env, path);
     fs_read_base64(&env.policy_guard, &target).map_err(|e| HostCallError::Fatal(e.to_string()))
 }
@@ -648,6 +811,18 @@ fn handle_fs_stat(env: &MountRuntimeEnv, args: &JsonValue) -> Result<JsonValue, 
         .get("path")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| HostCallError::Fatal("fs.stat requires 'path'".into()))?;
+    if let Some(pkg_rel) = path.strip_prefix("package:") {
+        let resolved = resolve_package_asset_path(env, pkg_rel)?;
+        let meta = fs::metadata(&resolved)
+            .map_err(|e| HostCallError::Fatal(format!("stat package asset '{pkg_rel}': {e}")))?;
+        return Ok(json!({
+            "path": resolved.display().to_string(),
+            "exists": true,
+            "is_file": meta.is_file(),
+            "is_dir": meta.is_dir(),
+            "bytes": meta.len(),
+        }));
+    }
     let target = resolve_project_path(env, path);
     fs_stat(&env.policy_guard, &target).map_err(|e| HostCallError::Fatal(e.to_string()))
 }
@@ -661,6 +836,41 @@ fn handle_fs_list_dir(env: &MountRuntimeEnv, args: &JsonValue) -> Result<JsonVal
         .get("recursive")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+
+    if let Some(sub_paths) = args.get("paths").and_then(JsonValue::as_array) {
+        let base = resolve_project_path(env, path);
+        let mut combined = Vec::new();
+        for item in sub_paths {
+            let Some(sub) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let sub_clean = sub.trim_matches('/');
+            let sub_target = base.join(sub_clean);
+            if !sub_target.exists() {
+                continue;
+            }
+            let listed = fs_list_dir(&env.policy_guard, &sub_target, recursive)
+                .map_err(|e| HostCallError::Fatal(e.to_string()))?;
+            if let Some(entries) = listed.get("entries").and_then(JsonValue::as_array) {
+                for entry in entries {
+                    let mut cloned = entry.clone();
+                    if let Some(obj) = cloned.as_object_mut()
+                        && let Some(rel) = obj.get("rel_path").and_then(JsonValue::as_str)
+                    {
+                        let prefixed = format!("{sub_clean}/{rel}");
+                        obj.insert("rel_path".to_string(), JsonValue::String(prefixed));
+                    }
+                    combined.push(cloned);
+                }
+            }
+        }
+        return Ok(json!({
+            "path": base.display().to_string(),
+            "count": combined.len(),
+            "entries": combined,
+        }));
+    }
+
     let target = resolve_project_path(env, path);
     fs_list_dir(&env.policy_guard, &target, recursive)
         .map_err(|e| HostCallError::Fatal(e.to_string()))
@@ -669,9 +879,9 @@ fn handle_fs_list_dir(env: &MountRuntimeEnv, args: &JsonValue) -> Result<JsonVal
 fn read_source_from_compiler_args(
     env: &MountRuntimeEnv,
     args: &JsonValue,
-) -> Result<(String, Option<String>), HostCallError> {
+) -> Result<(String, Option<String>, Option<PathBuf>), HostCallError> {
     if let Some(source) = args.get("source").and_then(JsonValue::as_str) {
-        return Ok((source.to_string(), None));
+        return Ok((source.to_string(), None, None));
     }
     if let Some(path) = args.get("path").and_then(JsonValue::as_str) {
         let target = resolve_project_path(env, path);
@@ -681,11 +891,77 @@ fn read_source_from_compiler_args(
             .map_err(|e| HostCallError::Fatal(e.to_string()))?;
         let source = fs::read_to_string(&resolved)
             .map_err(|e| HostCallError::Fatal(format!("read '{}': {e}", resolved.display())))?;
-        return Ok((source, Some(resolved.display().to_string())));
+        let label = resolved.display().to_string();
+        return Ok((source, Some(label), Some(resolved)));
     }
     Err(HostCallError::Fatal(
         "compiler op requires either 'source' or 'path'".to_string(),
     ))
+}
+
+fn file_mtime_and_len(path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((mtime, meta.len()))
+}
+
+type CompiledRouteLookup = (
+    String,
+    Option<String>,
+    Result<CompiledScript, CompilerError>,
+);
+
+fn compile_route_cached(
+    env: &MountRuntimeEnv,
+    args: &JsonValue,
+    compiler_options: CompilerOptions,
+) -> Result<CompiledRouteLookup, HostCallError> {
+    if let Some(path_arg) = args.get("path").and_then(JsonValue::as_str)
+        && args.get("source").is_none()
+    {
+        let target = resolve_project_path(env, path_arg);
+        let resolved = env
+            .policy_guard
+            .check_fs_read(&target)
+            .map_err(|e| HostCallError::Fatal(e.to_string()))?;
+        let label = Some(resolved.display().to_string());
+        if let Some((mtime_nanos, byte_len)) = file_mtime_and_len(&resolved)
+            && let Ok(cache) = env.route_compile_cache.lock()
+            && let Some(hit) = cache.get(&resolved)
+            && hit.mtime_nanos == mtime_nanos
+            && hit.byte_len == byte_len
+        {
+            return Ok((hit.source.clone(), label, Ok(hit.compiled.clone())));
+        }
+
+        let source = fs::read_to_string(&resolved)
+            .map_err(|e| HostCallError::Fatal(format!("read '{}': {e}", resolved.display())))?;
+        let compiled_res = Compiler::compile_source(&source, compiler_options);
+        if let Ok(ref compiled) = compiled_res
+            && let Some((mtime_nanos, byte_len)) = file_mtime_and_len(&resolved)
+            && let Ok(mut cache) = env.route_compile_cache.lock()
+        {
+            cache.insert(
+                resolved,
+                CachedCompiledRoute {
+                    mtime_nanos,
+                    byte_len,
+                    source: source.clone(),
+                    compiled: compiled.clone(),
+                },
+            );
+        }
+        return Ok((source, label, compiled_res));
+    }
+
+    let (source, path_label, _) = read_source_from_compiler_args(env, args)?;
+    let compiled_res = Compiler::compile_source(&source, compiler_options);
+    Ok((source, path_label, compiled_res))
 }
 
 fn handle_compiler_compile(
@@ -696,17 +972,10 @@ fn handle_compiler_compile(
         .check_compiler_compile()
         .map_err(|e| HostCallError::Fatal(e.to_string()))?;
 
-    let (source, path_label) = read_source_from_compiler_args(env, args)?;
-    let compiler_options = CompilerOptions {
-        compile_options: CompileOptions {
-            element_catalog: env.project_element_catalog.clone(),
-            capability_catalog: env.project_capability_catalog.clone(),
-            ..CompileOptions::default()
-        },
-        ..CompilerOptions::default()
-    };
+    let compiler_options = route_compiler_options(env);
+    let (source, path_label, compiled_res) = compile_route_cached(env, args, compiler_options)?;
 
-    match Compiler::compile_source(&source, compiler_options) {
+    match compiled_res {
         Ok(compiled) => {
             let ui_glyphs: Vec<String> = compiled
                 .compilation
@@ -811,15 +1080,16 @@ fn handle_compiler_eval_store(
         .check_compiler_compile()
         .map_err(|e| HostCallError::Fatal(e.to_string()))?;
 
-    let (source, path_label) = read_source_from_compiler_args(env, args)?;
     let requested_glyph = args.get("glyph").and_then(JsonValue::as_str);
     let requested_loader = args.get("loader").and_then(JsonValue::as_str);
     let loader_args = args.get("loader_args").cloned();
     let pass = args.get("pass").cloned().unwrap_or(JsonValue::Null);
 
     let compiler_options = route_compiler_options(env);
+    let (source, path_label, compiled_res) =
+        compile_route_cached(env, args, compiler_options.clone())?;
 
-    let compiled = match Compiler::compile_source(&source, compiler_options.clone()) {
+    let compiled = match compiled_res {
         Ok(c) => c,
         Err(err) => {
             return Ok(json!({
@@ -933,12 +1203,13 @@ fn handle_compiler_invoke_action(
     let requested_glyph = args.get("glyph").and_then(JsonValue::as_str);
     let requested_loader = args.get("loader").and_then(JsonValue::as_str);
     let loader_args = args.get("loader_args").cloned().filter(|v| !v.is_null());
-
-    let (source, path_label) = read_source_from_compiler_args(env, args)?;
+    let client_state = args.get("client_state").and_then(JsonValue::as_object);
 
     let compiler_options = route_compiler_options(env);
+    let (_source, path_label, compiled_res) =
+        compile_route_cached(env, args, compiler_options.clone())?;
 
-    let compiled = match Compiler::compile_source(&source, compiler_options.clone()) {
+    let compiled = match compiled_res {
         Ok(c) => c,
         Err(err) => {
             return Ok(json!({
@@ -1030,6 +1301,12 @@ fn handle_compiler_invoke_action(
             "action": action,
             "diagnostic": err.to_string(),
         }));
+    }
+
+    // Hydrate client-submitted mutable store fields so server actions see
+    // client state (unknown / const / derive keys are safely ignored).
+    if let Some(state_obj) = client_state {
+        let _ = session.hydrate_state(&ui_glyph.store, state_obj);
     }
 
     match session.invoke(action, payload) {
@@ -1453,9 +1730,10 @@ glyph PostPage on PostState {
             mount_context: json!({}),
             wasm_modules: HashMap::new(),
             wasix: Arc::new(WasixBackend::new()),
+            route_compile_cache: Mutex::new(HashMap::new()),
         });
 
-        // 1. Exposed action succeeds and runs Load($slug) first.
+        // 1. Exposed action succeeds, runs Load($slug), and populates route compile cache.
         let ok = handle_compiler_invoke_action(
             &env,
             &json!({
@@ -1464,13 +1742,15 @@ glyph PostPage on PostState {
                 "payload": { "text": "hello server action" },
                 "loader": "Load",
                 "loader_args": { "slug": "my-post" },
+                "client_state": { "current_slug": "client-override" },
             }),
         )
         .expect("invoke ok");
         assert_eq!(ok["ok"], true, "{ok}");
         assert_eq!(ok["status"], 200, "{ok}");
-        assert_eq!(ok["state"]["current_slug"], "my-post", "{ok}");
+        assert_eq!(ok["state"]["current_slug"], "client-override", "{ok}");
         assert_eq!(ok["state"]["note"], "hello server action", "{ok}");
+        assert_eq!(env.route_compile_cache.lock().unwrap().len(), 1);
 
         // 2. Unexposed action fails closed with 403.
         let unexposed = handle_compiler_invoke_action(
