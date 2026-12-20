@@ -38,7 +38,7 @@ npm run build   # writes static site to site/build
 npm run preview
 ```
 
-The WASM binary is copied into `static/` at build time and is gitignored (~3.6MB). CI or host deploy should run `scripts/build-runtime-wasm.sh` before `npm run build`.
+The WASM binary is copied into `static/` at build time and is gitignored (~3.6MB). A local build of this tree, and a rollback that publishes it again, runs `scripts/build-runtime-wasm.sh` before `npm run build`.
 
 ### Base path
 
@@ -46,7 +46,7 @@ The site can be served from the domain root or under a URL prefix. `BASE_PATH` (
 
 | Deploy target | `BASE_PATH` | `PUBLIC_SITE_URL` |
 | --- | --- | --- |
-| GitHub Pages, custom domain (current) | *(empty)* | `https://grapheme-lang.org` |
+| GitHub Pages, custom domain (SvelteKit rollback) | *(empty)* | `https://grapheme-lang.org` |
 | GitHub Pages project site (if the custom domain is removed) | `/grapheme` | `https://entasislabs.github.io` |
 | Local `vite dev` / `preview` | *(empty)* | *(optional)* |
 
@@ -65,23 +65,29 @@ npm run preview   # serves at http://localhost:4173/grapheme/
 
 **Live site:** https://grapheme-lang.org/ (custom domain; https://entasislabs.github.io/grapheme/ redirects there)
 
-Deployment is automated by [`.github/workflows/pages-site.yml`](../.github/workflows/pages-site.yml). On every push to `main` (and on manual `workflow_dispatch`) it:
+[`.github/workflows/pages-site.yml`](../.github/workflows/pages-site.yml) publishes the live site. On every push to `main` and on `workflow_dispatch` it:
 
-1. Installs the stable Rust toolchain with the `wasm32-wasip1` target and builds the WASI engine with `scripts/build-runtime-wasm.sh` (`cargo build -p grapheme-wasm --release --target wasm32-wasip1`), failing if the `.wasm` is missing.
-2. Runs `actions/configure-pages`, which reports the Pages `base_path` — empty with the custom domain attached, `/grapheme` without it — and passes it to the build as `BASE_PATH`. `PUBLIC_SITE_URL` is pinned to `https://grapheme-lang.org` in the workflow rather than taken from configure-pages' `origin`, because that output mirrors the Pages `html_url` and stays `http://` until *Enforce HTTPS* is enabled.
-3. Runs `npm ci && npm run build` in `site/` on Node 22 (`prebuild` mirrors `docs/` and copies the `.wasm` into `static/`), then verifies `build/index.html`, `build/404.html`, `build/grapheme-wasm.wasm`, and `build/CNAME` (containing `grapheme-lang.org`) exist.
-4. Uploads `site/build` with `actions/upload-pages-artifact` and publishes it with `actions/deploy-pages` to the `github-pages` environment.
+1. Checks out this repo and [EntasisLabs/grapheme-ui](https://github.com/EntasisLabs/grapheme-ui) at `main` into `grapheme-ui/`.
+2. Installs stable Rust with the `wasm32-unknown-unknown` target and the `wasm-bindgen-cli` version pinned in `grapheme-ui/Cargo.lock`.
+3. Runs `DOCS_DIR=$GITHUB_WORKSPACE/docs OUT=$GITHUB_WORKSPACE/site-out ./grapheme-ui/scripts/site-build.sh`.
+4. Verifies `site-out` (`index.html`, `404.html`, `playground/index.html`, `docs/index.html`, `docs/why-grapheme/index.html`, `CNAME` equal to `grapheme-lang.org`, `.nojekyll`, `favicon.svg`, `og.png`, `robots.txt`, `sitemap.xml`, and a non-empty `pkg/hydrate_web.js` + `pkg/hydrate_web_bg.wasm`).
+5. Uploads `site-out` with `actions/upload-pages-artifact` and publishes it with `actions/deploy-pages` to the `github-pages` environment.
 
-Cargo and npm caches are kept between runs (`Swatinem/rust-cache`, `actions/setup-node` cache). The job uses only `contents: read`, `pages: write`, `id-token: write`.
+Pull requests that touch the workflow or `docs/**` run the same build and output checks. `actions/configure-pages`, the artifact upload, and the deploy job are skipped on those runs.
 
-**One-time setup:** in the repository go to *Settings → Pages → Build and deployment* and set *Source* to **GitHub Actions**. Until that is done, the `Configure Pages` step fails with `Get Pages site failed`. Nothing else needs configuring; the `github-pages` environment is created automatically on the first deploy.
+The Cargo cache key is `pages-grapheme-ui` (`Swatinem/rust-cache`, workspace `grapheme-ui`). The workflow uses `contents: read`, `pages: write`, and `id-token: write`.
+
+This SvelteKit tree is unchanged so rollback stays a revert of `pages-site.yml` to the previous job: Node 22, `npm ci && npm run build` in `site/`, artifact `site/build`, with `BASE_PATH` taken from `actions/configure-pages` and `PUBLIC_SITE_URL` pinned to `https://grapheme-lang.org`.
+
+**One-time setup:** in the repository go to *Settings → Pages → Build and deployment* and set *Source* to **GitHub Actions**. Until that is done, the `Configure Pages` step fails with `Get Pages site failed` on deploys. Nothing else needs configuring; the `github-pages` environment is created automatically on the first deploy.
 
 Notes:
 
-- `static/.nojekyll` is shipped so the `_app/` directory is never subject to Jekyll processing.
-- `static/CNAME` (`grapheme-lang.org`) is shipped in every artifact. Because the site is deployed from an Actions artifact rather than a branch, a deploy without it would detach the custom domain; the workflow fails the build if it is missing.
-- `404.html` is the `adapter-static` fallback. All routes are prerendered, so it only serves genuinely unknown URLs; GitHub Pages serves it for those automatically.
-- The root `/` of the deployed site is `index.html`; `/docs` is a prerendered redirect to `/docs/why-grapheme`.
+- `site-build.sh` writes `.nojekyll` into every artifact so GitHub Pages does not run Jekyll. This tree's `static/.nojekyll` is what a SvelteKit rollback ships (it keeps `_app/` out of Jekyll).
+- `CNAME` (`grapheme-lang.org`) is copied from grapheme-ui `examples/site/CNAME` into every artifact. Because the site is deployed from an Actions artifact rather than a branch, a deploy without it would detach the custom domain; the workflow fails the build if it is missing or is not `grapheme-lang.org`. This tree's [`static/CNAME`](static/CNAME) is the same value and is what a SvelteKit rollback ships.
+- `404.html` is a rendered page. GitHub Pages serves it for unknown URLs.
+- The root `/` of the deployed site is `index.html`; `docs/index.html` redirects to `/docs/why-grapheme`.
+- `pkg/hydrate_web.js` and `pkg/hydrate_web_bg.wasm` are the shared hydration bundle. The workflow fails the build if either is missing or empty.
 
 ### Custom domain: `grapheme-lang.org`
 
@@ -90,9 +96,8 @@ The site is served from the apex domain `grapheme-lang.org`. The pieces, and whe
 | Piece | Where | Value |
 | --- | --- | --- |
 | Pages custom domain | Repo *Settings → Pages → Custom domain* (also settable via the Pages API `cname` field) | `grapheme-lang.org` |
-| `CNAME` file in every deploy | [`static/CNAME`](static/CNAME) | `grapheme-lang.org` |
-| Canonical / OG origin | `PUBLIC_SITE_URL` in [`pages-site.yml`](../.github/workflows/pages-site.yml) | `https://grapheme-lang.org` |
-| Base path | `BASE_PATH` from `actions/configure-pages` | *(empty)* |
+| `CNAME` file in every deploy | grapheme-ui `examples/site/CNAME` (rollback copy: [`static/CNAME`](static/CNAME)) | `grapheme-lang.org` |
+| Canonical / OG origin | pinned in grapheme-ui `scripts/site-build.sh` | `https://grapheme-lang.org` |
 
 **DNS** (at the registrar / DNS provider for `grapheme-lang.org`):
 
@@ -115,4 +120,4 @@ Verify with `dig +short grapheme-lang.org A` (expect the four IPs) and `dig +sho
 2. Once the certificate exists, tick *Enforce HTTPS*. Until then `http://grapheme-lang.org` works but `https://` does not, and the *Enforce HTTPS* checkbox is greyed out.
 3. Optionally add `grapheme-lang.org` under the organisation's *Settings → Pages → Verified domains* to prevent takeover.
 
-**Removing or changing the domain:** update `static/CNAME`, `PUBLIC_SITE_URL` in the workflow, and the Pages setting together. If the custom domain is removed, `actions/configure-pages` reports `BASE_PATH=/grapheme` again on the next build and the site is served from `https://entasislabs.github.io/grapheme/`; set `PUBLIC_SITE_URL` back to `https://entasislabs.github.io` in the workflow in that case.
+**Removing or changing the domain:** update grapheme-ui `examples/site/CNAME`, the origin pinned in grapheme-ui `scripts/site-build.sh`, and the Pages setting together. A SvelteKit rollback also updates `static/CNAME` and `PUBLIC_SITE_URL` in the restored workflow. `site-build.sh` emits absolute `https://grapheme-lang.org` URLs, so removing the custom domain does not by itself switch canonical links to `https://entasislabs.github.io/grapheme/`.

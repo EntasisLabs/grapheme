@@ -1,21 +1,28 @@
 name: Deploy site to GitHub Pages
 
-# Builds the SvelteKit site in `site/` (landing, docs, in-browser WASM
-# playground) and publishes it to GitHub Pages on every push to main.
+# Builds https://grapheme-lang.org with EntasisLabs/grapheme-ui
+# `scripts/site-build.sh` (static pages plus one shared wasm hydration
+# bundle) and publishes it to GitHub Pages on every push to main.
+#
+# The SvelteKit tree in `site/` stays in this repo so a rollback is a
+# revert of this workflow. DNS and the custom domain are documented in
+# site/README.md ("Custom domain").
 #
 # Live at: https://grapheme-lang.org/ (custom domain; the old project-site
 # URL https://entasislabs.github.io/grapheme/ redirects there).
 #
-# The base path comes from actions/configure-pages: "" with the custom domain
-# attached, "/grapheme" if it is ever removed. The origin used for canonical /
-# Open Graph URLs is pinned to https://grapheme-lang.org because configure-pages
-# reports the Pages `html_url`, which is `http://` until "Enforce HTTPS" is on.
-# See site/README.md ("Deploy") for details and the custom-domain / DNS steps.
+# Pull requests that touch this file or `docs/**` run the same build and
+# output checks. configure-pages, the Pages artifact upload, and the deploy
+# job run only when the event is not a pull request.
 
 on:
   push:
     branches:
       - main
+  pull_request:
+    paths:
+      - '.github/workflows/pages-site.yml'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -37,81 +44,93 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Checkout grapheme-ui
+        uses: actions/checkout@v4
+        with:
+          repository: EntasisLabs/grapheme-ui
+          ref: main
+          path: grapheme-ui
+
       # Fails with "Get Pages site failed" until Pages is enabled once in
       # Settings -> Pages -> Build and deployment -> Source: "GitHub Actions".
       # (Auto-enablement needs a PAT; GITHUB_TOKEN cannot create the site.)
+      # Skipped on pull requests: those runs only verify the build.
       - name: Configure Pages
+        if: github.event_name != 'pull_request'
         id: pages
         uses: actions/configure-pages@v5
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-wasip1
+          targets: wasm32-unknown-unknown
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          # Only the wasm engine is built here; keep this cache separate from
-          # the conformance workflow's native/test cache.
-          key: pages-wasm
+          workspaces: grapheme-ui
+          key: pages-grapheme-ui
 
-      - name: Build grapheme-wasm (WASI engine for the playground)
+      - name: Install wasm-bindgen-cli
         run: |
-          ./scripts/build-runtime-wasm.sh
-          wasm="target/wasm32-wasip1/release/grapheme-wasm.wasm"
-          if [[ ! -s "$wasm" ]]; then
-            echo "::error::grapheme-wasm.wasm was not produced at $wasm" >&2
-            exit 1
-          fi
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: site/package-lock.json
-
-      - name: Install site dependencies
-        working-directory: site
-        run: npm ci
+          version="$(grep -A1 '^name = "wasm-bindgen"$' grapheme-ui/Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p' | head -n1)"
+          curl -fsSL "https://github.com/rustwasm/wasm-bindgen/releases/download/${version}/wasm-bindgen-${version}-x86_64-unknown-linux-musl.tar.gz" | tar -xz
+          sudo mv "wasm-bindgen-${version}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/
+          wasm-bindgen --version
 
       - name: Build site
-        working-directory: site
-        env:
-          # `` with the custom domain attached; `/grapheme` for the bare
-          # project site. Always taken from configure-pages, never hardcoded.
-          BASE_PATH: ${{ steps.pages.outputs.base_path }}
-          # Scheme + host used for canonical and Open Graph URLs. Pinned to
-          # https:// rather than `steps.pages.outputs.origin`, which follows
-          # the Pages `html_url` and stays `http://` until Enforce HTTPS is on.
-          PUBLIC_SITE_URL: https://grapheme-lang.org
         run: |
-          echo "BASE_PATH=${BASE_PATH:-<root>}  PUBLIC_SITE_URL=$PUBLIC_SITE_URL"
-          npm run build
+          DOCS_DIR="$GITHUB_WORKSPACE/docs" OUT="$GITHUB_WORKSPACE/site-out" ./grapheme-ui/scripts/site-build.sh
 
       - name: Verify build output
-        working-directory: site
         run: |
           set -euo pipefail
-          test -f build/index.html || { echo "::error::build/index.html missing" >&2; exit 1; }
-          test -f build/404.html || { echo "::error::build/404.html (SPA fallback) missing" >&2; exit 1; }
-          # The Pages artifact must carry CNAME or the custom domain is dropped on deploy.
-          test -f build/CNAME || { echo "::error::build/CNAME missing (static/CNAME not copied): the custom domain would be detached by this deploy" >&2; exit 1; }
-          [[ "$(tr -d '[:space:]' < build/CNAME)" == "grapheme-lang.org" ]] || { echo "::error::build/CNAME is not 'grapheme-lang.org' (got '$(cat build/CNAME)')" >&2; exit 1; }
-          if [[ ! -s build/grapheme-wasm.wasm ]]; then
-            echo "::error::build/grapheme-wasm.wasm missing: sync-wasm did not pick up the WASI build, the playground would be broken" >&2
+          out="$GITHUB_WORKSPACE/site-out"
+
+          require_nonempty() {
+            local path="$1"
+            if [[ ! -s "$path" ]]; then
+              echo "::error::${path#"$out/"} missing or empty" >&2
+              exit 1
+            fi
+          }
+
+          require_nonempty "$out/index.html"
+          require_nonempty "$out/404.html"
+          require_nonempty "$out/playground/index.html"
+          require_nonempty "$out/docs/index.html"
+          require_nonempty "$out/docs/why-grapheme/index.html"
+
+          if [[ ! -f "$out/CNAME" ]]; then
+            echo "::error::site-out/CNAME missing: the custom domain would be detached by this deploy" >&2
             exit 1
           fi
-          echo "wasm: $(wc -c < build/grapheme-wasm.wasm) bytes"
+          cname="$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$out/CNAME")"
+          if [[ "$cname" != "grapheme-lang.org" ]]; then
+            echo "::error::site-out/CNAME is not 'grapheme-lang.org' (got '$(cat "$out/CNAME")')" >&2
+            exit 1
+          fi
+
+          for file in .nojekyll favicon.svg og.png robots.txt sitemap.xml; do
+            if [[ ! -f "$out/$file" ]]; then
+              echo "::error::site-out/$file missing" >&2
+              exit 1
+            fi
+          done
+
+          require_nonempty "$out/pkg/hydrate_web.js"
+          require_nonempty "$out/pkg/hydrate_web_bg.wasm"
+          echo "wasm: $(wc -c < "$out/pkg/hydrate_web_bg.wasm") bytes"
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
-          path: site/build
+          path: site-out
 
   deploy:
     name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     environment:

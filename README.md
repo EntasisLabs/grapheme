@@ -252,16 +252,16 @@ See [CHANGELOG.md](CHANGELOG.md) for release notes and version history.
 
 ## Site (landing + docs + playground)
 
-A SvelteKit product site lives in `site/` — brand landing, mirrored product docs, and an in-browser playground that runs `grapheme-wasm` (RFC-0006) via a WASI shim (no server execution).
+**https://grapheme-lang.org/** (https://entasislabs.github.io/grapheme/ redirects there) is published to GitHub Pages by `.github/workflows/pages-site.yml` on every push to `main`. The workflow checks out [EntasisLabs/grapheme-ui](https://github.com/EntasisLabs/grapheme-ui) at `main` and runs `scripts/site-build.sh` with this repo's `docs/` as `DOCS_DIR`. That build writes the landing page, docs, playground, 404 page, and a shared Wasm hydration bundle to `site-out/`.
 
-Live at **https://grapheme-lang.org/** (https://entasislabs.github.io/grapheme/ redirects there), published to GitHub Pages by `.github/workflows/pages-site.yml` on every push to `main`.
+The previous SvelteKit site remains in `site/` (brand landing, mirrored product docs, and an in-browser playground that runs `grapheme-wasm` via a WASI shim). Reverting `pages-site.yml` publishes that tree again.
 
 ```bash
 bash scripts/build-runtime-wasm.sh
 cd site && npm install && npm run dev
 ```
 
-See `site/README.md` for development, the base-path setup, deployment, and the custom-domain / DNS records.
+See `site/README.md` for SvelteKit development, deployment, and the custom-domain / DNS records.
 
 ## Tooling and Release
 
