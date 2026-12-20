@@ -142,6 +142,27 @@ cargo run -- compile examples/view-counter.gr --emit view-ir
 
 Headless session, View IR, and SDK `store_session` / `mount` / `render` notes: `docs/internal/cli.md`, `docs/internal/sdk.md`, `docs/internal/release/release-0.8.0.md`.
 
+### External capabilities & package manager
+
+Extend Grapheme with self-contained external capabilities (`grapheme.capability/v1`) such as `serve` — no Rust/Wasm toolchain required for consumers:
+
+```bash
+grapheme install serve
+grapheme serve init my-site --template fullstack   # or: grapheme new my-site --template starter
+grapheme serve my-site --dev
+```
+
+Manage packages and inspect mounted commands:
+
+```bash
+grapheme capabilities list
+grapheme update serve
+grapheme remove serve
+grapheme --help
+```
+
+See [docs/capabilities.md](docs/capabilities.md) for the `grapheme.capability/v1` manifest format, lockfile & SHA-256 verification, `grapheme.toml` fail-closed `allow` grants, templates, and LSP integration.
+
 ## Copy-Paste Examples
 
 ### 1) Fetch a page and convert it to markdown

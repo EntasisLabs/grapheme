@@ -29,8 +29,10 @@ pub mod wasix_backend;
 pub use capability_mount::{
     CAPABILITY_MOUNT_SCHEMA, CapabilityArgDecl, CapabilityCliSpec, CapabilityCompilerSpec,
     CapabilityGrantsSpec, CapabilityModuleDecl, CapabilityMountError, CapabilityMountManifest,
-    CapabilityOpDecl, CapabilityRuntimeKind, CapabilityRuntimeSpec, LoadedCapabilityMount,
-    check_required_grants, load_capability_manifest, resolve_capability_manifest_path,
+    CapabilityOpDecl, CapabilityRuntimeKind, CapabilityRuntimeSpec, CapabilityTemplateDecl,
+    LoadedCapabilityMount, check_grapheme_version_compat, check_required_grants,
+    discover_installed_capabilities, load_capability_manifest, resolve_capability_manifest_path,
+    resolve_capability_manifest_path_versioned,
 };
 pub use error::RuntimeError;
 pub use eval_tree::{

@@ -58,20 +58,9 @@ impl Backend {
     }
 
     async fn validate_and_publish(&self, uri: Url, text: String) {
-        let diagnostics = match grapheme_compiler::parse(&text) {
-            Ok(_) => Vec::new(),
-            Err(err) => vec![Diagnostic {
-                range: full_document_range(&text),
-                severity: Some(DiagnosticSeverity::ERROR),
-                code: None,
-                code_description: None,
-                source: Some("grapheme-lsp".to_string()),
-                message: err.to_string(),
-                related_information: None,
-                tags: None,
-                data: None,
-            }],
-        };
+        let roots = self.workspace_roots.lock().await.clone();
+        let (mounted_elements, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+        let diagnostics = diagnostics_for_source(&text, mounted_elements, mounted_caps);
 
         self.client
             .publish_diagnostics(uri, diagnostics, None)
@@ -213,28 +202,34 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
 
-        if let Some((module, op)) = op_at_position(line, position.character as usize)
-            && let Some(spec) = find_op_spec(module, op)
-        {
-            let arg_docs = signature_args_label(spec);
-            let return_shape = signature_return_shape(spec);
-            let markdown = format!(
-                "**{}.{}**\n\n{}\n\n- args: `{}`\n- returns: `{}`\n- effect: `{}`",
-                spec.module,
-                spec.op,
-                signature_summary(spec),
-                arg_docs,
-                return_shape,
-                signature_effect_label(spec)
-            );
+        if let Some((module, op)) = op_at_position(line, position.character as usize) {
+            if let Some(spec) = find_op_spec(module, op) {
+                let arg_docs = signature_args_label(spec);
+                let return_shape = signature_return_shape(spec);
+                let markdown = format!(
+                    "**{}.{}**\n\n{}\n\n- args: `{}`\n- returns: `{}`\n- effect: `{}`",
+                    spec.module,
+                    spec.op,
+                    signature_summary(spec),
+                    arg_docs,
+                    return_shape,
+                    signature_effect_label(spec)
+                );
 
-            return Ok(Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: markdown,
-                }),
-                range: None,
-            }));
+                return Ok(Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: markdown,
+                    }),
+                    range: None,
+                }));
+            }
+
+            let roots = self.workspace_roots.lock().await.clone();
+            let (_, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+            if let Some(hover) = mounted_op_hover(&mounted_caps, module, op) {
+                return Ok(Some(hover));
+            }
         }
 
         if is_current_context(line, position.character as usize)
@@ -374,6 +369,10 @@ impl LanguageServer for Backend {
                 ..CompletionItem::default()
             });
         }
+
+        let roots = self.workspace_roots.lock().await.clone();
+        let (_, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+        items.extend(mounted_op_completions(&mounted_caps, prefix));
 
         if let Some(ctx) = current_field_context_at_position(line, position.character as usize) {
             let fields = inferred_current_fields_at_line(
@@ -2471,6 +2470,300 @@ pub async fn run_stdio() {
     run_server(stdin, stdout).await;
 }
 
+fn lsp_capability_search_dirs(project_root: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(root) = project_root {
+        dirs.push(root.join(".grapheme").join("capabilities"));
+    }
+    if let Some(raw) = std::env::var_os("GRAPHEME_CAPABILITY_PATH") {
+        for dir in std::env::split_paths(&raw) {
+            if !dir.as_os_str().is_empty() {
+                dirs.push(dir);
+            }
+        }
+    }
+    if let Some(explicit) = std::env::var_os("GRAPHEME_HOME")
+        && !explicit.is_empty()
+    {
+        dirs.push(std::path::PathBuf::from(explicit).join("capabilities"));
+    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        dirs.push(
+            std::path::PathBuf::from(home)
+                .join(".grapheme")
+                .join("capabilities"),
+        );
+    }
+    dirs
+}
+
+fn find_grapheme_toml_from(start: &Path) -> Option<std::path::PathBuf> {
+    let mut cur = if start.is_file() {
+        start.parent()?.to_path_buf()
+    } else {
+        start.to_path_buf()
+    };
+    loop {
+        let candidate = cur.join("grapheme.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn load_mounted_catalogs_for_uri(
+    uri: &Url,
+    workspace_roots: &[Url],
+) -> (
+    Option<grapheme_compiler::ElementCatalog>,
+    grapheme_compiler::CapabilityCatalog,
+) {
+    let mut cfg_path = uri
+        .to_file_path()
+        .ok()
+        .and_then(|p| find_grapheme_toml_from(&p));
+    if cfg_path.is_none() {
+        for root_url in workspace_roots {
+            if let Ok(root_path) = root_url.to_file_path()
+                && let Some(found) = find_grapheme_toml_from(&root_path)
+            {
+                cfg_path = Some(found);
+                break;
+            }
+        }
+    }
+
+    let project_root = cfg_path
+        .as_ref()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let search_dirs = lsp_capability_search_dirs(project_root.as_deref());
+
+    let mut element_catalog: Option<grapheme_compiler::ElementCatalog> = None;
+    let mut capability_catalog = grapheme_compiler::CapabilityCatalog::empty();
+
+    if let Some(toml_path) = cfg_path
+        && let Ok(raw) = fs::read_to_string(&toml_path)
+        && let Ok(parsed) = toml::from_str::<toml::Value>(&raw)
+        && let Some(caps_table) = parsed.get("capabilities").and_then(toml::Value::as_table)
+    {
+        let root = toml_path.parent();
+        for (name, val) in caps_table {
+            let source = val.get("source").and_then(toml::Value::as_str);
+            let version = val.get("version").and_then(toml::Value::as_str);
+            let Some(manifest_path) = grapheme_runtime::resolve_capability_manifest_path_versioned(
+                name,
+                root,
+                source,
+                version,
+                &search_dirs,
+            ) else {
+                continue;
+            };
+            merge_loaded_capability_into_lsp_catalogs(
+                &manifest_path,
+                &mut element_catalog,
+                &mut capability_catalog,
+            );
+        }
+    }
+
+    // Also expose globally/locally installed capabilities for standalone files.
+    for loaded in grapheme_runtime::discover_installed_capabilities(&search_dirs) {
+        if let Ok(parsed_caps) = grapheme_compiler::CapabilityCatalog::parse(&loaded.raw_json) {
+            let _ = capability_catalog.merge(&parsed_caps);
+        }
+        if element_catalog.is_none()
+            && let Some(cat_path) = loaded.element_catalog_path.as_ref()
+            && let Ok(raw) = fs::read_to_string(cat_path)
+            && let Ok(cat) = grapheme_compiler::ElementCatalog::parse(&raw)
+        {
+            element_catalog = Some(cat);
+        }
+    }
+
+    (element_catalog, capability_catalog)
+}
+
+fn merge_loaded_capability_into_lsp_catalogs(
+    manifest_path: &Path,
+    element_catalog: &mut Option<grapheme_compiler::ElementCatalog>,
+    capability_catalog: &mut grapheme_compiler::CapabilityCatalog,
+) {
+    let Ok(loaded) = grapheme_runtime::load_capability_manifest(manifest_path) else {
+        return;
+    };
+    if let Ok(parsed_caps) = grapheme_compiler::CapabilityCatalog::parse(&loaded.raw_json) {
+        let _ = capability_catalog.merge(&parsed_caps);
+    }
+    if element_catalog.is_none()
+        && let Some(cat_path) = loaded.element_catalog_path.as_ref()
+        && let Ok(raw) = fs::read_to_string(cat_path)
+        && let Ok(cat) = grapheme_compiler::ElementCatalog::parse(&raw)
+    {
+        *element_catalog = Some(cat);
+    }
+}
+
+fn diagnostics_for_source(
+    text: &str,
+    mounted_elements: Option<grapheme_compiler::ElementCatalog>,
+    mounted_caps: grapheme_compiler::CapabilityCatalog,
+) -> Vec<Diagnostic> {
+    let mut compile_options = grapheme_compiler::CompileOptions::default();
+    if let Some(elements) = mounted_elements {
+        compile_options.element_catalog = elements;
+    }
+    compile_options.capability_catalog = mounted_caps;
+    let options = grapheme_compiler::CompilerOptions {
+        compile_options,
+        ..grapheme_compiler::CompilerOptions::default()
+    };
+
+    match grapheme_compiler::Compiler::compile_source(text, options) {
+        Ok(_) => Vec::new(),
+        Err(err) => {
+            let structured = err.diagnostics();
+            if structured.is_empty() {
+                return vec![Diagnostic {
+                    range: full_document_range(text),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    code: None,
+                    code_description: None,
+                    source: Some("grapheme-lsp".to_string()),
+                    message: err.to_string(),
+                    related_information: None,
+                    tags: None,
+                    data: None,
+                }];
+            }
+            structured
+                .into_iter()
+                .map(|diag| {
+                    let range = match diag.span {
+                        Some(span) => {
+                            let line = span.line.saturating_sub(1);
+                            let col = span.column.saturating_sub(1);
+                            Range::new(Position::new(line, col), Position::new(line, col + 1))
+                        }
+                        None => full_document_range(text),
+                    };
+                    Diagnostic {
+                        range,
+                        severity: Some(DiagnosticSeverity::ERROR),
+                        code: None,
+                        code_description: None,
+                        source: Some("grapheme-lsp".to_string()),
+                        message: diag.message,
+                        related_information: None,
+                        tags: None,
+                        data: None,
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+fn mounted_op_hover(
+    catalog: &grapheme_compiler::CapabilityCatalog,
+    module: &str,
+    op: &str,
+) -> Option<Hover> {
+    let target_mod = module.to_ascii_lowercase();
+    for m in catalog.modules() {
+        if m.module_id != target_mod {
+            continue;
+        }
+        if let Some(spec) = m.ops.iter().find(|o| o.op == op) {
+            let args = if spec.args.is_empty() {
+                "(none)".to_string()
+            } else {
+                spec.args
+                    .iter()
+                    .map(|a| {
+                        let opt = if a.required { "" } else { "?" };
+                        format!("{}{}: {:?}", a.name, opt, a.ty)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let markdown = format!(
+                "**{}.{}** *(mounted capability)*\n\n- args: `{}`\n- effect: `{:?}`",
+                m.module_id, spec.op, args, spec.effect
+            );
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: markdown,
+                }),
+                range: None,
+            });
+        }
+    }
+    None
+}
+
+fn mounted_op_completions(
+    catalog: &grapheme_compiler::CapabilityCatalog,
+    prefix: Option<(&str, &str)>,
+) -> Vec<CompletionItem> {
+    let mut items = Vec::new();
+    for m in catalog.modules() {
+        for spec in &m.ops {
+            let include = match prefix {
+                Some((module, op_prefix)) => {
+                    m.module_id.eq_ignore_ascii_case(module) && spec.op.starts_with(op_prefix)
+                }
+                None => true,
+            };
+            if !include {
+                continue;
+            }
+            let arg_snippet = spec
+                .args
+                .iter()
+                .filter(|a| a.required)
+                .enumerate()
+                .map(|(idx, a)| format!("{}: ${{{}:{}}}", a.name, idx + 1, a.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let insert_text = if prefix.is_some() {
+                format!("{}({})", spec.op, arg_snippet)
+            } else {
+                format!("{}.{}({})", m.module_id, spec.op, arg_snippet)
+            };
+            let args_doc = spec
+                .args
+                .iter()
+                .map(|a| {
+                    let opt = if a.required { "" } else { "?" };
+                    format!("{}{}: {:?}", a.name, opt, a.ty)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            items.push(CompletionItem {
+                label: format!("{}.{}", m.module_id, spec.op),
+                kind: Some(CompletionItemKind::FUNCTION),
+                detail: Some("mounted capability op".to_string()),
+                documentation: Some(Documentation::MarkupContent(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: format!(
+                        "Mounted capability operation `{}.{}`\n\n- args: `{}`\n- effect: `{:?}`",
+                        m.module_id, spec.op, args_doc, spec.effect
+                    ),
+                })),
+                insert_text: Some(insert_text),
+                insert_text_format: Some(InsertTextFormat::SNIPPET),
+                ..CompletionItem::default()
+            });
+        }
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2544,5 +2837,82 @@ query PdfGenerateDemo {
         let ctx = current_field_context_at_position(line, cursor).expect("context");
         assert_eq!(ctx.path_prefix, vec!["data".to_string()]);
         assert_eq!(ctx.field_prefix, "page_count");
+    }
+
+    #[test]
+    fn mounted_capability_catalog_provides_lsp_completions_hover_and_diagnostics() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("grapheme_lsp_mount_{nanos}"));
+        let cap_dir = tmp.join("cap");
+        fs::create_dir_all(&cap_dir).unwrap();
+        fs::write(
+            cap_dir.join("serve.gr"),
+            "query Run { core.echo(message: \"ok\") }\n",
+        )
+        .unwrap();
+        fs::write(
+            cap_dir.join("capability.json"),
+            r#"{
+              "$schema": "grapheme.capability/v1",
+              "id": "serve",
+              "version": "0.6.0",
+              "runtime": { "kind": "gr", "entry_gr": "serve.gr" },
+              "compiler": {
+                "modules": [
+                  {
+                    "module_id": "serve",
+                    "backing": "host",
+                    "ops": [
+                      {
+                        "op": "action",
+                        "effect": "network",
+                        "args": [
+                          { "name": "name", "type": "String", "required": true },
+                          { "name": "payload", "type": "Object", "required": false }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "grants": { "requires": [] }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("grapheme.toml"),
+            "[project]\nname = \"demo\"\n\n[capabilities.serve]\nsource = \"./cap\"\nallow = []\n",
+        )
+        .unwrap();
+
+        let route = tmp.join("route.gr");
+        let uri = Url::from_file_path(&route).unwrap();
+        let (elements, caps) = load_mounted_catalogs_for_uri(&uri, &[]);
+
+        let completions = mounted_op_completions(&caps, Some(("serve", "act")));
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].label, "serve.action");
+
+        let hover = mounted_op_hover(&caps, "serve", "action").expect("hover");
+        let HoverContents::Markup(m) = hover.contents else {
+            panic!("expected markdown hover");
+        };
+        assert!(m.value.contains("serve.action"), "{}", m.value);
+
+        let valid_src = "query Run {\n  serve.action(name: \"Save\")\n}\n";
+        let diags_ok = diagnostics_for_source(valid_src, elements.clone(), caps.clone());
+        assert!(diags_ok.is_empty(), "{diags_ok:?}");
+
+        let invalid_src = "query Run {\n  serve.action()\n}\n";
+        let diags_err = diagnostics_for_source(invalid_src, elements, caps);
+        assert!(
+            !diags_err.is_empty(),
+            "missing required 'name' should diagnose"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

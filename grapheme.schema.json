@@ -13,11 +13,16 @@
     "project": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "main"],
+      "required": ["name"],
       "properties": {
         "name": {
           "type": "string",
           "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional package/project version"
         },
         "main": {
           "type": "string",
@@ -50,6 +55,45 @@
           "items": {
             "type": "string",
             "minLength": 1
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "description": "Mounted external capabilities (`grapheme.capability/v1`), keyed by capability name or alias",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional local path to a capability directory or capability.json (omit to resolve installed capabilities from ~/.grapheme/capabilities or .grapheme/capabilities)"
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional installed version pin (e.g. '0.6.0')"
+          },
+          "sha256": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "description": "Optional SHA-256 integrity pin for the mounted capability"
+          },
+          "allow": {
+            "type": "array",
+            "description": "Explicit host capability grants allowed for this mount (fail-closed by default)",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "config": {
+            "type": "object",
+            "description": "Capability-specific configuration table passed in mount context",
+            "additionalProperties": true
           }
         }
       }

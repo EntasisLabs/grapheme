@@ -2861,6 +2861,7 @@ dependencies = [
 name = "grapheme-cli"
 version = "0.13.1"
 dependencies = [
+ "flate2",
  "grapheme-aot-container",
  "grapheme-artifact",
  "grapheme-compiler",
@@ -2868,10 +2869,14 @@ dependencies = [
  "grapheme-sdk",
  "grapheme-stdlib",
  "grapheme-ui",
+ "hex",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
+ "tar",
  "toml 0.8.23",
+ "ureq",
 ]
 
 [[package]]
@@ -2893,8 +2898,10 @@ name = "grapheme-lsp"
 version = "0.13.1"
 dependencies = [
  "grapheme-compiler",
+ "grapheme-runtime",
  "grapheme-signatures",
  "tokio",
+ "toml 0.8.23",
  "tower-lsp",
 ]
 

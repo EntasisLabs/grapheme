@@ -753,6 +753,15 @@ impl GraphemeStoreSession {
         self.session.restore(checkpoint)
     }
 
+    /// Hydrate mutable stored fields of `store` from a JSON object.
+    pub fn hydrate_state(
+        &mut self,
+        store: &str,
+        values: &serde_json::Map<String, JsonValue>,
+    ) -> Result<(), GraphemeSdkError> {
+        Ok(self.session.hydrate_state(store, values)?)
+    }
+
     /// Install a callback for each task commit. See
     /// [`grapheme_runtime::CommitObserver`].
     ///
