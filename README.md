@@ -1,228 +1,196 @@
 # Grapheme
 
-Grapheme is a language and runtime for building governed automation workflows with explicit control flow, typed transitions, and capability-aware execution.
+**A typed, capability-governed language and runtime for workflows, reactive UIs, and full-stack applications.**
 
-Write workflows in `.gr`, compile them into verified MIR artifacts, and run them with policy controls across host-backed and Wasix-backed module paths.
+[Website & Playground](https://grapheme-lang.org) · [Documentation](docs/README.md) · [Capabilities & Packages](docs/capabilities.md) · [Language Spec](docs/SPEC.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/EntasisLabs/grapheme/releases)
 
-**0.8.0 (GraphemeUI language):** state stores, value expressions, views / View IR, and headless UI glyph mount (RFC-0007). Drive apps with `grapheme session` or an external renderer bridge. See [CHANGELOG.md](CHANGELOG.md#080---2026-11-10).
+---
 
-**0.7.2:** the `sql` capability uses sqlx 0.9 so a workspace can also depend on rusqlite 0.37 (`libsqlite3-sys` 0.35). Requires Rust **1.94+** / edition **2024**. See [CHANGELOG.md](CHANGELOG.md#072---2026-10-23).
+Write programs in `.gr`, compile them into verified MIR artifacts, and execute them under explicit, fail-closed capability policies — across native hosts, sandboxed WASI/WASIX modules, Stage B AOT containers, and the browser.
 
-**0.7.0 (language + Stage B):** executable parameters and tagged variables (RFC-0004), plus a Wasm-compilable Stage B AOT container with host fulfillment and Stage A parity (RFC-0005). See [CHANGELOG.md](CHANGELOG.md#070---2026-08-21).
+Grapheme core stays **renderer-free and domain-agnostic**. Reactive UI primitives (`state`, `view`, `style`, `theme`, `glyph`) compile to portable View IR data in core, while domain toolkits — like [`serve`](https://github.com/EntasisLabs/grapheme-ui/tree/main/capabilities/serve) for full-stack SSR sites or [`grapheme-ui`](https://github.com/EntasisLabs/grapheme-ui) for native desktop rendering — mount cleanly as external capabilities (`grapheme.capability/v1`) without bloating the language core.
 
-**0.6.0 (extensible platform):** opt-in capability modules for embedders (`data`, `pdf`, `image`, `plot`, `media`), dynamic Wasm discovery with hotload, and typed `{ data, meta, error }` result envelopes. The CLI ships full by default; the SDK opts in via Cargo features. See [CHANGELOG.md](CHANGELOG.md#060---2026-06-03).
+## Install
 
-## What You Can Build
+### Prebuilt binaries (recommended)
 
-- Operational runbooks that branch and recover safely (`if`, `match`, `@loop`, `@retry`, `@timeout`).
-- Data and integration pipelines with explicit state transitions (`set`, `transition`, typed state machines).
-- **Reusable callables (0.7.0):** executable `$param` lists, tagged ambient vars, and scoped `using`.
-- **Statement bodies:** `let`, `throws`, `fail`, and `?` inside `query`, `mutation`, `task`, `iterator`, and `subscription`. Pipeline ops still use `$param`. See the language tour.
-- **Interactive apps (0.8.0):** `state` stores, pure `view` trees, UI glyphs with `expose`, and headless `grapheme session` mount/render/action.
-- Policy-scoped automations that call HTTP, SQL, SMTP, secrets, TCP, memory, and custom modules.
-- **Stage B AOT (0.7.0):** Wasm-safe workflow containers with host capability fulfillment.
-- **Capability pipelines (0.6.0+):** Polars CSV ingest (`data`), Wasm PDF/image/plot plugins, ffmpeg probe/transcode (`media`).
-- Developer workflows with built-in CLI + LSP + VS Code support.
+Download prebuilt `grapheme` CLI, `grapheme-lsp`, and VS Code extension (`.vsix`) binaries from [GitHub Releases](https://github.com/EntasisLabs/grapheme/releases) (Linux, macOS, and Windows for x64 and arm64, with `SHA256SUMS`).
 
-## Start In 5 Minutes
-
-### Prerequisites
-
-- Rust **1.95+** stable + Cargo (edition 2024; see `rust-toolchain.toml`). SurrealDB 4.1 and grapheme-ui both need 1.95, so a headless install and `--features ui` use the same floor.
-- `wasm32-wasip1` target
-- Node.js + npm (for extension packaging/local extension work)
+### From crates.io or source (Rust 1.95+)
 
 ```bash
-rustup show
-rustup target add wasm32-wasip1
+cargo install grapheme-cli --locked
 ```
 
-### First run
+Or from git:
 
 ```bash
-cargo check --workspace
-cargo run -- parse examples/hello-world.gr
-cargo run -- compile examples/hello-world.gr --emit artifact
-cargo run -- run examples/hello-world.gr
-cargo run -- run examples/params-call-bind.gr --args-json '{"label":"grapheme"}'
-cargo run -- run examples/tag-using-scope.gr
+cargo install --git https://github.com/EntasisLabs/grapheme.git grapheme-cli --bin grapheme
 ```
 
-Project default entrypoint:
+## Quickstart
 
-```bash
-cargo run -- run
-cargo run --
-```
+### 1. Build and serve a full-stack site (zero Rust/Wasm toolchain required)
 
-Both resolve `project.main` from `grapheme.toml`.
-
-### Install CLI
-
-From local workspace:
-
-```bash
-cargo install --path crates/grapheme-cli --locked
-```
-
-From git:
-
-```bash
-cargo install --git https://github.com/entasislabs/grapheme.git grapheme-cli --bin grapheme
-```
-
-Initialize bundled examples outside this repo:
-
-```bash
-grapheme examples list
-grapheme examples init --out .
-grapheme run examples/main.gr
-```
-
-## Try Real Workflows
-
-Run with native modules:
-
-```bash
-cargo run -- run examples/core-merge.gr --native-modules
-```
-
-Run real-world scenarios:
-
-```bash
-cargo run -- run examples/realworld/automated-release-control-tower.gr --native-modules
-cargo run -- run examples/realworld/blue-green-cutover-guarded.gr --native-modules
-cargo run -- run examples/realworld/feature-flag-progressive-rollout.gr --native-modules
-```
-
-Machine-readable output:
-
-```bash
-cargo run -- run examples/realworld/feature-flag-progressive-rollout.gr --native-modules --json
-```
-
-### 0.6.0 capability stack (Wasm + native)
-
-Build reference Wasm plugins and scan discovered modules:
-
-```bash
-bash plugins/build-plugins.sh
-grapheme modules scan
-grapheme modules activate pdf
-grapheme run examples/platform-release-060.gr
-```
-
-Native data + media (CLI `full` build; `media` requires `ffmpeg`/`ffprobe` on `PATH`):
-
-```bash
-grapheme run examples/data-read-csv.gr
-grapheme run examples/media-probe.gr
-```
-
-Hotload state persists under `.grapheme/modules/hotload.json` across `modules activate`, `modules rollback`, and `grapheme run`. See `docs/internal/cli.md` and `docs/internal/sdk-feature-flags.md`.
-
-### Language + Stage B (0.7.0)
-
-```bash
-cargo run -- run examples/params-call-bind.gr --args-json '{"label":"grapheme"}' --json
-cargo run -- run examples/tag-using-scope.gr --json
-./scripts/build-aot-container.sh
-cargo run -- build examples/hello-world.gr --aot-stage stage_b --json
-cargo run -- run examples/hello-world.gr --aot-stage stage_b --json
-```
-
-Author extract: `docs/internal/language/params-and-tags-v1.md`. Cut checklist: `docs/internal/release/release-0.7.0.md`.
-
-### GraphemeUI stores + views (0.8.0)
-
-```bash
-cargo run -- session examples/view-counter.gr --mount --invoke Increment
-cargo run -- compile examples/view-counter.gr --emit view-ir
-```
-
-Headless session, View IR, and SDK `store_session` / `mount` / `render` notes: `docs/internal/cli.md`, `docs/internal/sdk.md`, `docs/internal/release/release-0.8.0.md`.
-
-### External capabilities & package manager
-
-Extend Grapheme with self-contained external capabilities (`grapheme.capability/v1`) such as `serve` — no Rust/Wasm toolchain required for consumers:
+Install the prebuilt `serve` external capability, scaffold a project, and start the dev server:
 
 ```bash
 grapheme install serve
-grapheme serve init my-site --template fullstack   # or: grapheme new my-site --template starter
+grapheme serve init my-site --template fullstack   # or --template starter
 grapheme serve my-site --dev
 ```
 
-Manage packages and inspect mounted commands:
+Out of the box you get file-based routing (`routes/index.gr`, `routes/posts/[slug].gr`, `routes/404.gr`), single-pass per-request SSR, a bundled slim MIR hydrator (`/_gr/pkg/hydrate_slim.js`), async SPA navigation, typed async server actions (`POST /_gr/action/<name>`) enforced by CSRF + glyph `expose` + `PolicyGuard`, and dev-mode live reload (`/_gr/hmr`). Run `grapheme serve my-site` (without `--dev`) for production mode with HMR disabled.
+
+### 2. Run a governed workflow
 
 ```bash
-grapheme capabilities list
-grapheme update serve
-grapheme remove serve
-grapheme --help
+grapheme examples init --out .
+grapheme run examples/main.gr
+grapheme compile examples/main.gr --emit artifact
 ```
 
-See [docs/capabilities.md](docs/capabilities.md) for the `grapheme.capability/v1` manifest format, lockfile & SHA-256 verification, `grapheme.toml` fail-closed `allow` grants, templates, and LSP integration.
+Every host capability (`http`, `sql`, `smtp`, `secrets`, `tcp`, `fs`, `net`) fails closed unless explicitly allowed:
 
-## Copy-Paste Examples
-
-### 1) Fetch a page and convert it to markdown
-
-```gr
-glyph HttpGetMarkdown {
-  set { url: "https://example.com" }
-  |> http.get(url: $state.url)
-  |> core.pick(fields: ["body"], input: $state)
-  |> html.to_md(html: $state.body)
-  |> core.echo(message: $state.text)
-}
+```bash
+GRAPHEME_ALLOWED_HTTP_DOMAINS=example.com \
+  grapheme run examples/http-get.gr --native-modules
 ```
 
-### 2) Run a guarded rollout loop with explicit state transitions
+## What You Can Build
+
+| Area | Capabilities in Grapheme |
+| --- | --- |
+| **Governed workflows** | Explicit control flow (`if`, `match`, `@loop`, `@retry`, `@timeout`), typed state machines (`transition`), statement bodies (`let`, `throws`, `fail`, `?`), executable `$param` callables, tagged ambient vars (`using`), and policy-scoped `http`, `sql`, `smtp`, `secrets`, `tcp`, `memory`, Polars `data`, `media`, and Wasm plugins. |
+| **Renderer-free reactive UI** | Reactive `state` stores, pure `view` trees with typed parameters and `slot`s, `const`, adaptive `theme` tokens (`dark {}`), named `style {}` blocks, responsive `below(px)` rules, fluid CSS lengths (`rem`, `em`, `vw`, `vh`, `ch`, `clamp`, `min`, `max`), `visible`, and `glyph` with `expose` compiled to View IR (`grapheme-ui/2`). |
+| **External capabilities & packages** | Generic `grapheme.capability/v1` mount contract and built-in package manager (`grapheme install\|update\|remove`, `grapheme new`, `grapheme <cap> init`, `grapheme capabilities list`) with fail-closed remote SHA-256 verification, lockfiles (`grapheme.lock`), version pinning, and `grapheme.toml` least-privilege `allow` grants. |
+| **Portable execution** | Native Rust runtime, sandboxed WASI/WASIX modules, Stage B Wasm AOT containers, headless `grapheme session`, and `grapheme-wasm` running inside the browser (powering [grapheme-lang.org](https://grapheme-lang.org)). |
+| **Editor & SDK tooling** | `grapheme-lsp` with automatic mounted capability & element catalog loading (diagnostics, hover, completions), VS Code extension (`extensions/grapheme-vscode`), and embeddable Rust SDK (`grapheme-sdk`). |
+
+## Code Examples
+
+### Guarded workflow with explicit state transitions
 
 ```gr
-struct FlagState {
+struct Release {
+  service: String
+  step: Float
   status: String
-  rollout: Float
-  canary_score: Float
-  min_score: Float
-  timeline?: String
 }
 
-query Rollout on FlagState -> FlagState {
-  FlagState {
-    status: "planned",
-    rollout: 0.0,
-    canary_score: 98.0,
-    min_score: 95.0
-  }
-  |> Run
+glyph Main { Rollout }
+
+query Rollout on Any -> Release {
+  Release { service: "checkout", step: 0.0, status: "ramping" }
+  |> Ramp
 }
 
-iterator Run on FlagState -> FlagState @core_default @loop(max: 10, merge: "replace") {
+iterator Ramp on Release -> Release @core_default @loop(max: 10, merge: "replace") {
   match $state.status {
-    case done, rolled_back => return
-    default => Step
+    case complete => return
+    default => Advance
   }
 }
 
-iterator Step on FlagState -> FlagState {
-  if $state.canary_score < $state.min_score then
-    transition $state.status -> rolled_back { timeline: "rollback" }
-  else
-    transition $state.status -> done { rollout: 100.0, timeline: "complete" }
+mutation Advance on Release -> Release @core_default {
+  inc_field(field: "step")
+  |> if $state.step >= 3.0 then set { status: "complete" } else set { status: "ramping" }
 }
 ```
 
-## Choose Your Track
+### Reactive UI with adaptive theme, responsive styles, and a typed server action
 
-- Workflow author: `docs/quickstart.md` -> `docs/language-tour.md` -> `docs/playbooks.md`
-- Runtime/operator: `docs/internal/runtime-policy.md` -> `docs/internal/modules.md` -> `docs/internal/native-modules.md`
-- SDK embedder (Rust): `docs/internal/sdk.md` -> `docs/internal/sdk-feature-flags.md` -> `docs/internal/architecture.md`
-- Editor/LSP user: `docs/internal/lsp/quickstart.md` -> `extensions/grapheme-vscode/README.md`
+```gr
+theme SiteTheme {
+  paper: "#f5f2ea"
+  ink: "#1f3528"
+  dark {
+    paper: "#141a16"
+    ink: "#ece8df"
+  }
+}
+
+state PostState {
+  current_slug: String = "untitled"
+  likes: Int = 0
+}
+
+mutation Load($slug: String) on PostState {
+  apply { current_slug: $slug }
+}
+
+mutation Like on PostState {
+  apply { likes: $likes + 1 }
+}
+
+task SaveLike on PostState {
+  serve.action(name: "Like")
+}
+
+view PostView on PostState {
+  Column(gap: 16) {
+    style {
+      padding: 2rem
+      max: { width: 720 }
+      fill: SiteTheme.paper
+      color: SiteTheme.ink
+      below(720) { padding: 1rem }
+    }
+    heading: Text("Post: {$current_slug}") { style { size: clamp(1.4rem, 3vw, 2rem), weight: bold } }
+    like_btn: Button(label: "Likes: {$likes}") { on click: SaveLike }
+  }
+}
+
+glyph PostPage on PostState theme SiteTheme {
+  expose Like
+  PostView
+}
+```
+
+### Fail-closed capability policy (`grapheme.toml`)
+
+External capabilities declare what host primitives they require; projects explicitly grant the minimum scope in `grapheme.toml` (with no local `source` path needed for installed capabilities):
+
+```toml
+[project]
+name = "my-site"
+
+[capabilities.serve]
+version = "0.6.0"
+allow = [
+  "net.listen:127.0.0.1:*",
+  "fs.read:./",
+  "fs.watch:./routes",
+  "fs.watch:./public",
+  "compiler.compile",
+]
+
+[capabilities.serve.config]
+host = "127.0.0.1"
+port = 4173
+```
+
+Any ungranted call (for example, a server action calling `sql.query` without a `sql` grant, or an unexposed mutation invoked over HTTP) fails closed with a structured refusal diagnostic.
+
+## Package & Capability Commands
+
+```bash
+grapheme install serve                           # Install official capability (SHA-256 verified)
+grapheme install github:owner/repo@tag           # Install from GitHub Releases
+grapheme install ./my-cap --local                # Install from local checkout into .grapheme/
+grapheme update serve                            # Update and refresh lockfile digest
+grapheme remove serve                            # Remove installed package
+grapheme new my-site --template fullstack        # Scaffold from any installed capability template
+grapheme new --list-templates                    # List available templates
+grapheme capabilities list                       # Inspect project & global capabilities
+grapheme --help                                  # Lists built-in + mounted capability commands
+```
+
+See [docs/capabilities.md](docs/capabilities.md) for the `grapheme.capability/v1` manifest specification, remote SHA-256 policy, lockfiles, LSP integration, and server-action security boundaries.
 
 ## Runtime Policy Controls
 
-Allow-list env vars:
+Environment allow-lists for built-in host capabilities:
 
 - `GRAPHEME_ALLOWED_HTTP_DOMAINS`
 - `GRAPHEME_ALLOWED_TCP_TARGETS`
@@ -231,67 +199,54 @@ Allow-list env vars:
 
 Runtime tuning:
 
+- `GRAPHEME_HOME` (default `~/.grapheme` for global capability installs & lockfile)
+- `GRAPHEME_CAPABILITY_PATH` (extra path-list separated capability search directories)
 - `GRAPHEME_WASIX_CACHE_MAX_MODULES` (default `8`)
 - `GRAPHEME_RUNTIME_TIMING` (`1` or `true`)
-- `GRAPHEME_RUNTIME_MAX_STEPS` (`none` or `unbounded` to disable)
-- `GRAPHEME_RUNTIME_MAX_CALL_DEPTH` (`none` or `unbounded` to disable)
+- `GRAPHEME_RUNTIME_MAX_STEPS` / `GRAPHEME_RUNTIME_MAX_CALL_DEPTH` (`none` or `unbounded` to disable)
 
-Example policy scope:
+## Workspace & Ecosystem
+
+| Path / Repo | Role |
+| --- | --- |
+| [`crates/grapheme-compiler`](crates/grapheme-compiler) | Parser (`.pest`), AST/HIR/MIR lowering, static type & capability verification |
+| [`crates/grapheme-artifact`](crates/grapheme-artifact) | Signed/hashed MIR artifact envelope & View IR contracts |
+| [`crates/grapheme-signatures`](crates/grapheme-signatures) | Typed module signature specs & effect metadata |
+| [`crates/grapheme-stdlib`](crates/grapheme-stdlib) | Standard capability modules (`core`, `json`, `csv`, `yaml`, `html`, `http`, `sql`, `data`, `media`, …) |
+| [`crates/grapheme-runtime`](crates/grapheme-runtime) | Execution engine, `StoreSession`, `PolicyGuard`, capability mount loader, Wasix host |
+| [`crates/grapheme-aot-container`](crates/grapheme-aot-container) | Stage B Wasm AOT workflow container |
+| [`crates/grapheme-wasm`](crates/grapheme-wasm) | WASI runtime-in-Wasm binary (powers browser execution) |
+| [`crates/grapheme-sdk`](crates/grapheme-sdk) | Embeddable Rust SDK (`slim` and `full` feature profiles) |
+| [`crates/grapheme-cli`](crates/grapheme-cli) | `grapheme` CLI (`run`, `compile`, `build`, `session`, `install`, `new`, `capabilities`, `modules`, mounted commands) |
+| [`crates/grapheme-lsp`](crates/grapheme-lsp) | Language Server Protocol implementation with mounted catalog support |
+| [`extensions/grapheme-vscode`](extensions/grapheme-vscode) | VS Code extension |
+| [`EntasisLabs/grapheme-ui`](https://github.com/EntasisLabs/grapheme-ui) | Companion UI repo: static HTML + slim/full Wasm hydrator, `serve` external capability, and native [`rndr`](https://github.com/EntasisLabs/rndr) bridge |
+
+## Building from Source (Contributors)
+
+Requires Rust **1.95+** (edition 2024; see `rust-toolchain.toml`) and the `wasm32-wasip1` target:
 
 ```bash
-GRAPHEME_ALLOWED_HTTP_DOMAINS=example.com \
-  cargo run -- run examples/http-get.gr --native-modules
+rustup target add wasm32-wasip1
+cargo check --workspace
+cargo run -- parse examples/hello-world.gr
+cargo run -- run examples/hello-world.gr
+cargo run -- session examples/view-counter.gr --mount --invoke Increment
+./scripts/docs-smoke-checks.sh
 ```
 
-## Repo Map
-
-- `crates/grapheme-compiler`: parse + lower (AST/HIR/MIR) + verify.
-- `crates/grapheme-artifact`: artifact envelope and MIR contracts.
-- `crates/grapheme-runtime`: execution engine + policy enforcement + Wasix path.
-- `crates/grapheme-wasm`: WASI binary that runs the runtime *inside* Wasm (RFC-0006).
-- `crates/grapheme-cli`: `grapheme` commands (`parse`, `compile`, `build`, `run`, `modules`).
-- `crates/grapheme-lsp`: language server for `.gr` authoring.
-- `extensions/grapheme-vscode`: VS Code extension.
-- `plugins/*-rs`: Wasm plugins (legacy host-adjacent + 0.6.0 capability plugins: `pdf-rs`, `image-rs`, `plot-rs`).
-- `modules/`: Wasm sidecar manifests and built `.wasm` artifacts for discovery.
-- `examples/`: runnable examples and real-world scenarios.
-- `docs/`: primary docs.
-- `docs/internal/`: architecture, runtime, release, and contributor docs.
-
-## Changelog
-
-See [CHANGELOG.md](CHANGELOG.md) for release notes and version history.
+Headless CLI vs. desktop UI runner: the default `grapheme` CLI stays headless; build with `cargo build -p grapheme-cli --features ui` to link `grapheme-ui` for opening native windows directly via `grapheme run` / `grapheme dev`.
 
 ## Documentation
 
-- Main index: `docs/README.md`
-- Quickstart: `docs/quickstart.md`
-- Hero workflow: `docs/hero-workflow.md`
-- Examples index: `examples/README.md`
-- Troubleshooting: `docs/internal/troubleshooting.md`
-- Language contract: `docs/internal/language-contract.md`
+- **Start here:** [docs/README.md](docs/README.md) · [Why Grapheme](docs/why-grapheme.md) · [Quickstart](docs/quickstart.md) · [Language Tour](docs/language-tour.md)
+- **Specs & Guides:** [Language & UI Spec](docs/SPEC.md) · [External Capabilities & Packages](docs/capabilities.md) · [Playbooks](docs/playbooks.md) · [Tutorials](docs/tutorials/README.md)
+- **Embedders & Operators:** [SDK Guide](docs/internal/sdk.md) · [SDK Feature Flags](docs/internal/sdk-feature-flags.md) · [Runtime Policy](docs/internal/runtime-policy.md) · [LSP Quickstart](docs/internal/lsp/quickstart.md) · [Troubleshooting](docs/internal/troubleshooting.md)
 
-## Site (landing + docs + playground)
+## Website (`grapheme-lang.org`)
 
-**https://grapheme-lang.org/** (https://entasislabs.github.io/grapheme/ redirects there) is published to GitHub Pages by `.github/workflows/pages-site.yml` on every push to `main`. The workflow checks out [EntasisLabs/grapheme-ui](https://github.com/EntasisLabs/grapheme-ui) at `main` and runs `scripts/site-build.sh` with this repo's `docs/` as `DOCS_DIR`. That build writes the landing page, docs, playground, 404 page, and a shared Wasm hydration bundle to `site-out/`.
-
-The previous SvelteKit site remains in `site/` (brand landing, mirrored product docs, and an in-browser playground that runs `grapheme-wasm` via a WASI shim). Reverting `pages-site.yml` publishes that tree again.
-
-```bash
-bash scripts/build-runtime-wasm.sh
-cd site && npm install && npm run dev
-```
-
-See `site/README.md` for SvelteKit development, deployment, and the custom-domain / DNS records.
-
-## Tooling and Release
-
-- LSP quickstart: `docs/internal/lsp/quickstart.md`
-- VS Code extension: `extensions/grapheme-vscode/README.md`
-- LSP/VSIX release guide: `docs/internal/release/lsp-release.md`
-- Validation bundle: `scripts/step4-checks.sh`
-- Loop benchmark: `scripts/benchmark-loop.sh`
+**[https://grapheme-lang.org/](https://grapheme-lang.org/)** itself is written in Grapheme and built by [EntasisLabs/grapheme-ui](https://github.com/EntasisLabs/grapheme-ui) (`scripts/site-build.sh`), including the live in-browser hero runner, interactive `/playground` powered by `grapheme-wasm`, and `/docs/*` pages published via `.github/workflows/pages-site.yml`.
 
 ## License
 
-Apache-2.0. See `LICENSE`.
+Apache-2.0. See [LICENSE](LICENSE).
