@@ -1,6 +1,6 @@
 [package]
 name = "grapheme-runtime"
-version = "0.13.1"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Policy-governed Grapheme runtime engine"
@@ -33,9 +33,9 @@ serde_json = "1.0"
 sha2 = "0.10"
 hex = "0.4"
 thiserror = "1.0"
-grapheme-artifact = { path = "../grapheme-artifact", version = "0.13.1" }
-grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.13.1", optional = true }
-grapheme-signatures = { path = "../grapheme-signatures", version = "0.13.1", default-features = false }
+grapheme-artifact = { path = "../grapheme-artifact", version = "0.14.0" }
+grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.14.0", optional = true }
+grapheme-signatures = { path = "../grapheme-signatures", version = "0.14.0", default-features = false }
 # RUSTSEC-2026-0344. wasmer 7.2.1 pins wasmer-compiler object ^0.39 (ruzstd ^0.8).
 # wasmer-wasix 0.702.1 requires wasmer =7.2.1, so the 7.2 line cannot move.
 # 7.4.2 / wasmer-wasix 0.704.2 use object ^0.40 and ruzstd ^0.9 (0.9.1 is patched)
@@ -56,6 +56,6 @@ rustls = { version = "0.23.46", default-features = false, optional = true }
 webpki-root-certs = { version = "1.0.11", optional = true }
 
 [dev-dependencies]
-grapheme-signatures = { path = "../grapheme-signatures", version = "0.13.1", features = ["full"] }
-grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.13.1", features = ["full"] }
+grapheme-signatures = { path = "../grapheme-signatures", version = "0.14.0", features = ["full"] }
+grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.14.0", features = ["full"] }
 wat = "1"

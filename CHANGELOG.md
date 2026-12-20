@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-20
+
+Every publishable workspace crate is **0.14.0**. Intra-workspace dependency requirements match. The VS Code extension is **0.14.0** (not published to a marketplace).
+
+`grapheme-cli`'s optional `ui` feature remains on `grapheme-ui` **0.5.0** (which requires `^0.13.0`) until `grapheme-ui` publishes a release depending on `0.14.0`. Publish all ten crates in one pass via `./scripts/publish-crates.sh` (`grapheme-signatures`, `grapheme-artifact`, `grapheme-stdlib`, `grapheme-aot-container`, `grapheme-runtime`, `grapheme-compiler`, `grapheme-wasm`, `grapheme-sdk`, then `grapheme-cli`, then `grapheme-lsp`). Tagging `v0.14.0` automatically publishes prebuilt `grapheme` CLI binaries (6 platforms), `grapheme-lsp` binaries (6 platforms), the VS Code VSIX, and `SHA256SUMS` via `.github/workflows/release-lsp.yml`.
+
+### Added
+
+- **External capability mounting (`grapheme.capability/v1`) (#80, #81).** Unified manifest contract extending the CLI (`grapheme <cmd>`), compiler (`element_catalog` + typed `modules` signatures via `CapabilityCatalog`), and runtime (`.gr`, `.wasm` WASI/WASIX, `hybrid`, or opt-in `native` gated by `exec.native`). Added fail-closed `PolicyGuard` host primitives (`fs.*`, `net.http_serve`, `compiler.{compile, eval_store, invoke_action}`) with pre-compiled MIR artifact export (`include_artifact: true`) and glyph `expose` enforcement at the action boundary.
+- **Generic package manager & lockfiles (#82).** Added `grapheme install|update|remove` and `grapheme capabilities install|update|remove|list` supporting named registry packages, GitHub release scanning (`serve-v*` / matching `.tar.gz` + `SHA256SUMS`), `github:owner/repo[@tag]`, direct `https://` tarballs, and local tarballs/directories into `~/.grapheme/capabilities/` (`--global`) or `.grapheme/capabilities/` (`--local`). Remote installs fail closed unless a SHA-256 digest is verified (or `--allow-unverified` is explicitly passed). Added `grapheme_version` semver compatibility enforcement, `assets_dir`, and `templates` declarations to `grapheme.capability/v1`.
+- **Project scaffolding & templates (#82).** Added `grapheme new <dir> [--template <name>] [--list-templates]` and `grapheme <cap> init <dir> [--template <name>]` discovering templates shipped inside installed capability manifests.
+- **First-5-minutes DX, LSP mounts & schema (#82).** Accepted positional project directories (`grapheme <cap> <dir>`) while rejecting mistyped paths cleanly, surfaced installed mounted commands in `grapheme --help`, added `[capabilities.*]` (`source`, `version`, `sha256`, `allow`, `config`) to `grapheme.schema.json`, wired `grapheme-lsp` to load mounted `ElementCatalog` and `CapabilityCatalog` for diagnostics/hover/completions, and documented capabilities in `docs/capabilities.md`.
+- **Route compile cache, targeted scans, package assets & client-state hydration (#82).** Added mtime+size route compile caching, optional `paths` array on `fs.list_dir`, safe read-only `package:<rel>` asset resolution inside `assets_dir`, and `StoreSession::hydrate_state` / `client_state` hydration in `compiler.invoke_action`.
+- **Prebuilt CLI release binaries (#82).** Extended `.github/workflows/release-lsp.yml` to build and publish `grapheme-{linux,macos,windows}-{x64,arm64}` binaries and `SHA256SUMS` alongside `grapheme-lsp` and `grapheme-vscode`.
+
+### Fixed
+
+- **Capability version pinning.** `[capabilities.<name>] version = "..."` now matches exact versions and semver ranges against both `<dir>/<name>/<ver>/capability.json` and `<dir>/<name>/capability.json`, reporting clear version-mismatch diagnostics.
+- **Mistyped project directory handling.** Passing a non-existent positional project path to a mounted command errors cleanly instead of falling back to the current working directory.
+- **Multi-release GitHub asset discovery.** `grapheme install <name>` scans recent GitHub releases for the newest release containing a matching capability tarball (preferring `<name>-v<ver>` tags) and always reads companion `SHA256SUMS` assets regardless of asset ordering.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.14.0 |
+| `grapheme-stdlib` | 0.14.0 |
+| `grapheme-aot-container` | 0.14.0 |
+| `grapheme-runtime` | 0.14.0 |
+| `grapheme-compiler` | 0.14.0 |
+| `grapheme-sdk` | 0.14.0 |
+| `grapheme-wasm` | 0.14.0 |
+| `grapheme-lsp` | 0.14.0 |
+| `grapheme-cli` | 0.14.0 |
+| `grapheme-artifact` | 0.14.0 |
+
 ## [0.13.1] - 2026-12-19
 
 Every publishable workspace crate is **0.13.1**. Intra-workspace dependency requirements match. The VS Code extension is **0.13.1** (not published to a marketplace).

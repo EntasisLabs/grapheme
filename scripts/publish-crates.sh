@@ -203,9 +203,17 @@ for crate in "${PUBLISH_ORDER[@]}"; do
     SKIP=0
   fi
 
-  package_id="$(cargo pkgid -p "$crate")"
-  version="${package_id##*#}"
-  version="${version##*@}"
+  # The optional `ui` feature keeps grapheme-ui 0.5.0's crates.io copies in the
+  # lockfile (0.13.x) beside the workspace 0.14.0 crates until grapheme-ui moves
+  # to 0.14.x. Resolve the local workspace version unambiguously.
+  version="$(
+    cargo metadata --no-deps --format-version 1 --offline \
+      | python3 -c 'import json,sys
+name=sys.argv[1]
+data=json.load(sys.stdin)
+print(next(p["version"] for p in data["packages"] if p["name"]==name and p.get("source") is None))' \
+      "$crate"
+  )"
 
   if crate_version_is_published "$crate" "$version"; then
     echo
@@ -238,8 +246,8 @@ if [[ $DRY_RUN -eq 1 ]]; then
   echo "Cargo overlays these crates on crates.io for this invocation so unpublished workspace versions resolve."
 
   specs=()
-  for crate in "${TO_PUBLISH[@]}"; do
-    specs+=("-p" "$crate")
+  for i in "${!TO_PUBLISH[@]}"; do
+    specs+=("-p" "${TO_PUBLISH[$i]}@${TO_PUBLISH_VERSIONS[$i]}")
   done
   cargo publish "${specs[@]}" "${COMMON_FLAGS[@]}"
 else
@@ -249,9 +257,9 @@ else
     echo
     echo "=== Publishing $crate $version ==="
     if [[ ${#COMMON_FLAGS[@]} -eq 0 ]]; then
-      cargo publish -p "$crate"
+      cargo publish -p "${crate}@${version}"
     else
-      cargo publish -p "$crate" "${COMMON_FLAGS[@]}"
+      cargo publish -p "${crate}@${version}" "${COMMON_FLAGS[@]}"
     fi
 
     if [[ "$crate" != "grapheme-lsp" && "$WAIT_SECONDS" -gt 0 ]]; then

@@ -114,6 +114,7 @@ struct InstallOptions {
     spec: String,
     scope: InstallScope,
     expected_sha256: Option<String>,
+    allow_unverified: bool,
     registry: Option<String>,
     json_output: bool,
 }
@@ -211,6 +212,7 @@ pub(crate) fn update_command(args: &[String]) -> Result<(), CompilerError> {
     let mut target: Option<String> = None;
     let mut scope = InstallScope::Global;
     let mut registry: Option<String> = None;
+    let mut allow_unverified = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -222,6 +224,10 @@ pub(crate) fn update_command(args: &[String]) -> Result<(), CompilerError> {
                 scope = InstallScope::Global;
                 i += 1;
             }
+            "--allow-unverified" => {
+                allow_unverified = true;
+                i += 1;
+            }
             "--registry" => {
                 let val = args
                     .get(i + 1)
@@ -231,7 +237,7 @@ pub(crate) fn update_command(args: &[String]) -> Result<(), CompilerError> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: grapheme update [name] [--global | --local] [--registry <url|path>]"
+                    "Usage: grapheme update [name] [--global | --local] [--registry <url|path>] [--allow-unverified]"
                 );
                 return Ok(());
             }
@@ -284,6 +290,7 @@ pub(crate) fn update_command(args: &[String]) -> Result<(), CompilerError> {
             spec: entry.source.clone(),
             scope,
             expected_sha256: None,
+            allow_unverified,
             registry: registry.clone(),
             json_output: false,
         };
@@ -508,6 +515,7 @@ fn parse_install_args(args: &[String]) -> Result<InstallOptions, CompilerError> 
     let mut spec: Option<String> = None;
     let mut scope = InstallScope::Global;
     let mut expected_sha256: Option<String> = None;
+    let mut allow_unverified = false;
     let mut registry: Option<String> = None;
     let mut json_output = false;
 
@@ -526,6 +534,10 @@ fn parse_install_args(args: &[String]) -> Result<InstallOptions, CompilerError> 
                 json_output = true;
                 i += 1;
             }
+            "--allow-unverified" => {
+                allow_unverified = true;
+                i += 1;
+            }
             "--sha256" => {
                 let val = args
                     .get(i + 1)
@@ -542,7 +554,7 @@ fn parse_install_args(args: &[String]) -> Result<InstallOptions, CompilerError> 
             }
             "-h" | "--help" => {
                 return Err(err(
-                    "usage: grapheme install <name[@version]|github:owner/repo[@tag]|url|path> [--global|--local] [--sha256 <hex>] [--registry <url|path>]",
+                    "usage: grapheme install <name[@version]|github:owner/repo[@tag]|url|path> [--global|--local] [--sha256 <hex>] [--allow-unverified] [--registry <url|path>]",
                 ));
             }
             s if s.starts_with('-') => {
@@ -568,6 +580,7 @@ fn parse_install_args(args: &[String]) -> Result<InstallOptions, CompilerError> 
         spec,
         scope,
         expected_sha256,
+        allow_unverified,
         registry,
         json_output,
     })
@@ -624,7 +637,12 @@ fn install_package_staged(
     } else if raw_spec.starts_with("https://") || raw_spec.starts_with("http://") {
         let bytes = http_get_bytes(raw_spec)?;
         let digest = sha256_hex(&bytes);
-        verify_optional_sha(&digest, opts.expected_sha256.as_deref(), raw_spec)?;
+        verify_remote_sha(
+            &digest,
+            opts.expected_sha256.as_deref(),
+            opts.allow_unverified,
+            raw_spec,
+        )?;
         let extracted = extract_tar_gz_bytes(&bytes, stage_root)?;
         (
             extracted,
@@ -637,7 +655,7 @@ fn install_package_staged(
         let bytes = http_get_bytes(&url)?;
         let digest = sha256_hex(&bytes);
         let expected = opts.expected_sha256.as_deref().or(auto_sha.as_deref());
-        verify_optional_sha(&digest, expected, &url)?;
+        verify_remote_sha(&digest, expected, opts.allow_unverified, &url)?;
         let extracted = extract_tar_gz_bytes(&bytes, stage_root)?;
         (
             extracted,
@@ -653,7 +671,8 @@ fn install_package_staged(
         };
         validate_package_name(name)?;
         let (url, reg_sha) = resolve_named_package(name, version, opts.registry.as_deref())?;
-        let bytes = if url.starts_with("https://") || url.starts_with("http://") {
+        let is_remote = url.starts_with("https://") || url.starts_with("http://");
+        let bytes = if is_remote {
             http_get_bytes(&url)?
         } else {
             let path = Path::new(url.strip_prefix("file://").unwrap_or(&url));
@@ -662,7 +681,11 @@ fn install_package_staged(
         };
         let digest = sha256_hex(&bytes);
         let expected = opts.expected_sha256.as_deref().or(reg_sha.as_deref());
-        verify_optional_sha(&digest, expected, &url)?;
+        if is_remote {
+            verify_remote_sha(&digest, expected, opts.allow_unverified, &url)?;
+        } else {
+            verify_optional_sha(&digest, expected, &url)?;
+        }
         let extracted = extract_tar_gz_bytes(&bytes, stage_root)?;
         (
             extracted,
@@ -852,12 +875,28 @@ fn resolve_named_package(
         .iter()
         .find(|(alias, _)| *alias == name)
     {
-        let spec = match version {
-            Some(v) if v.starts_with('v') => format!("{repo}@{v}"),
-            Some(v) => format!("{repo}@v{v}"),
-            None => (*repo).to_string(),
-        };
-        return resolve_github_release_asset(&spec, Some(name));
+        if let Some(v) = version {
+            // Try capability-scoped tag (`serve-v0.6.0`) first, then `v0.6.0` / raw tag.
+            let candidate_tags: Vec<String> = if v.starts_with(&format!("{name}-")) {
+                vec![v.to_string()]
+            } else if v.starts_with('v') {
+                vec![format!("{name}-{v}"), v.to_string()]
+            } else {
+                vec![format!("{name}-v{v}"), format!("v{v}"), v.to_string()]
+            };
+            let mut last_err = None;
+            for tag in candidate_tags {
+                let spec = format!("{repo}@{tag}");
+                match resolve_github_release_asset(&spec, Some(name)) {
+                    Ok(found) => return Ok(found),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+        }
+        return resolve_github_release_asset(repo, Some(name));
     }
 
     Err(err(format!(
@@ -877,33 +916,14 @@ fn fetch_registry_index(registry_ref: &str) -> Result<RegistryIndex, CompilerErr
     serde_json::from_str(&raw).map_err(|e| err(format!("parse registry index JSON: {e}")))
 }
 
-fn resolve_github_release_asset(
-    gh_spec: &str,
+fn select_release_asset(
+    release: &JsonValue,
     preferred_name: Option<&str>,
-) -> Result<(String, Option<String>), CompilerError> {
-    let (repo, tag) = match gh_spec.split_once('@') {
-        Some((r, t)) => (r.trim(), Some(t.trim())),
-        None => (gh_spec.trim(), None),
-    };
-    if !repo.contains('/') {
-        return Err(err(format!(
-            "invalid github spec '{gh_spec}'; expected github:owner/repo[@tag]"
-        )));
-    }
-    let api_url = match tag {
-        Some(t) => format!("https://api.github.com/repos/{repo}/releases/tags/{t}"),
-        None => format!("https://api.github.com/repos/{repo}/releases/latest"),
-    };
-    let body = http_get_bytes(&api_url)?;
-    let release: JsonValue = serde_json::from_slice(&body)
-        .map_err(|e| err(format!("parse GitHub release JSON: {e}")))?;
-    let assets = release
-        .get("assets")
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| err(format!("GitHub release for '{gh_spec}' has no assets")))?;
-
+) -> Option<(String, String, Option<String>)> {
+    let assets = release.get("assets").and_then(JsonValue::as_array)?;
     let mut chosen: Option<(String, String)> = None;
     let mut sums_url: Option<String> = None;
+
     for asset in assets {
         let Some(name) = asset.get("name").and_then(JsonValue::as_str) else {
             continue;
@@ -919,20 +939,88 @@ fn resolve_github_release_asset(
         }
         if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
             let matches_pref = preferred_name.is_some_and(|p| name.contains(p));
-            if matches_pref || chosen.is_none() {
+            if matches_pref || (preferred_name.is_none() && chosen.is_none()) {
                 chosen = Some((name.to_string(), url.to_string()));
-                if matches_pref {
-                    break;
-                }
             }
         }
     }
 
-    let (asset_name, download_url) = chosen.ok_or_else(|| {
-        err(format!(
-            "no .tar.gz capability archive found in GitHub release '{gh_spec}'"
-        ))
-    })?;
+    let (asset_name, download_url) = chosen?;
+    Some((asset_name, download_url, sums_url))
+}
+
+fn select_release_asset_from_list(
+    releases: &[JsonValue],
+    preferred_name: Option<&str>,
+) -> Option<(String, String, Option<String>)> {
+    // Prefer newest non-draft, non-prerelease release that contains a matching tarball
+    // so non-capability crate releases (e.g. grapheme-ui `v0.6.1`) do not shadow `serve-v0.6.0`.
+    for release in releases {
+        if release
+            .get("draft")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+            || release
+                .get("prerelease")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(found) = select_release_asset(release, preferred_name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_github_release_asset(
+    gh_spec: &str,
+    preferred_name: Option<&str>,
+) -> Result<(String, Option<String>), CompilerError> {
+    let (repo, tag) = match gh_spec.split_once('@') {
+        Some((r, t)) => (r.trim(), Some(t.trim())),
+        None => (gh_spec.trim(), None),
+    };
+    if !repo.contains('/') {
+        return Err(err(format!(
+            "invalid github spec '{gh_spec}'; expected github:owner/repo[@tag]"
+        )));
+    }
+    let (asset_name, download_url, sums_url) = match tag {
+        Some(t) => {
+            let api_url = format!("https://api.github.com/repos/{repo}/releases/tags/{t}");
+            let body = http_get_bytes(&api_url)?;
+            let release: JsonValue = serde_json::from_slice(&body)
+                .map_err(|e| err(format!("parse GitHub release JSON: {e}")))?;
+            select_release_asset(&release, preferred_name)
+                .or_else(|| select_release_asset(&release, None))
+                .ok_or_else(|| {
+                    err(format!(
+                        "no .tar.gz capability archive found in GitHub release '{gh_spec}'"
+                    ))
+                })?
+        }
+        None => {
+            let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
+            let body = http_get_bytes(&api_url)?;
+            let releases: Vec<JsonValue> = serde_json::from_slice(&body)
+                .map_err(|e| err(format!("parse GitHub releases JSON: {e}")))?;
+            select_release_asset_from_list(&releases, preferred_name)
+                .or_else(|| {
+                    if preferred_name.is_some() {
+                        None
+                    } else {
+                        select_release_asset_from_list(&releases, None)
+                    }
+                })
+                .ok_or_else(|| {
+                    err(format!(
+                        "no GitHub release with a matching .tar.gz capability archive found in '{repo}'"
+                    ))
+                })?
+        }
+    };
 
     let mut sha = None;
     if let Some(sums) = sums_url
@@ -1085,6 +1173,21 @@ fn verify_optional_sha(
         )));
     }
     Ok(())
+}
+
+fn verify_remote_sha(
+    actual: &str,
+    expected: Option<&str>,
+    allow_unverified: bool,
+    label: &str,
+) -> Result<(), CompilerError> {
+    match expected.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(exp) => verify_optional_sha(actual, Some(exp), label),
+        None if allow_unverified => Ok(()),
+        None => Err(err(format!(
+            "refusing to install unverified remote archive '{label}': no SHA-256 checksum provided (pass --sha256 <hex>, publish a SHA256SUMS release asset, or pass --allow-unverified to bypass)"
+        ))),
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1481,6 +1584,7 @@ mod tests {
             spec: archive.display().to_string(),
             scope: InstallScope::Local,
             expected_sha256: Some("0000".repeat(16)),
+            allow_unverified: false,
             registry: None,
             json_output: false,
         };
@@ -1494,6 +1598,7 @@ mod tests {
             spec: archive.display().to_string(),
             scope: InstallScope::Local,
             expected_sha256: Some(good_sha.clone()),
+            allow_unverified: false,
             registry: None,
             json_output: false,
         };
@@ -1548,6 +1653,7 @@ mod tests {
             spec: "demo-cap@0.2.0".to_string(),
             scope: InstallScope::Local,
             expected_sha256: None,
+            allow_unverified: false,
             registry: Some(reg_path.display().to_string()),
             json_output: false,
         };
@@ -1562,5 +1668,56 @@ mod tests {
         assert!(lock_after.package.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn remote_sha_fails_closed_without_checksum_unless_opted_in() {
+        let err = verify_remote_sha("abc123", None, false, "https://example.com/pkg.tar.gz")
+            .expect_err("missing remote sha must fail closed")
+            .to_string();
+        assert!(err.contains("unverified remote archive"), "{err}");
+        assert!(err.contains("--allow-unverified"), "{err}");
+
+        verify_remote_sha("abc123", None, true, "https://example.com/pkg.tar.gz")
+            .expect("--allow-unverified opts out");
+        verify_remote_sha(
+            "abc123",
+            Some("ABC123"),
+            false,
+            "https://example.com/pkg.tar.gz",
+        )
+        .expect("matching digest succeeds");
+    }
+
+    #[test]
+    fn github_release_selection_skips_unrelated_releases_and_keeps_sha256sums() {
+        let releases = vec![
+            json!({
+                "tag_name": "v0.6.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": []
+            }),
+            json!({
+                "tag_name": "serve-v0.6.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "grapheme-serve-0.6.0.tar.gz",
+                        "browser_download_url": "https://example.com/grapheme-serve-0.6.0.tar.gz"
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "browser_download_url": "https://example.com/SHA256SUMS"
+                    }
+                ]
+            }),
+        ];
+        let (name, url, sums) =
+            select_release_asset_from_list(&releases, Some("serve")).expect("finds serve release");
+        assert_eq!(name, "grapheme-serve-0.6.0.tar.gz");
+        assert_eq!(url, "https://example.com/grapheme-serve-0.6.0.tar.gz");
+        assert_eq!(sums.as_deref(), Some("https://example.com/SHA256SUMS"));
     }
 }
