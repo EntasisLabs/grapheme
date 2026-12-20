@@ -22,6 +22,9 @@ pub struct PolicyGuard {
     /// Canonical/normalized directory roots permitted for host `fs.*` reads.
     /// Empty means `fs.read` is denied (fail-closed).
     pub allowed_fs_read_roots: Vec<PathBuf>,
+    /// Canonical/normalized directory roots permitted for host `fs.write_*` writes.
+    /// Empty means `fs.write` is denied (fail-closed).
+    pub allowed_fs_write_roots: Vec<PathBuf>,
     /// Canonical/normalized directory roots permitted for host `fs.watch`.
     /// Empty means `fs.watch` is denied (fail-closed).
     pub allowed_fs_watch_roots: Vec<PathBuf>,
@@ -33,8 +36,8 @@ pub struct PolicyGuard {
 
 impl PolicyGuard {
     /// Construct a fail-closed `PolicyGuard` from capability grant strings
-    /// (e.g. `net.listen:127.0.0.1:*`, `fs.read:./`, `fs.watch:./routes`,
-    /// `compiler.compile`, `exec.native`).
+    /// (e.g. `net.listen:127.0.0.1:*`, `fs.read:./`, `fs.write:./out`,
+    /// `fs.watch:./routes`, `compiler.compile`, `exec.native`).
     pub fn from_grants(project_root: &Path, grants: &[String]) -> Self {
         let mut guard = Self {
             project_root: Some(canonicalize_or_normalize(project_root)),
@@ -62,6 +65,17 @@ impl PolicyGuard {
                 if !root.is_empty() {
                     guard
                         .allowed_fs_read_roots
+                        .push(resolve_grant_root(project_root, root));
+                }
+            } else if trimmed == "fs.write" {
+                guard
+                    .allowed_fs_write_roots
+                    .push(resolve_grant_root(project_root, "."));
+            } else if let Some(root) = trimmed.strip_prefix("fs.write:") {
+                let root = root.trim();
+                if !root.is_empty() {
+                    guard
+                        .allowed_fs_write_roots
                         .push(resolve_grant_root(project_root, root));
                 }
             } else if trimmed == "fs.watch" {
@@ -116,7 +130,16 @@ impl PolicyGuard {
                 let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
                     RuntimeError::RuntimeError("policy: missing fs path arg".to_string())
                 })?;
+                if path.starts_with("package:") {
+                    return Ok(());
+                }
                 self.check_fs_read(Path::new(path)).map(|_| ())
+            }
+            ("fs", "write_file" | "write_base64") => {
+                let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                    RuntimeError::RuntimeError("policy: missing fs write path arg".to_string())
+                })?;
+                self.check_fs_write(Path::new(path)).map(|_| ())
             }
             ("fs", "watch") => {
                 let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
@@ -172,6 +195,18 @@ impl PolicyGuard {
             path.to_path_buf()
         };
         check_path_under_roots(&candidate, &self.allowed_fs_read_roots, "fs.read")
+    }
+
+    /// Verify that `path` stays inside one of `allowed_fs_write_roots`.
+    pub fn check_fs_write(&self, path: &Path) -> Result<PathBuf, RuntimeError> {
+        let candidate = if path.is_relative()
+            && let Some(root) = self.project_root.as_ref()
+        {
+            root.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        check_path_under_roots(&candidate, &self.allowed_fs_write_roots, "fs.write")
     }
 
     /// Verify that `path` stays inside one of `allowed_fs_watch_roots`.
@@ -429,6 +464,21 @@ fn canonicalize_or_normalize(path: &Path) -> PathBuf {
             other => normalized.push(other.as_os_str()),
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Canonicalize the deepest existing ancestor so non-existent write targets
+        // resolve symlinks (e.g. macOS /var -> /private/var or symlinked parent dirs)
+        // consistently with allowed roots.
+        let mut anc = normalized.as_path();
+        while let Some(parent) = anc.parent() {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent)
+                && let Ok(tail) = normalized.strip_prefix(parent)
+            {
+                return canon_parent.join(tail);
+            }
+            anc = parent;
+        }
+    }
     normalized
 }
 
@@ -549,6 +599,7 @@ mod tests {
         let default_guard = PolicyGuard::default();
         assert!(default_guard.check_listen("127.0.0.1:4173").is_err());
         assert!(default_guard.check_fs_read(Path::new("/tmp")).is_err());
+        assert!(default_guard.check_fs_write(Path::new("/tmp/a")).is_err());
         assert!(default_guard.check_fs_watch(Path::new("/tmp")).is_err());
         assert!(default_guard.check_compiler_compile().is_err());
         assert!(default_guard.check_native_exec().is_err());
@@ -559,6 +610,7 @@ mod tests {
             &[
                 "net.listen:127.0.0.1:*".to_string(),
                 "fs.read:./".to_string(),
+                "fs.write:./out".to_string(),
                 "fs.watch:./routes".to_string(),
                 "compiler.compile".to_string(),
             ],
@@ -569,6 +621,17 @@ mod tests {
         assert!(guard.check_listen("0.0.0.0:4173").is_err());
         assert!(guard.check_fs_read(&root.join("routes/index.gr")).is_ok());
         assert!(guard.check_fs_read(&root.join("../etc/passwd")).is_err());
+        assert!(
+            guard
+                .check_fs_write(&root.join("out/docs/index.html"))
+                .is_ok()
+        );
+        assert!(guard.check_fs_write(&root.join("routes/index.gr")).is_err());
+        assert!(
+            guard
+                .check_fs_write(&root.join("out/../escape.txt"))
+                .is_err()
+        );
         assert!(guard.check_fs_watch(&root.join("routes")).is_ok());
         assert!(guard.check_fs_watch(&root.join("public")).is_err());
         assert!(guard.check_compiler_compile().is_ok());

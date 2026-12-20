@@ -24,9 +24,9 @@ use grapheme_runtime::{
     CapabilityCall, CapabilityRuntimeKind, HostCallError, HttpRequest, HttpResponse,
     HttpServeConfig, LoadedCapabilityMount, ModuleAbi, PolicyGuard, ResolvedModuleCall,
     WasixBackend, base64_encode, check_required_grants, discover_installed_capabilities,
-    fs_list_dir, fs_read_base64, fs_read_file, fs_stat, host_primitive_capability_catalog_json,
-    host_primitive_module_manifests, load_capability_manifest, net_http_serve,
-    resolve_capability_manifest_path_versioned,
+    fs_list_dir, fs_read_base64, fs_read_file, fs_stat, fs_write_base64, fs_write_file,
+    host_primitive_capability_catalog_json, host_primitive_module_manifests,
+    load_capability_manifest, net_http_serve, resolve_capability_manifest_path_versioned,
 };
 use grapheme_sdk::GraphemeEngine;
 use serde::{Deserialize, Serialize};
@@ -741,12 +741,24 @@ fn intercept_mount_call(
         ("fs", "read_base64") => Some(handle_fs_read_base64(env, &call.args)),
         ("fs", "list_dir") => Some(handle_fs_list_dir(env, &call.args)),
         ("fs", "stat") => Some(handle_fs_stat(env, &call.args)),
+        ("fs", "write_file") => Some(handle_fs_write_file(env, &call.args)),
+        ("fs", "write_base64") => Some(handle_fs_write_base64(env, &call.args)),
         ("compiler", "compile") => Some(handle_compiler_compile(env, &call.args)),
         ("compiler", "eval_store") => Some(handle_compiler_eval_store(env, &call.args)),
         ("compiler", "invoke_action") => Some(handle_compiler_invoke_action(env, &call.args)),
         ("net", "http_serve") => Some(handle_net_http_serve(env, &call.args)),
         _ => None,
     }
+}
+
+fn attach_pass(mut value: JsonValue, args: &JsonValue) -> JsonValue {
+    if let Some(pass) = args.get("pass")
+        && !pass.is_null()
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("pass".to_string(), pass.clone());
+    }
+    value
 }
 
 fn resolve_project_path(env: &MountRuntimeEnv, raw: &str) -> PathBuf {
@@ -789,14 +801,19 @@ fn handle_fs_read_file(
         let resolved = resolve_package_asset_path(env, pkg_rel)?;
         let content = fs::read_to_string(&resolved)
             .map_err(|e| HostCallError::Fatal(format!("read package asset '{pkg_rel}': {e}")))?;
-        return Ok(json!({
-            "path": resolved.display().to_string(),
-            "bytes": content.len(),
-            "content": content,
-        }));
+        return Ok(attach_pass(
+            json!({
+                "path": resolved.display().to_string(),
+                "bytes": content.len(),
+                "content": content,
+            }),
+            args,
+        ));
     }
     let target = resolve_project_path(env, path);
-    fs_read_file(&env.policy_guard, &target).map_err(|e| HostCallError::Fatal(e.to_string()))
+    fs_read_file(&env.policy_guard, &target)
+        .map(|val| attach_pass(val, args))
+        .map_err(|e| HostCallError::Fatal(e.to_string()))
 }
 
 fn handle_fs_read_base64(
@@ -811,14 +828,55 @@ fn handle_fs_read_base64(
         let resolved = resolve_package_asset_path(env, pkg_rel)?;
         let bytes = fs::read(&resolved)
             .map_err(|e| HostCallError::Fatal(format!("read package asset '{pkg_rel}': {e}")))?;
-        return Ok(json!({
-            "path": resolved.display().to_string(),
-            "bytes": bytes.len(),
-            "content_base64": base64_encode(&bytes),
-        }));
+        return Ok(attach_pass(
+            json!({
+                "path": resolved.display().to_string(),
+                "bytes": bytes.len(),
+                "content_base64": base64_encode(&bytes),
+            }),
+            args,
+        ));
     }
     let target = resolve_project_path(env, path);
-    fs_read_base64(&env.policy_guard, &target).map_err(|e| HostCallError::Fatal(e.to_string()))
+    fs_read_base64(&env.policy_guard, &target)
+        .map(|val| attach_pass(val, args))
+        .map_err(|e| HostCallError::Fatal(e.to_string()))
+}
+
+fn handle_fs_write_file(
+    env: &MountRuntimeEnv,
+    args: &JsonValue,
+) -> Result<JsonValue, HostCallError> {
+    let path = args
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("fs.write_file requires 'path'".into()))?;
+    let content = args
+        .get("content")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("fs.write_file requires 'content'".into()))?;
+    let target = resolve_project_path(env, path);
+    fs_write_file(&env.policy_guard, &target, content)
+        .map(|val| attach_pass(val, args))
+        .map_err(|e| HostCallError::Fatal(e.to_string()))
+}
+
+fn handle_fs_write_base64(
+    env: &MountRuntimeEnv,
+    args: &JsonValue,
+) -> Result<JsonValue, HostCallError> {
+    let path = args
+        .get("path")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("fs.write_base64 requires 'path'".into()))?;
+    let content_base64 = args
+        .get("content_base64")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| HostCallError::Fatal("fs.write_base64 requires 'content_base64'".into()))?;
+    let target = resolve_project_path(env, path);
+    fs_write_base64(&env.policy_guard, &target, content_base64)
+        .map(|val| attach_pass(val, args))
+        .map_err(|e| HostCallError::Fatal(e.to_string()))
 }
 
 fn handle_fs_stat(env: &MountRuntimeEnv, args: &JsonValue) -> Result<JsonValue, HostCallError> {
@@ -830,16 +888,21 @@ fn handle_fs_stat(env: &MountRuntimeEnv, args: &JsonValue) -> Result<JsonValue, 
         let resolved = resolve_package_asset_path(env, pkg_rel)?;
         let meta = fs::metadata(&resolved)
             .map_err(|e| HostCallError::Fatal(format!("stat package asset '{pkg_rel}': {e}")))?;
-        return Ok(json!({
-            "path": resolved.display().to_string(),
-            "exists": true,
-            "is_file": meta.is_file(),
-            "is_dir": meta.is_dir(),
-            "bytes": meta.len(),
-        }));
+        return Ok(attach_pass(
+            json!({
+                "path": resolved.display().to_string(),
+                "exists": true,
+                "is_file": meta.is_file(),
+                "is_dir": meta.is_dir(),
+                "bytes": meta.len(),
+            }),
+            args,
+        ));
     }
     let target = resolve_project_path(env, path);
-    fs_stat(&env.policy_guard, &target).map_err(|e| HostCallError::Fatal(e.to_string()))
+    fs_stat(&env.policy_guard, &target)
+        .map(|val| attach_pass(val, args))
+        .map_err(|e| HostCallError::Fatal(e.to_string()))
 }
 
 fn handle_fs_list_dir(env: &MountRuntimeEnv, args: &JsonValue) -> Result<JsonValue, HostCallError> {
@@ -879,15 +942,19 @@ fn handle_fs_list_dir(env: &MountRuntimeEnv, args: &JsonValue) -> Result<JsonVal
                 }
             }
         }
-        return Ok(json!({
-            "path": base.display().to_string(),
-            "count": combined.len(),
-            "entries": combined,
-        }));
+        return Ok(attach_pass(
+            json!({
+                "path": base.display().to_string(),
+                "count": combined.len(),
+                "entries": combined,
+            }),
+            args,
+        ));
     }
 
     let target = resolve_project_path(env, path);
     fs_list_dir(&env.policy_guard, &target, recursive)
+        .map(|val| attach_pass(val, args))
         .map_err(|e| HostCallError::Fatal(e.to_string()))
 }
 
@@ -1157,22 +1224,46 @@ fn handle_compiler_eval_store(
         }));
     }
 
-    let snapshot = match session.mount(requested_glyph) {
-        Ok(s) => s,
+    let ui_glyph = if let Some(name) = requested_glyph {
+        compiled
+            .compilation
+            .mir
+            .ui_glyphs
+            .iter()
+            .find(|g| g.name == name)
+            .ok_or_else(|| format!("no UI glyph named '{name}'"))
+    } else if compiled.compilation.mir.ui_glyphs.len() == 1 {
+        Ok(&compiled.compilation.mir.ui_glyphs[0])
+    } else if compiled.compilation.mir.ui_glyphs.is_empty() {
+        Err("program defines no UI glyph".to_string())
+    } else {
+        let names: Vec<&str> = compiled
+            .compilation
+            .mir
+            .ui_glyphs
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        Err(format!(
+            "program defines multiple UI glyphs ({}); pass 'glyph'",
+            names.join(", ")
+        ))
+    };
+
+    let (glyph_name, store_name) = match ui_glyph {
+        Ok(g) => (g.name.clone(), g.store.clone()),
         Err(err) => {
             return Ok(json!({
                 "ok": false,
                 "stage": "mount",
                 "path": path_label,
-                "diagnostic": err.to_string(),
+                "diagnostic": err,
                 "pass": pass,
             }));
         }
     };
 
-    let store_state = session
-        .snapshot(&snapshot.store)
-        .unwrap_or_else(|_| json!({}));
+    let store_state = session.snapshot(&store_name).unwrap_or_else(|_| json!({}));
 
     let include_artifact = args
         .get("include_artifact")
@@ -1189,8 +1280,8 @@ fn handle_compiler_eval_store(
         "path": path_label,
         "artifact_id": compiled.artifact.artifact_id,
         "artifact": artifact_json,
-        "glyph": snapshot.glyph,
-        "store": snapshot.store,
+        "glyph": glyph_name,
+        "store": store_name,
         "state": store_state,
         "has_loader": has_loader,
         "loader": if has_loader { JsonValue::String(loader_candidate.to_string()) } else { JsonValue::Null },
@@ -1794,6 +1885,67 @@ glyph PostPage on PostState {
         assert_eq!(refused["status"], 403, "{refused}");
         assert_eq!(refused["refused"], true, "{refused}");
         assert_eq!(refused["reason"], "capability_refused", "{refused}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gr_capability_writes_files_under_fs_write_grant_and_fails_closed_without_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "grapheme_mount_fs_write_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("input.txt"), "hello from gr").expect("write input");
+
+        let entry_gr = r#"
+query Run($context: Any) {
+  fs.read_file(path: "input.txt", pass: { target: "out/copied.txt" })
+  |> fs.write_file(path: $state.pass.target, content: $state.content)
+}
+"#;
+        fs::write(dir.join("copy.gr"), entry_gr).expect("write copy.gr");
+        let manifest_path = dir.join("capability.json");
+        fs::write(
+            &manifest_path,
+            r#"{
+              "$schema": "grapheme.capability/v1",
+              "id": "copy",
+              "version": "0.1.0",
+              "runtime": { "kind": "gr", "entry_gr": "copy.gr" },
+              "cli": { "command": "copy", "entry": "Run" },
+              "grants": { "requires": ["fs.read", "fs.write"] }
+            }"#,
+        )
+        .expect("write manifest");
+
+        let loaded = load_capability_manifest(&manifest_path).expect("load");
+        let resolved_no_write = ResolvedCliCapability {
+            command: "copy".to_string(),
+            mount_key: "copy".to_string(),
+            loaded: loaded.clone(),
+            project_root: dir.clone(),
+            allow: vec!["fs.read:./".to_string()],
+            config: json!({}),
+        };
+        let err = execute_mounted_capability(resolved_no_write, &[])
+            .expect_err("missing fs.write must fail closed");
+        assert!(err.to_string().contains("fs.write"), "{err}");
+
+        let resolved_ok = ResolvedCliCapability {
+            command: "copy".to_string(),
+            mount_key: "copy".to_string(),
+            loaded,
+            project_root: dir.clone(),
+            allow: vec!["fs.read:./".to_string(), "fs.write:./out".to_string()],
+            config: json!({}),
+        };
+        execute_mounted_capability(resolved_ok, &[]).expect("copy capability succeeds");
+        assert_eq!(
+            fs::read_to_string(dir.join("out/copied.txt")).expect("read copied"),
+            "hello from gr"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -46,8 +46,8 @@ pub use host::{CapabilityCall, CapabilityHost, HostCallError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_primitives::{
     HttpRequest, HttpResponse, HttpServeConfig, base64_decode, base64_encode, fs_list_dir,
-    fs_read_base64, fs_read_file, fs_stat, host_primitive_capability_catalog_json,
-    host_primitive_module_manifests, net_http_serve,
+    fs_read_base64, fs_read_file, fs_stat, fs_write_base64, fs_write_file,
+    host_primitive_capability_catalog_json, host_primitive_module_manifests, net_http_serve,
 };
 pub use module_discovery::{
     DiscoveredWasmModule, MANIFEST_SCHEMA, WasmDiscoveryReport, WasmModuleManifest,
