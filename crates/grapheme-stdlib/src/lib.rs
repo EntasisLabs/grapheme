@@ -14,10 +14,12 @@
 
 pub mod capability;
 pub mod core;
+pub mod encode;
 pub mod envelope;
 pub mod json;
 pub mod registry;
 pub mod time;
+pub mod url;
 
 #[cfg(feature = "transforms")]
 pub mod csv;

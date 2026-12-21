@@ -53,6 +53,8 @@ pub fn core_v1_manifests() -> Vec<ModuleManifest> {
         module_html(),
         module_json(),
         module_time(),
+        module_url(),
+        module_encode(),
         module_csv(),
         module_yaml(),
         module_docs(),
@@ -189,6 +191,30 @@ fn module_time() -> ModuleManifest {
         entrypoint: "time.main".to_string(),
         exported_ops: exported_ops_for("time"),
         required_capabilities: vec!["time.clock".to_string()],
+        limits: limits_standard(),
+    }
+}
+
+fn module_url() -> ModuleManifest {
+    ModuleManifest {
+        module_id: "url".to_string(),
+        version: "1.0.0".to_string(),
+        abi: ModuleAbi::MirV1,
+        entrypoint: "url.main".to_string(),
+        exported_ops: exported_ops_for("url"),
+        required_capabilities: vec!["url.transform".to_string()],
+        limits: limits_standard(),
+    }
+}
+
+fn module_encode() -> ModuleManifest {
+    ModuleManifest {
+        module_id: "encode".to_string(),
+        version: "1.0.0".to_string(),
+        abi: ModuleAbi::MirV1,
+        entrypoint: "encode.main".to_string(),
+        exported_ops: exported_ops_for("encode"),
+        required_capabilities: vec!["encode.transform".to_string()],
         limits: limits_standard(),
     }
 }
@@ -473,6 +499,8 @@ mod tests {
         "html",
         "json",
         "time",
+        "url",
+        "encode",
         "csv",
         "yaml",
     ];

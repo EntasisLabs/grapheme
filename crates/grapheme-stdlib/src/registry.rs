@@ -1,4 +1,4 @@
-use crate::{core, json as json_mod, time};
+use crate::{core, encode, json as json_mod, time, url as url_mod};
 use serde_json::Value as JsonValue;
 
 #[cfg(any(feature = "http", feature = "net", feature = "web"))]
@@ -41,6 +41,14 @@ const REGISTERED_MODULES: &[RegisteredModule] = &[
     RegisteredModule {
         module_id: "time",
         handler: dispatch_time,
+    },
+    RegisteredModule {
+        module_id: "url",
+        handler: dispatch_url,
+    },
+    RegisteredModule {
+        module_id: "encode",
+        handler: dispatch_encode,
     },
     #[cfg(feature = "transforms")]
     RegisteredModule {
@@ -250,10 +258,16 @@ const CORE_OPS: &[RegisteredOp] = &[
     },
 ];
 
-const JSON_OPS: &[RegisteredOp] = &[RegisteredOp {
-    op: "parse",
-    handler: json_mod::parse,
-}];
+const JSON_OPS: &[RegisteredOp] = &[
+    RegisteredOp {
+        op: "parse",
+        handler: json_mod::parse,
+    },
+    RegisteredOp {
+        op: "stringify",
+        handler: json_mod::stringify,
+    },
+];
 
 const TIME_OPS: &[RegisteredOp] = &[
     RegisteredOp {
@@ -279,6 +293,60 @@ const TIME_OPS: &[RegisteredOp] = &[
     RegisteredOp {
         op: "diff",
         handler: time::diff,
+    },
+];
+
+const URL_OPS: &[RegisteredOp] = &[
+    RegisteredOp {
+        op: "encode",
+        handler: url_mod::encode,
+    },
+    RegisteredOp {
+        op: "decode",
+        handler: url_mod::decode,
+    },
+    RegisteredOp {
+        op: "query_stringify",
+        handler: url_mod::query_stringify,
+    },
+    RegisteredOp {
+        op: "query_parse",
+        handler: url_mod::query_parse,
+    },
+    RegisteredOp {
+        op: "build",
+        handler: url_mod::build,
+    },
+    RegisteredOp {
+        op: "parse",
+        handler: url_mod::parse,
+    },
+];
+
+const ENCODE_OPS: &[RegisteredOp] = &[
+    RegisteredOp {
+        op: "base64",
+        handler: encode::base64,
+    },
+    RegisteredOp {
+        op: "base64_decode",
+        handler: encode::base64_decode,
+    },
+    RegisteredOp {
+        op: "hex",
+        handler: encode::hex,
+    },
+    RegisteredOp {
+        op: "hex_decode",
+        handler: encode::hex_decode,
+    },
+    RegisteredOp {
+        op: "sha256",
+        handler: encode::sha256,
+    },
+    RegisteredOp {
+        op: "hmac_sha256",
+        handler: encode::hmac_sha256,
     },
 ];
 
@@ -321,6 +389,8 @@ pub fn is_registered_op(module: &str, op: &str) -> bool {
         "core" => CORE_OPS.iter().any(|entry| entry.op == op),
         "json" => JSON_OPS.iter().any(|entry| entry.op == op),
         "time" => TIME_OPS.iter().any(|entry| entry.op == op),
+        "url" => URL_OPS.iter().any(|entry| entry.op == op),
+        "encode" => ENCODE_OPS.iter().any(|entry| entry.op == op),
         #[cfg(feature = "transforms")]
         "html" => HTML_OPS.iter().any(|entry| entry.op == op),
         #[cfg(feature = "transforms")]
@@ -328,7 +398,10 @@ pub fn is_registered_op(module: &str, op: &str) -> bool {
         #[cfg(feature = "transforms")]
         "yaml" => YAML_OPS.iter().any(|entry| entry.op == op),
         #[cfg(feature = "http")]
-        "http" => matches!(op, "get" | "post"),
+        "http" => matches!(
+            op,
+            "get" | "post" | "put" | "patch" | "delete" | "head" | "request"
+        ),
         #[cfg(feature = "web")]
         "web" => matches!(
             op,
@@ -371,6 +444,8 @@ pub fn registered_ops_for_module(module: &str) -> Vec<&'static str> {
         "core" => CORE_OPS.iter().map(|entry| entry.op).collect(),
         "json" => JSON_OPS.iter().map(|entry| entry.op).collect(),
         "time" => TIME_OPS.iter().map(|entry| entry.op).collect(),
+        "url" => URL_OPS.iter().map(|entry| entry.op).collect(),
+        "encode" => ENCODE_OPS.iter().map(|entry| entry.op).collect(),
         #[cfg(feature = "transforms")]
         "html" => HTML_OPS.iter().map(|entry| entry.op).collect(),
         #[cfg(feature = "transforms")]
@@ -378,7 +453,7 @@ pub fn registered_ops_for_module(module: &str) -> Vec<&'static str> {
         #[cfg(feature = "transforms")]
         "yaml" => YAML_OPS.iter().map(|entry| entry.op).collect(),
         #[cfg(feature = "http")]
-        "http" => vec!["get", "post"],
+        "http" => vec!["get", "post", "put", "patch", "delete", "head", "request"],
         #[cfg(feature = "web")]
         "web" => vec![
             "duckduckgo",
@@ -430,14 +505,13 @@ fn dispatch_core(op: &str, args: &JsonValue) -> Option<JsonValue> {
 #[cfg(feature = "http")]
 fn dispatch_http(op: &str, args: &JsonValue) -> Option<JsonValue> {
     match op {
-        "get" => {
-            let req = HttpGetRequest::from_args(args);
-            Some(http::request("GET", &req.url, None))
-        }
-        "post" => {
-            let req = HttpPostRequest::from_args(args);
-            Some(http::request("POST", &req.url, req.body.as_ref()))
-        }
+        "get" => Some(http::call("GET", args)),
+        "post" => Some(http::call("POST", args)),
+        "put" => Some(http::call("PUT", args)),
+        "patch" => Some(http::call("PATCH", args)),
+        "delete" => Some(http::call("DELETE", args)),
+        "head" => Some(http::call("HEAD", args)),
+        "request" => Some(http::call("", args)),
         _ => None,
     }
 }
@@ -550,6 +624,14 @@ fn dispatch_time(op: &str, args: &JsonValue) -> Option<JsonValue> {
     dispatch_table(op, args, TIME_OPS)
 }
 
+fn dispatch_url(op: &str, args: &JsonValue) -> Option<JsonValue> {
+    dispatch_table(op, args, URL_OPS)
+}
+
+fn dispatch_encode(op: &str, args: &JsonValue) -> Option<JsonValue> {
+    dispatch_table(op, args, ENCODE_OPS)
+}
+
 #[cfg(feature = "transforms")]
 fn dispatch_csv(op: &str, args: &JsonValue) -> Option<JsonValue> {
     dispatch_table(op, args, CSV_OPS)
@@ -639,42 +721,6 @@ fn dispatch_table(op: &str, args: &JsonValue, ops: &[RegisteredOp]) -> Option<Js
     ops.iter()
         .find(|entry| entry.op == op)
         .map(|entry| (entry.handler)(args))
-}
-
-#[cfg(feature = "http")]
-#[derive(Debug, Clone)]
-struct HttpGetRequest {
-    url: String,
-}
-
-#[cfg(feature = "http")]
-impl HttpGetRequest {
-    fn from_args(args: &JsonValue) -> Self {
-        Self {
-            url: arg_str(args, "url").unwrap_or_default(),
-        }
-    }
-}
-
-#[cfg(feature = "http")]
-#[derive(Debug, Clone)]
-struct HttpPostRequest {
-    url: String,
-    body: Option<JsonValue>,
-}
-
-#[cfg(feature = "http")]
-impl HttpPostRequest {
-    fn from_args(args: &JsonValue) -> Self {
-        Self {
-            url: arg_str(args, "url").unwrap_or_default(),
-            body: args.get("body").cloned().or_else(|| {
-                args.get("__input")
-                    .and_then(|v| v.as_object())
-                    .and_then(|obj| obj.get("body").cloned())
-            }),
-        }
-    }
 }
 
 #[cfg(feature = "net")]
@@ -967,6 +1013,8 @@ mod tests {
         "html",
         "json",
         "time",
+        "url",
+        "encode",
         "csv",
         "yaml",
     ];
@@ -1000,17 +1048,13 @@ mod tests {
 
     #[cfg(feature = "http")]
     #[test]
-    fn http_post_request_reads_body_from_pipeline_input() {
-        let args = json!({
-            "url": "https://example.com",
-            "__input": {
-                "body": {"message": "ok"}
-            }
-        });
-
-        let req = HttpPostRequest::from_args(&args);
-        assert_eq!(req.url, "https://example.com");
-        assert!(req.body.is_some());
+    fn http_verbs_are_dispatched_and_validate_scheme() {
+        for op in ["get", "post", "put", "patch", "delete", "head"] {
+            let out = dispatch("http", op, &json!({ "url": "ftp://invalid.example" }))
+                .expect("http op should be registered");
+            assert_eq!(out["ok"], json!(false));
+            assert!(out["error"].as_str().unwrap().contains("http://"));
+        }
     }
 
     #[cfg(feature = "web")]
