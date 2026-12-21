@@ -1,18 +1,25 @@
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
+use std::path::PathBuf;
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 use std::sync::Mutex;
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 use std::time::Instant;
 
-use serde_json::{Value as JsonValue, json};
+use serde_json::Value as JsonValue;
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
+use serde_json::json;
 
 use crate::error::RuntimeError;
 use crate::module_registry::ResolvedModuleCall;
 
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 use wasmer::{Engine, Module};
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 use wasmer_types::ModuleHash;
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 use wasmer_wasix::{
     Pipe, is_wasi_module,
     runners::wasi::{RuntimeOrEngine, WasiRunner},
@@ -23,7 +30,7 @@ use wasmer_wasix::{
 ///
 /// This keeps the integration boundary explicit while the MIR interpreter
 /// remains the default runtime path.
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 pub struct WasixBackend {
     engine: Engine,
     runtime: tokio::runtime::Runtime,
@@ -32,14 +39,50 @@ pub struct WasixBackend {
     timing_stats: Mutex<TimingStats>,
 }
 
-#[cfg(feature = "wasix-runtime")]
+/// Windows stub for [`WasixBackend`]. Wasmer 7.4's Cranelift backend and
+/// `wasmer-vm`'s `corosensei` do not support Windows / Windows ARM64, so
+/// Windows builds omit Wasmer and fail closed with a clear diagnostic when a
+/// WASI/Wasm module is invoked.
+#[cfg(all(feature = "wasix-runtime", target_os = "windows"))]
+#[derive(Debug, Default)]
+pub struct WasixBackend;
+
+#[cfg(all(feature = "wasix-runtime", target_os = "windows"))]
+impl WasixBackend {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn validate_environment(&self) -> Result<(), RuntimeError> {
+        Err(RuntimeError::RuntimeError(
+            "WASI/WASIX module execution is not yet supported on Windows (wasmer cranelift backend does not support Windows)"
+                .to_string(),
+        ))
+    }
+
+    pub fn execute_call(
+        &self,
+        wasm_path: &Path,
+        call: &ResolvedModuleCall,
+        _args: &JsonValue,
+    ) -> Result<JsonValue, RuntimeError> {
+        Err(RuntimeError::RuntimeError(format!(
+            "WASI/WASIX module execution ({}.{} from '{}') is not yet supported on Windows (wasmer cranelift backend does not support Windows)",
+            call.module_id,
+            call.op,
+            wasm_path.display()
+        )))
+    }
+}
+
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 struct ModuleCache {
     max_modules: usize,
     modules: HashMap<PathBuf, Module>,
     order: VecDeque<PathBuf>,
 }
 
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl ModuleCache {
     fn new(max_modules: usize) -> Self {
         Self {
@@ -70,7 +113,7 @@ impl ModuleCache {
     }
 }
 
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 #[derive(Default)]
 struct TimingStats {
     calls: u64,
@@ -82,7 +125,7 @@ struct TimingStats {
     total_ms_max: u128,
 }
 
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl TimingStats {
     fn record(
         &mut self,
@@ -106,7 +149,7 @@ impl TimingStats {
     }
 }
 
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl WasixBackend {
     pub fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -248,13 +291,14 @@ impl WasixBackend {
     }
 }
 
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl Default for WasixBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl Drop for WasixBackend {
     fn drop(&mut self) {
         if !self.timing_enabled {
@@ -283,7 +327,7 @@ impl Drop for WasixBackend {
     }
 }
 
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 fn normalize_host_envelope(raw: JsonValue) -> JsonValue {
     if raw.as_object().is_some_and(|obj| {
         obj.contains_key("data") && obj.contains_key("meta") && obj.contains_key("error")
@@ -306,7 +350,7 @@ fn normalize_host_envelope(raw: JsonValue) -> JsonValue {
     })
 }
 
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 fn read_cache_max_modules() -> usize {
     std::env::var("GRAPHEME_WASIX_CACHE_MAX_MODULES")
         .ok()
@@ -314,7 +358,7 @@ fn read_cache_max_modules() -> usize {
         .unwrap_or(8)
 }
 
-#[cfg(feature = "wasix-runtime")]
+#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 fn read_timing_enabled() -> bool {
     std::env::var("GRAPHEME_RUNTIME_TIMING")
         .ok()
