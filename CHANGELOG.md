@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-21
+
+Every publishable workspace crate is **0.14.1**. Intra-workspace dependency requirements match. The VS Code extension is **0.14.1** (not published to a marketplace).
+
+This is a compatible patch of 0.14.0 that switches the WASI/Wasm backend to Wasmtime for full native Windows x64 and ARM64 support (including `grapheme serve`), adds the pure-Rust UTC `time` stdlib module (`time.{now, unix, parse, format, add, diff}`), adds policy-gated filesystem write host primitives (`fs.write_file`, `fs.write_base64`), and fixes parameterized views and `slot`s in `compiler.eval_store`. Publish all ten crates in one pass via `./scripts/publish-crates.sh`, then tag `v0.14.1` to publish prebuilt CLI binaries (6 platforms), `grapheme-lsp` binaries (6 platforms), the VS Code VSIX, and `SHA256SUMS`.
+
+### Added
+
+- **Pure-Rust UTC `time` stdlib module (`import time from "grapheme/time"`) (#88).** Added always-on, zero-dependency `time.now`, `time.unix` (`s`, `ms`, `us`, `ns`), `time.parse` (ISO 8601 / RFC 3339 dates, datetimes, fractional seconds, timezone offsets, and epoch values), `time.format` (Unicode `yyyy-MM-dd` / `HH:mm:ss` and `strftime` `%Y-%m-%d` tokens), `time.add` (`weeks`, `days`, `hours`, `minutes`, `seconds`, `ms`), and `time.diff` across `grapheme-signatures`, `grapheme-stdlib`, `grapheme-runtime`, `grapheme-sdk`, and `grapheme-lsp` (native, `wasm32-wasip1`, and `wasm32-unknown-unknown`).
+- **Policy-gated `fs.write` host primitives and `fs.*` pass-through (#85).** Added `fs.write_file` and `fs.write_base64` (gated fail-closed by `fs.write:<path>` in `PolicyGuard`, creating missing parent directories inside the allowed root and canonicalizing the deepest existing ancestor for non-existent targets) plus optional `pass: Any` passthrough across host `fs.*` primitives so `.gr` build workflows (including `grapheme-lang.org`'s Python-free build) can read, compile, and write outputs safely.
+
+### Fixed
+
+- **Native Windows x64 & ARM64 WASI/Wasm execution via Wasmtime (#86, #88).** Replaced `wasmer` / `wasmer-wasix` in `grapheme-runtime`'s `WasixBackend` with `wasmtime 48.0` + `wasmtime-wasi 48.0` (WASI Preview 1, MSRV 1.95), enabling native Cranelift JIT execution of `.wasm` capabilities (such as `grapheme serve` / `serve_ssr.wasm`) and Stage B AOT containers across Linux, macOS, Windows x64 (`x86_64-pc-windows-msvc`), and Windows ARM64 (`aarch64-pc-windows-msvc`), with CI coverage on `windows-latest`.
+- **Parameterized views and slots in `compiler.eval_store` (#85).** Resolved `(glyph, store)` directly from compiled MIR `ui_glyphs` instead of calling `session.mount()` on unexpanded host views, allowing `grapheme serve` and `grapheme site-build` pages to use view parameters and `slot`s.
+
+### Changed
+
+- **README & GitHub Pages workflow (#84, #85).** Refreshed `README.md` for `0.14` (governed workflows, reactive UI, external capabilities, and `grapheme install serve`), and updated `.github/workflows/pages-site.yml` to build the `grapheme` CLI and include `wasm32-wasip1` for the Grapheme-driven site build.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.14.1 |
+| `grapheme-stdlib` | 0.14.1 |
+| `grapheme-aot-container` | 0.14.1 |
+| `grapheme-runtime` | 0.14.1 |
+| `grapheme-compiler` | 0.14.1 |
+| `grapheme-sdk` | 0.14.1 |
+| `grapheme-wasm` | 0.14.1 |
+| `grapheme-lsp` | 0.14.1 |
+| `grapheme-cli` | 0.14.1 |
+| `grapheme-artifact` | 0.14.1 |
+
 ## [0.14.0] - 2026-12-20
 
 Every publishable workspace crate is **0.14.0**. Intra-workspace dependency requirements match. The VS Code extension is **0.14.0** (not published to a marketplace).
