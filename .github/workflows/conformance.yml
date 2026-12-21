@@ -140,6 +140,38 @@ jobs:
 
       - name: Runtime Stage B Wasix multi-round tests
         run: |
+          cargo test -p grapheme-runtime --features wasix-runtime wasix_backend::tests
           cargo test -p grapheme-runtime --features wasix-runtime execute_aot_stage_b_direct_path_with_wasix_feature
           cargo test -p grapheme-runtime --features wasix-runtime execute_aot_stage_b_fulfills_host_capability_rounds
           cargo test -p grapheme-runtime --features wasix-runtime execute_aot_stage_b_wasix_multi_round_host_fulfillments
+
+  conformance-wasix-windows:
+    name: Conformance WASIX (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1,aarch64-pc-windows-msvc
+
+      - name: Cargo Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Stage B container wasm artifact
+        shell: bash
+        run: |
+          ./scripts/build-aot-container.sh
+          test -f crates/grapheme-aot-container/assets/grapheme-aot-container.wasm
+
+      - name: Runtime WASI backend & Stage B tests (Windows x64)
+        run: |
+          cargo test --locked -p grapheme-runtime --features wasix-runtime wasix_backend::tests
+          cargo test --locked -p grapheme-runtime --features wasix-runtime execute_aot_stage_b_direct_path_with_wasix_feature
+          cargo test --locked -p grapheme-runtime --features wasix-runtime execute_aot_stage_b_wasix_multi_round_host_fulfillments
+
+      - name: CLI Windows ARM64 compile check
+        run: |
+          cargo check --locked -p grapheme-cli --target aarch64-pc-windows-msvc

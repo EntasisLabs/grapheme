@@ -810,6 +810,127 @@ const JSON_PARSE_ARGS: &[ArgSpec] = &[ArgSpec {
     ty: ArgType::String,
     required: false,
 }];
+const TIME_NOW_ARGS: &[ArgSpec] = &[];
+const TIME_UNIX_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "unit",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+const TIME_PARSE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+];
+const TIME_FORMAT_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "format",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+const TIME_ADD_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "weeks",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "days",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "hours",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "minutes",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "seconds",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "ms",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "milliseconds",
+        ty: ArgType::Number,
+        required: false,
+    },
+];
+const TIME_DIFF_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "from",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "to",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "start",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "end",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "unit",
+        ty: ArgType::String,
+        required: false,
+    },
+];
 const CSV_TO_LIST_ARGS: &[ArgSpec] = &[ArgSpec {
     name: "text",
     ty: ArgType::String,
@@ -1739,6 +1860,54 @@ pub const OP_SPECS: &[OpSpec] = &[
         module: "json",
         op: "parse",
         args: JSON_PARSE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "time",
+        op: "now",
+        args: TIME_NOW_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "time",
+        op: "unix",
+        args: TIME_UNIX_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "time",
+        op: "parse",
+        args: TIME_PARSE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "time",
+        op: "format",
+        args: TIME_FORMAT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "time",
+        op: "add",
+        args: TIME_ADD_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "time",
+        op: "diff",
+        args: TIME_DIFF_ARGS,
         effect: SignatureEffect::Pure,
         input_schema_ref: None,
         output_schema_ref: None,
@@ -3175,8 +3344,149 @@ const MEDIA_TRANSCODE_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
     },
 ];
 
+const TIME_TIMESTAMP_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "iso",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "unix_s",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "unix_ms",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "year",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "month",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "day",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "hour",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "minute",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "second",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "millisecond",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "weekday",
+        ty: ArgType::String,
+        required: true,
+    },
+];
+
+const TIME_UNIX_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "value",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "unit",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "iso",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "unix_s",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "unix_ms",
+        ty: ArgType::Number,
+        required: true,
+    },
+];
+
+const TIME_FORMAT_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "format",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "iso",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "unix_s",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "unix_ms",
+        ty: ArgType::Number,
+        required: true,
+    },
+];
+
+const TIME_DIFF_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "value",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "unit",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "ms",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "seconds",
+        ty: ArgType::Number,
+        required: true,
+    },
+];
+
 pub fn op_output_object_fields(module: &str, op: &str) -> Option<&'static [ObjectFieldSpec]> {
     match (module, op) {
+        ("time", "now") | ("time", "parse") | ("time", "add") => Some(TIME_TIMESTAMP_OUTPUT_FIELDS),
+        ("time", "unix") => Some(TIME_UNIX_OUTPUT_FIELDS),
+        ("time", "format") => Some(TIME_FORMAT_OUTPUT_FIELDS),
+        ("time", "diff") => Some(TIME_DIFF_OUTPUT_FIELDS),
         ("core", "echo") => Some(CORE_MESSAGE_OUTPUT_FIELDS),
         ("core", "pack_state_data") => Some(CORE_STATE_DATA_OUTPUT_FIELDS),
         ("core", "eq") | ("core", "lt") | ("core", "gt") | ("core", "gte") | ("core", "lte") => {

@@ -2105,6 +2105,11 @@ fn module_search_guidance(module_id: &str) -> ModuleSearchGuidance {
             use_when: "You need file/text conversion or structured format transforms.",
             avoid_when: "You need network search or database transactions.",
         },
+        "time" => ModuleSearchGuidance {
+            summary: "UTC clock, timestamp parsing, formatting, arithmetic, and diff helpers.",
+            use_when: "You need current UTC time, Unix epochs, ISO 8601 parsing/formatting, or date math.",
+            avoid_when: "You need external scheduling or network time protocols.",
+        },
         "secrets" => ModuleSearchGuidance {
             summary: "Secret handling and signing-oriented capability flows.",
             use_when: "You need governed secret retrieval or signing operations.",
@@ -3701,5 +3706,94 @@ query NeedsHostParity {
                 })
             });
         assert_eq!(host_calls, Some(1));
+    }
+
+    #[test]
+    fn time_module_end_to_end_pipeline() {
+        let engine = GraphemeEngine::builder().build();
+
+        // 1. parse -> add -> format pipeline using $state.date
+        let fmt_source = r#"
+import time from "grapheme/time"
+
+query FormatNextWeek {
+    time.parse(text: $state.date)
+    |> time.add(days: 7)
+    |> time.format(format: "yyyy-MM-dd")
+}
+"#;
+        let formatted = engine
+            .execute_source_with_initial_state(
+                fmt_source,
+                Some(serde_json::json!({ "date": "2026-12-21" })),
+            )
+            .expect("format pipeline should execute");
+        assert_eq!(
+            formatted
+                .final_state
+                .get("current")
+                .and_then(|v| v.get("text"))
+                .and_then(|v| v.as_str()),
+            Some("2026-12-28")
+        );
+
+        // 2. now -> unix(unit: "ms")
+        let now_source = r#"
+import time from "grapheme/time"
+
+query NowUnixMs {
+    time.now()
+    |> time.unix(unit: "ms")
+}
+"#;
+        let now_ms = engine
+            .execute_source(now_source)
+            .expect("now/unix pipeline should execute");
+        assert_eq!(
+            now_ms
+                .final_state
+                .get("current")
+                .and_then(|v| v.get("unit"))
+                .and_then(|v| v.as_str()),
+            Some("ms")
+        );
+        assert!(
+            now_ms
+                .final_state
+                .get("current")
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                > 1_700_000_000_000
+        );
+
+        // 3. diff(unit: "seconds")
+        let diff_source = r#"
+import time from "grapheme/time"
+
+query DiffSeconds {
+    time.parse(text: "2026-12-21T00:00:00Z")
+    |> time.diff(to: "2026-12-21T01:30:00Z", unit: "seconds")
+}
+"#;
+        let diff_out = engine
+            .execute_source(diff_source)
+            .expect("diff pipeline should execute");
+        assert_eq!(
+            diff_out
+                .final_state
+                .get("current")
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.as_i64()),
+            Some(5400)
+        );
+        assert_eq!(
+            diff_out
+                .final_state
+                .get("current")
+                .and_then(|v| v.get("unit"))
+                .and_then(|v| v.as_str()),
+            Some("seconds")
+        );
     }
 }
