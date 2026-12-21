@@ -52,6 +52,7 @@ pub fn core_v1_manifests() -> Vec<ModuleManifest> {
         module_core(),
         module_html(),
         module_json(),
+        module_time(),
         module_csv(),
         module_yaml(),
         module_docs(),
@@ -176,6 +177,18 @@ fn module_json() -> ModuleManifest {
         entrypoint: "json.main".to_string(),
         exported_ops: exported_ops_for("json"),
         required_capabilities: vec!["json.transform".to_string()],
+        limits: limits_standard(),
+    }
+}
+
+fn module_time() -> ModuleManifest {
+    ModuleManifest {
+        module_id: "time".to_string(),
+        version: "1.0.0".to_string(),
+        abi: ModuleAbi::MirV1,
+        entrypoint: "time.main".to_string(),
+        exported_ops: exported_ops_for("time"),
+        required_capabilities: vec!["time.clock".to_string()],
         limits: limits_standard(),
     }
 }
@@ -459,6 +472,7 @@ mod tests {
         "surreal",
         "html",
         "json",
+        "time",
         "csv",
         "yaml",
     ];

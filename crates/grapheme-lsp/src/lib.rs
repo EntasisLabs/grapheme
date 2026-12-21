@@ -1176,6 +1176,12 @@ fn signature_summary(spec: &OpSpec) -> &'static str {
         ("json", "parse") => "Parses JSON text into a structured JSON value.",
         ("csv", "to_list") => "Parses CSV text with headers into row objects.",
         ("yaml", "to_json") => "Parses YAML text and converts it to JSON.",
+        ("time", "now") => "Returns the current UTC timestamp with ISO 8601 and Unix epoch fields.",
+        ("time", "unix") => "Returns a Unix epoch value in s, ms, us, or ns.",
+        ("time", "parse") => "Parses an ISO 8601 / RFC 3339 date/time string into a UTC timestamp object.",
+        ("time", "format") => "Formats a UTC timestamp with Unicode (yyyy-MM-dd) or strftime (%Y-%m-%d) tokens.",
+        ("time", "add") => "Adds signed weeks, days, hours, minutes, seconds, or ms to a UTC timestamp.",
+        ("time", "diff") => "Computes the signed difference between two timestamps in the requested unit.",
         _ => "Operation from shared signature registry.",
     }
 }

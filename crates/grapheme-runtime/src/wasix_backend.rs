@@ -1,88 +1,46 @@
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
-use std::path::PathBuf;
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
-use std::sync::Mutex;
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use serde_json::Value as JsonValue;
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
-use serde_json::json;
+use serde_json::{Value as JsonValue, json};
+use wasmtime::{Engine, InstancePre, Linker, Module, Store};
+use wasmtime_wasi::p1::{self, WasiP1Ctx};
+use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
+use wasmtime_wasi::{I32Exit, WasiCtxBuilder};
 
 use crate::error::RuntimeError;
 use crate::module_registry::ResolvedModuleCall;
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
-use wasmer::{Engine, Module};
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
-use wasmer_types::ModuleHash;
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
-use wasmer_wasix::{
-    Pipe, is_wasi_module,
-    runners::wasi::{RuntimeOrEngine, WasiRunner},
-    virtual_fs::{AsyncReadExt, AsyncWriteExt},
-};
-
-/// Placeholder for the upcoming Wasmer WASIX-backed execution engine.
+/// Default maximum bytes buffered from a WASI module's stdout (64 MiB).
 ///
-/// This keeps the integration boundary explicit while the MIR interpreter
-/// remains the default runtime path.
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
+/// `MemoryOutputPipe` grows lazily from an empty buffer up to this ceiling, so
+/// normal small JSON envelopes pay no upfront allocation while large SSR/HTML
+/// responses are never truncated.
+const DEFAULT_MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Cross-platform Wasmtime WASI Preview 1 execution backend.
+///
+/// Runs sandboxed `wasm32-wasip1` modules (such as `serve_ssr.wasm` and Stage B
+/// AOT containers) across Linux, macOS, and Windows (x64 & ARM64) using only
+/// in-memory stdin/stdout/stderr pipes and zero host filesystem or network
+/// access.
 pub struct WasixBackend {
     engine: Engine,
-    runtime: tokio::runtime::Runtime,
+    linker: Linker<WasiP1Ctx>,
     module_cache: Mutex<ModuleCache>,
+    max_stdout_bytes: usize,
     timing_enabled: bool,
     timing_stats: Mutex<TimingStats>,
 }
 
-/// Windows stub for [`WasixBackend`]. Wasmer 7.4's Cranelift backend and
-/// `wasmer-vm`'s `corosensei` do not support Windows / Windows ARM64, so
-/// Windows builds omit Wasmer and fail closed with a clear diagnostic when a
-/// WASI/Wasm module is invoked.
-#[cfg(all(feature = "wasix-runtime", target_os = "windows"))]
-#[derive(Debug, Default)]
-pub struct WasixBackend;
-
-#[cfg(all(feature = "wasix-runtime", target_os = "windows"))]
-impl WasixBackend {
-    pub fn new() -> Self {
-        Self
-    }
-
-    pub fn validate_environment(&self) -> Result<(), RuntimeError> {
-        Err(RuntimeError::RuntimeError(
-            "WASI/WASIX module execution is not yet supported on Windows (wasmer cranelift backend does not support Windows)"
-                .to_string(),
-        ))
-    }
-
-    pub fn execute_call(
-        &self,
-        wasm_path: &Path,
-        call: &ResolvedModuleCall,
-        _args: &JsonValue,
-    ) -> Result<JsonValue, RuntimeError> {
-        Err(RuntimeError::RuntimeError(format!(
-            "WASI/WASIX module execution ({}.{} from '{}') is not yet supported on Windows (wasmer cranelift backend does not support Windows)",
-            call.module_id,
-            call.op,
-            wasm_path.display()
-        )))
-    }
-}
-
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 struct ModuleCache {
     max_modules: usize,
-    modules: HashMap<PathBuf, Module>,
+    modules: HashMap<PathBuf, Arc<InstancePre<WasiP1Ctx>>>,
     order: VecDeque<PathBuf>,
 }
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl ModuleCache {
     fn new(max_modules: usize) -> Self {
         Self {
@@ -92,11 +50,11 @@ impl ModuleCache {
         }
     }
 
-    fn get(&self, path: &Path) -> Option<Module> {
+    fn get(&self, path: &Path) -> Option<Arc<InstancePre<WasiP1Ctx>>> {
         self.modules.get(path).cloned()
     }
 
-    fn insert(&mut self, path: PathBuf, module: Module) {
+    fn insert(&mut self, path: PathBuf, module: Arc<InstancePre<WasiP1Ctx>>) {
         if self.max_modules == 0 {
             return;
         }
@@ -113,7 +71,6 @@ impl ModuleCache {
     }
 }
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 #[derive(Default)]
 struct TimingStats {
     calls: u64,
@@ -125,7 +82,6 @@ struct TimingStats {
     total_ms_max: u128,
 }
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl TimingStats {
     fn record(
         &mut self,
@@ -149,26 +105,24 @@ impl TimingStats {
     }
 }
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl WasixBackend {
     pub fn new() -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("init tokio runtime for wasix backend");
+        let engine = Engine::default();
+        let mut linker: Linker<WasiP1Ctx> = Linker::new(&engine);
+        p1::add_to_linker_sync(&mut linker, |ctx| ctx)
+            .expect("register WASI preview1 imports for wasmtime backend");
 
         Self {
-            engine: Engine::default(),
-            runtime,
+            engine,
+            linker,
             module_cache: Mutex::new(ModuleCache::new(read_cache_max_modules())),
+            max_stdout_bytes: read_max_stdout_bytes(),
             timing_enabled: read_timing_enabled(),
             timing_stats: Mutex::new(TimingStats::default()),
         }
     }
 
     pub fn validate_environment(&self) -> Result<(), RuntimeError> {
-        // This is intentionally conservative for now; we only verify that the
-        // feature is enabled and dependency wiring compiles.
         Ok(())
     }
 
@@ -179,7 +133,7 @@ impl WasixBackend {
         args: &JsonValue,
     ) -> Result<JsonValue, RuntimeError> {
         let started = Instant::now();
-        let (module, cache_hit) = self.load_module(wasm_path)?;
+        let (instance_pre, cache_hit) = self.load_module(wasm_path)?;
 
         let after_module_prepare = Instant::now();
 
@@ -192,35 +146,55 @@ impl WasixBackend {
         let request_bytes = serde_json::to_vec(&request)
             .map_err(|e| RuntimeError::RuntimeError(format!("serialize wasix request: {e}")))?;
 
-        let (mut stdin_tx, stdin_rx) = Pipe::channel();
-        self.runtime
-            .block_on(async { stdin_tx.write_all(&request_bytes).await })
-            .map_err(|e| RuntimeError::RuntimeError(format!("write wasm stdin: {e}")))?;
-        drop(stdin_tx);
+        let stdin = MemoryInputPipe::new(request_bytes);
+        let stdout = MemoryOutputPipe::new(self.max_stdout_bytes);
+        let stderr = MemoryOutputPipe::new(MAX_STDERR_BYTES);
 
-        let (stdout_tx, mut stdout_rx) = Pipe::channel();
+        let wasi_ctx = WasiCtxBuilder::new()
+            .arg(&call.module_id)
+            .stdin(stdin)
+            .stdout(stdout.clone())
+            .stderr(stderr.clone())
+            .build_p1();
 
         {
-            let mut runner = WasiRunner::new();
-            runner
-                .with_stdin(Box::new(stdin_rx))
-                .with_stdout(Box::new(stdout_tx));
+            let mut store = Store::new(&self.engine, wasi_ctx);
+            let instance = instance_pre
+                .instantiate(&mut store)
+                .map_err(|e| RuntimeError::RuntimeError(format!("instantiate wasm module: {e}")))?;
+            let start = instance
+                .get_typed_func::<(), ()>(&mut store, "_start")
+                .map_err(|e| RuntimeError::RuntimeError(format!("resolve wasm _start: {e}")))?;
 
-            runner
-                .run_wasm(
-                    RuntimeOrEngine::Engine(self.engine.clone()),
-                    &call.module_id,
-                    module,
-                    ModuleHash::random(),
-                )
-                .map_err(|e| RuntimeError::RuntimeError(format!("run wasm module: {e}")))?;
+            if let Err(err) = start.call(&mut store, ()) {
+                if let Some(exit) = err.downcast_ref::<I32Exit>() {
+                    if exit.0 != 0 {
+                        let stderr_bytes = stderr.contents();
+                        let detail = String::from_utf8_lossy(&stderr_bytes);
+                        let detail = detail.trim();
+                        return Err(RuntimeError::RuntimeError(if detail.is_empty() {
+                            format!("run wasm module: exited with status {}", exit.0)
+                        } else {
+                            format!("run wasm module: exited with status {}: {detail}", exit.0)
+                        }));
+                    }
+                } else {
+                    let stderr_bytes = stderr.contents();
+                    let detail = String::from_utf8_lossy(&stderr_bytes);
+                    let detail = detail.trim();
+                    return Err(RuntimeError::RuntimeError(if detail.is_empty() {
+                        format!("run wasm module: {err}")
+                    } else {
+                        format!("run wasm module: {err} (stderr: {detail})")
+                    }));
+                }
+            }
         }
 
         let after_run = Instant::now();
 
-        let mut stdout = String::new();
-        self.runtime
-            .block_on(async { stdout_rx.read_to_string(&mut stdout).await })
+        let stdout_bytes = stdout.contents();
+        let stdout_text = String::from_utf8(stdout_bytes.to_vec())
             .map_err(|e| RuntimeError::RuntimeError(format!("read wasm stdout: {e}")))?;
 
         let finished = Instant::now();
@@ -236,7 +210,7 @@ impl WasixBackend {
             }
         }
 
-        let trimmed = stdout.trim();
+        let trimmed = stdout_text.trim();
         if trimmed.is_empty() {
             return Ok(JsonValue::Null);
         }
@@ -247,7 +221,10 @@ impl WasixBackend {
         }
     }
 
-    fn load_module(&self, wasm_path: &Path) -> Result<(Module, bool), RuntimeError> {
+    fn load_module(
+        &self,
+        wasm_path: &Path,
+    ) -> Result<(Arc<InstancePre<WasiP1Ctx>>, bool), RuntimeError> {
         {
             let cache = self
                 .module_cache
@@ -277,6 +254,10 @@ impl WasixBackend {
             )));
         }
 
+        let instance_pre = Arc::new(self.linker.instantiate_pre(&module).map_err(|e| {
+            RuntimeError::RuntimeError(format!("link wasm module '{}': {e}", wasm_path.display()))
+        })?);
+
         let mut cache = self
             .module_cache
             .lock()
@@ -286,19 +267,17 @@ impl WasixBackend {
             return Ok((existing, true));
         }
 
-        cache.insert(wasm_path.to_path_buf(), module.clone());
-        Ok((module, false))
+        cache.insert(wasm_path.to_path_buf(), instance_pre.clone());
+        Ok((instance_pre, false))
     }
 }
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl Default for WasixBackend {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 impl Drop for WasixBackend {
     fn drop(&mut self) {
         if !self.timing_enabled {
@@ -327,7 +306,13 @@ impl Drop for WasixBackend {
     }
 }
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
+fn is_wasi_module(module: &Module) -> bool {
+    let has_wasi_import = module
+        .imports()
+        .any(|import| matches!(import.module(), "wasi_snapshot_preview1" | "wasi_unstable"));
+    has_wasi_import && module.get_export("_start").is_some()
+}
+
 fn normalize_host_envelope(raw: JsonValue) -> JsonValue {
     if raw.as_object().is_some_and(|obj| {
         obj.contains_key("data") && obj.contains_key("meta") && obj.contains_key("error")
@@ -350,7 +335,6 @@ fn normalize_host_envelope(raw: JsonValue) -> JsonValue {
     })
 }
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
 fn read_cache_max_modules() -> usize {
     std::env::var("GRAPHEME_WASIX_CACHE_MAX_MODULES")
         .ok()
@@ -358,10 +342,154 @@ fn read_cache_max_modules() -> usize {
         .unwrap_or(8)
 }
 
-#[cfg(all(feature = "wasix-runtime", not(target_os = "windows")))]
+fn read_max_stdout_bytes() -> usize {
+    std::env::var("GRAPHEME_WASIX_MAX_STDOUT_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_STDOUT_BYTES)
+}
+
 fn read_timing_enabled() -> bool {
     std::env::var("GRAPHEME_RUNTIME_TIMING")
         .ok()
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module_manifest::ModuleAbi;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    fn temp_wasm_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "grapheme-wasmtime-{label}-{}-{nanos}.wasm",
+            std::process::id()
+        ))
+    }
+
+    fn test_call(module_id: &str, op: &str, wasm_path: &Path) -> ResolvedModuleCall {
+        ResolvedModuleCall {
+            module_id: module_id.to_string(),
+            op: op.to_string(),
+            abi: ModuleAbi::WasixV1,
+            wasm_path: Some(wasm_path.to_path_buf()),
+            generation_id: None,
+            content_hash: None,
+        }
+    }
+
+    #[test]
+    fn backend_is_send_and_sync() {
+        assert_send_sync::<WasixBackend>();
+    }
+
+    #[test]
+    fn executes_wasi_p1_stdin_to_stdout_and_handles_exit_zero() {
+        // Minimal WASI P1 module that reads stdin (JSON request), verifies it
+        // received non-empty input, writes a JSON envelope to stdout, and exits
+        // cleanly via proc_exit(0).
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "fd_read"
+                    (func $fd_read (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit"
+                    (func $proc_exit (param i32)))
+                (memory 1)
+                (export "memory" (memory 0))
+                ;; iov for stdin read at offset 0: ptr=256, len=256
+                (data (i32.const 0) "\00\01\00\00\00\01\00\00")
+                ;; JSON payload at offset 64: {"ok":true,"echo":1} (20 bytes)
+                (data (i32.const 64) "{\"ok\":true,\"echo\":1}")
+                ;; iov for stdout write at offset 16: ptr=64, len=20
+                (data (i32.const 16) "\40\00\00\00\14\00\00\00")
+                (func $_start
+                    (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 32)))
+                    (if (i32.eqz (i32.load (i32.const 32)))
+                        (then (call $proc_exit (i32.const 9)))
+                    )
+                    (drop (call $fd_write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 36)))
+                    (call $proc_exit (i32.const 0))
+                )
+                (export "_start" (func $_start))
+            )"#,
+        )
+        .expect("compile WAT");
+
+        let path = temp_wasm_path("ok");
+        std::fs::write(&path, wasm).expect("write wasm");
+
+        let backend = WasixBackend::new();
+        backend.validate_environment().expect("validate");
+        let call = test_call("demo", "ping", &path);
+
+        // Run twice to exercise both cold compile and warm cache hit.
+        for _ in 0..2 {
+            let out = backend
+                .execute_call(&path, &call, &json!({ "hello": "windows" }))
+                .expect("execute WASI module");
+            assert_eq!(out["data"]["ok"], json!(true));
+            assert_eq!(out["data"]["echo"], json!(1));
+            assert_eq!(out["error"], JsonValue::Null);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_non_wasi_module() {
+        let wasm = wat::parse_str(r#"(module (func (export "add") (result i32) (i32.const 42)))"#)
+            .expect("compile non-WASI WAT");
+        let path = temp_wasm_path("non-wasi");
+        std::fs::write(&path, wasm).expect("write wasm");
+
+        let backend = WasixBackend::new();
+        let call = test_call("demo", "add", &path);
+        let err = backend
+            .execute_call(&path, &call, &json!({}))
+            .expect_err("non-WASI module should be rejected");
+        assert!(
+            matches!(err, RuntimeError::ArtifactCompatibilityError(_)),
+            "expected ArtifactCompatibilityError, got {err:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn surfaces_nonzero_proc_exit_as_runtime_error() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+                (memory 1)
+                (export "memory" (memory 0))
+                (func $_start (call $proc_exit (i32.const 7)))
+                (export "_start" (func $_start))
+            )"#,
+        )
+        .expect("compile failing WAT");
+        let path = temp_wasm_path("exit-7");
+        std::fs::write(&path, wasm).expect("write wasm");
+
+        let backend = WasixBackend::new();
+        let call = test_call("demo", "fail", &path);
+        let err = backend
+            .execute_call(&path, &call, &json!({}))
+            .expect_err("non-zero exit should fail");
+        assert!(
+            err.to_string().contains("exited with status 7"),
+            "unexpected error message: {err}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
 }
