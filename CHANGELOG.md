@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-21
+
+Every publishable workspace crate is **0.14.1**. Intra-workspace dependency requirements match. The VS Code extension is **0.14.1** (not published to a marketplace).
+
+This is a compatible patch of 0.14.0 that adds policy-gated filesystem write host primitives (`fs.write_file`, `fs.write_base64`), fixes parameterized views and `slot`s in `compiler.eval_store`, and gates Wasmer off Windows so prebuilt Windows x64 and Windows ARM64 CLI release binaries build cleanly. Publish all ten crates in one pass via `./scripts/publish-crates.sh`, then tag `v0.14.1` to publish prebuilt CLI binaries (6 platforms), `grapheme-lsp` binaries (6 platforms), the VS Code VSIX, and `SHA256SUMS`.
+
+### Added
+
+- **Policy-gated `fs.write` host primitives and `fs.*` pass-through (#85).** Added `fs.write_file` and `fs.write_base64` (gated fail-closed by `fs.write:<path>` in `PolicyGuard`, creating missing parent directories inside the allowed root and canonicalizing the deepest existing ancestor for non-existent targets) plus optional `pass: Any` passthrough across host `fs.*` primitives so `.gr` build workflows (including `grapheme-lang.org`'s Python-free build) can read, compile, and write outputs safely.
+
+### Fixed
+
+- **Windows x64 & ARM64 CLI release builds (#86).** Scoped Wasmer/WASIX optional dependencies in `grapheme-runtime` to `cfg(not(target_os = "windows"))` (avoiding `wasmer-compiler-cranelift`'s Windows `compile_error!` and `corosensei`'s `aarch64-pc-windows-msvc` unsupported-target error) with a clean fail-closed Windows `WasixBackend` diagnostic stub. Linux and macOS keep full Wasmer Cranelift WASIX support unchanged.
+- **Parameterized views and slots in `compiler.eval_store` (#85).** Resolved `(glyph, store)` directly from compiled MIR `ui_glyphs` instead of calling `session.mount()` on unexpanded host views, allowing `grapheme serve` and `grapheme site-build` pages to use view parameters and `slot`s.
+
+### Changed
+
+- **README & GitHub Pages workflow (#84, #85).** Refreshed `README.md` for `0.14` (governed workflows, reactive UI, external capabilities, and `grapheme install serve`), and updated `.github/workflows/pages-site.yml` to build the `grapheme` CLI and include `wasm32-wasip1` for the Grapheme-driven site build.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.14.1 |
+| `grapheme-stdlib` | 0.14.1 |
+| `grapheme-aot-container` | 0.14.1 |
+| `grapheme-runtime` | 0.14.1 |
+| `grapheme-compiler` | 0.14.1 |
+| `grapheme-sdk` | 0.14.1 |
+| `grapheme-wasm` | 0.14.1 |
+| `grapheme-lsp` | 0.14.1 |
+| `grapheme-cli` | 0.14.1 |
+| `grapheme-artifact` | 0.14.1 |
+
 ## [0.14.0] - 2026-12-20
 
 Every publishable workspace crate is **0.14.0**. Intra-workspace dependency requirements match. The VS Code extension is **0.14.0** (not published to a marketplace).
