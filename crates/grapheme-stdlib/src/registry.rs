@@ -1,4 +1,4 @@
-use crate::{core, json as json_mod};
+use crate::{core, json as json_mod, time};
 use serde_json::Value as JsonValue;
 
 #[cfg(any(feature = "http", feature = "net", feature = "web"))]
@@ -37,6 +37,10 @@ const REGISTERED_MODULES: &[RegisteredModule] = &[
     RegisteredModule {
         module_id: "json",
         handler: dispatch_json,
+    },
+    RegisteredModule {
+        module_id: "time",
+        handler: dispatch_time,
     },
     #[cfg(feature = "transforms")]
     RegisteredModule {
@@ -251,6 +255,33 @@ const JSON_OPS: &[RegisteredOp] = &[RegisteredOp {
     handler: json_mod::parse,
 }];
 
+const TIME_OPS: &[RegisteredOp] = &[
+    RegisteredOp {
+        op: "now",
+        handler: time::now,
+    },
+    RegisteredOp {
+        op: "unix",
+        handler: time::unix,
+    },
+    RegisteredOp {
+        op: "parse",
+        handler: time::parse,
+    },
+    RegisteredOp {
+        op: "format",
+        handler: time::format,
+    },
+    RegisteredOp {
+        op: "add",
+        handler: time::add,
+    },
+    RegisteredOp {
+        op: "diff",
+        handler: time::diff,
+    },
+];
+
 #[cfg(feature = "transforms")]
 const CSV_OPS: &[RegisteredOp] = &[RegisteredOp {
     op: "to_list",
@@ -289,6 +320,7 @@ pub fn is_registered_op(module: &str, op: &str) -> bool {
     match module {
         "core" => CORE_OPS.iter().any(|entry| entry.op == op),
         "json" => JSON_OPS.iter().any(|entry| entry.op == op),
+        "time" => TIME_OPS.iter().any(|entry| entry.op == op),
         #[cfg(feature = "transforms")]
         "html" => HTML_OPS.iter().any(|entry| entry.op == op),
         #[cfg(feature = "transforms")]
@@ -338,6 +370,7 @@ pub fn registered_ops_for_module(module: &str) -> Vec<&'static str> {
     match module {
         "core" => CORE_OPS.iter().map(|entry| entry.op).collect(),
         "json" => JSON_OPS.iter().map(|entry| entry.op).collect(),
+        "time" => TIME_OPS.iter().map(|entry| entry.op).collect(),
         #[cfg(feature = "transforms")]
         "html" => HTML_OPS.iter().map(|entry| entry.op).collect(),
         #[cfg(feature = "transforms")]
@@ -511,6 +544,10 @@ fn dispatch_html(op: &str, args: &JsonValue) -> Option<JsonValue> {
 
 fn dispatch_json(op: &str, args: &JsonValue) -> Option<JsonValue> {
     dispatch_table(op, args, JSON_OPS)
+}
+
+fn dispatch_time(op: &str, args: &JsonValue) -> Option<JsonValue> {
+    dispatch_table(op, args, TIME_OPS)
 }
 
 #[cfg(feature = "transforms")]
@@ -929,6 +966,7 @@ mod tests {
         "surreal",
         "html",
         "json",
+        "time",
         "csv",
         "yaml",
     ];

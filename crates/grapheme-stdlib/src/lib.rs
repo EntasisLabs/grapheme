@@ -17,6 +17,7 @@ pub mod core;
 pub mod envelope;
 pub mod json;
 pub mod registry;
+pub mod time;
 
 #[cfg(feature = "transforms")]
 pub mod csv;
