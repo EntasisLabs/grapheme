@@ -12,7 +12,6 @@ import {
 
 let client: LanguageClient | undefined;
 let statusBarItem: vscode.StatusBarItem | undefined;
-let runnerTerminal: vscode.Terminal | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
@@ -36,14 +35,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.window.onDidChangeActiveTextEditor(() => updateStatusBarVisibility()),
   );
   updateStatusBarVisibility();
-
-  context.subscriptions.push(
-    vscode.window.onDidCloseTerminal((closed) => {
-      if (closed === runnerTerminal) {
-        runnerTerminal = undefined;
-      }
-    }),
-  );
 
   // Register CLI & CodeLens commands before starting LSP so they always work.
   context.subscriptions.push(
@@ -177,23 +168,28 @@ async function runGraphemeCli(subcommand: "verify" | "test" | "run", filterName?
     args.push("--filter", filterName.trim());
   }
 
-  const cwd = vscode.workspace.getWorkspaceFolder(editor.document.uri)?.uri.fsPath ?? path.dirname(filePath);
-  if (!runnerTerminal) {
-    runnerTerminal = vscode.window.createTerminal({ name: "Grapheme", cwd });
-  }
-  runnerTerminal.show(true);
-  runnerTerminal.sendText(formatShellCommand(cliBin, args), true);
-}
+  const workspaceFolder = vscode.workspace.getWorkspaceFolder(editor.document.uri);
+  const cwd = workspaceFolder?.uri.fsPath ?? path.dirname(filePath);
+  const label = filterName
+    ? `grapheme ${subcommand} (${filterName})`
+    : `grapheme ${subcommand}`;
 
-function formatShellCommand(bin: string, args: string[]): string {
-  const quote = (value: string): string => {
-    if (process.platform === "win32") {
-      return `"${value.replace(/"/g, '\\"')}"`;
-    }
-    return `'${value.replace(/'/g, "'\\''")}'`;
+  // Use ProcessExecution with an explicit argv array so paths/filters are passed
+  // directly to the OS with no shell string interpolation across platforms.
+  const task = new vscode.Task(
+    { type: "grapheme", subcommand },
+    workspaceFolder ?? vscode.TaskScope.Workspace,
+    label,
+    "Grapheme",
+    new vscode.ProcessExecution(cliBin, args, { cwd }),
+  );
+  task.presentationOptions = {
+    reveal: vscode.TaskRevealKind.Always,
+    panel: vscode.TaskPanelKind.Shared,
+    clear: true,
+    focus: false,
   };
-  const safeBin = /[\s"'()]/.test(bin) ? quote(bin) : bin;
-  return [safeBin, ...args.map(quote)].join(" ");
+  await vscode.tasks.executeTask(task);
 }
 
 async function resolveLspBinary(context: vscode.ExtensionContext): Promise<string> {
