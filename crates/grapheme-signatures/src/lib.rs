@@ -494,20 +494,139 @@ const IO_LIST_DIR_ARGS: &[ArgSpec] = &[ArgSpec {
     required: false,
 }];
 
-const HTTP_GET_ARGS: &[ArgSpec] = &[ArgSpec {
-    name: "url",
-    ty: ArgType::String,
-    required: true,
-}];
-const HTTP_POST_ARGS: &[ArgSpec] = &[
+const HTTP_GET_ARGS: &[ArgSpec] = &[
     ArgSpec {
         name: "url",
         ty: ArgType::String,
         required: true,
     },
     ArgSpec {
+        name: "params",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "headers",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "bearer",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "basic",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "timeout_ms",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "parse_json",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+const HTTP_BODY_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "url",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "params",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "headers",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "bearer",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "basic",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
         name: "body",
         ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "form",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "timeout_ms",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "parse_json",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+const HTTP_REQUEST_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "method",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "url",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "params",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "headers",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "bearer",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "basic",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "body",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "form",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "timeout_ms",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "parse_json",
+        ty: ArgType::Boolean,
         required: false,
     },
 ];
@@ -810,6 +929,159 @@ const JSON_PARSE_ARGS: &[ArgSpec] = &[ArgSpec {
     ty: ArgType::String,
     required: false,
 }];
+const JSON_STRINGIFY_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "pretty",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+const URL_ENCODE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "component",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+const URL_DECODE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "plus_as_space",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+const URL_QUERY_STRINGIFY_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "params",
+    ty: ArgType::Object,
+    required: false,
+}];
+const URL_QUERY_PARSE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "query",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+const URL_BUILD_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "base",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "url",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "path",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "params",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ArgSpec {
+        name: "fragment",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+const URL_PARSE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "url",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+const ENCODE_BASE64_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "url_safe",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ArgSpec {
+        name: "no_pad",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+const ENCODE_TEXT_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+const ENCODE_HMAC_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "key",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::String,
+        required: false,
+    },
+];
 const TIME_NOW_ARGS: &[ArgSpec] = &[];
 const TIME_UNIX_ARGS: &[ArgSpec] = &[
     ArgSpec {
@@ -1627,7 +1899,47 @@ pub const OP_SPECS: &[OpSpec] = &[
     OpSpec {
         module: "http",
         op: "post",
-        args: HTTP_POST_ARGS,
+        args: HTTP_BODY_ARGS,
+        effect: SignatureEffect::Network,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "http",
+        op: "put",
+        args: HTTP_BODY_ARGS,
+        effect: SignatureEffect::Network,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "http",
+        op: "patch",
+        args: HTTP_BODY_ARGS,
+        effect: SignatureEffect::Network,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "http",
+        op: "delete",
+        args: HTTP_BODY_ARGS,
+        effect: SignatureEffect::Network,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "http",
+        op: "head",
+        args: HTTP_GET_ARGS,
+        effect: SignatureEffect::Network,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "http",
+        op: "request",
+        args: HTTP_REQUEST_ARGS,
         effect: SignatureEffect::Network,
         input_schema_ref: None,
         output_schema_ref: None,
@@ -1860,6 +2172,110 @@ pub const OP_SPECS: &[OpSpec] = &[
         module: "json",
         op: "parse",
         args: JSON_PARSE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "json",
+        op: "stringify",
+        args: JSON_STRINGIFY_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "url",
+        op: "encode",
+        args: URL_ENCODE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "url",
+        op: "decode",
+        args: URL_DECODE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "url",
+        op: "query_stringify",
+        args: URL_QUERY_STRINGIFY_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "url",
+        op: "query_parse",
+        args: URL_QUERY_PARSE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "url",
+        op: "build",
+        args: URL_BUILD_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "url",
+        op: "parse",
+        args: URL_PARSE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "encode",
+        op: "base64",
+        args: ENCODE_BASE64_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "encode",
+        op: "base64_decode",
+        args: ENCODE_TEXT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "encode",
+        op: "hex",
+        args: ENCODE_TEXT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "encode",
+        op: "hex_decode",
+        args: ENCODE_TEXT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "encode",
+        op: "sha256",
+        args: ENCODE_TEXT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "encode",
+        op: "hmac_sha256",
+        args: ENCODE_HMAC_ARGS,
         effect: SignatureEffect::Pure,
         input_schema_ref: None,
         output_schema_ref: None,
@@ -2442,13 +2858,28 @@ const HTTP_RESPONSE_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
         required: true,
     },
     ObjectFieldSpec {
+        name: "ok",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
         name: "status_line",
         ty: ArgType::String,
         required: false,
     },
     ObjectFieldSpec {
+        name: "headers",
+        ty: ArgType::Object,
+        required: false,
+    },
+    ObjectFieldSpec {
         name: "body",
         ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "json",
+        ty: ArgType::Any,
         required: false,
     },
     ObjectFieldSpec {
@@ -3481,8 +3912,110 @@ const TIME_DIFF_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
     },
 ];
 
+const URL_QUERY_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[ObjectFieldSpec {
+    name: "query",
+    ty: ArgType::String,
+    required: true,
+}];
+
+const URL_PARAMS_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[ObjectFieldSpec {
+    name: "params",
+    ty: ArgType::Object,
+    required: true,
+}];
+
+const URL_BUILD_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[ObjectFieldSpec {
+    name: "url",
+    ty: ArgType::String,
+    required: true,
+}];
+
+const URL_PARSE_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "url",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "scheme",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "host",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "port",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "path",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "query",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "params",
+        ty: ArgType::Object,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "fragment",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const ENCODE_DECODE_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "bytes",
+        ty: ArgType::Array,
+        required: true,
+    },
+];
+
+const ENCODE_DIGEST_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "hex",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "base64",
+        ty: ArgType::String,
+        required: true,
+    },
+];
+
 pub fn op_output_object_fields(module: &str, op: &str) -> Option<&'static [ObjectFieldSpec]> {
     match (module, op) {
+        (
+            "http",
+            "get" | "post" | "put" | "patch" | "delete" | "head" | "request",
+        ) => Some(HTTP_RESPONSE_OUTPUT_FIELDS),
+        ("json", "stringify")
+        | ("url", "encode")
+        | ("url", "decode")
+        | ("encode", "base64")
+        | ("encode", "hex") => Some(CORE_TEXT_OUTPUT_FIELDS),
+        ("url", "query_stringify") => Some(URL_QUERY_OUTPUT_FIELDS),
+        ("url", "query_parse") => Some(URL_PARAMS_OUTPUT_FIELDS),
+        ("url", "build") => Some(URL_BUILD_OUTPUT_FIELDS),
+        ("url", "parse") => Some(URL_PARSE_OUTPUT_FIELDS),
+        ("encode", "base64_decode") | ("encode", "hex_decode") => Some(ENCODE_DECODE_OUTPUT_FIELDS),
+        ("encode", "sha256") | ("encode", "hmac_sha256") => Some(ENCODE_DIGEST_OUTPUT_FIELDS),
         ("time", "now") | ("time", "parse") | ("time", "add") => Some(TIME_TIMESTAMP_OUTPUT_FIELDS),
         ("time", "unix") => Some(TIME_UNIX_OUTPUT_FIELDS),
         ("time", "format") => Some(TIME_FORMAT_OUTPUT_FIELDS),
@@ -3519,8 +4052,6 @@ pub fn op_output_object_fields(module: &str, op: &str) -> Option<&'static [Objec
         ("websearch", "search") => Some(WEB_PROVIDER_SEARCH_OUTPUT_FIELDS),
         ("websearch", "research_materials") => Some(WEBSEARCH_MATERIALS_OUTPUT_FIELDS),
         ("websearch", "research_report") => Some(WEBSEARCH_REPORT_OUTPUT_FIELDS),
-
-        ("http", "get") | ("http", "post") => Some(HTTP_RESPONSE_OUTPUT_FIELDS),
 
         ("tcp", "connect") => Some(TCP_CONNECT_OUTPUT_FIELDS),
         ("tcp", "send") => Some(TCP_SEND_OUTPUT_FIELDS),

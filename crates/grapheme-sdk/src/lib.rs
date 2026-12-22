@@ -2110,6 +2110,16 @@ fn module_search_guidance(module_id: &str) -> ModuleSearchGuidance {
             use_when: "You need current UTC time, Unix epochs, ISO 8601 parsing/formatting, or date math.",
             avoid_when: "You need external scheduling or network time protocols.",
         },
+        "url" => ModuleSearchGuidance {
+            summary: "URL percent-encoding, query string building/parsing, and URL composition.",
+            use_when: "You need to encode query parameters, build API URLs, or parse URL components.",
+            avoid_when: "You need to execute network requests directly (use http.*).",
+        },
+        "encode" => ModuleSearchGuidance {
+            summary: "Base64, hex, SHA-256, and HMAC-SHA256 encoding and digest helpers.",
+            use_when: "You need auth headers, webhook signatures, content digests, or text encoding.",
+            avoid_when: "You need asymmetric cryptography or secret vault management.",
+        },
         "secrets" => ModuleSearchGuidance {
             summary: "Secret handling and signing-oriented capability flows.",
             use_when: "You need governed secret retrieval or signing operations.",
@@ -3796,4 +3806,122 @@ query DiffSeconds {
             Some("seconds")
         );
     }
+
+    #[test]
+    fn batch1_http_url_encode_json_end_to_end() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let engine = GraphemeEngine::builder().build();
+
+        // 1. url.encode -> url.decode + url.build + url.parse
+        let url_source = r#"
+import url from "grapheme/url"
+
+query BuildLokiUrl {
+    url.build(
+        base: "https://loki.local",
+        path: "/loki/api/v1/query_range",
+        params: {
+            query: "{app=\"api\"} |= \"error\"",
+            since: "15m",
+            limit: 100
+        }
+    )
+    |> url.parse()
 }
+"#;
+        let url_out = engine
+            .execute_source(url_source)
+            .expect("url build/parse pipeline should execute");
+        assert_eq!(
+            url_out.final_state["current"]["path"],
+            serde_json::json!("/loki/api/v1/query_range")
+        );
+        assert_eq!(
+            url_out.final_state["current"]["params"]["since"],
+            serde_json::json!("15m")
+        );
+
+        // 2. encode.base64 / hmac_sha256 / json.stringify
+        let enc_source = r#"
+import encode from "grapheme/encode"
+import json from "grapheme/json"
+
+query SignPayload {
+    json.stringify(value: { ok: true, count: 3 })
+    |> encode.hmac_sha256(key: "secret")
+}
+"#;
+        let enc_out = engine
+            .execute_source(enc_source)
+            .expect("json.stringify -> encode.hmac_sha256 should execute");
+        assert_eq!(
+            enc_out.final_state["current"]["hex"]
+                .as_str()
+                .map(|s| s.len()),
+            Some(64)
+        );
+
+        // 3. Real HTTP GET with encoded params + json.parse + core.get_path (Loki shape)
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"status":"success","data":{"result":[{"stream":{"app":"api"},"values":[["1","boom"]]}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            req
+        });
+
+        let loki_source = r#"
+import http from "grapheme/http"
+import json from "grapheme/json"
+import core from "grapheme/core"
+
+query QueryLoki {
+    http.get(
+        url: "{$state.base}/loki/api/v1/query_range",
+        params: {
+            query: $state.logql,
+            end: $state.end,
+            since: "15m",
+            limit: 100
+        }
+    )
+    |> json.parse(text: $state.body)
+    |> core.get_path(path: "data.result")
+}
+"#;
+        let loki_out = engine
+            .execute_source_with_initial_state(
+                loki_source,
+                Some(serde_json::json!({
+                    "base": format!("http://{addr}"),
+                    "logql": r#"{app="api"} |= "error""#,
+                    "end": "1797873523000000000"
+                })),
+            )
+            .expect("Loki http.get pipeline should execute");
+
+        let raw_req = handle.join().expect("server thread");
+        assert!(
+            raw_req.contains("query=%7Bapp%3D%22api%22%7D%20%7C%3D%20%22error%22"),
+            "expected encoded LogQL query param, got: {raw_req}"
+        );
+        assert!(raw_req.contains("limit=100"));
+        assert!(raw_req.contains("since=15m"));
+        assert_eq!(
+            loki_out.final_state["current"][0]["stream"]["app"],
+            serde_json::json!("api")
+        );
+    }
+}
+

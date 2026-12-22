@@ -110,7 +110,7 @@ impl PolicyGuard {
 
     pub fn check(&self, call: &ResolvedModuleCall, args: &JsonValue) -> Result<(), RuntimeError> {
         match (call.module_id.as_str(), call.op.as_str()) {
-            ("http", "get") | ("http", "post") => self.check_http(args),
+            ("http", _) => self.check_http(args),
             ("tcp", "connect") => self.check_tcp(args),
             ("smtp", "send_mail") | ("email", "smtp") | ("email", "gmail") => self.check_smtp(args),
             ("secrets", "get_secret_handle") | ("secrets", "sign_request") => {
