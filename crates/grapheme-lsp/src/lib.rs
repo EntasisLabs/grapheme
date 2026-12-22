@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use grapheme_signatures::{
     ArgType, HOST_ENVELOPE_SCHEMA, OpSpec, find_op_spec, host_envelope_output_fields,
@@ -59,8 +59,20 @@ impl Backend {
 
     async fn validate_and_publish(&self, uri: Url, text: String) {
         let roots = self.workspace_roots.lock().await.clone();
+        let open_docs = self.documents.lock().await.clone();
         let (mounted_elements, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
-        let diagnostics = diagnostics_for_source(&text, mounted_elements, mounted_caps);
+        let root_paths: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|url| url.to_file_path().ok())
+            .collect();
+        let diagnostics = diagnostics_for_source_at(
+            &text,
+            uri.to_file_path().ok(),
+            &open_docs,
+            &root_paths,
+            mounted_elements,
+            mounted_caps,
+        );
 
         self.client
             .publish_diagnostics(uri, diagnostics, None)
@@ -1174,23 +1186,43 @@ fn signature_summary(spec: &OpSpec) -> &'static str {
     match (spec.module, spec.op) {
         ("html", "to_md") => "Converts HTML input to Markdown text.",
         ("json", "parse") => "Parses JSON text into a structured JSON value.",
-        ("json", "stringify") => "Serializes a JSON value to a compact or pretty-printed JSON string.",
+        ("json", "stringify") => {
+            "Serializes a JSON value to a compact or pretty-printed JSON string."
+        }
         ("csv", "to_list") => "Parses CSV text with headers into row objects.",
         ("yaml", "to_json") => "Parses YAML text and converts it to JSON.",
-        ("http", "get") => "Sends an HTTP GET request with optional encoded params, headers, auth, and timeout.",
-        ("http", "post") => "Sends an HTTP POST request with optional JSON body or form data, params, headers, and auth.",
-        ("http", "put") => "Sends an HTTP PUT request with optional JSON body or form data, params, headers, and auth.",
-        ("http", "patch") => "Sends an HTTP PATCH request with optional JSON body or form data, params, headers, and auth.",
-        ("http", "delete") => "Sends an HTTP DELETE request with optional params, headers, auth, and body.",
+        ("http", "get") => {
+            "Sends an HTTP GET request with optional encoded params, headers, auth, and timeout."
+        }
+        ("http", "post") => {
+            "Sends an HTTP POST request with optional JSON body or form data, params, headers, and auth."
+        }
+        ("http", "put") => {
+            "Sends an HTTP PUT request with optional JSON body or form data, params, headers, and auth."
+        }
+        ("http", "patch") => {
+            "Sends an HTTP PATCH request with optional JSON body or form data, params, headers, and auth."
+        }
+        ("http", "delete") => {
+            "Sends an HTTP DELETE request with optional params, headers, auth, and body."
+        }
         ("http", "head") => "Sends an HTTP HEAD request with optional params, headers, and auth.",
-        ("http", "request") => "Sends an HTTP request with an explicit method, params, headers, auth, and body/form.",
+        ("http", "request") => {
+            "Sends an HTTP request with an explicit method, params, headers, auth, and body/form."
+        }
         ("url", "encode") => "Percent-encodes text according to RFC 3986.",
         ("url", "decode") => "Decodes a percent-encoded string (%XX sequences).",
-        ("url", "query_stringify") => "Serializes a params object into a deterministic percent-encoded query string.",
+        ("url", "query_stringify") => {
+            "Serializes a params object into a deterministic percent-encoded query string."
+        }
         ("url", "query_parse") => "Parses a URL query string into a params object.",
         ("url", "build") => "Builds a URL from base, optional path, encoded params, and fragment.",
-        ("url", "parse") => "Parses a URL into scheme, host, port, path, query, params, and fragment.",
-        ("encode", "base64") => "Encodes text as Base64 (standard or URL-safe, padded or unpadded).",
+        ("url", "parse") => {
+            "Parses a URL into scheme, host, port, path, query, params, and fragment."
+        }
+        ("encode", "base64") => {
+            "Encodes text as Base64 (standard or URL-safe, padded or unpadded)."
+        }
         ("encode", "base64_decode") => "Decodes Base64 text into UTF-8 text and raw bytes.",
         ("encode", "hex") => "Encodes text as lowercase hexadecimal.",
         ("encode", "hex_decode") => "Decodes hexadecimal text into UTF-8 text and raw bytes.",
@@ -1198,15 +1230,31 @@ fn signature_summary(spec: &OpSpec) -> &'static str {
         ("encode", "hmac_sha256") => "Computes an HMAC-SHA256 digest using a secret key and text.",
         ("time", "now") => "Returns the current UTC timestamp with ISO 8601 and Unix epoch fields.",
         ("time", "unix") => "Returns a Unix epoch value in s, ms, us, or ns.",
-        ("time", "parse") => "Parses an ISO 8601 / RFC 3339 date/time string into a UTC timestamp object.",
-        ("time", "format") => "Formats a UTC timestamp with Unicode (yyyy-MM-dd) or strftime (%Y-%m-%d) tokens.",
-        ("time", "add") => "Adds signed weeks, days, hours, minutes, seconds, or ms to a UTC timestamp.",
-        ("time", "diff") => "Computes the signed difference between two timestamps in the requested unit.",
-        ("time", "sleep") => "Sleeps for the requested milliseconds/seconds, optionally passing through a value.",
+        ("time", "parse") => {
+            "Parses an ISO 8601 / RFC 3339 date/time string into a UTC timestamp object."
+        }
+        ("time", "format") => {
+            "Formats a UTC timestamp with Unicode (yyyy-MM-dd) or strftime (%Y-%m-%d) tokens."
+        }
+        ("time", "add") => {
+            "Adds signed weeks, days, hours, minutes, seconds, or ms to a UTC timestamp."
+        }
+        ("time", "diff") => {
+            "Computes the signed difference between two timestamps in the requested unit."
+        }
+        ("time", "sleep") => {
+            "Sleeps for the requested milliseconds/seconds, optionally passing through a value."
+        }
         ("regex", "test") => "Returns whether a regular expression pattern matches text.",
-        ("regex", "find") => "Finds the first regex match with positional and named capture groups.",
-        ("regex", "find_all") => "Finds all non-overlapping regex matches (optionally capped by limit).",
-        ("regex", "replace") => "Replaces regex matches in text (supports $1/$name capture expansion).",
+        ("regex", "find") => {
+            "Finds the first regex match with positional and named capture groups."
+        }
+        ("regex", "find_all") => {
+            "Finds all non-overlapping regex matches (optionally capped by limit)."
+        }
+        ("regex", "replace") => {
+            "Replaces regex matches in text (supports $1/$name capture expansion)."
+        }
         ("regex", "split") => "Splits text on matches of a regular expression pattern.",
         _ => "Operation from shared signature registry.",
     }
@@ -1627,7 +1675,14 @@ fn parse_type_imports(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("import types ") else {
+        let rest = if let Some(r) = trimmed.strip_prefix("import types ") {
+            r
+        } else if let Some(r) = trimmed.strip_prefix("import ") {
+            if r.trim_start().starts_with('{') {
+                continue;
+            }
+            r
+        } else {
             continue;
         };
 
@@ -1637,7 +1692,11 @@ fn parse_type_imports(text: &str) -> HashMap<String, String> {
 
         let alias = alias_part.trim();
         let path = path_part.trim().trim_matches('"');
-        if alias.is_empty() || path.is_empty() || !is_ident(alias) {
+        if alias.is_empty()
+            || path.is_empty()
+            || !is_ident(alias)
+            || !grapheme_compiler::is_file_import_path(path)
+        {
             continue;
         }
 
@@ -1648,9 +1707,11 @@ fn parse_type_imports(text: &str) -> HashMap<String, String> {
 
 fn read_imported_file_text(current_uri: &Url, import_path: &str) -> Option<String> {
     let current_file = current_uri.to_file_path().ok()?;
-    let parent = current_file.parent()?;
-    let candidate = parent.join(import_path);
-    fs::read_to_string(candidate).ok()
+    let resolver = grapheme_compiler::FsModuleResolver::for_file(&current_file);
+    let from = current_file.to_string_lossy().replace('\\', "/");
+    grapheme_compiler::ModuleResolver::resolve(&resolver, import_path, Some(&from))
+        .ok()
+        .map(|m| m.source)
 }
 
 fn parse_struct_names(text: &str) -> Vec<String> {
@@ -2639,8 +2700,27 @@ fn merge_loaded_capability_into_lsp_catalogs(
     }
 }
 
+#[allow(dead_code)]
 fn diagnostics_for_source(
     text: &str,
+    mounted_elements: Option<grapheme_compiler::ElementCatalog>,
+    mounted_caps: grapheme_compiler::CapabilityCatalog,
+) -> Vec<Diagnostic> {
+    diagnostics_for_source_at(
+        text,
+        None,
+        &HashMap::new(),
+        &[],
+        mounted_elements,
+        mounted_caps,
+    )
+}
+
+fn diagnostics_for_source_at(
+    text: &str,
+    source_path: Option<PathBuf>,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
     mounted_elements: Option<grapheme_compiler::ElementCatalog>,
     mounted_caps: grapheme_compiler::CapabilityCatalog,
 ) -> Vec<Diagnostic> {
@@ -2649,6 +2729,38 @@ fn diagnostics_for_source(
         compile_options.element_catalog = elements;
     }
     compile_options.capability_catalog = mounted_caps;
+    if let Some(ref file_path) = source_path {
+        compile_options.source_path = Some(file_path.clone());
+        let project_root = grapheme_compiler::find_project_root(file_path)
+            .or_else(|| workspace_roots.first().cloned());
+        let base_dir = file_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let fs_resolver = std::sync::Arc::new(grapheme_compiler::FsModuleResolver::new(
+            base_dir,
+            project_root.clone(),
+        ));
+        if open_docs.is_empty() {
+            compile_options.module_resolver = Some(fs_resolver);
+        } else {
+            let mut mem = grapheme_compiler::MemoryModuleResolver::new();
+            if let Some(root) = project_root {
+                mem = mem.with_project_root(root.to_string_lossy().replace('\\', "/"));
+            }
+            for (doc_uri, doc_text) in open_docs {
+                if let Ok(p) = doc_uri.to_file_path() {
+                    mem.insert(p.to_string_lossy().replace('\\', "/"), doc_text.clone());
+                }
+            }
+            compile_options.module_resolver = Some(std::sync::Arc::new(
+                grapheme_compiler::OverlayModuleResolver::new(
+                    std::sync::Arc::new(mem),
+                    fs_resolver,
+                ),
+            ));
+        }
+    }
     let options = grapheme_compiler::CompilerOptions {
         compile_options,
         ..grapheme_compiler::CompilerOptions::default()
@@ -2944,6 +3056,70 @@ query PdfGenerateDemo {
             !diags_err.is_empty(),
             "missing required 'name' should diagnose"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_file_diagnostics_resolves_disk_and_unsaved_open_buffers() {
+        let tmp = std::env::temp_dir().join(format!(
+            "grapheme_lsp_modules_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lib_dir = tmp.join("lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(tmp.join("grapheme.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        let helper_path = lib_dir.join("helper.gr");
+        fs::write(
+            &helper_path,
+            "import core from \"grapheme/core\"\nquery Ping { core.echo(message: \"pong\") }\n",
+        )
+        .unwrap();
+
+        let main_path = tmp.join("main.gr");
+        let main_src = "import h from \"@/lib/helper.gr\"\nquery Main { h.Ping() }\n";
+
+        // 1. Resolves helper.gr from disk via `@/`.
+        let ok = diagnostics_for_source_at(
+            main_src,
+            Some(main_path.clone()),
+            &HashMap::new(),
+            std::slice::from_ref(&tmp),
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        // 2. Unsaved open buffer in editor overrides disk immediately.
+        let main_needs_pong = "import h from \"@/lib/helper.gr\"\nquery Main { h.Pong() }\n";
+        let err_disk = diagnostics_for_source_at(
+            main_needs_pong,
+            Some(main_path.clone()),
+            &HashMap::new(),
+            std::slice::from_ref(&tmp),
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+        );
+        assert!(!err_disk.is_empty(), "Pong does not exist on disk yet");
+
+        let mut open_docs = HashMap::new();
+        open_docs.insert(
+            Url::from_file_path(&helper_path).unwrap(),
+            "import core from \"grapheme/core\"\nquery Pong { core.echo(message: \"pong\") }\n"
+                .to_string(),
+        );
+        let ok_overlay = diagnostics_for_source_at(
+            main_needs_pong,
+            Some(main_path),
+            &open_docs,
+            std::slice::from_ref(&tmp),
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+        );
+        assert!(ok_overlay.is_empty(), "{ok_overlay:?}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

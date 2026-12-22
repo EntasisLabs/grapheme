@@ -12,6 +12,7 @@ pub mod error;
 mod expr_types;
 pub mod hir;
 pub mod mir_lower;
+pub mod modules;
 pub mod parser;
 pub mod pipeline;
 mod statements;
@@ -34,6 +35,12 @@ pub use capability_catalog::{
 pub use catalog::ElementCatalog;
 pub use compiler_api::{CompiledAotScript, CompiledScript, Compiler, CompilerOptions};
 pub use error::{CompilerError, Diagnostic, SourceSpan};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub use modules::{FsModuleResolver, find_project_root};
+pub use modules::{
+    MemoryModuleResolver, ModuleResolver, OverlayModuleResolver, ResolvedModule,
+    is_file_import_path,
+};
 pub use parser::parse;
 pub use pipeline::{CompilationArtifact, CompileOptions, compile_program};
 
@@ -635,7 +642,7 @@ query BadHttpArgs {
         let msg = err.to_string();
         assert!(msg.contains("unknown arg 'method'"));
         assert!(msg.contains("for 'http.get'"));
-        assert!(msg.contains("allowed: url"));
+        assert!(msg.contains("allowed:") && msg.contains("url"));
     }
 
     #[test]

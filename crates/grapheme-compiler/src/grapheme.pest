@@ -25,7 +25,7 @@ null_lit = { "null" }
 
 variable = ${ "$" ~ ident ~ ("." ~ ident)* }
 
-symbol_lit = { ident }
+symbol_lit = { qualified_ident }
 
 qualified_ident = @{ ident ~ ("::" ~ ident)? }
 
@@ -71,8 +71,8 @@ primary_value = _{
   | object_value
 }
 
-// `SiteTheme.ink`, `item.label`. At least one dot, so a bare ident stays a symbol.
-path_value = { ident ~ ("." ~ ident)+ }
+// `SiteTheme.ink`, `ui::SiteTheme.ink`, `item.label`. At least one dot, so a bare ident stays a symbol.
+path_value = { qualified_ident ~ ("." ~ ident)+ }
 
 paren_value = { "(" ~ value ~ ")" }
 
@@ -139,7 +139,7 @@ store_field  = { store_field_kind? ~ ident ~ ":" ~ type_ref ~ "=" ~ value }
 store_item   = _{ store_derive | store_field }
 
 store_def = {
-    store_lifetime? ~ kw_state ~ ident ~ ("on" ~ ident)? ~ "{"
+    store_lifetime? ~ kw_state ~ ident ~ ("on" ~ qualified_ident)? ~ "{"
     ~ store_item ~ (","? ~ store_item)* ~ ","?
     ~ "}"
 }
@@ -152,8 +152,8 @@ kw_view = @{ "view" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_on   = @{ "on" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 view_content    = { "(" ~ value ~ ")" }
-view_child_name = { ident ~ ":" }
-view_event      = { kw_on ~ ident ~ ":" ~ ident ~ arg_list? }
+view_child_name = { ident ~ ":" ~ !":" }
+view_event      = { kw_on ~ ident ~ ":" ~ qualified_ident ~ arg_list? }
 // Recognised only to reject it: a view holds elements, never steps or module calls.
 view_step       = { ("|>" ~ ident ~ ("." ~ ident)* | ident ~ ("." ~ ident)+) ~ arg_list? }
 // RFC-0007 C.7: conditional and repeated children (reuses kw_if from value exprs).
@@ -199,8 +199,8 @@ style_below_item = { style_state | style_prop }
 style_below = { kw_below ~ "(" ~ int_lit ~ ")" ~ "{" ~ (style_below_item ~ ","?)* ~ "}" }
 style_item = { style_below | style_state | style_prop }
 style_block = { kw_style ~ "{" ~ (style_item ~ ","?)* ~ "}" }
-// `style NavLink` applies a top-level named style. `{` keeps this off `style { … }`.
-style_ref = { kw_style ~ ident ~ !("{" | "(") }
+// `style NavLink` or `style ui::NavLink` applies a top-level named style. `{` keeps this off `style { … }`.
+style_ref = { kw_style ~ qualified_ident ~ !("{" | "(") }
 // `slot body` is a view-level declaration. Placing the slot is the bare name.
 slot_decl = { kw_slot ~ ident }
 view_param = { ident ~ ":" ~ type_ref ~ ("=" ~ value)? }
@@ -214,10 +214,10 @@ view_for = {
 }
 view_child      = { style_block | style_ref | slot_decl | view_if | view_for | view_event | view_step | view_element }
 view_body       = { "{" ~ (view_child ~ ","?)* ~ "}" }
-view_element    = { view_child_name? ~ ident ~ (arg_list | view_content)? ~ view_body? }
+view_element    = { view_child_name? ~ qualified_ident ~ (arg_list | view_content)? ~ view_body? }
 
 view_def = {
-    kw_view ~ ident ~ view_params? ~ (kw_on ~ ident)? ~ "{"
+    kw_view ~ ident ~ view_params? ~ (kw_on ~ qualified_ident)? ~ "{"
     ~ (slot_decl | view_element)+
     ~ "}"
 }
@@ -265,11 +265,15 @@ module_proposal = {
     ~ "}"
 }
 
-// A registered (built-in or approved) module import
+// A registered (built-in or approved) module import, or a local/project `.gr` file import.
 import_kind = { "types" }
+kw_as       = @{ "as" ~ !(ASCII_ALPHANUMERIC | "_") }
+import_item = { ident ~ (kw_as ~ ident)? }
+import_list = { "{" ~ (import_item ~ ("," ~ import_item)* ~ ","?)? ~ "}" }
 
 import_decl = {
-    "import" ~ import_kind? ~ ident ~ "from" ~ string_lit
+    "import" ~ import_list ~ "from" ~ string_lit
+  | "import" ~ import_kind? ~ ident ~ "from" ~ string_lit
 }
 
 // ── Selection Sets ────────────────────────────────────────────
@@ -318,10 +322,10 @@ field_call = {
     ~ selection_set?
 }
 
-// A fragment/call-target invocation step: call StepName(args) { selection }
+// A fragment/call-target invocation step: call StepName(args) or call mod::StepName(args)
 call_step = {
     "call"
-    ~ ident
+    ~ qualified_ident
     ~ arg_list?
     ~ directive*
     ~ selection_set?
@@ -478,8 +482,8 @@ stmt_field_list = { (stmt_named ~ ("," ~ stmt_named)*)? ~ ","? }
 
 stmt_named = { ident ~ ":" ~ stmt_expr }
 
-// `Name`, `Name(args)`, `module.op(args)`, `Name { fields }`, `a.b.c`.
-stmt_path = { ident ~ ("." ~ ident)* ~ stmt_args? ~ stmt_brace? }
+// `Name`, `Name(args)`, `module.op(args)`, `ns::Name(args)`, `Domain::User { fields }`, `a.b.c`.
+stmt_path = { qualified_ident ~ ("." ~ ident)* ~ stmt_args? ~ stmt_brace? }
 
 stmt_args = { "(" ~ stmt_field_list ~ ")" }
 
@@ -487,7 +491,7 @@ stmt_brace = { "{" ~ stmt_field_list ~ "}" }
 
 let_stmt = { kw_let ~ ident ~ (":" ~ type_ref)? ~ "=" ~ stmt_expr }
 
-fail_stmt = { kw_fail ~ ident ~ stmt_brace }
+fail_stmt = { kw_fail ~ qualified_ident ~ stmt_brace }
 
 is_test = { kw_is ~ type_ref ~ "(" ~ ident ~ ")" }
 
@@ -553,7 +557,7 @@ executable_signature = { "on" ~ type_ref ~ throws_clause? ~ ("->" ~ type_ref)? }
 // Workflow glyph: `glyph Name { pipeline+ }`.
 // UI glyph (RFC-0007 Part H): `glyph Name on Store { expose …; Element }`.
 // `on Store` is what distinguishes them; a UI body is an element tree, never pipelines.
-expose_clause = { "expose" ~ ident ~ ("," ~ ident)* }
+expose_clause = { "expose" ~ qualified_ident ~ ("," ~ qualified_ident)* }
 
 ui_glyph_body = {
     (expose_clause ~ ","?)*
@@ -562,7 +566,7 @@ ui_glyph_body = {
 }
 
 glyph_def = {
-    "glyph" ~ ident ~ kw_on ~ ident ~ (kw_theme ~ ident)? ~ "{" ~ ui_glyph_body ~ "}"
+    "glyph" ~ ident ~ kw_on ~ qualified_ident ~ (kw_theme ~ qualified_ident)? ~ "{" ~ ui_glyph_body ~ "}"
   | "glyph" ~ ident ~ "{" ~ pipeline+ ~ "}"
 }
 

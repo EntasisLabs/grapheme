@@ -458,6 +458,37 @@ fn parse_named_style(pair: Pair<Rule>) -> Result<crate::ast::NamedStyleDef, Grap
 fn parse_import(pair: Pair<Rule>) -> Result<ImportDecl, GraphemeError> {
     let mut inner = pair.into_inner();
     let first = inner.next().unwrap();
+    if first.as_rule() == Rule::import_list {
+        let mut items = Vec::new();
+        for item_pair in first.into_inner() {
+            if item_pair.as_rule() != Rule::import_item {
+                continue;
+            }
+            let mut parts = item_pair
+                .into_inner()
+                .filter(|p| p.as_rule() == Rule::ident);
+            let name = parts
+                .next()
+                .ok_or_else(|| GraphemeError::parse_error("import item missing name"))?
+                .as_str()
+                .to_string();
+            let alias = parts.next().map(|p| p.as_str().to_string());
+            items.push(crate::ast::ImportItem { name, alias });
+        }
+        if items.is_empty() {
+            return Err(GraphemeError::parse_error(
+                "named import list cannot be empty",
+            ));
+        }
+        let path = parse_string_lit(inner.next().unwrap());
+        return Ok(ImportDecl {
+            kind: ImportKind::Named,
+            alias: String::new(),
+            path,
+            items,
+        });
+    }
+
     let (kind, alias_pair) = if first.as_rule() == Rule::import_kind {
         (ImportKind::Types, inner.next().unwrap())
     } else {
@@ -465,7 +496,12 @@ fn parse_import(pair: Pair<Rule>) -> Result<ImportDecl, GraphemeError> {
     };
     let alias = alias_pair.as_str().to_string();
     let path = parse_string_lit(inner.next().unwrap());
-    Ok(ImportDecl { kind, alias, path })
+    Ok(ImportDecl {
+        kind,
+        alias,
+        path,
+        items: Vec::new(),
+    })
 }
 
 // ── Schema ────────────────────────────────────────────────────
@@ -512,7 +548,7 @@ fn parse_view_def(pair: Pair<Rule>) -> Result<ViewDef, GraphemeError> {
     for p in pair.into_inner() {
         match p.as_rule() {
             Rule::ident if name.is_none() => name = Some(p.as_str().to_string()),
-            Rule::ident => store = Some(p.as_str().to_string()),
+            Rule::ident | Rule::qualified_ident => store = Some(p.as_str().to_string()),
             Rule::view_params => params = parse_view_params(p)?,
             Rule::slot_decl => slots.push(parse_slot_decl(p)?),
             Rule::view_element => roots.push(parse_view_element(p)?),
@@ -712,7 +748,7 @@ fn push_style_item(
 
 fn parse_style_ref(pair: Pair<Rule>) -> Result<String, GraphemeError> {
     pair.into_inner()
-        .find(|part| part.as_rule() == Rule::ident)
+        .find(|part| matches!(part.as_rule(), Rule::ident | Rule::qualified_ident))
         .map(|part| part.as_str().to_string())
         .ok_or_else(|| GraphemeError::parse_error("named style is missing its name".to_string()))
 }
@@ -977,7 +1013,7 @@ fn parse_view_prim(pair: Pair<Rule>) -> Result<ViewElement, GraphemeError> {
             Rule::view_child_name => {
                 element.child_name = Some(p.into_inner().next().unwrap().as_str().to_string())
             }
-            Rule::ident => {
+            Rule::ident | Rule::qualified_ident => {
                 element.span = Some(source_pos(&p));
                 element.kind = p.as_str().to_string();
             }
@@ -1102,7 +1138,7 @@ fn parse_view_event(pair: Pair<Rule>) -> Result<ViewEvent, GraphemeError> {
     let mut args = Vec::new();
     for p in pair.into_inner() {
         match p.as_rule() {
-            Rule::ident => idents.push(p.as_str().to_string()),
+            Rule::ident | Rule::qualified_ident => idents.push(p.as_str().to_string()),
             Rule::arg_list => args = parse_view_args(p)?.props,
             _ => {}
         }
@@ -1147,7 +1183,7 @@ fn parse_store_def(pair: Pair<Rule>) -> Result<StoreDef, GraphemeError> {
             Rule::store_lifetime => lifetime = Some(p.as_str().to_string()),
             Rule::kw_state => {}
             Rule::ident if name.is_none() => name = Some(p.as_str().to_string()),
-            Rule::ident => owner = Some(p.as_str().to_string()),
+            Rule::ident | Rule::qualified_ident => owner = Some(p.as_str().to_string()),
             Rule::store_field | Rule::store_derive => {
                 let derive = p.as_rule() == Rule::store_derive;
                 let mut kind = if derive {
@@ -2450,7 +2486,7 @@ fn parse_call_step(pair: Pair<Rule>) -> Result<CallStep, GraphemeError> {
 
     for p in pair.into_inner() {
         match p.as_rule() {
-            Rule::ident => {
+            Rule::ident | Rule::qualified_ident => {
                 target = p.as_str().to_string();
             }
             Rule::arg_list => {
@@ -2692,7 +2728,7 @@ fn parse_value_expr(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
 
 fn parse_path(pair: Pair<Rule>) -> String {
     pair.into_inner()
-        .filter(|part| part.as_rule() == Rule::ident)
+        .filter(|part| matches!(part.as_rule(), Rule::ident | Rule::qualified_ident))
         .map(|part| part.as_str())
         .collect::<Vec<_>>()
         .join(".")
@@ -2890,7 +2926,7 @@ fn parse_fail_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeEr
     let mut fields = None;
     for child in pair.into_inner() {
         match child.as_rule() {
-            Rule::ident => name = Some(child.as_str().to_string()),
+            Rule::ident | Rule::qualified_ident => name = Some(child.as_str().to_string()),
             Rule::stmt_brace => fields = Some(parse_stmt_fields(child)?),
             _ => {}
         }
@@ -3234,7 +3270,7 @@ fn parse_stmt_path(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
     let mut fields = None;
     for child in pair.into_inner() {
         match child.as_rule() {
-            Rule::ident => idents.push(child.as_str().to_string()),
+            Rule::ident | Rule::qualified_ident => idents.push(child.as_str().to_string()),
             Rule::stmt_args => args = Some(parse_stmt_fields(child)?),
             Rule::stmt_brace => fields = Some(parse_stmt_fields(child)?),
             _ => {}

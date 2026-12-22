@@ -18,7 +18,7 @@ use std::time::UNIX_EPOCH;
 use grapheme_artifact::build_artifact_from_mir;
 use grapheme_compiler::{
     CapabilityCatalog, CompileOptions, CompiledScript, Compiler, CompilerError, CompilerOptions,
-    ElementCatalog,
+    ElementCatalog, FsModuleResolver,
 };
 use grapheme_runtime::{
     CapabilityCall, CapabilityRuntimeKind, HostCallError, HttpRequest, HttpResponse,
@@ -589,6 +589,7 @@ fn execute_gr_capability(
         CompilerOptions {
             compile_options: CompileOptions {
                 capability_catalog: cap_entry_catalog,
+                source_path: Some(entry_gr_path.clone()),
                 ..CompileOptions::default()
             },
             entrypoint: cli_entry.clone(),
@@ -1001,7 +1002,7 @@ type CompiledRouteLookup = (
 fn compile_route_cached(
     env: &MountRuntimeEnv,
     args: &JsonValue,
-    compiler_options: CompilerOptions,
+    mut compiler_options: CompilerOptions,
 ) -> Result<CompiledRouteLookup, HostCallError> {
     if let Some(path_arg) = args.get("path").and_then(JsonValue::as_str)
         && args.get("source").is_none()
@@ -1012,6 +1013,16 @@ fn compile_route_cached(
             .check_fs_read(&target)
             .map_err(|e| HostCallError::Fatal(e.to_string()))?;
         let label = Some(resolved.display().to_string());
+        let base_dir = resolved
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| env.project_root.clone());
+        compiler_options.compile_options.source_path = Some(resolved.clone());
+        compiler_options.compile_options.module_resolver = Some(Arc::new(FsModuleResolver::new(
+            base_dir,
+            Some(env.project_root.clone()),
+        )));
+
         if let Some((mtime_nanos, byte_len)) = file_mtime_and_len(&resolved)
             && let Ok(cache) = env.route_compile_cache.lock()
             && let Some(hit) = cache.get(&resolved)
@@ -1023,8 +1034,12 @@ fn compile_route_cached(
 
         let source = fs::read_to_string(&resolved)
             .map_err(|e| HostCallError::Fatal(format!("read '{}': {e}", resolved.display())))?;
+        let has_local_imports = source.contains("from \"./")
+            || source.contains("from \"../")
+            || source.contains("from \"@/");
         let compiled_res = Compiler::compile_source(&source, compiler_options);
-        if let Ok(ref compiled) = compiled_res
+        if !has_local_imports
+            && let Ok(ref compiled) = compiled_res
             && let Some((mtime_nanos, byte_len)) = file_mtime_and_len(&resolved)
             && let Ok(mut cache) = env.route_compile_cache.lock()
         {
@@ -1042,6 +1057,18 @@ fn compile_route_cached(
     }
 
     let (source, path_label, _) = read_source_from_compiler_args(env, args)?;
+    if let Some(ref p) = path_label {
+        let p_buf = PathBuf::from(p);
+        let base_dir = p_buf
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| env.project_root.clone());
+        compiler_options.compile_options.source_path = Some(p_buf);
+        compiler_options.compile_options.module_resolver = Some(Arc::new(FsModuleResolver::new(
+            base_dir,
+            Some(env.project_root.clone()),
+        )));
+    }
     let compiled_res = Compiler::compile_source(&source, compiler_options);
     Ok((source, path_label, compiled_res))
 }
