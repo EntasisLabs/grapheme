@@ -4555,4 +4555,147 @@ proof WalletNeverOverdraws on Wallet {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn forall_shrinking_and_fuzz_walks_end_to_end() {
+        let engine = GraphemeEngine::builder().build();
+
+        // 1. Passing `forall` (exhaustive + sampled across Int, Bool, Enum, List) and `fuzz` walk.
+        let passing_src = r#"
+enum Mode { Safe, Strict }
+
+state Vault {
+    balance: Int = 50
+    escrow: Int = 50
+}
+
+mutation Lock($amount: Int) on Vault {
+    assert $amount > 0
+    assert $amount <= $balance
+    apply {
+        balance: $balance - $amount,
+        escrow: $escrow + $amount
+    }
+}
+
+mutation Release($amount: Int) on Vault {
+    assert $amount > 0
+    assert $amount <= $escrow
+    apply {
+        balance: $balance + $amount,
+        escrow: $escrow - $amount
+    }
+}
+
+query Clamp(n: Int) on Any -> Int {
+    if n < 0 {
+        return 0
+    }
+    if n > 100 {
+        return 100
+    }
+    return n
+}
+
+test ClampProperties on Clamp {
+    forall x: Int in -500..=500 cases 80 seed 42 {
+        let y = run(n: x)
+        assert y >= 0 && y <= 100
+    }
+    forall flag: Bool, mode: Mode {
+        assert flag == true || flag == false
+        assert mode == Safe || mode == Strict
+    }
+    forall v in [0, 25, 100] {
+        let y = run(n: v)
+        assert y == v
+    }
+}
+
+test VaultFuzzConservation on Vault {
+    fuzz 40 steps seed 7 {
+        assert balance >= 0
+        assert escrow >= 0
+        assert balance + escrow == 100
+    }
+}
+"#;
+        let report = engine
+            .run_tests_source(passing_src, &TestRunOptions::all())
+            .expect("passing forall/fuzz suite should run");
+        assert!(report.passed, "expected forall/fuzz suite to pass: {report:#?}");
+        let tests = report.tests.as_ref().unwrap();
+        assert_eq!(tests.total, 2);
+        assert_eq!(tests.passed_count, 2);
+        assert!(
+            tests.cases[0].assertions >= 80,
+            "expected >= 80 forall assertions"
+        );
+        assert!(
+            tests.cases[1].assertions >= 30,
+            "expected fuzz walk assertions"
+        );
+
+        // 2. Failing `forall` automatically shrinks counterexample to minimal threshold `x = 50`!
+        let shrink_src = r#"
+query Identity(x: Int) on Any -> Int {
+    let out = x
+    return out
+}
+
+test ShrinkToThreshold on Identity {
+    forall x: Int in 0..10000 cases 100 seed 123 {
+        let y = run(x: x)
+        assert y < 50
+    }
+}
+"#;
+        let shrink_report = engine
+            .run_tests_source(shrink_src, &TestRunOptions::all())
+            .expect("shrink suite should run");
+        assert!(!shrink_report.passed);
+        let fail_msg = shrink_report.tests.as_ref().unwrap().cases[0]
+            .failure
+            .as_deref()
+            .unwrap_or("");
+        assert!(
+            fail_msg.contains("minimal counterexample: x = 50;"),
+            "expected minimal counterexample x = 50, got: {fail_msg}"
+        );
+
+        // 3. Failing `fuzz` walk catches buggy unguarded withdrawal and reports reproducible trace!
+        let buggy_fuzz_src = r#"
+state BuggyWallet {
+    balance: Int = 20
+}
+
+mutation Deposit($amount: Int) on BuggyWallet {
+    assert $amount > 0
+    apply { balance: $balance + $amount }
+}
+
+mutation BuggyWithdraw($amount: Int) on BuggyWallet {
+    assert $amount > 0
+    apply { balance: $balance - $amount }
+}
+
+test FuzzCatchesOverdraft on BuggyWallet {
+    fuzz 50 steps seed 99 {
+        assert balance >= 0
+    }
+}
+"#;
+        let fuzz_fail = engine
+            .run_tests_source(buggy_fuzz_src, &TestRunOptions::all())
+            .expect("buggy fuzz suite should run");
+        assert!(!fuzz_fail.passed);
+        let fuzz_msg = fuzz_fail.tests.as_ref().unwrap().cases[0]
+            .failure
+            .as_deref()
+            .unwrap_or("");
+        assert!(
+            fuzz_msg.contains("fuzz failed at step") && fuzz_msg.contains("BuggyWithdraw("),
+            "expected fuzz trace with BuggyWithdraw, got: {fuzz_msg}"
+        );
+    }
 }

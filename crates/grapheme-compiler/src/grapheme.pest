@@ -661,6 +661,12 @@ kw_reachable             = @{ "reachable" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_never                 = @{ "never" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_no_dead_states        = @{ "no_dead_states" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_all_transitions_valid = @{ "all_transitions_valid" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_forall                = @{ "forall" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_fuzz                  = @{ "fuzz" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_steps                 = @{ "steps" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_seed                  = @{ "seed" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_cases                 = @{ "cases" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_old                   = @{ "old" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 assert_step = { kw_assert ~ value ~ ("," ~ string_lit)? }
 assert_stmt = { kw_assert ~ stmt_expr ~ ("," ~ string_lit)? }
@@ -669,7 +675,7 @@ cap_ref = { ident ~ ("." ~ ident)? }
 
 // ── Test blocks (`test Name [on Target] { ... }`) ──
 
-test_stmt_kw = _{ kw_mock | kw_deny | kw_given | kw_let | kw_run | kw_assert }
+test_stmt_kw = _{ kw_mock | kw_deny | kw_given | kw_let | kw_run | kw_assert | kw_forall | kw_fuzz }
 test_named_arg = { ident ~ ":" ~ test_expr }
 test_arg_list = { "(" ~ (test_named_arg ~ ("," ~ test_named_arg)* ~ ","?)? ~ ")" }
 test_run_target = { !test_stmt_kw ~ qualified_ident }
@@ -711,6 +717,29 @@ test_list = { "[" ~ (test_expr ~ ("," ~ test_expr)* ~ ","?)? ~ "]" }
 test_object = { "{" ~ (test_object_field ~ ("," ~ test_object_field)* ~ ","?)? ~ "}" }
 test_object_field = { ident ~ ":" ~ test_expr }
 
+test_range_op = { "..=" | ".." }
+test_int_range_expr = { test_add_expr ~ test_range_op ~ test_add_expr }
+test_int_range_domain = { "Int" ~ kw_in ~ test_int_range_expr }
+test_bool_domain = { "Bool" }
+test_list_domain = { test_list }
+test_enum_domain = { qualified_ident }
+test_forall_domain = { test_int_range_domain | test_bool_domain | test_list_domain | test_enum_domain }
+test_forall_in_domain = { test_int_range_expr | test_list_domain }
+test_forall_binding = { ident ~ (":" ~ test_forall_domain | kw_in ~ test_forall_in_domain) }
+test_forall_cases = { kw_cases ~ int_lit }
+test_forall_seed = { kw_seed ~ int_lit }
+test_forall_stmt = {
+    kw_forall ~ test_forall_binding ~ ("," ~ test_forall_binding)*
+    ~ test_forall_cases?
+    ~ test_forall_seed?
+    ~ "{" ~ (test_stmt ~ ";"?)* ~ "}"
+}
+test_fuzz_stmt = {
+    kw_fuzz ~ int_lit ~ kw_steps
+    ~ test_forall_seed?
+    ~ "{" ~ (test_stmt ~ ";"?)* ~ "}"
+}
+
 test_mock_stmt = { kw_mock ~ cap_ref ~ ("=>" ~ test_expr | kw_fails ~ string_lit) }
 test_deny_stmt = { kw_deny ~ cap_ref }
 test_given_stmt = { kw_given ~ test_object }
@@ -723,6 +752,8 @@ test_stmt = {
   | test_deny_stmt
   | test_given_stmt
   | test_let_stmt
+  | test_forall_stmt
+  | test_fuzz_stmt
   | test_run_stmt
   | test_assert_stmt
 }
@@ -744,8 +775,12 @@ proof_cmp_expr = { proof_add_expr ~ (value_cmp_op ~ proof_add_expr)? }
 proof_add_expr = { proof_mul_expr ~ (add_op ~ proof_mul_expr)* }
 proof_mul_expr = { proof_unary_expr ~ (mul_op ~ proof_unary_expr)* }
 proof_unary_expr = { unary_op* ~ proof_primary }
+proof_old_call = { kw_old ~ "(" ~ proof_expr ~ ")" }
+proof_old_field = { kw_old ~ "." ~ ident }
 proof_primary = _{
-    string_lit
+    proof_old_call
+  | proof_old_field
+  | string_lit
   | float_lit
   | int_lit
   | bool_lit

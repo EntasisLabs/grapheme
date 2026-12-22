@@ -3519,8 +3519,166 @@ fn parse_test_stmt(pair: Pair<Rule>) -> Result<TestStmt, GraphemeError> {
                 span,
             })
         }
+        Rule::test_forall_stmt => {
+            let mut bindings = Vec::new();
+            let mut cases = None;
+            let mut seed = None;
+            let mut body = Vec::new();
+            for child in inner.into_inner() {
+                match child.as_rule() {
+                    Rule::test_forall_binding => bindings.push(parse_test_forall_binding(child)?),
+                    Rule::test_forall_cases => {
+                        if let Some(n) = child.into_inner().find(|p| p.as_rule() == Rule::int_lit) {
+                            cases = Some(n.as_str().parse::<usize>().map_err(|_| {
+                                GraphemeError::parse_error(format!(
+                                    "invalid forall cases count '{}'",
+                                    n.as_str()
+                                ))
+                            })?);
+                        }
+                    }
+                    Rule::test_forall_seed => {
+                        if let Some(n) = child.into_inner().find(|p| p.as_rule() == Rule::int_lit) {
+                            seed = Some(n.as_str().parse::<u64>().map_err(|_| {
+                                GraphemeError::parse_error(format!(
+                                    "invalid seed '{}'",
+                                    n.as_str()
+                                ))
+                            })?);
+                        }
+                    }
+                    Rule::test_stmt => body.push(parse_test_stmt(child)?),
+                    _ => {}
+                }
+            }
+            Ok(TestStmt::Forall {
+                bindings,
+                cases,
+                seed,
+                body,
+                span,
+            })
+        }
+        Rule::test_fuzz_stmt => {
+            let mut steps = None;
+            let mut seed = None;
+            let mut body = Vec::new();
+            for child in inner.into_inner() {
+                match child.as_rule() {
+                    Rule::int_lit if steps.is_none() => {
+                        steps = Some(child.as_str().parse::<usize>().map_err(|_| {
+                            GraphemeError::parse_error(format!(
+                                "invalid fuzz step count '{}'",
+                                child.as_str()
+                            ))
+                        })?);
+                    }
+                    Rule::test_forall_seed => {
+                        if let Some(n) = child.into_inner().find(|p| p.as_rule() == Rule::int_lit) {
+                            seed = Some(n.as_str().parse::<u64>().map_err(|_| {
+                                GraphemeError::parse_error(format!(
+                                    "invalid fuzz seed '{}'",
+                                    n.as_str()
+                                ))
+                            })?);
+                        }
+                    }
+                    Rule::test_stmt => body.push(parse_test_stmt(child)?),
+                    _ => {}
+                }
+            }
+            Ok(TestStmt::Fuzz {
+                steps: steps.ok_or_else(|| {
+                    GraphemeError::parse_error("fuzz statement missing step count".to_string())
+                })?,
+                seed,
+                body,
+                span,
+            })
+        }
         other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
     }
+}
+
+fn parse_test_forall_binding(pair: Pair<Rule>) -> Result<TestForallBinding, GraphemeError> {
+    let mut name = None;
+    let mut domain = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident if name.is_none() => name = Some(child.as_str().to_string()),
+            Rule::test_forall_domain | Rule::test_forall_in_domain => {
+                domain = Some(parse_test_forall_domain(child)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(TestForallBinding {
+        name: name.ok_or_else(|| {
+            GraphemeError::parse_error("forall binding missing variable name".to_string())
+        })?,
+        domain: domain.ok_or_else(|| {
+            GraphemeError::parse_error("forall binding missing domain".to_string())
+        })?,
+    })
+}
+
+fn parse_test_forall_domain(pair: Pair<Rule>) -> Result<TestForallDomain, GraphemeError> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("empty forall domain".to_string()))?;
+    match inner.as_rule() {
+        Rule::test_int_range_domain => {
+            let range_pair = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::test_int_range_expr)
+                .ok_or_else(|| {
+                    GraphemeError::parse_error("Int domain missing range expression".to_string())
+                })?;
+            parse_test_int_range_expr(range_pair)
+        }
+        Rule::test_int_range_expr => parse_test_int_range_expr(inner),
+        Rule::test_bool_domain => Ok(TestForallDomain::Bool),
+        Rule::test_list_domain => {
+            let list_pair = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::test_list)
+                .ok_or_else(|| GraphemeError::parse_error("empty list domain".to_string()))?;
+            let mut items = Vec::new();
+            for child in list_pair.into_inner() {
+                if child.as_rule() == Rule::test_expr {
+                    items.push(parse_test_expr(child)?);
+                }
+            }
+            Ok(TestForallDomain::Values(items))
+        }
+        Rule::test_enum_domain => Ok(TestForallDomain::Enum(inner.as_str().trim().to_string())),
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_test_int_range_expr(pair: Pair<Rule>) -> Result<TestForallDomain, GraphemeError> {
+    let mut exprs = Vec::new();
+    let mut inclusive = false;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::test_range_op => inclusive = child.as_str() == "..=",
+            Rule::test_add_expr => exprs.push(parse_test_expr(child)?),
+            _ => {}
+        }
+    }
+    if exprs.len() != 2 {
+        return Err(GraphemeError::parse_error(
+            "range domain requires start and end bounds".to_string(),
+        ));
+    }
+    let end = exprs.pop().unwrap();
+    let start = exprs.pop().unwrap();
+    Ok(TestForallDomain::IntRange {
+        start: Box::new(start),
+        end: Box::new(end),
+        inclusive,
+    })
 }
 
 fn parse_test_run_call(pair: Pair<Rule>) -> Result<TestRunCall, GraphemeError> {
@@ -3891,6 +4049,28 @@ fn parse_proof_expr(pair: Pair<Rule>) -> Result<ProofExpr, GraphemeError> {
                 };
             }
             Ok(acc)
+        }
+        Rule::proof_old_call => {
+            let inner = pair
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::proof_expr)
+                .ok_or_else(|| {
+                    GraphemeError::parse_error("old(...) missing expression".to_string())
+                })?;
+            Ok(ProofExpr::Old(Box::new(parse_proof_expr(inner)?)))
+        }
+        Rule::proof_old_field => {
+            let field = pair
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::ident)
+                .ok_or_else(|| {
+                    GraphemeError::parse_error("old.<field> missing field name".to_string())
+                })?
+                .as_str()
+                .to_string();
+            Ok(ProofExpr::Old(Box::new(ProofExpr::Value(Value::Symbol(
+                field,
+            )))))
         }
         Rule::proof_paren => parse_proof_expr(pair.into_inner().next().unwrap()),
         _ => Ok(ProofExpr::Value(parse_value_expr(pair)?)),
