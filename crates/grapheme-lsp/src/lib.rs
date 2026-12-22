@@ -1202,6 +1202,12 @@ fn signature_summary(spec: &OpSpec) -> &'static str {
         ("time", "format") => "Formats a UTC timestamp with Unicode (yyyy-MM-dd) or strftime (%Y-%m-%d) tokens.",
         ("time", "add") => "Adds signed weeks, days, hours, minutes, seconds, or ms to a UTC timestamp.",
         ("time", "diff") => "Computes the signed difference between two timestamps in the requested unit.",
+        ("time", "sleep") => "Sleeps for the requested milliseconds/seconds, optionally passing through a value.",
+        ("regex", "test") => "Returns whether a regular expression pattern matches text.",
+        ("regex", "find") => "Finds the first regex match with positional and named capture groups.",
+        ("regex", "find_all") => "Finds all non-overlapping regex matches (optionally capped by limit).",
+        ("regex", "replace") => "Replaces regex matches in text (supports $1/$name capture expansion).",
+        ("regex", "split") => "Splits text on matches of a regular expression pattern.",
         _ => "Operation from shared signature registry.",
     }
 }

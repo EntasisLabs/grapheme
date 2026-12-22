@@ -292,6 +292,45 @@ pub fn diff(args: &JsonValue) -> JsonValue {
     })
 }
 
+/// Sleeps for the specified duration (`ms` and/or `seconds`, clamped to >= 0).
+///
+/// If `pass` is provided, returns `pass` after sleeping so pipelines can insert
+/// backoff delays without clobbering state; otherwise returns `{ slept_ms }`.
+pub fn sleep(args: &JsonValue) -> JsonValue {
+    let mut total_ms: i128 = 0;
+    if let Some(val) = args.get("ms").filter(|v| !v.is_null()) {
+        match number_to_ms(val, 1) {
+            Ok(ms) => total_ms = total_ms.saturating_add(ms),
+            Err(err) => return json!({ "error": format!("invalid time.sleep 'ms': {err}") }),
+        }
+    }
+    if let Some(val) = args.get("seconds").filter(|v| !v.is_null()) {
+        match number_to_ms(val, MS_PER_SECOND) {
+            Ok(ms) => total_ms = total_ms.saturating_add(ms),
+            Err(err) => return json!({ "error": format!("invalid time.sleep 'seconds': {err}") }),
+        }
+    }
+
+    let sleep_ms = total_ms.max(0) as u64;
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        if sleep_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        }
+        if let Some(pass) = args.get("pass") {
+            return pass.clone();
+        }
+        json!({ "slept_ms": sleep_ms })
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let _ = sleep_ms;
+        json!({ "error": "time.sleep is unavailable on wasm32-unknown-unknown" })
+    }
+}
+
 fn current_epoch_ms() -> Result<i128, String> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
@@ -949,5 +988,14 @@ mod tests {
         assert_eq!(pre["iso"], json!("1969-12-31T23:59:59Z"));
         assert_eq!(pre["unix_s"], json!(-1));
         assert_eq!(pre["weekday"], json!("Wed"));
+    }
+
+    #[test]
+    fn sleep_returns_slept_ms_and_supports_pass() {
+        let out = sleep(&json!({ "ms": 1 }));
+        assert_eq!(out["slept_ms"], json!(1));
+
+        let passed = sleep(&json!({ "ms": 0, "pass": { "step": "ok" } }));
+        assert_eq!(passed, json!({ "step": "ok" }));
     }
 }

@@ -17,6 +17,7 @@ pub mod core;
 pub mod encode;
 pub mod envelope;
 pub mod json;
+pub mod regex;
 pub mod registry;
 pub mod time;
 pub mod url;

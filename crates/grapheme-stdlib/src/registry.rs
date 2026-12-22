@@ -1,4 +1,4 @@
-use crate::{core, encode, json as json_mod, time, url as url_mod};
+use crate::{core, encode, json as json_mod, regex as regex_mod, time, url as url_mod};
 use serde_json::Value as JsonValue;
 
 #[cfg(any(feature = "http", feature = "net", feature = "web"))]
@@ -49,6 +49,10 @@ const REGISTERED_MODULES: &[RegisteredModule] = &[
     RegisteredModule {
         module_id: "encode",
         handler: dispatch_encode,
+    },
+    RegisteredModule {
+        module_id: "regex",
+        handler: dispatch_regex,
     },
     #[cfg(feature = "transforms")]
     RegisteredModule {
@@ -256,6 +260,154 @@ const CORE_OPS: &[RegisteredOp] = &[
         op: "has_path",
         handler: core::has_path,
     },
+    RegisteredOp {
+        op: "mul",
+        handler: core::mul,
+    },
+    RegisteredOp {
+        op: "div",
+        handler: core::div,
+    },
+    RegisteredOp {
+        op: "mod",
+        handler: core::modulo,
+    },
+    RegisteredOp {
+        op: "abs",
+        handler: core::abs,
+    },
+    RegisteredOp {
+        op: "round",
+        handler: core::round,
+    },
+    RegisteredOp {
+        op: "floor",
+        handler: core::floor,
+    },
+    RegisteredOp {
+        op: "ceil",
+        handler: core::ceil,
+    },
+    RegisteredOp {
+        op: "min",
+        handler: core::min,
+    },
+    RegisteredOp {
+        op: "max",
+        handler: core::max,
+    },
+    RegisteredOp {
+        op: "clamp",
+        handler: core::clamp,
+    },
+    RegisteredOp {
+        op: "neq",
+        handler: core::neq,
+    },
+    RegisteredOp {
+        op: "len",
+        handler: core::len,
+    },
+    RegisteredOp {
+        op: "first",
+        handler: core::first,
+    },
+    RegisteredOp {
+        op: "last",
+        handler: core::last,
+    },
+    RegisteredOp {
+        op: "slice",
+        handler: core::slice,
+    },
+    RegisteredOp {
+        op: "take",
+        handler: core::take,
+    },
+    RegisteredOp {
+        op: "skip",
+        handler: core::skip,
+    },
+    RegisteredOp {
+        op: "reverse",
+        handler: core::reverse,
+    },
+    RegisteredOp {
+        op: "sort_by",
+        handler: core::sort_by,
+    },
+    RegisteredOp {
+        op: "unique",
+        handler: core::unique,
+    },
+    RegisteredOp {
+        op: "flatten",
+        handler: core::flatten,
+    },
+    RegisteredOp {
+        op: "concat",
+        handler: core::concat,
+    },
+    RegisteredOp {
+        op: "keys",
+        handler: core::keys,
+    },
+    RegisteredOp {
+        op: "values",
+        handler: core::values,
+    },
+    RegisteredOp {
+        op: "entries",
+        handler: core::entries,
+    },
+    RegisteredOp {
+        op: "omit",
+        handler: core::omit,
+    },
+    RegisteredOp {
+        op: "coalesce",
+        handler: core::coalesce,
+    },
+    RegisteredOp {
+        op: "starts_with",
+        handler: core::starts_with,
+    },
+    RegisteredOp {
+        op: "ends_with",
+        handler: core::ends_with,
+    },
+    RegisteredOp {
+        op: "lines",
+        handler: core::lines,
+    },
+    RegisteredOp {
+        op: "pad_start",
+        handler: core::pad_start,
+    },
+    RegisteredOp {
+        op: "pad_end",
+        handler: core::pad_end,
+    },
+    RegisteredOp {
+        op: "to_string",
+        handler: core::to_string,
+    },
+    RegisteredOp {
+        op: "to_number",
+        handler: core::to_number,
+    },
+    RegisteredOp {
+        op: "to_int",
+        handler: core::to_int,
+    },
+    RegisteredOp {
+        op: "to_bool",
+        handler: core::to_bool,
+    },
+    RegisteredOp {
+        op: "type_of",
+        handler: core::type_of,
+    },
 ];
 
 const JSON_OPS: &[RegisteredOp] = &[
@@ -293,6 +445,33 @@ const TIME_OPS: &[RegisteredOp] = &[
     RegisteredOp {
         op: "diff",
         handler: time::diff,
+    },
+    RegisteredOp {
+        op: "sleep",
+        handler: time::sleep,
+    },
+];
+
+const REGEX_OPS: &[RegisteredOp] = &[
+    RegisteredOp {
+        op: "test",
+        handler: regex_mod::test,
+    },
+    RegisteredOp {
+        op: "find",
+        handler: regex_mod::find,
+    },
+    RegisteredOp {
+        op: "find_all",
+        handler: regex_mod::find_all,
+    },
+    RegisteredOp {
+        op: "replace",
+        handler: regex_mod::replace,
+    },
+    RegisteredOp {
+        op: "split",
+        handler: regex_mod::split,
     },
 ];
 
@@ -391,6 +570,7 @@ pub fn is_registered_op(module: &str, op: &str) -> bool {
         "time" => TIME_OPS.iter().any(|entry| entry.op == op),
         "url" => URL_OPS.iter().any(|entry| entry.op == op),
         "encode" => ENCODE_OPS.iter().any(|entry| entry.op == op),
+        "regex" => REGEX_OPS.iter().any(|entry| entry.op == op),
         #[cfg(feature = "transforms")]
         "html" => HTML_OPS.iter().any(|entry| entry.op == op),
         #[cfg(feature = "transforms")]
@@ -446,6 +626,7 @@ pub fn registered_ops_for_module(module: &str) -> Vec<&'static str> {
         "time" => TIME_OPS.iter().map(|entry| entry.op).collect(),
         "url" => URL_OPS.iter().map(|entry| entry.op).collect(),
         "encode" => ENCODE_OPS.iter().map(|entry| entry.op).collect(),
+        "regex" => REGEX_OPS.iter().map(|entry| entry.op).collect(),
         #[cfg(feature = "transforms")]
         "html" => HTML_OPS.iter().map(|entry| entry.op).collect(),
         #[cfg(feature = "transforms")]
@@ -630,6 +811,10 @@ fn dispatch_url(op: &str, args: &JsonValue) -> Option<JsonValue> {
 
 fn dispatch_encode(op: &str, args: &JsonValue) -> Option<JsonValue> {
     dispatch_table(op, args, ENCODE_OPS)
+}
+
+fn dispatch_regex(op: &str, args: &JsonValue) -> Option<JsonValue> {
+    dispatch_table(op, args, REGEX_OPS)
 }
 
 #[cfg(feature = "transforms")]
@@ -1015,6 +1200,7 @@ mod tests {
         "time",
         "url",
         "encode",
+        "regex",
         "csv",
         "yaml",
     ];

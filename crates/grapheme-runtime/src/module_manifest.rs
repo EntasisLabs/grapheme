@@ -55,6 +55,7 @@ pub fn core_v1_manifests() -> Vec<ModuleManifest> {
         module_time(),
         module_url(),
         module_encode(),
+        module_regex(),
         module_csv(),
         module_yaml(),
         module_docs(),
@@ -215,6 +216,18 @@ fn module_encode() -> ModuleManifest {
         entrypoint: "encode.main".to_string(),
         exported_ops: exported_ops_for("encode"),
         required_capabilities: vec!["encode.transform".to_string()],
+        limits: limits_standard(),
+    }
+}
+
+fn module_regex() -> ModuleManifest {
+    ModuleManifest {
+        module_id: "regex".to_string(),
+        version: "1.0.0".to_string(),
+        abi: ModuleAbi::MirV1,
+        entrypoint: "regex.main".to_string(),
+        exported_ops: exported_ops_for("regex"),
+        required_capabilities: vec!["regex.transform".to_string()],
         limits: limits_standard(),
     }
 }
@@ -501,6 +514,7 @@ mod tests {
         "time",
         "url",
         "encode",
+        "regex",
         "csv",
         "yaml",
     ];

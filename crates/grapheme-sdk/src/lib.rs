@@ -2120,6 +2120,11 @@ fn module_search_guidance(module_id: &str) -> ModuleSearchGuidance {
             use_when: "You need auth headers, webhook signatures, content digests, or text encoding.",
             avoid_when: "You need asymmetric cryptography or secret vault management.",
         },
+        "regex" => ModuleSearchGuidance {
+            summary: "Linear-time regular expression matching, capture extraction, replacement, and splitting.",
+            use_when: "You need pattern matching, log line extraction, redaction, or regex splitting.",
+            avoid_when: "Simple substring checks (core.contains/starts_with/replace) are sufficient.",
+        },
         "secrets" => ModuleSearchGuidance {
             summary: "Secret handling and signing-oriented capability flows.",
             use_when: "You need governed secret retrieval or signing operations.",
@@ -3804,6 +3809,75 @@ query DiffSeconds {
                 .and_then(|v| v.get("unit"))
                 .and_then(|v| v.as_str()),
             Some("seconds")
+        );
+    }
+
+    #[test]
+    fn batch2_core_regex_sleep_end_to_end() {
+        let engine = GraphemeEngine::builder().build();
+
+        // 1. Nested Loki-style stream flattening + sort + unique + take + len
+        let coll_source = r#"
+import core from "grapheme/core"
+
+query FlattenAndSort {
+    core.get_path(path: "result", input: $state)
+    |> core.map(field: "values")
+    |> core.flatten()
+    |> core.unique()
+    |> core.sort_by(desc: true)
+    |> core.take(count: 2)
+}
+"#;
+        let coll_out = engine
+            .execute_source_with_initial_state(
+                coll_source,
+                Some(serde_json::json!({
+                    "result": [
+                        { "values": ["b", "a"] },
+                        { "values": ["c", "a"] }
+                    ]
+                })),
+            )
+            .expect("collection pipeline should execute");
+        assert_eq!(
+            coll_out.final_state["current"],
+            serde_json::json!(["c", "b"])
+        );
+
+        // 2. regex.find named groups + core.to_int + core.mul
+        let re_source = r#"
+import regex from "grapheme/regex"
+import core from "grapheme/core"
+
+query ExtractStatus {
+    regex.find(
+        text: "service=billing status=503 retries=2",
+        pattern: "service=(?P<svc>\\w+)\\s+status=(?P<code>\\d+)"
+    )
+    |> core.get_path(path: "named.code")
+    |> core.to_int()
+}
+"#;
+        let re_out = engine
+            .execute_source(re_source)
+            .expect("regex + cast pipeline should execute");
+        assert_eq!(re_out.final_state["current"], serde_json::json!(503));
+
+        // 3. time.sleep with pass-through
+        let sleep_source = r#"
+import time from "grapheme/time"
+
+query SleepPass {
+    time.sleep(ms: 1, pass: { ok: true })
+}
+"#;
+        let sleep_out = engine
+            .execute_source(sleep_source)
+            .expect("time.sleep pipeline should execute");
+        assert_eq!(
+            sleep_out.final_state["current"],
+            serde_json::json!({ "ok": true })
         );
     }
 
