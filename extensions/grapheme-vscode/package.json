@@ -24,10 +24,12 @@
   "categories": [
     "Programming Languages",
     "Linters",
-    "Formatters"
+    "Formatters",
+    "Testing"
   ],
   "activationEvents": [
-    "onLanguage:grapheme"
+    "onLanguage:grapheme",
+    "workspaceContains:**/grapheme.toml"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -52,9 +54,109 @@
         "path": "./syntaxes/gr.tmGrammar.json"
       }
     ],
+    "semanticTokenScopes": [
+      {
+        "language": "grapheme",
+        "scopes": {
+          "enum": ["entity.name.type.enum.gr"],
+          "enumMember": ["variable.other.enummember.gr"],
+          "decorator": ["entity.name.tag.gr"],
+          "parameter": ["variable.parameter.gr"],
+          "property": ["variable.other.property.gr"],
+          "namespace": ["entity.name.namespace.gr"]
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "grapheme.verifyFile",
+        "title": "Verify Proofs in File",
+        "category": "Grapheme",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "grapheme.verifyProof",
+        "title": "Verify Proof",
+        "category": "Grapheme"
+      },
+      {
+        "command": "grapheme.testFile",
+        "title": "Run Tests & Proofs in File",
+        "category": "Grapheme",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "grapheme.runTest",
+        "title": "Run Test",
+        "category": "Grapheme"
+      },
+      {
+        "command": "grapheme.runFile",
+        "title": "Run File",
+        "category": "Grapheme",
+        "icon": "$(play)"
+      },
+      {
+        "command": "grapheme.restartLsp",
+        "title": "Restart Language Server",
+        "category": "Grapheme",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "grapheme.showMenu",
+        "title": "Show Quick Actions",
+        "category": "Grapheme"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "grapheme.verifyFile",
+          "when": "resourceLangId == grapheme",
+          "group": "navigation@1"
+        },
+        {
+          "command": "grapheme.testFile",
+          "when": "resourceLangId == grapheme",
+          "group": "navigation@2"
+        },
+        {
+          "command": "grapheme.runFile",
+          "when": "resourceLangId == grapheme",
+          "group": "navigation@3"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "grapheme.verifyFile",
+          "when": "editorLangId == grapheme",
+          "group": "grapheme@1"
+        },
+        {
+          "command": "grapheme.testFile",
+          "when": "editorLangId == grapheme",
+          "group": "grapheme@2"
+        },
+        {
+          "command": "grapheme.runFile",
+          "when": "editorLangId == grapheme",
+          "group": "grapheme@3"
+        },
+        {
+          "command": "grapheme.restartLsp",
+          "when": "editorLangId == grapheme",
+          "group": "grapheme@4"
+        }
+      ]
+    },
     "configuration": {
       "title": "Grapheme",
       "properties": {
+        "grapheme.cli.binaryPath": {
+          "type": "string",
+          "default": "grapheme",
+          "description": "Path to the `grapheme` CLI binary used by CodeLens actions and runner commands."
+        },
         "grapheme.lsp.binaryPath": {
           "type": "string",
           "default": "",

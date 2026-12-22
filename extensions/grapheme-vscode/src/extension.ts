@@ -11,37 +11,189 @@ import {
 } from "vscode-languageclient/node";
 
 let client: LanguageClient | undefined;
+let statusBarItem: vscode.StatusBarItem | undefined;
+let runnerTerminal: vscode.Terminal | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
-  const binaryPath = await resolveLspBinary(context);
+  statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
+  statusBarItem.command = "grapheme.showMenu";
+  statusBarItem.text = "$(sync~spin) Grapheme";
+  statusBarItem.tooltip = "Grapheme Language Server starting…";
+  context.subscriptions.push(statusBarItem);
 
-  const serverOptions: ServerOptions = {
-    command: binaryPath,
-    args: [],
+  const updateStatusBarVisibility = (): void => {
+    if (!statusBarItem) {
+      return;
+    }
+    const lang = vscode.window.activeTextEditor?.document.languageId;
+    if (lang === "grapheme") {
+      statusBarItem.show();
+    } else {
+      statusBarItem.hide();
+    }
   };
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(() => updateStatusBarVisibility()),
+  );
+  updateStatusBarVisibility();
 
-  const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ scheme: "file", language: "grapheme" }],
-    synchronize: {
-      fileEvents: vscode.workspace.createFileSystemWatcher("**/*.gr"),
-    },
-  };
-
-  client = new LanguageClient(
-    "graphemeLsp",
-    "Grapheme Language Server",
-    serverOptions,
-    clientOptions,
+  context.subscriptions.push(
+    vscode.window.onDidCloseTerminal((closed) => {
+      if (closed === runnerTerminal) {
+        runnerTerminal = undefined;
+      }
+    }),
   );
 
-  await client.start();
+  // Register CLI & CodeLens commands before starting LSP so they always work.
+  context.subscriptions.push(
+    vscode.commands.registerCommand("grapheme.verifyFile", () => runGraphemeCli("verify")),
+    vscode.commands.registerCommand("grapheme.verifyProof", (proofName?: string) =>
+      runGraphemeCli("verify", typeof proofName === "string" ? proofName : undefined),
+    ),
+    vscode.commands.registerCommand("grapheme.testFile", () => runGraphemeCli("test")),
+    vscode.commands.registerCommand("grapheme.runTest", (testName?: string) =>
+      runGraphemeCli("test", typeof testName === "string" ? testName : undefined),
+    ),
+    vscode.commands.registerCommand("grapheme.runFile", () => runGraphemeCli("run")),
+    vscode.commands.registerCommand("grapheme.restartLsp", async () => {
+      await stopClient();
+      await startClient(context);
+    }),
+    vscode.commands.registerCommand("grapheme.showMenu", () => showQuickMenu()),
+  );
+
+  await startClient(context);
 }
 
 export async function deactivate(): Promise<void> {
-  if (client) {
-    await client.stop();
-    client = undefined;
+  await stopClient();
+}
+
+async function startClient(context: vscode.ExtensionContext): Promise<void> {
+  setStatus("$(sync~spin) Grapheme", "Starting Grapheme Language Server…");
+  try {
+    const binaryPath = await resolveLspBinary(context);
+
+    const serverOptions: ServerOptions = {
+      command: binaryPath,
+      args: [],
+    };
+
+    const clientOptions: LanguageClientOptions = {
+      documentSelector: [{ scheme: "file", language: "grapheme" }],
+      synchronize: {
+        fileEvents: [
+          vscode.workspace.createFileSystemWatcher("**/*.gr"),
+          vscode.workspace.createFileSystemWatcher("**/grapheme.toml"),
+        ],
+      },
+    };
+
+    client = new LanguageClient(
+      "graphemeLsp",
+      "Grapheme Language Server",
+      serverOptions,
+      clientOptions,
+    );
+
+    await client.start();
+    setStatus("$(beaker) Grapheme", "Grapheme LSP ready — click for actions");
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    setStatus("$(error) Grapheme LSP", `Grapheme LSP failed to start: ${message}`);
+    void vscode.window.showErrorMessage(`Grapheme LSP failed to start: ${message}`);
   }
+}
+
+async function stopClient(): Promise<void> {
+  if (client) {
+    try {
+      await client.stop();
+    } finally {
+      client = undefined;
+    }
+  }
+}
+
+function setStatus(text: string, tooltip: string): void {
+  if (!statusBarItem) {
+    return;
+  }
+  statusBarItem.text = text;
+  statusBarItem.tooltip = tooltip;
+}
+
+async function showQuickMenu(): Promise<void> {
+  const picked = await vscode.window.showQuickPick(
+    [
+      {
+        label: "$(shield) Verify Proofs in File",
+        description: "grapheme verify <file>",
+        command: "grapheme.verifyFile",
+      },
+      {
+        label: "$(beaker) Run Tests & Proofs in File",
+        description: "grapheme test <file>",
+        command: "grapheme.testFile",
+      },
+      {
+        label: "$(play) Run File",
+        description: "grapheme run <file>",
+        command: "grapheme.runFile",
+      },
+      {
+        label: "$(refresh) Restart Language Server",
+        description: "Reload grapheme-lsp and mounted capabilities",
+        command: "grapheme.restartLsp",
+      },
+    ],
+    { placeHolder: "Grapheme actions" },
+  );
+  if (picked) {
+    await vscode.commands.executeCommand(picked.command);
+  }
+}
+
+async function runGraphemeCli(subcommand: "verify" | "test" | "run", filterName?: string): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || editor.document.languageId !== "grapheme") {
+    void vscode.window.showWarningMessage("Open a .gr file to run Grapheme commands.");
+    return;
+  }
+
+  if (editor.document.isDirty) {
+    await editor.document.save();
+  }
+
+  const filePath = editor.document.uri.fsPath;
+  const cliBin = vscode.workspace
+    .getConfiguration("grapheme.cli")
+    .get<string>("binaryPath", "grapheme")
+    .trim() || "grapheme";
+
+  const args = [subcommand, filePath];
+  if (filterName && filterName.trim().length > 0 && (subcommand === "verify" || subcommand === "test")) {
+    args.push("--filter", filterName.trim());
+  }
+
+  const cwd = vscode.workspace.getWorkspaceFolder(editor.document.uri)?.uri.fsPath ?? path.dirname(filePath);
+  if (!runnerTerminal) {
+    runnerTerminal = vscode.window.createTerminal({ name: "Grapheme", cwd });
+  }
+  runnerTerminal.show(true);
+  runnerTerminal.sendText(formatShellCommand(cliBin, args), true);
+}
+
+function formatShellCommand(bin: string, args: string[]): string {
+  const quote = (value: string): string => {
+    if (process.platform === "win32") {
+      return `"${value.replace(/"/g, '\\"')}"`;
+    }
+    return `'${value.replace(/'/g, "'\\''")}'`;
+  };
+  const safeBin = /[\s"'()]/.test(bin) ? quote(bin) : bin;
+  return [safeBin, ...args.map(quote)].join(" ");
 }
 
 async function resolveLspBinary(context: vscode.ExtensionContext): Promise<string> {

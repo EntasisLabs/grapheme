@@ -3,13 +3,17 @@
 //! Implements diagnostics, completion, formatting, and symbol/navigation features
 //! for Grapheme source files over LSP.
 
+mod completion;
+mod diagnostics;
+mod semantic_tokens;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use grapheme_signatures::{
     ArgType, HOST_ENVELOPE_SCHEMA, OpSpec, find_op_spec, host_envelope_output_fields,
-    op_output_object_fields, op_specs, op_uses_host_envelope,
+    op_output_object_fields, op_uses_host_envelope,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
@@ -21,6 +25,16 @@ struct Backend {
     client: Client,
     documents: Mutex<HashMap<Url, String>>,
     workspace_roots: Mutex<Vec<Url>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SymbolEntry {
+    pub(crate) name: String,
+    pub(crate) kind_label: &'static str,
+    pub(crate) is_private: bool,
+    pub(crate) line: u32,
+    pub(crate) start_char: u32,
+    pub(crate) end_char: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -37,6 +51,7 @@ enum DefinitionKind {
 #[derive(Clone)]
 struct DefinitionIndex {
     name: String,
+    #[allow(dead_code)]
     kind: DefinitionKind,
     line: u32,
     start_char: u32,
@@ -116,7 +131,7 @@ impl LanguageServer for Backend {
                             work_done_progress_options: WorkDoneProgressOptions {
                                 work_done_progress: None,
                             },
-                            legend: semantic_tokens_legend(),
+                            legend: semantic_tokens::legend(),
                             range: Some(false),
                             full: Some(SemanticTokensFullOptions::Bool(true)),
                         },
@@ -125,7 +140,14 @@ impl LanguageServer for Backend {
                 document_formatting_provider: Some(OneOf::Left(true)),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(vec![".".to_string()]),
+                    trigger_characters: Some(vec![
+                        ".".to_string(),
+                        ":".to_string(),
+                        "(".to_string(),
+                        "\"".to_string(),
+                        "$".to_string(),
+                        ">".to_string(),
+                    ]),
                     ..CompletionOptions::default()
                 }),
                 references_provider: Some(OneOf::Left(true)),
@@ -207,247 +229,51 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        let text = {
-            let docs = self.documents.lock().await;
-            match docs.get(&uri) {
-                Some(content) => content.clone(),
-                None => return Ok(None),
-            }
-        };
-
-        let Some(line) = line_at(&text, position.line as usize) else {
+        let open_docs = self.documents.lock().await.clone();
+        let Some(text) = open_docs.get(&uri).cloned() else {
             return Ok(None);
         };
+        let roots = self.workspace_roots.lock().await.clone();
+        let (_, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+        let root_paths: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|url| url.to_file_path().ok())
+            .collect();
 
-        if let Some((module, op)) = op_at_position(line, position.character as usize) {
-            if let Some(spec) = find_op_spec(module, op) {
-                let arg_docs = signature_args_label(spec);
-                let return_shape = signature_return_shape(spec);
-                let markdown = format!(
-                    "**{}.{}**\n\n{}\n\n- args: `{}`\n- returns: `{}`\n- effect: `{}`",
-                    spec.module,
-                    spec.op,
-                    signature_summary(spec),
-                    arg_docs,
-                    return_shape,
-                    signature_effect_label(spec)
-                );
-
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: markdown,
-                    }),
-                    range: None,
-                }));
-            }
-
-            let roots = self.workspace_roots.lock().await.clone();
-            let (_, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
-            if let Some(hover) = mounted_op_hover(&mounted_caps, module, op) {
-                return Ok(Some(hover));
-            }
-        }
-
-        if is_current_context(line, position.character as usize)
-            && let Some((input_type, output_type)) =
-                enclosing_executable_signature(&text, position.line as usize)
-        {
-            let ctx = current_field_context_at_position(line, position.character as usize);
-            let path_prefix = ctx
-                .as_ref()
-                .map(|c| c.path_prefix.as_slice())
-                .unwrap_or(&[]);
-            let mut fields =
-                inferred_current_fields_at_line(&text, &uri, position.line as usize, path_prefix);
-
-            if fields.is_empty() {
-                fields = resolve_fields_for_type_ref(&text, &uri, &input_type);
-            }
-
-            let mut markdown = format!("**$current**\n\n- input type: `{}`", input_type);
-            if let Some(output_type) = output_type {
-                markdown.push_str(&format!("\n- output type: `{}`", output_type));
-            }
-
-            if let Some((module, op)) = last_pipeline_op_in_scope(&text, position.line as usize) {
-                markdown.push_str(&format!("\n- inferred from: `{module}.{op}`"));
-                if op_uses_host_envelope(&module, &op) {
-                    markdown.push_str(&format!(
-                            "\n- envelope: `{HOST_ENVELOPE_SCHEMA}` (`$current.data.*` for payload fields)"
-                        ));
-                }
-            }
-
-            if !fields.is_empty() {
-                let scope = match path_prefix {
-                    [] => "$current".to_string(),
-                    segments => format!("$current.{}", segments.join(".")),
-                };
-                markdown.push_str(&format!("\n\nKnown fields on `{scope}`:\n"));
-                for field in fields {
-                    markdown.push_str(&format!("- `{}`\n", field));
-                }
-            }
-
-            return Ok(Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: markdown,
-                }),
-                range: None,
-            }));
-        }
-
-        if let Some((namespace, type_name)) =
-            namespaced_type_at_position(line, position.character as usize)
-        {
-            let imported = resolve_imported_type_fields(&text, &uri, &namespace, &type_name);
-            if !imported.is_empty() {
-                let mut markdown = format!(
-                    "**{}::{}**\n\nImported type fields:\n",
-                    namespace, type_name
-                );
-                for field in imported {
-                    markdown.push_str(&format!("- `{}`\n", field));
-                }
-
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: markdown,
-                    }),
-                    range: None,
-                }));
-            }
-        }
-
-        Ok(None)
+        Ok(hover_for_source(
+            &text,
+            &uri,
+            position,
+            &open_docs,
+            &root_paths,
+            &mounted_caps,
+        ))
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
 
-        let text = {
-            let docs = self.documents.lock().await;
-            match docs.get(&uri) {
-                Some(content) => content.clone(),
-                None => return Ok(None),
-            }
-        };
-
-        let Some(line) = line_at(&text, position.line as usize) else {
+        let open_docs = self.documents.lock().await.clone();
+        let Some(text) = open_docs.get(&uri).cloned() else {
             return Ok(None);
         };
-
-        let prefix = module_and_op_prefix_at_position(line, position.character as usize);
-        let mut items = Vec::new();
-
-        for spec in op_specs() {
-            let include = match prefix {
-                Some((module, op_prefix)) => {
-                    spec.module == module && spec.op.starts_with(op_prefix)
-                }
-                None => true,
-            };
-
-            if !include {
-                continue;
-            }
-
-            let (insert_text, insert_format) = match prefix {
-                Some(_) => (
-                    completion_insert_text(spec, true),
-                    InsertTextFormat::SNIPPET,
-                ),
-                None => (
-                    completion_insert_text(spec, false),
-                    InsertTextFormat::SNIPPET,
-                ),
-            };
-
-            items.push(CompletionItem {
-                label: format!("{}.{}", spec.module, spec.op),
-                kind: Some(CompletionItemKind::FUNCTION),
-                detail: Some(format!("returns {}", signature_return_shape(spec))),
-                documentation: Some(Documentation::MarkupContent(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: format!(
-                        "{}\n\n- args: `{}`\n- returns: `{}`\n- effect: `{}`",
-                        signature_summary(spec),
-                        signature_args_label(spec),
-                        signature_return_shape(spec),
-                        signature_effect_label(spec)
-                    ),
-                })),
-                insert_text: Some(insert_text),
-                insert_text_format: Some(insert_format),
-                ..CompletionItem::default()
-            });
-        }
-
         let roots = self.workspace_roots.lock().await.clone();
-        let (_, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
-        items.extend(mounted_op_completions(&mounted_caps, prefix));
+        let (mounted_elements, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+        let root_paths: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|url| url.to_file_path().ok())
+            .collect();
 
-        if let Some(ctx) = current_field_context_at_position(line, position.character as usize) {
-            let fields = inferred_current_fields_at_line(
-                &text,
-                &uri,
-                position.line as usize,
-                &ctx.path_prefix,
-            );
-
-            let struct_fields = if ctx.path_prefix.is_empty() {
-                typed_current_fields_at_line(&text, &uri, position.line as usize)
-            } else {
-                Vec::new()
-            };
-
-            let mut seen = std::collections::BTreeSet::new();
-            for field in fields.into_iter().chain(struct_fields) {
-                if !field.starts_with(&ctx.field_prefix) || !seen.insert(field.clone()) {
-                    continue;
-                }
-
-                let detail = current_field_completion_detail(
-                    &text,
-                    position.line as usize,
-                    &ctx.path_prefix,
-                );
-
-                items.push(CompletionItem {
-                    label: field.clone(),
-                    kind: Some(CompletionItemKind::FIELD),
-                    detail,
-                    insert_text: Some(field),
-                    ..CompletionItem::default()
-                });
-            }
-        }
-
-        if let Some((namespace, type_prefix)) =
-            namespace_type_prefix_at_position(line, position.character as usize)
-        {
-            for type_name in resolve_imported_type_names(&text, &uri, namespace) {
-                if !type_name.starts_with(type_prefix) {
-                    continue;
-                }
-
-                items.push(CompletionItem {
-                    label: type_name.clone(),
-                    kind: Some(CompletionItemKind::CLASS),
-                    detail: Some(format!("type from {}", namespace)),
-                    insert_text: Some(type_name),
-                    ..CompletionItem::default()
-                });
-            }
-        }
-
-        if prefix.is_none() {
-            items.extend(keyword_completion_items());
-        }
+        let items = completion::context_aware_completions(
+            &text,
+            &uri,
+            position,
+            &open_docs,
+            &root_paths,
+            mounted_elements.as_ref(),
+            &mounted_caps,
+        );
 
         if items.is_empty() {
             return Ok(None);
@@ -464,40 +290,18 @@ impl LanguageServer for Backend {
         let position = params.text_document_position_params.position;
 
         let docs_snapshot = self.all_documents_for_index().await;
-        let Some(text) = docs_snapshot.get(&uri).cloned() else {
-            return Ok(None);
-        };
+        let roots = self.workspace_roots.lock().await.clone();
+        let root_paths: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|url| url.to_file_path().ok())
+            .collect();
 
-        let Some(line) = line_at(&text, position.line as usize) else {
-            return Ok(None);
-        };
-
-        let Some(symbol) = symbol_at_position(line, position.character as usize) else {
-            return Ok(None);
-        };
-
-        // Prefer current document definitions first for local ergonomics.
-        let mut ordered_uris = Vec::with_capacity(docs_snapshot.len());
-        ordered_uris.push(uri.clone());
-        ordered_uris.extend(docs_snapshot.keys().filter(|u| *u != &uri).cloned());
-
-        for doc_uri in ordered_uris {
-            let Some(doc_text) = docs_snapshot.get(&doc_uri) else {
-                continue;
-            };
-
-            if let Some(def) = index_definitions(doc_text)
-                .into_iter()
-                .find(|d| d.name == symbol)
-            {
-                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                    uri: doc_uri,
-                    range: definition_range(&def),
-                })));
-            }
-        }
-
-        Ok(None)
+        Ok(goto_definition_in_docs(
+            &uri,
+            position,
+            &docs_snapshot,
+            &root_paths,
+        ))
     }
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
@@ -609,42 +413,32 @@ impl LanguageServer for Backend {
             }
         };
 
-        let symbols = index_definitions(&text)
+        let symbols = index_all_symbols(&text)
             .into_iter()
-            .map(|def| {
-                let line_text = text_line(&text, def.line as usize).unwrap_or("");
+            .map(|sym| {
+                let line_text = text_line(&text, sym.line as usize).unwrap_or("");
                 let line_end = line_len(line_text);
                 let range = Range {
                     start: Position {
-                        line: def.line,
-                        character: def.start_char,
+                        line: sym.line,
+                        character: sym.start_char,
                     },
                     end: Position {
-                        line: def.line,
-                        character: def.end_char.max(line_end),
+                        line: sym.line,
+                        character: sym.end_char.max(line_end),
                     },
                 };
 
-                let detail = Some(match def.kind {
-                    DefinitionKind::Glyph => "glyph".to_string(),
-                    DefinitionKind::Query => "query".to_string(),
-                    DefinitionKind::Mutation => "mutation".to_string(),
-                    DefinitionKind::Iterator => "iterator".to_string(),
-                    DefinitionKind::Subscription => "subscription".to_string(),
-                    DefinitionKind::Test => "test".to_string(),
-                    DefinitionKind::Proof => "proof".to_string(),
-                });
-
                 SymbolInformation {
-                    name: def.name,
-                    kind: SymbolKind::FUNCTION,
+                    name: sym.name,
+                    kind: symbol_kind_for_label(sym.kind_label),
                     tags: None,
                     deprecated: None,
                     location: Location {
                         uri: uri.clone(),
                         range,
                     },
-                    container_name: detail,
+                    container_name: Some(sym.kind_label.to_string()),
                 }
             })
             .collect::<Vec<_>>();
@@ -683,95 +477,25 @@ impl LanguageServer for Backend {
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
 
-        let text = {
-            let docs = self.documents.lock().await;
-            match docs.get(&uri) {
-                Some(content) => content.clone(),
-                None => return Ok(None),
-            }
-        };
-
-        let Some(line) = line_at(&text, position.line as usize) else {
+        let open_docs = self.documents.lock().await.clone();
+        let Some(text) = open_docs.get(&uri).cloned() else {
             return Ok(None);
         };
+        let roots = self.workspace_roots.lock().await.clone();
+        let (_, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+        let root_paths: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|url| url.to_file_path().ok())
+            .collect();
 
-        let Some((module, op, active_parameter)) =
-            active_transform_call_at(line, position.character as usize)
-        else {
-            if let Some((target, active_parameter)) =
-                active_user_call_at(line, position.character as usize)
-            {
-                let signatures = parse_executable_signatures(&text);
-                if let Some(sig) = signatures.get(&target) {
-                    let output = sig.output_type.as_deref().unwrap_or(&sig.input_type);
-
-                    let signature = SignatureInformation {
-                        label: format!("{}(input: {}) -> {}", sig.name, sig.input_type, output),
-                        documentation: Some(Documentation::MarkupContent(MarkupContent {
-                            kind: MarkupKind::Markdown,
-                            value: "User-defined executable signature".to_string(),
-                        })),
-                        parameters: Some(vec![ParameterInformation {
-                            label: ParameterLabel::Simple(format!("input: {}", sig.input_type)),
-                            documentation: None,
-                        }]),
-                        active_parameter: Some(0),
-                    };
-
-                    return Ok(Some(SignatureHelp {
-                        signatures: vec![signature],
-                        active_signature: Some(0),
-                        active_parameter: Some(active_parameter),
-                    }));
-                }
-            }
-
-            return Ok(None);
-        };
-
-        let Some(spec) = find_op_spec(&module, &op) else {
-            return Ok(None);
-        };
-
-        let signature = SignatureInformation {
-            label: format!(
-                "{}.{}({}) -> {}",
-                spec.module,
-                spec.op,
-                signature_args_label(spec),
-                signature_return_shape(spec)
-            ),
-            documentation: Some(Documentation::MarkupContent(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: format!(
-                    "{}\n\nEffect: `{}`\n\n{}",
-                    signature_summary(spec),
-                    signature_effect_label(spec),
-                    signature_output_fields_markdown(spec)
-                ),
-            })),
-            parameters: Some(
-                spec.args
-                    .iter()
-                    .map(|arg| ParameterInformation {
-                        label: ParameterLabel::Simple(format!(
-                            "{}: {}{}",
-                            arg.name,
-                            signature_arg_type_label(arg.ty),
-                            if arg.required { "" } else { "?" }
-                        )),
-                        documentation: None,
-                    })
-                    .collect(),
-            ),
-            active_parameter: Some(0),
-        };
-
-        Ok(Some(SignatureHelp {
-            signatures: vec![signature],
-            active_signature: Some(0),
-            active_parameter: Some(active_parameter),
-        }))
+        Ok(signature_help_for_source(
+            &text,
+            &uri,
+            position,
+            &open_docs,
+            &root_paths,
+            &mounted_caps,
+        ))
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
@@ -786,51 +510,59 @@ impl LanguageServer for Backend {
             }
         };
 
+        let mut actions = diagnostics::build_code_actions(
+            &uri,
+            &text,
+            params.range,
+            &params.context.diagnostics,
+        );
+
         let existing_defs = index_definitions(&text)
             .into_iter()
             .map(|d| d.name)
             .collect::<std::collections::HashSet<_>>();
 
         let missing_targets = missing_if_branch_targets_at_line(&text, line_number, &existing_defs);
-        if missing_targets.is_empty() {
-            return Ok(None);
+        if !missing_targets.is_empty() {
+            let (input_type, output_type) = enclosing_executable_signature(&text, line_number)
+                .unwrap_or(("Any".to_string(), None));
+            let insert_at = full_document_range(&text).end;
+
+            for target in missing_targets {
+                let new_text =
+                    build_iterator_skeleton(&target, &input_type, output_type.as_deref());
+
+                let mut changes = HashMap::new();
+                changes.insert(
+                    uri.clone(),
+                    vec![TextEdit {
+                        range: Range {
+                            start: insert_at,
+                            end: insert_at,
+                        },
+                        new_text,
+                    }],
+                );
+
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: format!("Generate iterator '{}'", target),
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: None,
+                    edit: Some(WorkspaceEdit {
+                        changes: Some(changes),
+                        document_changes: None,
+                        change_annotations: None,
+                    }),
+                    command: None,
+                    is_preferred: Some(false),
+                    disabled: None,
+                    data: None,
+                }));
+            }
         }
 
-        let (input_type, output_type) =
-            enclosing_executable_signature(&text, line_number).unwrap_or(("Any".to_string(), None));
-
-        let insert_at = full_document_range(&text).end;
-        let mut actions = Vec::new();
-
-        for target in missing_targets {
-            let new_text = build_iterator_skeleton(&target, &input_type, output_type.as_deref());
-
-            let mut changes = HashMap::new();
-            changes.insert(
-                uri.clone(),
-                vec![TextEdit {
-                    range: Range {
-                        start: insert_at,
-                        end: insert_at,
-                    },
-                    new_text,
-                }],
-            );
-
-            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                title: format!("Generate iterator '{}'", target),
-                kind: Some(CodeActionKind::QUICKFIX),
-                diagnostics: None,
-                edit: Some(WorkspaceEdit {
-                    changes: Some(changes),
-                    document_changes: None,
-                    change_annotations: None,
-                }),
-                command: None,
-                is_preferred: Some(false),
-                disabled: None,
-                data: None,
-            }));
+        if actions.is_empty() {
+            return Ok(None);
         }
 
         Ok(Some(actions))
@@ -849,7 +581,7 @@ impl LanguageServer for Backend {
             }
         };
 
-        let data = build_semantic_tokens(&text);
+        let data = semantic_tokens::build_tokens(&text);
         Ok(Some(SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
             data,
@@ -857,7 +589,869 @@ impl LanguageServer for Backend {
     }
 }
 
-fn line_at(text: &str, line_number: usize) -> Option<&str> {
+fn symbol_kind_for_label(kind_label: &str) -> SymbolKind {
+    match kind_label {
+        "struct" => SymbolKind::STRUCT,
+        "state" | "state_machine" => SymbolKind::CLASS,
+        "enum" => SymbolKind::ENUM,
+        "error" => SymbolKind::INTERFACE,
+        "const" => SymbolKind::CONSTANT,
+        "view" | "theme" | "style" => SymbolKind::OBJECT,
+        "mutation" | "task" => SymbolKind::METHOD,
+        "subscription" => SymbolKind::EVENT,
+        _ => SymbolKind::FUNCTION,
+    }
+}
+
+fn symbol_entry_range(sym: &SymbolEntry) -> Range {
+    Range {
+        start: Position {
+            line: sym.line,
+            character: sym.start_char,
+        },
+        end: Position {
+            line: sym.line,
+            character: sym.end_char,
+        },
+    }
+}
+
+pub(crate) fn index_all_symbols(text: &str) -> Vec<SymbolEntry> {
+    const KINDS: &[&str] = &[
+        "state_machine",
+        "subscription",
+        "mutation",
+        "iterator",
+        "struct",
+        "glyph",
+        "query",
+        "state",
+        "error",
+        "const",
+        "theme",
+        "style",
+        "proof",
+        "task",
+        "view",
+        "enum",
+        "test",
+    ];
+    let mut out = Vec::new();
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        let (is_private, after_vis) = if let Some(rest) = trimmed.strip_prefix("private ") {
+            (true, rest.trim_start())
+        } else {
+            (false, trimmed)
+        };
+
+        for &kind in KINDS {
+            let Some(rest_after_kw) = after_vis.strip_prefix(kind) else {
+                continue;
+            };
+            // Must have whitespace separating keyword from identifier.
+            if !rest_after_kw
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_whitespace())
+            {
+                continue;
+            }
+            let after_ws = rest_after_kw.trim_start();
+            let mut end = 0usize;
+            for (c_idx, ch) in after_ws.char_indices() {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    end = c_idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end == 0 {
+                break;
+            }
+            let name = after_ws[..end].to_string();
+            let byte_offset = after_ws.as_ptr() as usize - line.as_ptr() as usize;
+            let start_char = line[..byte_offset].chars().count() as u32;
+            let end_char = start_char + name.chars().count() as u32;
+            out.push(SymbolEntry {
+                name,
+                kind_label: kind,
+                is_private,
+                line: idx as u32,
+                start_char,
+                end_char,
+            });
+            break;
+        }
+    }
+
+    out
+}
+
+pub(crate) fn parse_imported_file_bindings(text: &str) -> HashMap<String, String> {
+    parse_type_imports(text)
+}
+
+fn parse_named_file_imports(text: &str) -> HashMap<String, (String, String)> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("import ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(after_open) = rest.strip_prefix('{') else {
+            continue;
+        };
+        let Some((inside, tail)) = after_open.split_once('}') else {
+            continue;
+        };
+        let Some((_, path_part)) = tail.split_once(" from ") else {
+            continue;
+        };
+        let path = path_part.trim().trim_matches('"');
+        if path.is_empty() || !grapheme_compiler::is_file_import_path(path) {
+            continue;
+        }
+        for item in inside.split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if let Some((orig, alias)) = item.split_once(" as ") {
+                let orig = orig.trim();
+                let alias = alias.trim();
+                if is_ident(orig) && is_ident(alias) {
+                    out.insert(alias.to_string(), (orig.to_string(), path.to_string()));
+                }
+            } else if is_ident(item) {
+                out.insert(item.to_string(), (item.to_string(), path.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn resolve_import_target_uri(
+    current_uri: &Url,
+    import_path: &str,
+    workspace_roots: &[PathBuf],
+) -> Option<Url> {
+    let current_file = current_uri.to_file_path().ok()?;
+    let candidate = if let Some(rel) = import_path.strip_prefix("@/") {
+        let project_root = grapheme_compiler::find_project_root(&current_file)
+            .or_else(|| workspace_roots.first().cloned())?;
+        project_root.join(rel)
+    } else {
+        current_file.parent()?.join(import_path)
+    };
+    let normalized = fs::canonicalize(&candidate).unwrap_or(candidate);
+    Url::from_file_path(&normalized).ok()
+}
+
+fn resolve_import_uri_and_text(
+    current_uri: &Url,
+    import_path: &str,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
+) -> Option<(Url, String)> {
+    let target_uri = resolve_import_target_uri(current_uri, import_path, workspace_roots)?;
+    if let Some(text) = open_docs.get(&target_uri) {
+        return Some((target_uri, text.clone()));
+    }
+    if let Ok(path) = target_uri.to_file_path() {
+        for (doc_uri, doc_text) in open_docs {
+            if doc_uri.to_file_path().ok().as_ref() == Some(&path) {
+                return Some((doc_uri.clone(), doc_text.clone()));
+            }
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            return Some((target_uri, text));
+        }
+    }
+    read_imported_file_text(current_uri, import_path).map(|src| (target_uri, src))
+}
+
+fn quoted_import_path_at(line: &str, col: usize) -> Option<String> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with("import ") {
+        return None;
+    }
+    let from_idx = line.find(" from ")?;
+    let after_from = &line[from_idx + 6..];
+    let q_start = after_from.find('"')? + from_idx + 6;
+    let q_end = line[q_start + 1..].find('"')? + q_start + 1;
+    if col >= q_start && col <= q_end {
+        let path = &line[q_start + 1..q_end];
+        if grapheme_compiler::is_file_import_path(path) {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+fn goto_definition_in_docs(
+    uri: &Url,
+    position: Position,
+    docs_snapshot: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
+) -> Option<GotoDefinitionResponse> {
+    let text = docs_snapshot.get(uri)?;
+    let line = line_at(text, position.line as usize)?;
+    let col = position.character as usize;
+
+    // 1. Clicking an import path string `"./helper.gr"` jumps to the imported file.
+    if let Some(import_path) = quoted_import_path_at(line, col)
+        && let Some((target_uri, _)) =
+            resolve_import_uri_and_text(uri, &import_path, docs_snapshot, workspace_roots)
+    {
+        return Some(GotoDefinitionResponse::Scalar(Location {
+            uri: target_uri,
+            range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+        }));
+    }
+
+    let file_bindings = parse_imported_file_bindings(text);
+
+    // 2. Clicking `ns.Member` jumps directly to `Member` inside the imported `.gr` file.
+    if let Some((ns, member)) = op_at_position(line, col)
+        && let Some(import_path) = file_bindings.get(ns)
+        && let Some((target_uri, target_text)) =
+            resolve_import_uri_and_text(uri, import_path, docs_snapshot, workspace_roots)
+        && let Some(sym) = index_all_symbols(&target_text)
+            .into_iter()
+            .find(|s| s.name == member)
+    {
+        return Some(GotoDefinitionResponse::Scalar(Location {
+            uri: target_uri,
+            range: symbol_entry_range(&sym),
+        }));
+    }
+
+    // 3. Clicking `ns::Type` jumps to `Type` in the imported `.gr` file.
+    if let Some((ns, type_name)) = namespaced_type_at_position(line, col)
+        && let Some(import_path) = file_bindings.get(&ns)
+        && let Some((target_uri, target_text)) =
+            resolve_import_uri_and_text(uri, import_path, docs_snapshot, workspace_roots)
+        && let Some(sym) = index_all_symbols(&target_text)
+            .into_iter()
+            .find(|s| s.name == type_name)
+    {
+        return Some(GotoDefinitionResponse::Scalar(Location {
+            uri: target_uri,
+            range: symbol_entry_range(&sym),
+        }));
+    }
+
+    let symbol = symbol_at_position(line, col)?;
+
+    // 4. Local definition in the current document (any symbol kind).
+    if let Some(sym) = index_all_symbols(text)
+        .into_iter()
+        .find(|s| s.name == symbol)
+    {
+        return Some(GotoDefinitionResponse::Scalar(Location {
+            uri: uri.clone(),
+            range: symbol_entry_range(&sym),
+        }));
+    }
+
+    // 5. Named import `import { Foo, Bar as Baz } from "./mod.gr"`.
+    let named_imports = parse_named_file_imports(text);
+    if let Some((orig_name, import_path)) = named_imports.get(&symbol)
+        && let Some((target_uri, target_text)) =
+            resolve_import_uri_and_text(uri, import_path, docs_snapshot, workspace_roots)
+        && let Some(sym) = index_all_symbols(&target_text)
+            .into_iter()
+            .find(|s| s.name == *orig_name)
+    {
+        return Some(GotoDefinitionResponse::Scalar(Location {
+            uri: target_uri,
+            range: symbol_entry_range(&sym),
+        }));
+    }
+
+    // 6. Workspace-wide fallback across all indexed `.gr` documents.
+    for (doc_uri, doc_text) in docs_snapshot {
+        if doc_uri == uri {
+            continue;
+        }
+        if let Some(sym) = index_all_symbols(doc_text)
+            .into_iter()
+            .find(|s| s.name == symbol)
+        {
+            return Some(GotoDefinitionResponse::Scalar(Location {
+                uri: doc_uri.clone(),
+                range: symbol_entry_range(&sym),
+            }));
+        }
+    }
+
+    None
+}
+
+fn hover_for_source(
+    text: &str,
+    uri: &Url,
+    position: Position,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
+    mounted_caps: &grapheme_compiler::CapabilityCatalog,
+) -> Option<Hover> {
+    let line = line_at(text, position.line as usize)?;
+    let col = position.character as usize;
+
+    // 1. `module.op` — stdlib, mounted capability, or imported `.gr` namespace symbol.
+    if let Some((module, op)) = op_at_position(line, col) {
+        if let Some(spec) = find_op_spec(module, op) {
+            let arg_docs = signature_args_label(spec);
+            let return_shape = signature_return_shape(spec);
+            let markdown = format!(
+                "**{}.{}**\n\n{}\n\n- args: `{}`\n- returns: `{}`\n- effect: `{}`",
+                spec.module,
+                spec.op,
+                signature_summary(spec),
+                arg_docs,
+                return_shape,
+                signature_effect_label(spec)
+            );
+            return Some(markdown_hover(markdown));
+        }
+
+        if let Some(hover) = mounted_op_hover(mounted_caps, module, op) {
+            return Some(hover);
+        }
+
+        let file_bindings = parse_imported_file_bindings(text);
+        if let Some(import_path) = file_bindings.get(module)
+            && let Some((_, target_text)) =
+                resolve_import_uri_and_text(uri, import_path, open_docs, workspace_roots)
+            && let Some(sym) = index_all_symbols(&target_text)
+                .into_iter()
+                .find(|s| s.name == op)
+        {
+            let card = format_symbol_hover(&target_text, &sym, Some(import_path));
+            return Some(markdown_hover(card));
+        }
+    }
+
+    // 2. `$current` pipeline value hover.
+    if is_current_context(line, col)
+        && let Some((input_type, output_type)) =
+            enclosing_executable_signature(text, position.line as usize)
+    {
+        let ctx = current_field_context_at_position(line, col);
+        let path_prefix = ctx
+            .as_ref()
+            .map(|c| c.path_prefix.as_slice())
+            .unwrap_or(&[]);
+        let mut fields =
+            inferred_current_fields_at_line(text, uri, position.line as usize, path_prefix);
+
+        if fields.is_empty() {
+            fields = resolve_fields_for_type_ref(text, uri, &input_type);
+        }
+
+        let mut markdown = format!("**$current**\n\n- input type: `{}`", input_type);
+        if let Some(output_type) = output_type {
+            markdown.push_str(&format!("\n- output type: `{}`", output_type));
+        }
+
+        if let Some((module, op)) = last_pipeline_op_in_scope(text, position.line as usize) {
+            markdown.push_str(&format!("\n- inferred from: `{module}.{op}`"));
+            if op_uses_host_envelope(&module, &op) {
+                markdown.push_str(&format!(
+                    "\n- envelope: `{HOST_ENVELOPE_SCHEMA}` (`$current.data.*` for payload fields)"
+                ));
+            }
+        }
+
+        if !fields.is_empty() {
+            let scope = match path_prefix {
+                [] => "$current".to_string(),
+                segments => format!("$current.{}", segments.join(".")),
+            };
+            markdown.push_str(&format!("\n\nKnown fields on `{scope}`:\n"));
+            for field in fields {
+                markdown.push_str(&format!("- `{}`\n", field));
+            }
+        }
+
+        return Some(markdown_hover(markdown));
+    }
+
+    // 3. `ns::Type` hover.
+    if let Some((namespace, type_name)) = namespaced_type_at_position(line, col) {
+        let imported = resolve_imported_type_fields(text, uri, &namespace, &type_name);
+        if !imported.is_empty() {
+            let mut markdown = format!(
+                "**{}::{}**\n\nImported type fields:\n",
+                namespace, type_name
+            );
+            for field in imported {
+                markdown.push_str(&format!("- `{}`\n", field));
+            }
+            return Some(markdown_hover(markdown));
+        }
+    }
+
+    let symbol = symbol_at_position(line, col)?;
+
+    // 4. Local user-defined symbol hover (`state`, `struct`, `enum`, `query`, `mutation`, ...).
+    if let Some(sym) = index_all_symbols(text)
+        .into_iter()
+        .find(|s| s.name == symbol)
+    {
+        return Some(markdown_hover(format_symbol_hover(text, &sym, None)));
+    }
+
+    // 5. Named import symbol hover.
+    let named_imports = parse_named_file_imports(text);
+    if let Some((orig_name, import_path)) = named_imports.get(&symbol)
+        && let Some((_, target_text)) =
+            resolve_import_uri_and_text(uri, import_path, open_docs, workspace_roots)
+        && let Some(sym) = index_all_symbols(&target_text)
+            .into_iter()
+            .find(|s| s.name == *orig_name)
+    {
+        return Some(markdown_hover(format_symbol_hover(
+            &target_text,
+            &sym,
+            Some(import_path),
+        )));
+    }
+
+    // 6. Store field hover (`$balance` or `old.balance` inside a store-targeted block).
+    if let Some(store_name) = enclosing_store_target_at(text, position.line as usize) {
+        for (field, ty) in completion::extract_store_fields(text, Some(&store_name)) {
+            if field == symbol {
+                return Some(markdown_hover(format!(
+                    "**${field}** — field on `{store_name}`\n\n```grapheme\n{field}: {ty}\n```"
+                )));
+            }
+        }
+    }
+
+    // 7. Language / proof / test keyword documentation hover.
+    if let Some(doc) = keyword_hover_doc(&symbol) {
+        return Some(markdown_hover(doc.to_string()));
+    }
+
+    None
+}
+
+fn markdown_hover(value: String) -> Hover {
+    Hover {
+        contents: HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value,
+        }),
+        range: None,
+    }
+}
+
+fn format_symbol_hover(text: &str, sym: &SymbolEntry, imported_from: Option<&str>) -> String {
+    let header_line = line_at(text, sym.line as usize).unwrap_or("").trim();
+    let clean_header = header_line.trim_end_matches('{').trim();
+    let mut md = format!("```grapheme\n{clean_header}\n```");
+    if let Some(path) = imported_from {
+        md.push_str(&format!("\n\n*Imported from `\"{path}\"`*"));
+    }
+
+    match sym.kind_label {
+        "state" | "struct" => {
+            let fields = completion::extract_store_fields(text, Some(&sym.name));
+            if !fields.is_empty() {
+                md.push_str("\n\n**Fields:**\n");
+                for (f, ty) in fields {
+                    md.push_str(&format!("- `{f}: {ty}`\n"));
+                }
+            }
+        }
+        "enum" => {
+            if let Some((_, variants)) = completion::extract_all_enums(text)
+                .into_iter()
+                .find(|(name, _)| name == &sym.name)
+                && !variants.is_empty()
+            {
+                md.push_str("\n\n**Variants:** ");
+                md.push_str(
+                    &variants
+                        .into_iter()
+                        .map(|v| format!("`{v}`"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
+        }
+        "query" | "mutation" | "task" | "iterator" => {
+            let params = completion::extract_executable_params(text, &sym.name);
+            if !params.is_empty() {
+                md.push_str("\n\n**Parameters:**\n");
+                for (p, ty) in params {
+                    md.push_str(&format!("- `{p}: {ty}`\n"));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    md
+}
+
+fn enclosing_store_target_at(text: &str, line_number: usize) -> Option<String> {
+    let mut depth = 0i32;
+    let mut active_store: Option<String> = None;
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if depth == 0 {
+            if let Some(rest) = trimmed.strip_prefix("state ") {
+                let name = rest
+                    .split(|c: char| c.is_ascii_whitespace() || c == '{')
+                    .next()
+                    .unwrap_or("");
+                if is_ident(name) {
+                    active_store = Some(name.to_string());
+                }
+            } else if let Some((_, after_on)) = trimmed.split_once(" on ") {
+                let target = after_on
+                    .split(|c: char| c.is_ascii_whitespace() || c == '{' || c == '-')
+                    .next()
+                    .unwrap_or("");
+                if is_ident(target) {
+                    active_store = completion::resolve_store_for_target(text, target)
+                        .or_else(|| Some(target.to_string()));
+                }
+            }
+        }
+
+        let opens = line.chars().filter(|c| *c == '{').count() as i32;
+        let closes = line.chars().filter(|c| *c == '}').count() as i32;
+        depth = (depth + opens - closes).max(0);
+
+        if idx == line_number {
+            return active_store;
+        }
+        if depth == 0 {
+            active_store = None;
+        }
+    }
+    None
+}
+
+fn keyword_hover_doc(kw: &str) -> Option<&'static str> {
+    match kw {
+        "proof" => Some("**`proof <Name> on <Target>`**\n\nStatic verification block checked by `grapheme verify` and live in the editor."),
+        "test" => Some("**`test <Name> [on <Target>]`**\n\nExecutable test block run by `grapheme test`. Supports `mock`, `deny`, `given`, `run`, `assert`, `forall`, and `fuzz`."),
+        "pure" => Some("**`pure`** *(proof clause)*\n\nProves the target performs no side effects (network, IO, secrets, or external state)."),
+        "terminates" => Some("**`terminates`** *(proof clause)*\n\nProves the target has no unbounded loops or recursive cycles."),
+        "requires" => Some("**`requires <expr>`** *(proof clause)*\n\nAssumes a precondition on parameters or pre-state fields when checking `ensures` and `invariant`."),
+        "ensures" => Some("**`ensures <expr>`** *(proof clause)*\n\nStatically proves a postcondition over `result`, post-state fields, and pre-state `old.<field>` / `old(expr)`."),
+        "invariant" => Some("**`invariant <expr>`** *(proof clause)*\n\nProves a property holds on the initial state and is preserved across every mutation on the store."),
+        "old" => Some("**`old.<field>` / `old(<expr>)`** *(proof pre-state)*\n\nRefers to a store field or expression value *before* a mutation ran, enabling relational proofs like `ensures balance == old.balance + amount`."),
+        "forbids" => Some("**`forbids <cap>`** *(proof clause)*\n\nProves the target never invokes operations requiring the named capability or module."),
+        "allows_only" => Some("**`allows_only <cap, ...>`** *(proof clause)*\n\nProves all effects performed by the target belong to the listed allow-set."),
+        "never_throws" => Some("**`never_throws`** *(proof clause)*\n\nProves the target has no reachable `fail` / error path."),
+        "throws_only" => Some("**`throws_only <Error, ...>`** *(proof clause)*\n\nProves every thrown error is in the allowed error set."),
+        "no_dead_states" => Some("**`no_dead_states`** *(proof clause)*\n\nProves every non-terminal state in a `state_machine` has at least one outgoing transition."),
+        "all_transitions_valid" => Some("**`all_transitions_valid`** *(proof clause)*\n\nProves every `transition -> State` in a store's mutations is declared in the store's `state_machine`."),
+        "reachable" => Some("**`reachable <State>`** *(proof clause)*\n\nProves `<State>` is reachable from the initial state of the `state_machine`."),
+        "never" => Some("**`never <State>`** *(proof clause)*\n\nProves `<State>` is unreachable from the initial state."),
+        "forall" => Some("**`forall x in <domain> { ... }`** *(test statement)*\n\nProperty-based test over `Int in a..b`, `Bool`, enum variants, or a literal list, with automatic shrinking on failure."),
+        "fuzz" => Some("**`fuzz <N> steps [seed: <S>]`** *(test statement)*\n\nRuns deterministic random mutation walks against a `state` store and checks all store invariants after each step."),
+        "mock" => Some("**`mock <mod.op> => <value>`** *(test statement)*\n\nIntercepts a capability call inside a test and returns a deterministic mock value."),
+        "deny" => Some("**`deny <mod|cap>`** *(test statement)*\n\nDenies a capability inside a test so you can assert refusal behavior."),
+        "given" => Some("**`given { field: value, ... }`** *(test statement)*\n\nOverrides initial store fields for the remainder of the test."),
+        "assert" => Some("**`assert <expr> [, \"message\"]`**\n\nChecks a condition at runtime (and feeds path-sensitive facts into static `proof` analysis)."),
+        "refused" => Some("**`refused <cap>`** *(test predicate)*\n\nEvaluates to `true` when the last `run(...)` was refused by policy for the given capability."),
+        "called" => Some("**`called <mod.op>`** *(test predicate)*\n\nEvaluates to `true` when the mocked operation was invoked during the test."),
+        "state_machine" => Some("**`state_machine <Name> on <Enum>`**\n\nDeclares valid state transitions (`From -> To`), initial state, and `terminal` states checked statically by the compiler and `proof`."),
+        "transition" => Some("**`transition -> <Variant>`**\n\nTransitions a `state` store's state machine to the target enum variant."),
+        _ => None,
+    }
+}
+
+fn active_call_at(line: &str, cursor: usize) -> Option<(Option<String>, String, u32)> {
+    if line.is_empty() {
+        return None;
+    }
+    let clamped = cursor.min(line.len());
+    let before = &line[..clamped];
+
+    // Find the nearest unmatched '(' before cursor.
+    let mut depth = 0i32;
+    let mut open_idx = None;
+    for (idx, ch) in before.char_indices().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    open_idx = Some(idx);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let open_idx = open_idx?;
+
+    let call_head = before[..open_idx].trim_end();
+    let bytes = call_head.as_bytes();
+    let end = bytes.len();
+    if end == 0 || !is_ident_char(bytes[end - 1]) {
+        return None;
+    }
+    let mut start = end;
+    while start > 0 && is_ident_or_dot(bytes[start - 1]) {
+        start -= 1;
+    }
+    let token = &call_head[start..end];
+    let args_so_far = &before[open_idx + 1..];
+    // Count top-level commas inside the current argument list.
+    let mut paren = 0i32;
+    let mut brace = 0i32;
+    let mut bracket = 0i32;
+    let mut commas = 0u32;
+    for ch in args_so_far.chars() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '{' => brace += 1,
+            '}' => brace -= 1,
+            '[' => bracket += 1,
+            ']' => bracket -= 1,
+            ',' if paren == 0 && brace == 0 && bracket == 0 => commas += 1,
+            _ => {}
+        }
+    }
+
+    if let Some((module, op)) = token.split_once('.') {
+        if is_ident(module) && is_ident(op) {
+            return Some((Some(module.to_string()), op.to_string(), commas));
+        }
+        return None;
+    }
+
+    if is_ident(token) {
+        return Some((None, token.to_string(), commas));
+    }
+    None
+}
+
+fn user_executable_signature_info(
+    text: &str,
+    target: &str,
+    active_parameter: u32,
+) -> Option<SignatureHelp> {
+    let params = completion::extract_executable_params(text, target);
+    if !params.is_empty() {
+        let param_labels: Vec<String> = params
+            .iter()
+            .map(|(name, ty)| format!("{name}: {ty}"))
+            .collect();
+        let header = index_all_symbols(text)
+            .into_iter()
+            .find(|s| s.name == target)
+            .and_then(|s| line_at(text, s.line as usize))
+            .map(|l| l.trim().trim_end_matches('{').trim().to_string())
+            .unwrap_or_else(|| format!("{target}({})", param_labels.join(", ")));
+        let active_idx = active_parameter.min(params.len().saturating_sub(1) as u32);
+        let signature = SignatureInformation {
+            label: header,
+            documentation: Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!("User-defined Grapheme executable `{target}`"),
+            })),
+            parameters: Some(
+                param_labels
+                    .into_iter()
+                    .map(|p| ParameterInformation {
+                        label: ParameterLabel::Simple(p),
+                        documentation: None,
+                    })
+                    .collect(),
+            ),
+            active_parameter: Some(active_idx),
+        };
+        return Some(SignatureHelp {
+            signatures: vec![signature],
+            active_signature: Some(0),
+            active_parameter: Some(active_idx),
+        });
+    }
+
+    let signatures = parse_executable_signatures(text);
+    if let Some(sig) = signatures.get(target) {
+        let output = sig.output_type.as_deref().unwrap_or(&sig.input_type);
+        let signature = SignatureInformation {
+            label: format!("{}(input: {}) -> {}", sig.name, sig.input_type, output),
+            documentation: Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: "User-defined executable signature".to_string(),
+            })),
+            parameters: Some(vec![ParameterInformation {
+                label: ParameterLabel::Simple(format!("input: {}", sig.input_type)),
+                documentation: None,
+            }]),
+            active_parameter: Some(0),
+        };
+        return Some(SignatureHelp {
+            signatures: vec![signature],
+            active_signature: Some(0),
+            active_parameter: Some(active_parameter),
+        });
+    }
+
+    None
+}
+
+fn signature_help_for_source(
+    text: &str,
+    uri: &Url,
+    position: Position,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
+    mounted_caps: &grapheme_compiler::CapabilityCatalog,
+) -> Option<SignatureHelp> {
+    let line = line_at(text, position.line as usize)?;
+    let (module_opt, callee, active_parameter) =
+        active_call_at(line, position.character as usize)?;
+
+    if let Some(module) = module_opt {
+        if let Some(spec) = find_op_spec(&module, &callee) {
+            let active_idx = if spec.args.is_empty() {
+                0
+            } else {
+                active_parameter.min((spec.args.len() - 1) as u32)
+            };
+            let signature = SignatureInformation {
+                label: format!(
+                    "{}.{}({}) -> {}",
+                    spec.module,
+                    spec.op,
+                    signature_args_label(spec),
+                    signature_return_shape(spec)
+                ),
+                documentation: Some(Documentation::MarkupContent(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: format!(
+                        "{}\n\nEffect: `{}`\n\n{}",
+                        signature_summary(spec),
+                        signature_effect_label(spec),
+                        signature_output_fields_markdown(spec)
+                    ),
+                })),
+                parameters: Some(
+                    spec.args
+                        .iter()
+                        .map(|arg| ParameterInformation {
+                            label: ParameterLabel::Simple(format!(
+                                "{}: {}{}",
+                                arg.name,
+                                signature_arg_type_label(arg.ty),
+                                if arg.required { "" } else { "?" }
+                            )),
+                            documentation: None,
+                        })
+                        .collect(),
+                ),
+                active_parameter: Some(active_idx),
+            };
+            return Some(SignatureHelp {
+                signatures: vec![signature],
+                active_signature: Some(0),
+                active_parameter: Some(active_idx),
+            });
+        }
+
+        // Mounted capability op signature help.
+        let target_mod = module.to_ascii_lowercase();
+        for m in mounted_caps.modules() {
+            if m.module_id != target_mod {
+                continue;
+            }
+            if let Some(spec) = m.ops.iter().find(|o| o.op == callee) {
+                let args_label = spec
+                    .args
+                    .iter()
+                    .map(|a| {
+                        let opt = if a.required { "" } else { "?" };
+                        format!("{}{}: {:?}", a.name, opt, a.ty)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let active_idx = if spec.args.is_empty() {
+                    0
+                } else {
+                    active_parameter.min((spec.args.len() - 1) as u32)
+                };
+                let signature = SignatureInformation {
+                    label: format!("{}.{}({args_label})", m.module_id, spec.op),
+                    documentation: Some(Documentation::MarkupContent(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: format!(
+                            "Mounted capability operation `{}.{}`\n\nEffect: `{:?}`",
+                            m.module_id, spec.op, spec.effect
+                        ),
+                    })),
+                    parameters: Some(
+                        spec.args
+                            .iter()
+                            .map(|a| ParameterInformation {
+                                label: ParameterLabel::Simple(format!(
+                                    "{}{}: {:?}",
+                                    a.name,
+                                    if a.required { "" } else { "?" },
+                                    a.ty
+                                )),
+                                documentation: None,
+                            })
+                            .collect(),
+                    ),
+                    active_parameter: Some(active_idx),
+                };
+                return Some(SignatureHelp {
+                    signatures: vec![signature],
+                    active_signature: Some(0),
+                    active_parameter: Some(active_idx),
+                });
+            }
+        }
+
+        // Imported `.gr` namespace call `ns.Func(...)`.
+        let file_bindings = parse_imported_file_bindings(text);
+        if let Some(import_path) = file_bindings.get(&module)
+            && let Some((_, target_text)) =
+                resolve_import_uri_and_text(uri, import_path, open_docs, workspace_roots)
+        {
+            return user_executable_signature_info(&target_text, &callee, active_parameter);
+        }
+
+        return None;
+    }
+
+    if let Some(sig) = user_executable_signature_info(text, &callee, active_parameter) {
+        return Some(sig);
+    }
+
+    let named_imports = parse_named_file_imports(text);
+    if let Some((orig_name, import_path)) = named_imports.get(&callee)
+        && let Some((_, target_text)) =
+            resolve_import_uri_and_text(uri, import_path, open_docs, workspace_roots)
+    {
+        return user_executable_signature_info(&target_text, orig_name, active_parameter);
+    }
+
+    None
+}
+
+pub(crate) fn line_at(text: &str, line_number: usize) -> Option<&str> {
     text.lines().nth(line_number)
 }
 
@@ -914,85 +1508,12 @@ fn is_ident_or_dot(byte: u8) -> bool {
     is_ident_char(byte) || byte == b'.'
 }
 
-fn is_ident_char(byte: u8) -> bool {
+pub(crate) fn is_ident_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn is_ident(value: &str) -> bool {
+pub(crate) fn is_ident(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(is_ident_char)
-}
-
-fn keyword_completion_items() -> Vec<CompletionItem> {
-    vec![
-        CompletionItem {
-            label: "glyph".to_string(),
-            kind: Some(CompletionItemKind::KEYWORD),
-            insert_text: Some("glyph ${1:Main} {\n  ${2}\n}".to_string()),
-            insert_text_format: Some(InsertTextFormat::SNIPPET),
-            documentation: Some(Documentation::String(
-                "Create an explicit composition entrypoint root.".to_string(),
-            )),
-            ..CompletionItem::default()
-        },
-        CompletionItem {
-            label: "query".to_string(),
-            kind: Some(CompletionItemKind::KEYWORD),
-            insert_text: Some("query ${1:Name} {\n  ${2}\n}".to_string()),
-            insert_text_format: Some(InsertTextFormat::SNIPPET),
-            documentation: Some(Documentation::String(
-                "Create a query entrypoint.".to_string(),
-            )),
-            ..CompletionItem::default()
-        },
-        CompletionItem {
-            label: "iterator".to_string(),
-            kind: Some(CompletionItemKind::KEYWORD),
-            insert_text: Some("iterator ${1:Name} on ${2:Any} {\n  ${3}\n}".to_string()),
-            insert_text_format: Some(InsertTextFormat::SNIPPET),
-            documentation: Some(Documentation::String(
-                "Create a reusable iterator pipeline.".to_string(),
-            )),
-            ..CompletionItem::default()
-        },
-        CompletionItem {
-            label: "flow.branch".to_string(),
-            kind: Some(CompletionItemKind::FUNCTION),
-            insert_text: Some(
-                "flow.branch(\n  when: { field: \"${1:status}\", eq: ${2:\"done\"} },\n  then: ${3:return},\n  else: ${4:NextStep}\n)"
-                    .to_string(),
-            ),
-            insert_text_format: Some(InsertTextFormat::SNIPPET),
-            documentation: Some(Documentation::String(
-                "Conditional control transfer to iterator targets.".to_string(),
-            )),
-            ..CompletionItem::default()
-        },
-        CompletionItem {
-            label: "test".to_string(),
-            kind: Some(CompletionItemKind::KEYWORD),
-            insert_text: Some(
-                "test ${1:Name} on ${2:Target} {\n  let out = run(${3})\n  assert ${4:out != null}\n}"
-                    .to_string(),
-            ),
-            insert_text_format: Some(InsertTextFormat::SNIPPET),
-            documentation: Some(Documentation::String(
-                "Create a unit or scenario test block.".to_string(),
-            )),
-            ..CompletionItem::default()
-        },
-        CompletionItem {
-            label: "proof".to_string(),
-            kind: Some(CompletionItemKind::KEYWORD),
-            insert_text: Some(
-                "proof ${1:Name} on ${2:Target} {\n  ${3:pure}\n  ${4:terminates}\n}".to_string(),
-            ),
-            insert_text_format: Some(InsertTextFormat::SNIPPET),
-            documentation: Some(Documentation::String(
-                "Create a static verification proof block checked by `grapheme verify`.".to_string(),
-            )),
-            ..CompletionItem::default()
-        },
-    ]
 }
 
 fn symbol_at_position(line: &str, character: usize) -> Option<String> {
@@ -1209,39 +1730,7 @@ fn definition_range(def: &DefinitionIndex) -> Range {
     }
 }
 
-fn active_transform_call_at(line: &str, cursor: usize) -> Option<(String, String, u32)> {
-    if line.is_empty() {
-        return None;
-    }
-
-    let clamped = cursor.min(line.len());
-    let before = &line[..clamped];
-    let open_idx = before.rfind('(')?;
-
-    let call_head = before[..open_idx].trim_end();
-    let mut end = call_head.len();
-    while end > 0 && !is_ident_or_dot(call_head.as_bytes()[end - 1]) {
-        end -= 1;
-    }
-    if end == 0 {
-        return None;
-    }
-
-    let mut start = end;
-    while start > 0 && is_ident_or_dot(call_head.as_bytes()[start - 1]) {
-        start -= 1;
-    }
-
-    let token = &call_head[start..end];
-    let (module, op) = token.split_once('.')?;
-    let _ = find_op_spec(module, op)?;
-
-    let args_so_far = &before[open_idx + 1..];
-    let active_parameter = args_so_far.chars().filter(|c| *c == ',').count() as u32;
-    Some((module.to_string(), op.to_string(), active_parameter))
-}
-
-fn completion_insert_text(spec: &OpSpec, op_only: bool) -> String {
+pub(crate) fn completion_insert_text(spec: &OpSpec, op_only: bool) -> String {
     let mut parts = Vec::new();
     for (idx, arg) in spec.args.iter().enumerate() {
         let value = match arg.ty {
@@ -1263,7 +1752,7 @@ fn completion_insert_text(spec: &OpSpec, op_only: bool) -> String {
     }
 }
 
-fn signature_summary(spec: &OpSpec) -> &'static str {
+pub(crate) fn signature_summary(spec: &OpSpec) -> &'static str {
     match (spec.module, spec.op) {
         ("html", "to_md") => "Converts HTML input to Markdown text.",
         ("json", "parse") => "Parses JSON text into a structured JSON value.",
@@ -1357,7 +1846,7 @@ fn signature_summary(spec: &OpSpec) -> &'static str {
     }
 }
 
-fn signature_return_shape(spec: &OpSpec) -> String {
+pub(crate) fn signature_return_shape(spec: &OpSpec) -> String {
     if let Some(shape) = spec.output_schema_ref {
         if shape == HOST_ENVELOPE_SCHEMA {
             let data_fields = op_output_object_fields(spec.module, spec.op)
@@ -1448,7 +1937,7 @@ fn signature_output_fields_markdown(spec: &OpSpec) -> String {
         .unwrap_or_default()
 }
 
-fn signature_args_label(spec: &OpSpec) -> String {
+pub(crate) fn signature_args_label(spec: &OpSpec) -> String {
     if spec.args.is_empty() {
         return "".to_string();
     }
@@ -1467,7 +1956,7 @@ fn signature_args_label(spec: &OpSpec) -> String {
         .join(", ")
 }
 
-fn signature_arg_type_label(ty: ArgType) -> &'static str {
+pub(crate) fn signature_arg_type_label(ty: ArgType) -> &'static str {
     match ty {
         ArgType::String => "string",
         ArgType::Number => "number",
@@ -1478,7 +1967,7 @@ fn signature_arg_type_label(ty: ArgType) -> &'static str {
     }
 }
 
-fn signature_effect_label(spec: &OpSpec) -> &'static str {
+pub(crate) fn signature_effect_label(spec: &OpSpec) -> &'static str {
     match spec.effect {
         grapheme_signatures::SignatureEffect::Pure => "pure",
         grapheme_signatures::SignatureEffect::Network => "network",
@@ -1493,17 +1982,20 @@ fn text_line(text: &str, line_number: usize) -> Option<&str> {
     text.lines().nth(line_number)
 }
 
-fn line_len(line: &str) -> u32 {
+pub(crate) fn line_len(line: &str) -> u32 {
     line.chars().count() as u32
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CurrentFieldContext {
-    path_prefix: Vec<String>,
-    field_prefix: String,
+pub(crate) struct CurrentFieldContext {
+    pub(crate) path_prefix: Vec<String>,
+    pub(crate) field_prefix: String,
 }
 
-fn current_field_context_at_position(line: &str, character: usize) -> Option<CurrentFieldContext> {
+pub(crate) fn current_field_context_at_position(
+    line: &str,
+    character: usize,
+) -> Option<CurrentFieldContext> {
     if line.is_empty() {
         return None;
     }
@@ -1654,7 +2146,7 @@ fn object_field_names(fields: &[grapheme_signatures::ObjectFieldSpec]) -> Vec<St
     fields.iter().map(|field| field.name.to_string()).collect()
 }
 
-fn inferred_current_fields_at_line(
+pub(crate) fn inferred_current_fields_at_line(
     text: &str,
     _uri: &Url,
     line_number: usize,
@@ -1684,7 +2176,7 @@ fn inferred_current_fields_at_line(
         .unwrap_or_default()
 }
 
-fn current_field_completion_detail(
+pub(crate) fn current_field_completion_detail(
     text: &str,
     line_number: usize,
     path_prefix: &[String],
@@ -1698,7 +2190,7 @@ fn current_field_completion_detail(
     Some(format!("field on {scope} from `{module}.{op}`"))
 }
 
-fn namespace_type_prefix_at_position(line: &str, character: usize) -> Option<(&str, &str)> {
+pub(crate) fn namespace_type_prefix_at_position(line: &str, character: usize) -> Option<(&str, &str)> {
     if line.is_empty() {
         return None;
     }
@@ -1738,7 +2230,7 @@ fn namespaced_type_at_position(line: &str, character: usize) -> Option<(String, 
     Some((namespace.to_string(), type_name.to_string()))
 }
 
-fn resolve_imported_type_names(text: &str, uri: &Url, namespace: &str) -> Vec<String> {
+pub(crate) fn resolve_imported_type_names(text: &str, uri: &Url, namespace: &str) -> Vec<String> {
     let imports = parse_type_imports(text);
     let Some(path) = imports.get(namespace) else {
         return Vec::new();
@@ -1805,7 +2297,7 @@ fn parse_type_imports(text: &str) -> HashMap<String, String> {
     out
 }
 
-fn read_imported_file_text(current_uri: &Url, import_path: &str) -> Option<String> {
+pub(crate) fn read_imported_file_text(current_uri: &Url, import_path: &str) -> Option<String> {
     let current_file = current_uri.to_file_path().ok()?;
     let resolver = grapheme_compiler::FsModuleResolver::for_file(&current_file);
     let from = current_file.to_string_lossy().replace('\\', "/");
@@ -1838,7 +2330,11 @@ fn is_current_context(line: &str, character: usize) -> bool {
     line[..clamped].contains("$current")
 }
 
-fn typed_current_fields_at_line(text: &str, uri: &Url, line_number: usize) -> Vec<String> {
+pub(crate) fn typed_current_fields_at_line(
+    text: &str,
+    uri: &Url,
+    line_number: usize,
+) -> Vec<String> {
     let Some((type_name, _)) = enclosing_executable_signature(text, line_number) else {
         return Vec::new();
     };
@@ -2044,341 +2540,7 @@ fn is_type_ref(value: &str) -> bool {
     }
 }
 
-const TOKEN_KEYWORD: u32 = 0;
-const TOKEN_FUNCTION: u32 = 1;
-const TOKEN_TYPE: u32 = 2;
-const TOKEN_NAMESPACE: u32 = 3;
-const TOKEN_VARIABLE: u32 = 4;
-const TOKEN_STRING: u32 = 5;
-const TOKEN_NUMBER: u32 = 6;
-const TOKEN_OPERATOR: u32 = 7;
-
-fn semantic_tokens_legend() -> SemanticTokensLegend {
-    SemanticTokensLegend {
-        token_types: vec![
-            SemanticTokenType::KEYWORD,
-            SemanticTokenType::FUNCTION,
-            SemanticTokenType::TYPE,
-            SemanticTokenType::NAMESPACE,
-            SemanticTokenType::VARIABLE,
-            SemanticTokenType::STRING,
-            SemanticTokenType::NUMBER,
-            SemanticTokenType::OPERATOR,
-        ],
-        token_modifiers: vec![],
-    }
-}
-
-struct SemanticTokenBuilder {
-    data: Vec<SemanticToken>,
-    prev_line: u32,
-    prev_start: u32,
-    has_prev: bool,
-}
-
-impl SemanticTokenBuilder {
-    fn new() -> Self {
-        Self {
-            data: Vec::new(),
-            prev_line: 0,
-            prev_start: 0,
-            has_prev: false,
-        }
-    }
-
-    fn push(&mut self, line: u32, start: u32, length: u32, token_type: u32) {
-        if length == 0 {
-            return;
-        }
-
-        let (delta_line, delta_start) = if !self.has_prev {
-            (line, start)
-        } else if line == self.prev_line {
-            (0, start.saturating_sub(self.prev_start))
-        } else {
-            (line.saturating_sub(self.prev_line), start)
-        };
-
-        self.data.push(SemanticToken {
-            delta_line,
-            delta_start,
-            length,
-            token_type,
-            token_modifiers_bitset: 0,
-        });
-
-        self.prev_line = line;
-        self.prev_start = start;
-        self.has_prev = true;
-    }
-
-    fn finish(self) -> Vec<SemanticToken> {
-        self.data
-    }
-}
-
-fn build_semantic_tokens(text: &str) -> Vec<SemanticToken> {
-    let mut builder = SemanticTokenBuilder::new();
-
-    for (line_idx, line) in text.lines().enumerate() {
-        add_line_semantic_tokens(line, line_idx as u32, &mut builder);
-    }
-
-    builder.finish()
-}
-
-fn add_line_semantic_tokens(line: &str, line_num: u32, out: &mut SemanticTokenBuilder) {
-    let line_no_comment = line.split("//").next().unwrap_or("");
-    if line_no_comment.trim().is_empty() {
-        return;
-    }
-
-    add_declaration_tokens(line_no_comment, line_num, out);
-    add_module_call_tokens(line_no_comment, line_num, out);
-    add_namespaced_type_tokens(line_no_comment, line_num, out);
-
-    let bytes = line_no_comment.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                out.push(
-                    line_num,
-                    start as u32,
-                    (i.saturating_sub(start)) as u32,
-                    TOKEN_STRING,
-                );
-            }
-            b'$' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() && (is_ident_char(bytes[i]) || bytes[i] == b'.') {
-                    i += 1;
-                }
-                out.push(
-                    line_num,
-                    start as u32,
-                    (i.saturating_sub(start)) as u32,
-                    TOKEN_VARIABLE,
-                );
-            }
-            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
-                out.push(line_num, i as u32, 2, TOKEN_OPERATOR);
-                i += 2;
-            }
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
-                out.push(line_num, i as u32, 2, TOKEN_OPERATOR);
-                i += 2;
-            }
-            b':' => {
-                out.push(line_num, i as u32, 1, TOKEN_OPERATOR);
-                i += 1;
-            }
-            b'-' | b'0'..=b'9' => {
-                if let Some((len, starts_number)) = number_span(&bytes[i..]) {
-                    if starts_number {
-                        out.push(line_num, i as u32, len as u32, TOKEN_NUMBER);
-                        i += len;
-                    } else {
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            _ if is_ident_char(bytes[i]) => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() && is_ident_char(bytes[i]) {
-                    i += 1;
-                }
-                let ident = &line_no_comment[start..i];
-                if is_keyword(ident) {
-                    out.push(line_num, start as u32, (i - start) as u32, TOKEN_KEYWORD);
-                } else if is_builtin_type(ident) {
-                    out.push(line_num, start as u32, (i - start) as u32, TOKEN_TYPE);
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-}
-
-fn add_declaration_tokens(line: &str, line_num: u32, out: &mut SemanticTokenBuilder) {
-    for head in [
-        "glyph",
-        "query",
-        "mutation",
-        "task",
-        "view",
-        "iterator",
-        "subscription",
-    ] {
-        if let Some((name_start, name_len)) = declaration_name_span(line, head) {
-            let kw_pos = line.find(head).unwrap_or(0) as u32;
-            out.push(line_num, kw_pos, head.len() as u32, TOKEN_KEYWORD);
-            out.push(line_num, name_start as u32, name_len as u32, TOKEN_FUNCTION);
-            return;
-        }
-    }
-
-    for head in ["struct", "state"] {
-        if let Some((name_start, name_len)) = declaration_name_span(line, head) {
-            // `state` is a prefix of `state_machine`.
-            let trimmed = line.trim_start();
-            let boundary = trimmed.as_bytes().get(head.len()).copied();
-            if boundary.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                continue;
-            }
-            let kw_pos = line.find(head).unwrap_or(0) as u32;
-            out.push(line_num, kw_pos, head.len() as u32, TOKEN_KEYWORD);
-            out.push(line_num, name_start as u32, name_len as u32, TOKEN_TYPE);
-            return;
-        }
-    }
-}
-
-fn declaration_name_span(line: &str, head: &str) -> Option<(usize, usize)> {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with(head) {
-        return None;
-    }
-    let offset = line.len().saturating_sub(trimmed.len());
-    let mut i = head.len();
-    let bytes = trimmed.as_bytes();
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let start = i;
-    while i < bytes.len() && is_ident_char(bytes[i]) {
-        i += 1;
-    }
-    if i == start {
-        return None;
-    }
-    Some((offset + start, i - start))
-}
-
-fn add_module_call_tokens(line: &str, line_num: u32, out: &mut SemanticTokenBuilder) {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !is_ident_char(bytes[i]) {
-            i += 1;
-            continue;
-        }
-
-        let ns_start = i;
-        while i < bytes.len() && is_ident_char(bytes[i]) {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'.' {
-            continue;
-        }
-
-        let ns_len = i - ns_start;
-        i += 1;
-        let fn_start = i;
-        while i < bytes.len() && is_ident_char(bytes[i]) {
-            i += 1;
-        }
-        if fn_start == i {
-            continue;
-        }
-        let fn_len = i - fn_start;
-
-        let mut j = i;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < bytes.len() && bytes[j] == b'(' {
-            out.push(line_num, ns_start as u32, ns_len as u32, TOKEN_NAMESPACE);
-            out.push(line_num, fn_start as u32, fn_len as u32, TOKEN_FUNCTION);
-        }
-    }
-}
-
-fn add_namespaced_type_tokens(line: &str, line_num: u32, out: &mut SemanticTokenBuilder) {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !is_ident_char(bytes[i]) {
-            i += 1;
-            continue;
-        }
-
-        let ns_start = i;
-        while i < bytes.len() && is_ident_char(bytes[i]) {
-            i += 1;
-        }
-        if i + 1 >= bytes.len() || bytes[i] != b':' || bytes[i + 1] != b':' {
-            continue;
-        }
-
-        let ns_len = i - ns_start;
-        i += 2;
-        let ty_start = i;
-        while i < bytes.len() && is_ident_char(bytes[i]) {
-            i += 1;
-        }
-        if ty_start == i {
-            continue;
-        }
-        let ty_len = i - ty_start;
-        out.push(line_num, ns_start as u32, ns_len as u32, TOKEN_NAMESPACE);
-        out.push(line_num, ty_start as u32, ty_len as u32, TOKEN_TYPE);
-    }
-}
-
-fn number_span(slice: &[u8]) -> Option<(usize, bool)> {
-    if slice.is_empty() {
-        return None;
-    }
-
-    let mut i = 0usize;
-    if slice[i] == b'-' {
-        i += 1;
-    }
-
-    let int_start = i;
-    while i < slice.len() && slice[i].is_ascii_digit() {
-        i += 1;
-    }
-
-    if i == int_start {
-        return Some((1, false));
-    }
-
-    if i < slice.len() && slice[i] == b'.' {
-        i += 1;
-        let frac_start = i;
-        while i < slice.len() && slice[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == frac_start {
-            return Some((frac_start, true));
-        }
-    }
-
-    Some((i, true))
-}
-
-fn is_keyword(value: &str) -> bool {
+pub(crate) fn is_keyword(value: &str) -> bool {
     matches!(
         value,
         "import"
@@ -2389,6 +2551,13 @@ fn is_keyword(value: &str) -> bool {
             | "task"
             | "view"
             | "state"
+            | "style"
+            | "theme"
+            | "const"
+            | "set"
+            | "for"
+            | "below"
+            | "dark"
             | "iterator"
             | "subscription"
             | "fragment"
@@ -2452,44 +2621,20 @@ fn is_keyword(value: &str) -> bool {
     )
 }
 
-fn is_builtin_type(value: &str) -> bool {
+pub(crate) fn is_builtin_type(value: &str) -> bool {
     matches!(
         value,
-        "String" | "Float" | "Int" | "Bool" | "Object" | "Any" | "Json" | "JsonValue"
+        "String"
+            | "Float"
+            | "Int"
+            | "Bool"
+            | "Object"
+            | "List"
+            | "Any"
+            | "Json"
+            | "JsonValue"
+            | "Void"
     )
-}
-
-fn active_user_call_at(line: &str, cursor: usize) -> Option<(String, u32)> {
-    if line.is_empty() {
-        return None;
-    }
-
-    let clamped = cursor.min(line.len());
-    let before = &line[..clamped];
-    let open_idx = before.rfind('(')?;
-
-    let call_head = before[..open_idx].trim_end();
-    let mut end = call_head.len();
-    while end > 0 && !is_ident_char(call_head.as_bytes()[end - 1]) {
-        end -= 1;
-    }
-    if end == 0 {
-        return None;
-    }
-
-    let mut start = end;
-    while start > 0 && is_ident_char(call_head.as_bytes()[start - 1]) {
-        start -= 1;
-    }
-
-    let token = &call_head[start..end];
-    if token.is_empty() || !is_ident(token) {
-        return None;
-    }
-
-    let args_so_far = &before[open_idx + 1..];
-    let active_parameter = args_so_far.chars().filter(|c| *c == ',').count() as u32;
-    Some((token.to_string(), active_parameter))
 }
 
 fn missing_if_branch_targets_at_line(
@@ -2663,7 +2808,7 @@ fn simple_format(input: &str) -> String {
     out
 }
 
-fn full_document_range(text: &str) -> Range {
+pub(crate) fn full_document_range(text: &str) -> Range {
     let mut line_count: u32 = 0;
     let mut last_line_len: u32 = 0;
 
@@ -2957,10 +3102,11 @@ fn diagnostics_for_source_at(
             let mut diags = Vec::new();
             for proof in &report.proofs {
                 for clause in &proof.clauses {
-                    let (severity, message) = match &clause.status {
+                    let (severity, code, message) = match &clause.status {
                         grapheme_compiler::ClauseStatus::Proved { .. } => continue,
                         grapheme_compiler::ClauseStatus::Refuted { counterexample } => (
                             DiagnosticSeverity::ERROR,
+                            "grapheme/proof-refuted",
                             format!(
                                 "proof '{}' refuted `{}`: {}",
                                 proof.name, clause.clause, counterexample
@@ -2968,6 +3114,7 @@ fn diagnostics_for_source_at(
                         ),
                         grapheme_compiler::ClauseStatus::Error { reason } => (
                             DiagnosticSeverity::ERROR,
+                            "grapheme/proof-error",
                             format!(
                                 "proof '{}' error in `{}`: {}",
                                 proof.name, clause.clause, reason
@@ -2975,8 +3122,9 @@ fn diagnostics_for_source_at(
                         ),
                         grapheme_compiler::ClauseStatus::Unprovable { reason } => (
                             DiagnosticSeverity::WARNING,
+                            "grapheme/proof-unprovable",
                             format!(
-                                "proof '{}' unprovable `{}`: {}",
+                                "proof '{}' unprovable `{}`: {}\nhelp: tighten preconditions with `requires ...` or add a runtime `assert` guard",
                                 proof.name, clause.clause, reason
                             ),
                         ),
@@ -2984,7 +3132,7 @@ fn diagnostics_for_source_at(
                     diags.push(Diagnostic {
                         range: span_to_line_range(text, clause.span.or(proof.span)),
                         severity: Some(severity),
-                        code: None,
+                        code: Some(NumberOrString::String(code.to_string())),
                         code_description: None,
                         source: Some("grapheme-proof".to_string()),
                         message,
@@ -2997,43 +3145,22 @@ fn diagnostics_for_source_at(
             diags
         }
         Err(err) => {
+            let fallback = full_document_range(text);
             let structured = err.diagnostics();
             if structured.is_empty() {
-                return vec![Diagnostic {
-                    range: full_document_range(text),
-                    severity: Some(DiagnosticSeverity::ERROR),
-                    code: None,
-                    code_description: None,
-                    source: Some("grapheme-lsp".to_string()),
+                let synth = grapheme_compiler::Diagnostic {
+                    severity: "error".to_string(),
+                    kind: "type".to_string(),
                     message: err.to_string(),
-                    related_information: None,
-                    tags: None,
-                    data: None,
-                }];
+                    span: None,
+                };
+                return vec![diagnostics::format_compiler_diagnostic(
+                    text, &synth, fallback,
+                )];
             }
             structured
                 .into_iter()
-                .map(|diag| {
-                    let range = match diag.span {
-                        Some(span) => {
-                            let line = span.line.saturating_sub(1);
-                            let col = span.column.saturating_sub(1);
-                            Range::new(Position::new(line, col), Position::new(line, col + 1))
-                        }
-                        None => full_document_range(text),
-                    };
-                    Diagnostic {
-                        range,
-                        severity: Some(DiagnosticSeverity::ERROR),
-                        code: None,
-                        code_description: None,
-                        source: Some("grapheme-lsp".to_string()),
-                        message: diag.message,
-                        related_information: None,
-                        tags: None,
-                        data: None,
-                    }
-                })
+                .map(|diag| diagnostics::format_compiler_diagnostic(text, &diag, fallback))
                 .collect()
         }
     }
@@ -3099,7 +3226,7 @@ fn code_lens_for_source_at(
             command: Some(Command {
                 title,
                 command: "grapheme.verifyProof".to_string(),
-                arguments: None,
+                arguments: Some(vec![proof.name.clone().into()]),
             }),
             data: None,
         });
@@ -3120,7 +3247,7 @@ fn code_lens_for_source_at(
                 command: Some(Command {
                     title: format!("▶ Test {}", test_def.name),
                     command: "grapheme.runTest".to_string(),
-                    arguments: None,
+                    arguments: Some(vec![test_def.name.clone().into()]),
                 }),
                 data: None,
             });
@@ -3169,7 +3296,7 @@ fn mounted_op_hover(
     None
 }
 
-fn mounted_op_completions(
+pub(crate) fn mounted_op_completions(
     catalog: &grapheme_compiler::CapabilityCatalog,
     prefix: Option<(&str, &str)>,
 ) -> Vec<CompletionItem> {
@@ -3572,5 +3699,505 @@ test SafeWorks on Safe {
             titles.contains(&"▶ Test SafeWorks"),
             "expected test CodeLens: {titles:?}"
         );
+    }
+
+    #[test]
+    fn humanized_diagnostics_full_token_spans_and_quick_fixes() {
+        let uri = Url::parse("file:///tmp/diag_test.gr").unwrap();
+
+        // 1. Parse error strips Pest ASCII art and uses grapheme/parse code.
+        let bad_syntax = "query Broken {\n  if {\n}\n";
+        let parse_diags = diagnostics_for_source(
+            bad_syntax,
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+        );
+        assert!(!parse_diags.is_empty());
+        let p = &parse_diags[0];
+        assert_eq!(
+            p.code,
+            Some(NumberOrString::String("grapheme/parse".to_string()))
+        );
+        assert!(
+            !p.message.contains("-->") && !p.message.contains("= expected"),
+            "Pest ASCII art should be humanized: {}",
+            p.message
+        );
+
+        // 2. Full-token span expansion on a point span inside `$amount`.
+        let src = "query Pay(amount: Int) {\n  return $amount\n}\n";
+        let span = grapheme_compiler::SourceSpan::point(2, 10); // points at `$`
+        let range = diagnostics::token_range_for_span(src, Some(span), full_document_range(src));
+        assert_eq!(range.start, Position::new(1, 9));
+        assert_eq!(range.end, Position::new(1, 16)); // full `$amount`
+
+        // 3. Missing stdlib import diagnostic produces a preferred Quick Fix inserting `import http from "grapheme/http"`.
+        let missing_import_src = "query Fetch {\n  http.get(url: \"https://example.com\")\n}\n";
+        let synth_missing = grapheme_compiler::Diagnostic {
+            severity: "error".to_string(),
+            kind: "type".to_string(),
+            message: "module 'http' is not imported".to_string(),
+            span: Some(grapheme_compiler::SourceSpan::point(2, 3)),
+        };
+        let missing_diag = diagnostics::format_compiler_diagnostic(
+            missing_import_src,
+            &synth_missing,
+            full_document_range(missing_import_src),
+        );
+        assert!(
+            missing_diag.message.contains("import http from \"grapheme/http\""),
+            "expected help hint in missing-import diagnostic: {}",
+            missing_diag.message
+        );
+        let actions = diagnostics::build_code_actions(
+            &uri,
+            missing_import_src,
+            missing_diag.range,
+            &[missing_diag],
+        );
+        assert!(
+            actions.iter().any(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) =>
+                    ca.title.contains("Import `http`") && ca.kind == Some(CodeActionKind::QUICKFIX),
+                _ => false,
+            }),
+            "expected missing-import quick fix, got: {actions:?}"
+        );
+
+        // 4. Unknown op typo produces Levenshtein suggestion + typo Quick Fix.
+        let typo_src = "import http from \"grapheme/http\"\nquery Fetch {\n  http.gett(url: \"https://example.com\")\n}\n";
+        let typo_diags = diagnostics_for_source(
+            typo_src,
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+        );
+        assert!(!typo_diags.is_empty());
+        assert!(
+            typo_diags[0].message.contains("http.get"),
+            "expected fuzzy suggestion for http.gett: {}",
+            typo_diags[0].message
+        );
+        let typo_actions = diagnostics::build_code_actions(
+            &uri,
+            typo_src,
+            typo_diags[0].range,
+            &typo_diags,
+        );
+        assert!(
+            typo_actions.iter().any(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) => ca.title.contains("Replace with"),
+                _ => false,
+            }),
+            "expected typo replacement quick fix: {typo_actions:?}"
+        );
+
+        // 5. Cursor on a `query` declaration offers proof & test generation refactors.
+        let ok_src = "query Clamp(n: Int) {\n  return n\n}\n";
+        let refactor_actions = diagnostics::build_code_actions(
+            &uri,
+            ok_src,
+            Range::new(Position::new(0, 6), Position::new(0, 6)),
+            &[],
+        );
+        assert!(
+            refactor_actions.iter().any(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) =>
+                    ca.title.contains("proof ClampSafety on Clamp")
+                        && ca.kind == Some(CodeActionKind::REFACTOR),
+                _ => false,
+            }),
+            "expected proof refactor action: {refactor_actions:?}"
+        );
+        assert!(
+            refactor_actions.iter().any(|a| match a {
+                CodeActionOrCommand::CodeAction(ca) =>
+                    ca.title.contains("test ClampWorks on Clamp")
+                        && ca.kind == Some(CodeActionKind::REFACTOR),
+                _ => false,
+            }),
+            "expected test refactor action: {refactor_actions:?}"
+        );
+    }
+
+    #[test]
+    fn context_aware_completions_respect_cursor_scope() {
+        let uri = Url::parse("file:///tmp/ctx_complete.gr").unwrap();
+        let empty_caps = grapheme_compiler::CapabilityCatalog::empty();
+        let empty_docs = HashMap::new();
+
+        // 1. Top-level: declaration snippets only, NOT flooded with stdlib ops like `http.get`.
+        let top_src = "\n";
+        let top_items = completion::context_aware_completions(
+            top_src,
+            &uri,
+            Position::new(0, 0),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        let top_labels: Vec<&str> = top_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(top_labels.contains(&"query"), "{top_labels:?}");
+        assert!(top_labels.contains(&"proof"), "{top_labels:?}");
+        assert!(top_labels.contains(&"test"), "{top_labels:?}");
+        assert!(
+            !top_labels.contains(&"http.get"),
+            "top-level should not be flooded with stdlib ops: {top_labels:?}"
+        );
+
+        // 2. Import path: suggests built-in grapheme/* modules.
+        let imp_src = "import http from \"grapheme/ht\"\n";
+        let imp_items = completion::context_aware_completions(
+            imp_src,
+            &uri,
+            Position::new(0, imp_src.find("ht\"").unwrap() as u32 + 2),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        assert!(
+            imp_items.iter().any(|i| i.label == "grapheme/http"),
+            "expected grapheme/http import completion: {imp_items:?}"
+        );
+
+        // 3. Proof body & `old.<field>`: resolves store fields & params through target mutation.
+        let proof_src = r#"state Wallet {
+    balance: Int = 0
+}
+
+mutation Deposit(amount: Int) on Wallet {
+    apply { balance: $balance + amount }
+}
+
+proof DepositSafe on Deposit {
+    
+    ensures balance == old.
+}
+"#;
+        let proof_body_items = completion::context_aware_completions(
+            proof_src,
+            &uri,
+            Position::new(9, 4),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        let proof_labels: Vec<&str> = proof_body_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(proof_labels.contains(&"pure"), "{proof_labels:?}");
+        assert!(proof_labels.contains(&"ensures"), "{proof_labels:?}");
+        assert!(proof_labels.contains(&"old(...)"), "{proof_labels:?}");
+        assert!(proof_labels.contains(&"balance"), "{proof_labels:?}");
+        assert!(proof_labels.contains(&"amount"), "{proof_labels:?}");
+        assert!(
+            !proof_labels.contains(&"http.get"),
+            "proof body should not include http.get: {proof_labels:?}"
+        );
+
+        let old_line = proof_src
+            .lines()
+            .position(|l| l.contains("old."))
+            .unwrap() as u32;
+        let old_col = proof_src
+            .lines()
+            .nth(old_line as usize)
+            .unwrap()
+            .len() as u32;
+        let old_items = completion::context_aware_completions(
+            proof_src,
+            &uri,
+            Position::new(old_line, old_col),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        assert!(
+            old_items.iter().any(|i| i.label == "balance"),
+            "expected old.balance completion: {old_items:?}"
+        );
+
+        // 4. Test body: offers test DSL keywords + store mutations.
+        let test_src = "state Wallet {\n  balance: Int = 0\n}\nmutation Deposit(amount: Int) on Wallet {\n  apply { balance: $balance + amount }\n}\ntest WalletCheck on Wallet {\n  \n}\n";
+        let test_items = completion::context_aware_completions(
+            test_src,
+            &uri,
+            Position::new(7, 2),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        let test_labels: Vec<&str> = test_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(test_labels.contains(&"fuzz"), "{test_labels:?}");
+        assert!(test_labels.contains(&"forall"), "{test_labels:?}");
+        assert!(test_labels.contains(&"Deposit"), "{test_labels:?}");
+
+        // 5. Named-arg completion: filters already-used args.
+        let arg_src = "import http from \"grapheme/http\"\nquery Run {\n  http.get(url: \"https://example.com\", )\n}\n";
+        let arg_col = arg_src.lines().nth(2).unwrap().find(", )").unwrap() as u32 + 2;
+        let arg_items = completion::context_aware_completions(
+            arg_src,
+            &uri,
+            Position::new(2, arg_col),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        let arg_labels: Vec<&str> = arg_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(arg_labels.contains(&"params:"), "{arg_labels:?}");
+        assert!(arg_labels.contains(&"headers:"), "{arg_labels:?}");
+        assert!(
+            !arg_labels.contains(&"url:"),
+            "already-used `url:` should be omitted: {arg_labels:?}"
+        );
+
+        // 6. Transition target: offers enum variants.
+        let sm_src = "enum OrderStatus { Open, Closed }\nmutation Close on Order {\n  transition -> \n}\n";
+        let tr_items = completion::context_aware_completions(
+            sm_src,
+            &uri,
+            Position::new(2, 16),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        let tr_labels: Vec<&str> = tr_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(tr_labels.contains(&"Open"), "{tr_labels:?}");
+        assert!(tr_labels.contains(&"Closed"), "{tr_labels:?}");
+
+        // 7. View & Style blocks.
+        let ui_src = "state Counter { count: Int = 0 }\nview App on Counter {\n  \n}\nstyle Card {\n  \n}\n";
+        let view_items = completion::context_aware_completions(
+            ui_src,
+            &uri,
+            Position::new(2, 2),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        assert!(view_items.iter().any(|i| i.label == "Column"));
+        assert!(view_items.iter().any(|i| i.label == "$count"));
+
+        let style_items = completion::context_aware_completions(
+            ui_src,
+            &uri,
+            Position::new(5, 2),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        assert!(style_items.iter().any(|i| i.label == "padding"));
+        assert!(style_items.iter().any(|i| i.label == "below"));
+    }
+
+    #[test]
+    fn semantic_tokens_are_monotonic_and_handle_urls_and_interpolations() {
+        let src = r#"import http from "grapheme/http"
+enum Status { Open, Closed }
+@pure
+query Fetch(user: String) {
+  let url = "https://example.com/users/{$user}" // trailing comment
+  let gap = 1.5rem
+  http.get(url: url)
+  |> core.echo(message: Status)
+}
+"#;
+        let tokens = semantic_tokens::build_tokens(src);
+        assert!(!tokens.is_empty());
+
+        // Decode deltas and verify strict monotonicity with zero overlaps.
+        let mut cur_line = 0u32;
+        let mut cur_col = 0u32;
+        let mut prev_end: Option<(u32, u32)> = None;
+        let mut decoded = Vec::new();
+        for tok in &tokens {
+            if tok.delta_line > 0 {
+                cur_line += tok.delta_line;
+                cur_col = tok.delta_start;
+            } else {
+                cur_col += tok.delta_start;
+            }
+            if let Some((pl, pe)) = prev_end {
+                assert!(
+                    cur_line > pl || cur_col >= pe,
+                    "overlapping or out-of-order token at ({cur_line}, {cur_col}) after ({pl}, {pe})"
+                );
+            }
+            prev_end = Some((cur_line, cur_col + tok.length));
+            decoded.push((cur_line, cur_col, tok.length, tok.token_type));
+        }
+
+        let legend = semantic_tokens::legend();
+        let idx_of = |ty: SemanticTokenType| -> u32 {
+            legend
+                .token_types
+                .iter()
+                .position(|t| *t == ty)
+                .expect("token type in legend") as u32
+        };
+        let str_ty = idx_of(SemanticTokenType::STRING);
+        let var_ty = idx_of(SemanticTokenType::VARIABLE);
+        let comment_ty = idx_of(SemanticTokenType::COMMENT);
+        let enum_ty = idx_of(SemanticTokenType::ENUM);
+        let member_ty = idx_of(SemanticTokenType::ENUM_MEMBER);
+        let decorator_ty = idx_of(SemanticTokenType::DECORATOR);
+        let number_ty = idx_of(SemanticTokenType::NUMBER);
+
+        // Line 4 (`let url = "https://example.com/users/{$user}" // trailing comment`):
+        // URL `//` must stay STRING (not COMMENT), `{$user}` must be VARIABLE, and real trailing `//` must be COMMENT.
+        let line4: Vec<_> = decoded.iter().filter(|t| t.0 == 4).collect();
+        assert!(
+            line4.iter().any(|t| t.3 == str_ty && t.2 >= 25),
+            "expected https:// URL chunk as STRING on line 4: {line4:?}"
+        );
+        assert!(
+            line4.iter().any(|t| t.3 == var_ty),
+            "expected {{$user}} interpolation as VARIABLE on line 4: {line4:?}"
+        );
+        let url_end = src.lines().nth(4).unwrap().find("// trailing").unwrap() as u32;
+        assert!(
+            line4.iter().any(|t| t.3 == comment_ty && t.1 == url_end),
+            "expected COMMENT only at real trailing // ({url_end}): {line4:?}"
+        );
+
+        // Line 1: enum Status { Open, Closed }
+        let line1: Vec<_> = decoded.iter().filter(|t| t.0 == 1).collect();
+        assert!(line1.iter().any(|t| t.3 == enum_ty), "{line1:?}");
+        assert!(line1.iter().filter(|t| t.3 == member_ty).count() >= 2, "{line1:?}");
+
+        // Line 2: @pure decorator
+        assert!(decoded.iter().any(|t| t.0 == 2 && t.3 == decorator_ty));
+
+        // Line 5: fluid length 1.5rem as NUMBER
+        assert!(decoded.iter().any(|t| t.0 == 5 && t.3 == number_ty && t.2 == 6));
+    }
+
+    #[test]
+    fn hover_signature_help_and_cross_file_goto_definition() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("grapheme_lsp_nav_{nanos}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let helper_path = tmp.join("helper.gr");
+        let main_path = tmp.join("main.gr");
+        let helper_src = "state Wallet {\n  balance: Int = 0\n}\nquery Add(a: Int, b: Int) {\n  return a + b\n}\n";
+        let main_src = "import h from \"./helper.gr\"\nimport { Add } from \"./helper.gr\"\nstate LocalStore {\n  count: Int = 0\n}\nmutation Bump on LocalStore {\n  apply { count: $count + 1 }\n}\nquery Main {\n  let x = h.Add(a: 1, )\n  let y = Add(a: 1, b: 2)\n  return x + y\n}\nproof LocalSafe on LocalStore {\n  invariant count >= 0\n}\n";
+        fs::write(&helper_path, helper_src).unwrap();
+        fs::write(&main_path, main_src).unwrap();
+
+        let helper_uri = Url::from_file_path(fs::canonicalize(&helper_path).unwrap()).unwrap();
+        let main_uri = Url::from_file_path(fs::canonicalize(&main_path).unwrap()).unwrap();
+        let mut docs = HashMap::new();
+        docs.insert(helper_uri.clone(), helper_src.to_string());
+        docs.insert(main_uri.clone(), main_src.to_string());
+        let empty_caps = grapheme_compiler::CapabilityCatalog::empty();
+
+        // 1. Cross-file goto_definition on `h.Add` -> helper.gr line 3.
+        let call_line = main_src.lines().position(|l| l.contains("h.Add")).unwrap() as u32;
+        let add_col = main_src
+            .lines()
+            .nth(call_line as usize)
+            .unwrap()
+            .find("Add")
+            .unwrap() as u32;
+        let goto_ns = goto_definition_in_docs(
+            &main_uri,
+            Position::new(call_line, add_col),
+            &docs,
+            std::slice::from_ref(&tmp),
+        )
+        .expect("goto h.Add");
+        let GotoDefinitionResponse::Scalar(loc) = goto_ns else {
+            panic!("expected scalar location");
+        };
+        assert_eq!(loc.uri, helper_uri);
+        assert_eq!(loc.range.start.line, 3);
+
+        // 2. Cross-file goto_definition on named import `Add` -> helper.gr line 3.
+        let named_line = main_src
+            .lines()
+            .position(|l| l.contains("let y = Add"))
+            .unwrap() as u32;
+        let named_col = main_src
+            .lines()
+            .nth(named_line as usize)
+            .unwrap()
+            .find("Add")
+            .unwrap() as u32;
+        let goto_named = goto_definition_in_docs(
+            &main_uri,
+            Position::new(named_line, named_col),
+            &docs,
+            std::slice::from_ref(&tmp),
+        )
+        .expect("goto Add");
+        let GotoDefinitionResponse::Scalar(loc2) = goto_named else {
+            panic!("expected scalar location");
+        };
+        assert_eq!(loc2.uri, helper_uri);
+        assert_eq!(loc2.range.start.line, 3);
+
+        // 3. Hover on local `state LocalStore`, store field `$count`, and proof keyword `invariant`.
+        let store_hover = hover_for_source(
+            main_src,
+            &main_uri,
+            Position::new(2, 8),
+            &docs,
+            std::slice::from_ref(&tmp),
+            &empty_caps,
+        )
+        .expect("hover LocalStore");
+        let HoverContents::Markup(m) = store_hover.contents else {
+            panic!("expected markup");
+        };
+        assert!(m.value.contains("count: Int"), "{}", m.value);
+
+        let inv_line = main_src
+            .lines()
+            .position(|l| l.contains("invariant "))
+            .unwrap() as u32;
+        let inv_hover = hover_for_source(
+            main_src,
+            &main_uri,
+            Position::new(inv_line, 4),
+            &docs,
+            std::slice::from_ref(&tmp),
+            &empty_caps,
+        )
+        .expect("hover invariant");
+        let HoverContents::Markup(m_inv) = inv_hover.contents else {
+            panic!("expected markup");
+        };
+        assert!(m_inv.value.contains("invariant"), "{}", m_inv.value);
+
+        // 4. Signature help on imported `h.Add(a: 1, )` shows named params & active_parameter == 1.
+        let sig_col = main_src
+            .lines()
+            .nth(call_line as usize)
+            .unwrap()
+            .find(", )")
+            .unwrap() as u32
+            + 2;
+        let sig_help = signature_help_for_source(
+            main_src,
+            &main_uri,
+            Position::new(call_line, sig_col),
+            &docs,
+            std::slice::from_ref(&tmp),
+            &empty_caps,
+        )
+        .expect("signature help for h.Add");
+        assert_eq!(sig_help.active_parameter, Some(1));
+        assert_eq!(sig_help.signatures[0].parameters.as_ref().unwrap().len(), 2);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
