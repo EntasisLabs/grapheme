@@ -225,6 +225,8 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Using(_)
             | Definition::Schema(_)
             | Definition::Error(_)
+            | Definition::Test(_)
+            | Definition::Proof(_)
             | Definition::ModuleProposal(_) => None,
         })
         .collect::<HashSet<_>>();
@@ -499,6 +501,8 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Using(_)
             | Definition::Schema(_)
             | Definition::Error(_)
+            | Definition::Test(_)
+            | Definition::Proof(_)
             | Definition::ModuleProposal(_) => {}
         }
     }

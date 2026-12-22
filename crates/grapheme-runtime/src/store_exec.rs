@@ -340,6 +340,21 @@ impl<'a> Vm<'a> {
             return self.apply_fields(&resolved, on_commit, validate, fenced);
         }
 
+        if module == Some("core") && op == "assert" {
+            let ok = matches!(
+                record_field(&resolved, "condition"),
+                Some(StoreValue::Bool(true))
+            );
+            if !ok {
+                let message = match record_field(&resolved, "message") {
+                    Some(StoreValue::String(s)) => format!("assertion failed: {s}"),
+                    _ => "assertion failed".to_string(),
+                };
+                return Err(message.into());
+            }
+            return Ok(());
+        }
+
         let json_args = resolved.to_json();
         let call = CapabilityCall {
             module: module.map(str::to_string),
@@ -600,7 +615,7 @@ fn scan(
                         continue;
                     }
                     if module.as_deref() == Some("core")
-                        && matches!(op.as_str(), "set_fields" | "value" | "echo")
+                        && matches!(op.as_str(), "set_fields" | "value" | "echo" | "assert")
                     {
                         continue;
                     }

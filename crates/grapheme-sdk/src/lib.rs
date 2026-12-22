@@ -10,10 +10,13 @@ use grapheme_artifact::{AotEnvelope, ArtifactEnvelope, CapabilityPolicy, Executi
 use grapheme_compiler::ast::{ScalarKind, TypeRef};
 use grapheme_compiler::hir::HirExecutableKind;
 use grapheme_compiler::verifier::LintWarning;
+pub mod testing;
+
 pub use grapheme_compiler::{
     CAPABILITY_MANIFEST_SCHEMA, CapabilityArgSpec, CapabilityModuleSpec, CapabilityOpSpec,
-    Diagnostic, SourceSpan,
+    ClauseReport, ClauseStatus, Diagnostic, ProofReport, SourceSpan, VerificationReport,
 };
+pub use testing::{TestCaseResult, TestReport, TestRunOptions, TestSuiteReport};
 use grapheme_compiler::{
     CapabilityCatalog, CompiledScript, Compiler, CompilerError, CompilerOptions, ElementCatalog,
 };
@@ -4365,6 +4368,190 @@ glyph Home on Counter theme SiteTheme {
         let snap1 = session.mount(Some("Home")).expect("re-mount Home");
         let ir1 = serde_json::to_string(&snap1.ir).unwrap();
         assert!(ir1.contains("count=1"), "{ir1}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tests_asserts_and_proofs_end_to_end() {
+        let engine = GraphemeEngine::builder().build();
+
+        // 1. Standalone + executable (mock/deny/called/fails/throws) + store (given/refused/run) + proofs
+        let src = r#"
+import core from "grapheme/core"
+import http from "grapheme/http"
+import json from "grapheme/json"
+
+error PayError { code: Int }
+
+enum OrderStatus { Draft, Paid, Shipped, Cancelled }
+
+state_machine OrderLifecycle on OrderStatus {
+    transition Draft -> Paid
+    transition Draft -> Cancelled
+    transition Paid -> Shipped
+    transition Paid -> Cancelled
+    terminal Shipped
+    terminal Cancelled
+}
+
+state OrderStore {
+    status: OrderStatus = Draft
+    total: Int = 0
+}
+
+mutation Pay($amount: Int) on OrderStore {
+    assert $amount > 0, "payment must be positive"
+    transition $status -> Paid
+    apply { total: $total + $amount }
+}
+
+mutation Ship on OrderStore {
+    transition $status -> Shipped
+}
+
+mutation Cancel on OrderStore {
+    transition $status -> Cancelled
+}
+
+query FetchScore($id: String) {
+    http.get(url: "https://api.example.com/scores/{$id}")
+    |> json.parse(text: $state.body)
+}
+
+query Charge(cents: Int) on Any throws PayError -> Int {
+    if cents <= 0 {
+        fail PayError { code: 1, message: "empty charge" }
+    }
+    assert cents <= 10000, "over limit"
+    let capped = if cents > 500 then 500 else cents
+    return capped
+}
+
+test FetchScoreWithMock on FetchScore {
+    mock http.get => { status: 200, body: "{\"score\": 87}" }
+    deny io.write
+    let out = run(id: "abc")
+    assert out.score == 87, "mocked score should parse"
+    assert called(http.get) == 1
+    assert called(io) == 0
+}
+
+test OrderLifecycleScenario on OrderStore {
+    given { status: Draft, total: 10 }
+    assert refused(Ship)
+    assert refused(Pay(amount: 0))
+    run Pay(amount: 40)
+    assert status == Paid
+    assert total == 50
+    run Ship
+    assert status == Shipped
+    assert refused(Cancel)
+}
+
+test ChargeThrowsAndClamps on Charge {
+    assert throws PayError run(cents: 0)
+    assert fails run(cents: 20000)
+    let ok = run(cents: 750)
+    assert ok == 500
+}
+
+test InlineMathStandalone {
+    let x = 10 % 3
+    assert x == 1
+}
+
+proof OrderStoreSafety on OrderStore {
+    pure
+    terminates
+    reachable Shipped
+    never Cancelled -> Shipped
+    no_dead_states
+    all_transitions_valid
+    invariant total >= 0
+}
+
+proof ChargeContracts on Charge {
+    pure
+    terminates
+    throws_only { PayError }
+    ensures result >= 1 && result <= 500
+}
+
+proof FetchScoreEffects on FetchScore {
+    forbids io, env, http.post
+    allows_only http.get, json.parse
+    terminates
+}
+"#;
+        let report = engine
+            .run_tests_source(src, &TestRunOptions::all())
+            .expect("test suite should compile and run");
+        assert!(report.passed, "expected all tests & proofs to pass: {report:#?}");
+        let tests = report.tests.as_ref().unwrap();
+        assert_eq!(tests.total, 4);
+        assert_eq!(tests.passed_count, 4);
+        let proofs = report.proofs.as_ref().unwrap();
+        assert_eq!(proofs.total_proofs, 3);
+        assert_eq!(proofs.passed_proofs, 3);
+
+        // 2. Multi-file proof/test file importing target from another `.gr` file!
+        let tmp = std::env::temp_dir().join(format!(
+            "grapheme_sdk_proof_import_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        fs::write(
+            tmp.join("wallet.gr"),
+            r#"
+state Wallet {
+    balance: Int = 50
+}
+
+mutation Deposit($amount: Int) on Wallet {
+    assert $amount > 0
+    apply { balance: $balance + $amount }
+}
+
+mutation Withdraw($amount: Int) on Wallet {
+    assert $amount > 0
+    assert $amount <= $balance
+    apply { balance: $balance - $amount }
+}
+"#,
+        )
+        .expect("write wallet.gr");
+
+        let spec_file = tmp.join("wallet.spec.gr");
+        fs::write(
+            &spec_file,
+            r#"
+import { Wallet, Deposit, Withdraw } from "./wallet.gr"
+
+test WalletWorks on Wallet {
+    run Deposit(amount: 25)
+    assert balance == 75
+    assert refused(Withdraw(amount: 100))
+    run Withdraw(amount: 75)
+    assert balance == 0
+}
+
+proof WalletNeverOverdraws on Wallet {
+    pure
+    terminates
+    invariant balance >= 0
+}
+"#,
+        )
+        .expect("write wallet.spec.gr");
+
+        let file_report = engine
+            .run_tests_file(&spec_file, &TestRunOptions::all())
+            .expect("multi-file test/proof suite should run");
+        assert!(file_report.passed, "expected multi-file spec to pass: {file_report:#?}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

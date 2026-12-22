@@ -23,8 +23,9 @@ use std::sync::Arc;
 use crate::ast::{
     CallStep, Cond, Definition, Directive, ExecutableSignature, FieldCall, ImportDecl, ImportKind,
     IteratorDef, MatchArm, MatchPattern, MutationDef, NamedStyleDef, Pipeline, PipelineStep,
-    Program, QueryDef, SExpr, SelectedField, SelectionSet, StateMachineDef, Stmt, StoreDef,
-    StructDef, StructInitStep, SubscriptionDef, TagDef, TaskDef, TypeRef, UsingBinding, UsingDecl,
+    Program, ProofClause, ProofDef, ProofExpr, QueryDef, SExpr, SelectedField, SelectionSet,
+    StateMachineDef, Stmt, StoreDef, StructDef, StructInitStep, SubscriptionDef, TagDef, TaskDef,
+    TestDef, TestExpr, TestMockOutcome, TestRunCall, TestStmt, TypeRef, UsingBinding, UsingDecl,
     UsingStep, Value, ValueExpr, VariableDef, ViewDef, ViewElement, ViewEvent, ViewParam,
     ViewStyle, ViewStyleBelow, ViewStyleItem, ViewStyleState,
 };
@@ -715,6 +716,8 @@ fn collect_exports(definitions: &[Definition], prefix: &str) -> HashMap<String, 
             Definition::Tag(d) => add(&d.name, SymbolKind::Tag),
             Definition::Glyph(d) if d.store.is_some() => add(&d.name, SymbolKind::UiGlyph),
             Definition::Glyph(_)
+            | Definition::Test(_)
+            | Definition::Proof(_)
             | Definition::Using(_)
             | Definition::Schema(_)
             | Definition::ModuleProposal(_) => {}
@@ -955,6 +958,24 @@ fn rewrite_module_definitions(
                     &mangle,
                     module_id,
                 )?));
+            }
+            Definition::Test(t) => {
+                if !is_imported {
+                    out.push(Definition::Test(rewrite_test_def(
+                        t.clone(),
+                        scope,
+                        module_id,
+                    )?));
+                }
+            }
+            Definition::Proof(p) => {
+                if !is_imported {
+                    out.push(Definition::Proof(rewrite_proof_def(
+                        p.clone(),
+                        scope,
+                        module_id,
+                    )?));
+                }
             }
             Definition::Fragment(f) => {
                 let mut f = f.clone();
@@ -1672,6 +1693,18 @@ fn rewrite_stmts(
                     .transpose()?;
                 out.push(Stmt::Return { expr, span });
             }
+            Stmt::Assert {
+                cond,
+                message,
+                span,
+            } => {
+                let cond = rewrite_sexpr(cond, scope, &shadowed, module_id)?;
+                out.push(Stmt::Assert {
+                    cond,
+                    message,
+                    span,
+                });
+            }
             Stmt::Expr { expr, span } => {
                 let expr = rewrite_sexpr(expr, scope, &shadowed, module_id)?;
                 out.push(Stmt::Expr { expr, span });
@@ -1679,6 +1712,239 @@ fn rewrite_stmts(
         }
     }
     Ok(out)
+}
+
+fn rewrite_test_def(
+    mut test: TestDef,
+    scope: &ModuleScope,
+    module_id: &str,
+) -> Result<TestDef, GraphemeError> {
+    test.target = test
+        .target
+        .map(|t| scope.resolve_name_if_present(&t, module_id))
+        .transpose()?;
+    test.body = test
+        .body
+        .into_iter()
+        .map(|stmt| rewrite_test_stmt(stmt, scope, module_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(test)
+}
+
+fn rewrite_test_stmt(
+    stmt: TestStmt,
+    scope: &ModuleScope,
+    module_id: &str,
+) -> Result<TestStmt, GraphemeError> {
+    match stmt {
+        TestStmt::Mock { cap, outcome, span } => {
+            let outcome = match outcome {
+                TestMockOutcome::Return(expr) => {
+                    TestMockOutcome::Return(rewrite_test_expr(expr, scope, module_id)?)
+                }
+                TestMockOutcome::Fail(msg) => TestMockOutcome::Fail(msg),
+            };
+            Ok(TestStmt::Mock { cap, outcome, span })
+        }
+        TestStmt::Deny { cap, span } => Ok(TestStmt::Deny { cap, span }),
+        TestStmt::Given { fields, span } => {
+            let fields = fields
+                .into_iter()
+                .map(|(k, v)| Ok((k, rewrite_test_expr(v, scope, module_id)?)))
+                .collect::<Result<Vec<_>, GraphemeError>>()?;
+            Ok(TestStmt::Given { fields, span })
+        }
+        TestStmt::Let {
+            name,
+            run_call,
+            expr,
+            span,
+        } => Ok(TestStmt::Let {
+            name,
+            run_call: run_call
+                .map(|c| rewrite_test_run_call(c, scope, module_id))
+                .transpose()?,
+            expr: expr
+                .map(|e| rewrite_test_expr(e, scope, module_id))
+                .transpose()?,
+            span,
+        }),
+        TestStmt::Run { call, span } => Ok(TestStmt::Run {
+            call: rewrite_test_run_call(call, scope, module_id)?,
+            span,
+        }),
+        TestStmt::Assert {
+            expr,
+            message,
+            source,
+            span,
+        } => Ok(TestStmt::Assert {
+            expr: rewrite_test_expr(expr, scope, module_id)?,
+            message,
+            source,
+            span,
+        }),
+    }
+}
+
+fn rewrite_test_run_call(
+    mut call: TestRunCall,
+    scope: &ModuleScope,
+    module_id: &str,
+) -> Result<TestRunCall, GraphemeError> {
+    call.target = call
+        .target
+        .map(|t| scope.resolve_name_if_present(&t, module_id))
+        .transpose()?;
+    call.args = call
+        .args
+        .into_iter()
+        .map(|(k, v)| Ok((k, rewrite_test_expr(v, scope, module_id)?)))
+        .collect::<Result<Vec<_>, GraphemeError>>()?;
+    Ok(call)
+}
+
+fn rewrite_test_expr(
+    expr: TestExpr,
+    scope: &ModuleScope,
+    module_id: &str,
+) -> Result<TestExpr, GraphemeError> {
+    match expr {
+        TestExpr::Value(v) => Ok(TestExpr::Value(rewrite_value(
+            v,
+            scope,
+            &HashSet::new(),
+            module_id,
+        )?)),
+        TestExpr::Called(cap) => Ok(TestExpr::Called(cap)),
+        TestExpr::Refused { action, args } => Ok(TestExpr::Refused {
+            action: scope.resolve_name_if_present(&action, module_id)?,
+            args: args
+                .into_iter()
+                .map(|(k, v)| Ok((k, rewrite_test_expr(v, scope, module_id)?)))
+                .collect::<Result<Vec<_>, GraphemeError>>()?,
+        }),
+        TestExpr::Fails(call) => Ok(TestExpr::Fails(Box::new(rewrite_test_run_call(
+            *call, scope, module_id,
+        )?))),
+        TestExpr::Throws { error_type, call } => Ok(TestExpr::Throws {
+            error_type: error_type
+                .map(|e| scope.resolve_name_if_present(&e, module_id))
+                .transpose()?,
+            call: Box::new(rewrite_test_run_call(*call, scope, module_id)?),
+        }),
+        TestExpr::StructLit { name, fields } => Ok(TestExpr::StructLit {
+            name: scope.resolve_name_if_present(&name, module_id)?,
+            fields: fields
+                .into_iter()
+                .map(|(k, v)| Ok((k, rewrite_test_expr(v, scope, module_id)?)))
+                .collect::<Result<Vec<_>, GraphemeError>>()?,
+        }),
+        TestExpr::List(items) => Ok(TestExpr::List(
+            items
+                .into_iter()
+                .map(|e| rewrite_test_expr(e, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        TestExpr::Object(fields) => Ok(TestExpr::Object(
+            fields
+                .into_iter()
+                .map(|(k, v)| Ok((k, rewrite_test_expr(v, scope, module_id)?)))
+                .collect::<Result<Vec<_>, GraphemeError>>()?,
+        )),
+        TestExpr::Unary { op, expr } => Ok(TestExpr::Unary {
+            op,
+            expr: Box::new(rewrite_test_expr(*expr, scope, module_id)?),
+        }),
+        TestExpr::Binary { op, left, right } => Ok(TestExpr::Binary {
+            op,
+            left: Box::new(rewrite_test_expr(*left, scope, module_id)?),
+            right: Box::new(rewrite_test_expr(*right, scope, module_id)?),
+        }),
+        TestExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => Ok(TestExpr::If {
+            cond: Box::new(rewrite_test_expr(*cond, scope, module_id)?),
+            then_expr: Box::new(rewrite_test_expr(*then_expr, scope, module_id)?),
+            else_expr: Box::new(rewrite_test_expr(*else_expr, scope, module_id)?),
+        }),
+    }
+}
+
+fn rewrite_proof_def(
+    mut proof: ProofDef,
+    scope: &ModuleScope,
+    module_id: &str,
+) -> Result<ProofDef, GraphemeError> {
+    proof.target = scope.resolve_name_if_present(&proof.target, module_id)?;
+    proof.clauses = proof
+        .clauses
+        .into_iter()
+        .map(|clause| rewrite_proof_clause(clause, scope, module_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(proof)
+}
+
+fn rewrite_proof_clause(
+    clause: ProofClause,
+    scope: &ModuleScope,
+    module_id: &str,
+) -> Result<ProofClause, GraphemeError> {
+    match clause {
+        ProofClause::Invariant { expr, source, span } => Ok(ProofClause::Invariant {
+            expr: rewrite_proof_expr(expr, scope, module_id)?,
+            source,
+            span,
+        }),
+        ProofClause::Requires { expr, source, span } => Ok(ProofClause::Requires {
+            expr: rewrite_proof_expr(expr, scope, module_id)?,
+            source,
+            span,
+        }),
+        ProofClause::Ensures { expr, source, span } => Ok(ProofClause::Ensures {
+            expr: rewrite_proof_expr(expr, scope, module_id)?,
+            source,
+            span,
+        }),
+        ProofClause::ThrowsOnly { errors, span } => Ok(ProofClause::ThrowsOnly {
+            errors: errors
+                .into_iter()
+                .map(|e| scope.resolve_name_if_present(&e, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+            span,
+        }),
+        other => Ok(other),
+    }
+}
+
+fn rewrite_proof_expr(
+    expr: ProofExpr,
+    scope: &ModuleScope,
+    module_id: &str,
+) -> Result<ProofExpr, GraphemeError> {
+    match expr {
+        ProofExpr::Value(v) => Ok(ProofExpr::Value(rewrite_value(
+            v,
+            scope,
+            &HashSet::new(),
+            module_id,
+        )?)),
+        ProofExpr::Implies(lhs, rhs) => Ok(ProofExpr::Implies(
+            Box::new(rewrite_proof_expr(*lhs, scope, module_id)?),
+            Box::new(rewrite_proof_expr(*rhs, scope, module_id)?),
+        )),
+        ProofExpr::Unary { op, expr } => Ok(ProofExpr::Unary {
+            op,
+            expr: Box::new(rewrite_proof_expr(*expr, scope, module_id)?),
+        }),
+        ProofExpr::Binary { op, left, right } => Ok(ProofExpr::Binary {
+            op,
+            left: Box::new(rewrite_proof_expr(*left, scope, module_id)?),
+            right: Box::new(rewrite_proof_expr(*right, scope, module_id)?),
+        }),
+    }
 }
 
 fn rewrite_match_arm(

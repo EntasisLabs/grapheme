@@ -35,6 +35,11 @@ pub struct PolicyGuard {
     pub allow_compiler_compile: bool,
     /// Whether executing a `kind = "native"` capability binary is permitted.
     pub allow_native_exec: bool,
+    /// Capabilities mocked in a test harness (`(module, optional_op)`).
+    /// Calls matching an entry skip host policy checks because they are
+    /// intercepted by `MockingCapabilityHost` and never perform real I/O.
+    #[doc(hidden)]
+    pub mocked_ops: Vec<(String, Option<String>)>,
 }
 
 impl PolicyGuard {
@@ -125,6 +130,12 @@ impl PolicyGuard {
     }
 
     pub fn check(&self, call: &ResolvedModuleCall, args: &JsonValue) -> Result<(), RuntimeError> {
+        if self.mocked_ops.iter().any(|(m, op)| {
+            m == call.module_id.as_str()
+                && op.as_deref().is_none_or(|o| o == call.op.as_str())
+        }) {
+            return Ok(());
+        }
         match (call.module_id.as_str(), call.op.as_str()) {
             ("http", _) => self.check_http(args),
             ("tcp", "connect") => self.check_tcp(args),

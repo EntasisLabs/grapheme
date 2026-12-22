@@ -697,6 +697,14 @@ pub enum Stmt {
         #[serde(skip, default = "unknown_span")]
         span: SourcePos,
     },
+    /// Inline assertion in a statement body: `assert cond[, "message"]`.
+    Assert {
+        cond: SExpr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
     /// A call, a path, or `expr?`, used as a statement.
     Expr {
         expr: SExpr,
@@ -707,6 +715,222 @@ pub enum Stmt {
 
 fn unknown_span() -> SourcePos {
     SourcePos { line: 0, column: 0 }
+}
+
+// ── Tests & Proofs ────────────────────────────────────────────
+
+/// Module or `module.op` reference used in `mock`, `deny`, `called`, `forbids`, `allows_only`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CapRef {
+    pub module: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+}
+
+impl CapRef {
+    pub fn label(&self) -> String {
+        match &self.op {
+            Some(op) => format!("{}.{}", self.module, op),
+            None => self.module.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestRunCall {
+    /// Target executable/action name. When `None`, runs the test's `on Target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<(String, TestExpr)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TestExpr {
+    Value(Value),
+    Called(CapRef),
+    Refused {
+        action: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<(String, TestExpr)>,
+    },
+    Fails(Box<TestRunCall>),
+    Throws {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_type: Option<String>,
+        call: Box<TestRunCall>,
+    },
+    StructLit {
+        name: String,
+        fields: Vec<(String, TestExpr)>,
+    },
+    List(Vec<TestExpr>),
+    Object(Vec<(String, TestExpr)>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<TestExpr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<TestExpr>,
+        right: Box<TestExpr>,
+    },
+    If {
+        cond: Box<TestExpr>,
+        then_expr: Box<TestExpr>,
+        else_expr: Box<TestExpr>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TestMockOutcome {
+    Return(TestExpr),
+    Fail(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TestStmt {
+    Mock {
+        cap: CapRef,
+        outcome: TestMockOutcome,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Deny {
+        cap: CapRef,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Given {
+        fields: Vec<(String, TestExpr)>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Let {
+        name: String,
+        run_call: Option<TestRunCall>,
+        expr: Option<TestExpr>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Run {
+        call: TestRunCall,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Assert {
+        expr: TestExpr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        source: String,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestDef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub body: Vec<TestStmt>,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
+}
+
+/// Predicate expression inside `proof` clauses (`invariant`, `requires`, `ensures`).
+/// Preserves explicit implication `a => b` for path-condition narrowing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ProofExpr {
+    Value(Value),
+    Implies(Box<ProofExpr>, Box<ProofExpr>),
+    Unary {
+        op: UnaryOp,
+        expr: Box<ProofExpr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<ProofExpr>,
+        right: Box<ProofExpr>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ProofClause {
+    Invariant {
+        expr: ProofExpr,
+        source: String,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Requires {
+        expr: ProofExpr,
+        source: String,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Ensures {
+        expr: ProofExpr,
+        source: String,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Pure {
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Forbids {
+        caps: Vec<CapRef>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    AllowsOnly {
+        caps: Vec<CapRef>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    NeverThrows {
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    ThrowsOnly {
+        errors: Vec<String>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Terminates {
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Reachable {
+        state: String,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    NeverTransition {
+        from: String,
+        to: String,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    NoDeadStates {
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    AllTransitionsValid {
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProofDef {
+    pub name: String,
+    pub target: String,
+    pub clauses: Vec<ProofClause>,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -820,6 +1044,8 @@ pub enum Definition {
     Iterator(IteratorDef),
     Fragment(FragmentDef),
     Subscription(SubscriptionDef),
+    Test(TestDef),
+    Proof(ProofDef),
     Struct(StructDef),
     Error(ErrorDef),
     Enum(EnumDef),

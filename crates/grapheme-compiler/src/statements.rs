@@ -346,6 +346,20 @@ impl FnCheck<'_> {
                     self.expect_output(&ty)?;
                 }
             }
+            Stmt::Assert {
+                cond,
+                message: _,
+                span,
+            } => {
+                let _guard = SpanGuard::for_pos(*span);
+                let ty = self.eval(cond, Use::Value)?;
+                if !matches!(ty.success, Success::Bool | Success::Any | Success::Json) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: assert condition expects Bool, found {}",
+                        ty.render()
+                    )));
+                }
+            }
             Stmt::Expr { expr, span } => {
                 let _guard = SpanGuard::for_pos(*span);
                 self.eval(expr, Use::Value)?;

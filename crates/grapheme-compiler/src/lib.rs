@@ -15,6 +15,7 @@ pub mod mir_lower;
 pub mod modules;
 pub mod parser;
 pub mod pipeline;
+pub mod proofs;
 mod statements;
 mod stores;
 mod style;
@@ -43,6 +44,7 @@ pub use modules::{
 };
 pub use parser::parse;
 pub use pipeline::{CompilationArtifact, CompileOptions, compile_program};
+pub use proofs::{ClauseReport, ClauseStatus, ProofReport, VerificationReport, verify_program};
 
 /// Parse and compile Grapheme source into a verified compilation artifact.
 pub fn compile(source: &str) -> Result<CompilationArtifact, CompilerError> {

@@ -30,6 +30,8 @@ enum DefinitionKind {
     Mutation,
     Iterator,
     Subscription,
+    Test,
+    Proof,
 }
 
 #[derive(Clone)]
@@ -626,6 +628,8 @@ impl LanguageServer for Backend {
                     DefinitionKind::Mutation => "mutation".to_string(),
                     DefinitionKind::Iterator => "iterator".to_string(),
                     DefinitionKind::Subscription => "subscription".to_string(),
+                    DefinitionKind::Test => "test".to_string(),
+                    DefinitionKind::Proof => "proof".to_string(),
                 });
 
                 SymbolInformation {
@@ -933,6 +937,31 @@ fn keyword_completion_items() -> Vec<CompletionItem> {
             )),
             ..CompletionItem::default()
         },
+        CompletionItem {
+            label: "test".to_string(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            insert_text: Some(
+                "test ${1:Name} on ${2:Target} {\n  let out = run(${3})\n  assert ${4:out != null}\n}"
+                    .to_string(),
+            ),
+            insert_text_format: Some(InsertTextFormat::SNIPPET),
+            documentation: Some(Documentation::String(
+                "Create a unit or scenario test block.".to_string(),
+            )),
+            ..CompletionItem::default()
+        },
+        CompletionItem {
+            label: "proof".to_string(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            insert_text: Some(
+                "proof ${1:Name} on ${2:Target} {\n  ${3:pure}\n  ${4:terminates}\n}".to_string(),
+            ),
+            insert_text_format: Some(InsertTextFormat::SNIPPET),
+            documentation: Some(Documentation::String(
+                "Create a static verification proof block checked by `grapheme verify`.".to_string(),
+            )),
+            ..CompletionItem::default()
+        },
     ]
 }
 
@@ -1079,6 +1108,28 @@ fn index_definitions(text: &str) -> Vec<DefinitionIndex> {
             out.push(DefinitionIndex {
                 name,
                 kind: DefinitionKind::Subscription,
+                line: idx as u32,
+                start_char,
+                end_char,
+            });
+            continue;
+        }
+
+        if let Some((name, start_char, end_char)) = parse_definition_name(trimmed, "test", line) {
+            out.push(DefinitionIndex {
+                name,
+                kind: DefinitionKind::Test,
+                line: idx as u32,
+                start_char,
+                end_char,
+            });
+            continue;
+        }
+
+        if let Some((name, start_char, end_char)) = parse_definition_name(trimmed, "proof", line) {
+            out.push(DefinitionIndex {
+                name,
+                kind: DefinitionKind::Proof,
                 line: idx as u32,
                 start_char,
                 end_char,
@@ -1502,6 +1553,9 @@ fn parse_transform_call_from_line(line: &str) -> Option<(String, String)> {
         || trimmed.starts_with("mutation ")
         || trimmed.starts_with("iterator ")
         || trimmed.starts_with("subscription ")
+        || trimmed.starts_with("test ")
+        || trimmed.starts_with("proof ")
+        || trimmed.starts_with("assert ")
     {
         return None;
     }
@@ -2319,6 +2373,25 @@ fn is_keyword(value: &str) -> bool {
             | "then"
             | "else"
             | "when"
+            | "test"
+            | "proof"
+            | "assert"
+            | "mock"
+            | "deny"
+            | "given"
+            | "pure"
+            | "forbids"
+            | "allows_only"
+            | "never_throws"
+            | "throws_only"
+            | "terminates"
+            | "reachable"
+            | "never"
+            | "no_dead_states"
+            | "all_transitions_valid"
+            | "invariant"
+            | "requires"
+            | "ensures"
             | "true"
             | "false"
             | "null"
@@ -3138,5 +3211,54 @@ query PdfGenerateDemo {
         assert!(ok_overlay.is_empty(), "{ok_overlay:?}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_and_proof_diagnostics_and_symbols() {
+        let src = r#"
+query Clamp(n: Int) {
+    assert n >= 0, "must be non-negative"
+    if n > 10 {
+        return 10
+    }
+    return n
+}
+
+proof ClampBounded on Clamp {
+    pure
+    terminates
+    requires n >= 0
+    ensures result >= 0 && result <= 10
+}
+
+test ClampWorks on Clamp {
+    let out = run(n: 20)
+    assert out == 10
+}
+"#;
+        let diags = diagnostics_for_source(src, None, grapheme_compiler::CapabilityCatalog::empty());
+        assert!(diags.is_empty(), "expected clean diagnostics, got: {diags:?}");
+
+        let defs = index_definitions(src);
+        let names: Vec<(&str, &str)> = defs
+            .iter()
+            .map(|d| {
+                let kind = match d.kind {
+                    DefinitionKind::Query => "query",
+                    DefinitionKind::Proof => "proof",
+                    DefinitionKind::Test => "test",
+                    _ => "other",
+                };
+                (d.name.as_str(), kind)
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("Clamp", "query"),
+                ("ClampBounded", "proof"),
+                ("ClampWorks", "test"),
+            ]
+        );
     }
 }

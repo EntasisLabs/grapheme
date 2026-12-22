@@ -136,6 +136,10 @@ const CORE_OPS: &[RegisteredOp] = &[
         handler: core::value,
     },
     RegisteredOp {
+        op: "assert",
+        handler: core::assert_op,
+    },
+    RegisteredOp {
         op: "pack_state_data",
         handler: core::pack_state_data,
     },

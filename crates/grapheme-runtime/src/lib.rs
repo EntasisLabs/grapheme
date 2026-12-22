@@ -42,7 +42,9 @@ pub use eval_tree::{
     StyleWeight,
 };
 pub use fuel::{FuelBudget, FuelExhausted, FuelSpan, FuelStop};
-pub use host::{CapabilityCall, CapabilityHost, HostCallError};
+pub use host::{
+    CapabilityCall, CapabilityHost, HostCallError, MockRule, MockingCapabilityHost, RecordedCall,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_primitives::{
     HttpRequest, HttpResponse, HttpServeConfig, base64_decode, base64_encode, fs_list_dir,

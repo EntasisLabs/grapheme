@@ -113,6 +113,41 @@
     {
       "args": [
         {
+          "name": "condition",
+          "required": true,
+          "ty": "boolean"
+        },
+        {
+          "name": "message",
+          "required": false,
+          "ty": "string"
+        }
+      ],
+      "effect": "pure",
+      "input_object_type": {
+        "kind": "object",
+        "properties": {
+          "condition": {
+            "required": true,
+            "ty": "boolean"
+          },
+          "message": {
+            "required": false,
+            "ty": "string"
+          }
+        },
+        "required": [
+          "condition"
+        ]
+      },
+      "module_id": "core",
+      "op": "assert",
+      "output_type": "any",
+      "stability": "stable"
+    },
+    {
+      "args": [
+        {
           "name": "value",
           "required": false,
           "ty": "any"

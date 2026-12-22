@@ -81,6 +81,18 @@ const CORE_VALUE_ARGS: &[ArgSpec] = &[ArgSpec {
     ty: ArgType::Any,
     required: true,
 }];
+const CORE_ASSERT_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "condition",
+        ty: ArgType::Boolean,
+        required: true,
+    },
+    ArgSpec {
+        name: "message",
+        ty: ArgType::String,
+        required: false,
+    },
+];
 const CORE_PACK_STATE_DATA_ARGS: &[ArgSpec] = &[
     ArgSpec {
         name: "state",
@@ -2013,6 +2025,14 @@ pub const OP_SPECS: &[OpSpec] = &[
     },
     OpSpec {
         module: "core",
+        op: "assert",
+        args: CORE_ASSERT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
         op: "pack_state_data",
         args: CORE_PACK_STATE_DATA_ARGS,
         effect: SignatureEffect::Pure,
@@ -3489,6 +3509,7 @@ pub fn op_output_type(module: &str, op: &str) -> ArgType {
     match (module, op) {
         ("core", "tap")
         | ("core", "value")
+        | ("core", "assert")
         | ("core", "get_state")
         | ("core", "get_data")
         | ("core", "find")

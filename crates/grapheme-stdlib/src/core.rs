@@ -9,6 +9,27 @@ pub fn value(args: &JsonValue) -> JsonValue {
     args.get("value").cloned().unwrap_or(JsonValue::Null)
 }
 
+pub fn assert_op(args: &JsonValue) -> JsonValue {
+    let ok = args
+        .get("condition")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    if ok {
+        args.get("__input").cloned().unwrap_or(JsonValue::Null)
+    } else {
+        let message = args
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("assertion failed");
+        json!({
+            "error": {
+                "code": "ASSERTION_FAILED",
+                "message": message,
+            }
+        })
+    }
+}
+
 pub fn tap(args: &JsonValue) -> JsonValue {
     args.get("__input").cloned().unwrap_or_else(|| {
         let message = core_arg_message(args, "message");
