@@ -1,5 +1,21 @@
 matches:
 - args:
+  - name: value
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: abs
+  output_type: any
+  stability: stable
+- args:
   - name: a
     required: true
     ty: any
@@ -56,6 +72,108 @@ matches:
     properties: {}
     required: []
   output_type: object
+  stability: stable
+- args:
+  - name: value
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: ceil
+  output_type: any
+  stability: stable
+- args:
+  - name: value
+    required: false
+    ty: any
+  - name: min
+    required: true
+    ty: number
+  - name: max
+    required: true
+    ty: number
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      max:
+        required: true
+        ty: number
+      min:
+        required: true
+        ty: number
+      value:
+        required: false
+        ty: any
+    required:
+    - min
+    - max
+  module_id: core
+  op: clamp
+  output_type: any
+  stability: stable
+- args:
+  - name: values
+    required: false
+    ty: array
+  - name: value
+    required: false
+    ty: any
+  - name: default
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      default:
+        required: false
+        ty: any
+      value:
+        required: false
+        ty: any
+      values:
+        required: false
+        ty: array
+    required: []
+  module_id: core
+  op: coalesce
+  output_type: any
+  stability: stable
+- args:
+  - name: left
+    required: false
+    ty: any
+  - name: right
+    required: false
+    ty: any
+  - name: items
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      items:
+        required: false
+        ty: any
+      left:
+        required: false
+        ty: any
+      right:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: concat
+  output_type: any
   stability: stable
 - args:
   - name: haystack
@@ -132,6 +250,30 @@ matches:
   output_type: object
   stability: stable
 - args:
+  - name: a
+    required: true
+    ty: any
+  - name: b
+    required: true
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      a:
+        required: true
+        ty: any
+      b:
+        required: true
+        ty: any
+    required:
+    - a
+    - b
+  module_id: core
+  op: div
+  output_type: any
+  stability: stable
+- args:
   - name: message
     required: false
     ty: string
@@ -154,6 +296,53 @@ matches:
     required:
     - message
   output_type: object
+  stability: stable
+- args:
+  - name: text
+    required: false
+    ty: string
+  - name: suffix
+    required: true
+    ty: string
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      suffix:
+        required: true
+        ty: string
+      text:
+        required: false
+        ty: string
+    required:
+    - suffix
+  module_id: core
+  op: ends_with
+  output_object_type:
+    kind: object
+    properties:
+      value:
+        required: true
+        ty: boolean
+    required:
+    - value
+  output_type: any
+  stability: stable
+- args:
+  - name: input
+    required: false
+    ty: object
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      input:
+        required: false
+        ty: object
+    required: []
+  module_id: core
+  op: entries
+  output_type: any
   stability: stable
 - args:
   - name: a
@@ -245,6 +434,60 @@ matches:
     - equals
   module_id: core
   op: find
+  output_type: any
+  stability: stable
+- args:
+  - name: items
+    required: false
+    ty: array
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      items:
+        required: false
+        ty: array
+    required: []
+  module_id: core
+  op: first
+  output_type: any
+  stability: stable
+- args:
+  - name: items
+    required: false
+    ty: array
+  - name: depth
+    required: false
+    ty: number
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      depth:
+        required: false
+        ty: number
+      items:
+        required: false
+        ty: array
+    required: []
+  module_id: core
+  op: flatten
+  output_type: any
+  stability: stable
+- args:
+  - name: value
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: floor
   output_type: any
   stability: stable
 - args:
@@ -498,6 +741,96 @@ matches:
   output_type: object
   stability: stable
 - args:
+  - name: input
+    required: false
+    ty: object
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      input:
+        required: false
+        ty: object
+    required: []
+  module_id: core
+  op: keys
+  output_type: any
+  stability: stable
+- args:
+  - name: items
+    required: false
+    ty: array
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      items:
+        required: false
+        ty: array
+    required: []
+  module_id: core
+  op: last
+  output_type: any
+  stability: stable
+- args:
+  - name: input
+    required: false
+    ty: any
+  - name: items
+    required: false
+    ty: array
+  - name: text
+    required: false
+    ty: string
+  - name: value
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      input:
+        required: false
+        ty: any
+      items:
+        required: false
+        ty: array
+      text:
+        required: false
+        ty: string
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: len
+  output_object_type:
+    kind: object
+    properties:
+      len:
+        required: true
+        ty: number
+    required:
+    - len
+  output_type: any
+  stability: stable
+- args:
+  - name: text
+    required: false
+    ty: string
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      text:
+        required: false
+        ty: string
+    required: []
+  module_id: core
+  op: lines
+  output_type: any
+  stability: stable
+- args:
   - name: text
     required: false
     ty: string
@@ -608,6 +941,30 @@ matches:
   output_type: array
   stability: stable
 - args:
+  - name: a
+    required: true
+    ty: any
+  - name: b
+    required: true
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      a:
+        required: true
+        ty: any
+      b:
+        required: true
+        ty: any
+    required:
+    - a
+    - b
+  module_id: core
+  op: max
+  output_type: any
+  stability: stable
+- args:
   - name: left
     required: false
     ty: object
@@ -632,6 +989,137 @@ matches:
     properties: {}
     required: []
   output_type: object
+  stability: stable
+- args:
+  - name: a
+    required: true
+    ty: any
+  - name: b
+    required: true
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      a:
+        required: true
+        ty: any
+      b:
+        required: true
+        ty: any
+    required:
+    - a
+    - b
+  module_id: core
+  op: min
+  output_type: any
+  stability: stable
+- args:
+  - name: a
+    required: true
+    ty: any
+  - name: b
+    required: true
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      a:
+        required: true
+        ty: any
+      b:
+        required: true
+        ty: any
+    required:
+    - a
+    - b
+  module_id: core
+  op: mod
+  output_type: any
+  stability: stable
+- args:
+  - name: a
+    required: true
+    ty: any
+  - name: b
+    required: true
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      a:
+        required: true
+        ty: any
+      b:
+        required: true
+        ty: any
+    required:
+    - a
+    - b
+  module_id: core
+  op: mul
+  output_type: any
+  stability: stable
+- args:
+  - name: a
+    required: true
+    ty: any
+  - name: b
+    required: true
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      a:
+        required: true
+        ty: any
+      b:
+        required: true
+        ty: any
+    required:
+    - a
+    - b
+  module_id: core
+  op: neq
+  output_object_type:
+    kind: object
+    properties:
+      value:
+        required: true
+        ty: boolean
+    required:
+    - value
+  output_type: any
+  stability: stable
+- args:
+  - name: fields
+    required: true
+    ty: array
+  - name: input
+    required: false
+    ty: object
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      fields:
+        required: true
+        ty: array
+      input:
+        required: false
+        ty: object
+    required:
+    - fields
+  module_id: core
+  op: omit
+  output_object_type:
+    kind: object
+    properties: {}
+    required: []
+  output_type: any
   stability: stable
 - args:
   - name: state
@@ -667,6 +1155,80 @@ matches:
     - state
     - data
   output_type: object
+  stability: stable
+- args:
+  - name: text
+    required: false
+    ty: string
+  - name: width
+    required: true
+    ty: number
+  - name: fill
+    required: false
+    ty: string
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      fill:
+        required: false
+        ty: string
+      text:
+        required: false
+        ty: string
+      width:
+        required: true
+        ty: number
+    required:
+    - width
+  module_id: core
+  op: pad_end
+  output_object_type:
+    kind: object
+    properties:
+      text:
+        required: true
+        ty: string
+    required:
+    - text
+  output_type: any
+  stability: stable
+- args:
+  - name: text
+    required: false
+    ty: string
+  - name: width
+    required: true
+    ty: number
+  - name: fill
+    required: false
+    ty: string
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      fill:
+        required: false
+        ty: string
+      text:
+        required: false
+        ty: string
+      width:
+        required: true
+        ty: number
+    required:
+    - width
+  module_id: core
+  op: pad_start
+  output_object_type:
+    kind: object
+    properties:
+      text:
+        required: true
+        ty: string
+    required:
+    - text
+  output_type: any
   stability: stable
 - args:
   - name: fields
@@ -762,6 +1324,44 @@ matches:
   output_type: object
   stability: stable
 - args:
+  - name: items
+    required: false
+    ty: array
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      items:
+        required: false
+        ty: array
+    required: []
+  module_id: core
+  op: reverse
+  output_type: any
+  stability: stable
+- args:
+  - name: value
+    required: false
+    ty: any
+  - name: precision
+    required: false
+    ty: number
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      precision:
+        required: false
+        ty: number
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: round
+  output_type: any
+  stability: stable
+- args:
   - name: fields
     required: true
     ty: object
@@ -823,6 +1423,97 @@ matches:
   output_type: object
   stability: stable
 - args:
+  - name: items
+    required: false
+    ty: array
+  - name: count
+    required: true
+    ty: number
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      count:
+        required: true
+        ty: number
+      items:
+        required: false
+        ty: array
+    required:
+    - count
+  module_id: core
+  op: skip
+  output_type: any
+  stability: stable
+- args:
+  - name: items
+    required: false
+    ty: array
+  - name: text
+    required: false
+    ty: string
+  - name: input
+    required: false
+    ty: any
+  - name: start
+    required: false
+    ty: number
+  - name: end
+    required: false
+    ty: number
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      end:
+        required: false
+        ty: number
+      input:
+        required: false
+        ty: any
+      items:
+        required: false
+        ty: array
+      start:
+        required: false
+        ty: number
+      text:
+        required: false
+        ty: string
+    required: []
+  module_id: core
+  op: slice
+  output_type: any
+  stability: stable
+- args:
+  - name: items
+    required: false
+    ty: array
+  - name: field
+    required: false
+    ty: string
+  - name: desc
+    required: false
+    ty: boolean
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      desc:
+        required: false
+        ty: boolean
+      field:
+        required: false
+        ty: string
+      items:
+        required: false
+        ty: array
+    required: []
+  module_id: core
+  op: sort_by
+  output_type: any
+  stability: stable
+- args:
   - name: text
     required: false
     ty: string
@@ -843,6 +1534,37 @@ matches:
   module_id: core
   op: split
   output_type: array
+  stability: stable
+- args:
+  - name: text
+    required: false
+    ty: string
+  - name: prefix
+    required: true
+    ty: string
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      prefix:
+        required: true
+        ty: string
+      text:
+        required: false
+        ty: string
+    required:
+    - prefix
+  module_id: core
+  op: starts_with
+  output_object_type:
+    kind: object
+    properties:
+      value:
+        required: true
+        ty: boolean
+    required:
+    - value
+  output_type: any
   stability: stable
 - args:
   - name: a
@@ -869,6 +1591,29 @@ matches:
   output_type: number
   stability: stable
 - args:
+  - name: items
+    required: false
+    ty: array
+  - name: count
+    required: true
+    ty: number
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      count:
+        required: true
+        ty: number
+      items:
+        required: false
+        ty: array
+    required:
+    - count
+  module_id: core
+  op: take
+  output_type: any
+  stability: stable
+- args:
   - name: message
     required: false
     ty: string
@@ -882,6 +1627,86 @@ matches:
     required: []
   module_id: core
   op: tap
+  output_type: any
+  stability: stable
+- args:
+  - name: value
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: to_bool
+  output_object_type:
+    kind: object
+    properties:
+      value:
+        required: true
+        ty: boolean
+    required:
+    - value
+  output_type: any
+  stability: stable
+- args:
+  - name: value
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: to_int
+  output_type: any
+  stability: stable
+- args:
+  - name: value
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: to_number
+  output_type: any
+  stability: stable
+- args:
+  - name: value
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: to_string
+  output_object_type:
+    kind: object
+    properties:
+      text:
+        required: true
+        ty: string
+    required:
+    - text
   output_type: any
   stability: stable
 - args:
@@ -907,6 +1732,52 @@ matches:
     required:
     - text
   output_type: object
+  stability: stable
+- args:
+  - name: value
+    required: false
+    ty: any
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      value:
+        required: false
+        ty: any
+    required: []
+  module_id: core
+  op: type_of
+  output_object_type:
+    kind: object
+    properties:
+      type:
+        required: true
+        ty: string
+    required:
+    - type
+  output_type: any
+  stability: stable
+- args:
+  - name: items
+    required: false
+    ty: array
+  - name: field
+    required: false
+    ty: string
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      field:
+        required: false
+        ty: string
+      items:
+        required: false
+        ty: array
+    required: []
+  module_id: core
+  op: unique
+  output_type: any
   stability: stable
 - args:
   - name: text
@@ -983,6 +1854,22 @@ matches:
     - value
   module_id: core
   op: value
+  output_type: any
+  stability: stable
+- args:
+  - name: input
+    required: false
+    ty: object
+  effect: pure
+  input_object_type:
+    kind: object
+    properties:
+      input:
+        required: false
+        ty: object
+    required: []
+  module_id: core
+  op: values
   output_type: any
   stability: stable
 query: core

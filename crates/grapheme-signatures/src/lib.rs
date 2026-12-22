@@ -470,6 +470,239 @@ const CORE_HAS_PATH_ARGS: &[ArgSpec] = &[
         required: false,
     },
 ];
+const CORE_BINARY_NUM_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "a",
+        ty: ArgType::Any,
+        required: true,
+    },
+    ArgSpec {
+        name: "b",
+        ty: ArgType::Any,
+        required: true,
+    },
+];
+const CORE_UNARY_NUM_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "value",
+    ty: ArgType::Any,
+    required: false,
+}];
+const CORE_ROUND_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "precision",
+        ty: ArgType::Number,
+        required: false,
+    },
+];
+const CORE_CLAMP_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "min",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ArgSpec {
+        name: "max",
+        ty: ArgType::Number,
+        required: true,
+    },
+];
+const CORE_LEN_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "input",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "items",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+];
+const CORE_ITEMS_OPT_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "items",
+    ty: ArgType::Array,
+    required: false,
+}];
+const CORE_SLICE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "items",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "input",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "start",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "end",
+        ty: ArgType::Number,
+        required: false,
+    },
+];
+const CORE_COUNT_ITEMS_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "items",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "count",
+        ty: ArgType::Number,
+        required: true,
+    },
+];
+const CORE_SORT_BY_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "items",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "field",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "desc",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+const CORE_UNIQUE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "items",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "field",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+const CORE_FLATTEN_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "items",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "depth",
+        ty: ArgType::Number,
+        required: false,
+    },
+];
+const CORE_CONCAT_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "left",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "right",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "items",
+        ty: ArgType::Any,
+        required: false,
+    },
+];
+const CORE_OBJECT_INPUT_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "input",
+    ty: ArgType::Object,
+    required: false,
+}];
+const CORE_COALESCE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "values",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ArgSpec {
+        name: "default",
+        ty: ArgType::Any,
+        required: false,
+    },
+];
+const CORE_STARTS_WITH_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "prefix",
+        ty: ArgType::String,
+        required: true,
+    },
+];
+const CORE_ENDS_WITH_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "suffix",
+        ty: ArgType::String,
+        required: true,
+    },
+];
+const CORE_PAD_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "width",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ArgSpec {
+        name: "fill",
+        ty: ArgType::String,
+        required: false,
+    },
+];
 
 const IO_READ_TEXT_ARGS: &[ArgSpec] = &[ArgSpec {
     name: "path",
@@ -928,6 +1161,74 @@ const TIME_DIFF_ARGS: &[ArgSpec] = &[
     ArgSpec {
         name: "unit",
         ty: ArgType::String,
+        required: false,
+    },
+];
+const TIME_SLEEP_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "ms",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "seconds",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ArgSpec {
+        name: "pass",
+        ty: ArgType::Any,
+        required: false,
+    },
+];
+const REGEX_MATCH_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "pattern",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+const REGEX_FIND_ALL_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "pattern",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "limit",
+        ty: ArgType::Number,
+        required: false,
+    },
+];
+const REGEX_REPLACE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "pattern",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "to",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "all",
+        ty: ArgType::Boolean,
         required: false,
     },
 ];
@@ -1593,6 +1894,302 @@ pub const OP_SPECS: &[OpSpec] = &[
         output_schema_ref: None,
     },
     OpSpec {
+        module: "core",
+        op: "mul",
+        args: CORE_BINARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "div",
+        args: CORE_BINARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "mod",
+        args: CORE_BINARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "abs",
+        args: CORE_UNARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "round",
+        args: CORE_ROUND_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "floor",
+        args: CORE_UNARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "ceil",
+        args: CORE_UNARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "min",
+        args: CORE_BINARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "max",
+        args: CORE_BINARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "clamp",
+        args: CORE_CLAMP_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "neq",
+        args: CORE_BINARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "len",
+        args: CORE_LEN_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "first",
+        args: CORE_ITEMS_OPT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "last",
+        args: CORE_ITEMS_OPT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "slice",
+        args: CORE_SLICE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "take",
+        args: CORE_COUNT_ITEMS_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "skip",
+        args: CORE_COUNT_ITEMS_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "reverse",
+        args: CORE_ITEMS_OPT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "sort_by",
+        args: CORE_SORT_BY_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "unique",
+        args: CORE_UNIQUE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "flatten",
+        args: CORE_FLATTEN_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "concat",
+        args: CORE_CONCAT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "keys",
+        args: CORE_OBJECT_INPUT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "values",
+        args: CORE_OBJECT_INPUT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "entries",
+        args: CORE_OBJECT_INPUT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "omit",
+        args: CORE_PICK_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "coalesce",
+        args: CORE_COALESCE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "starts_with",
+        args: CORE_STARTS_WITH_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "ends_with",
+        args: CORE_ENDS_WITH_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "lines",
+        args: CORE_TRIM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "pad_start",
+        args: CORE_PAD_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "pad_end",
+        args: CORE_PAD_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "to_string",
+        args: CORE_UNARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "to_number",
+        args: CORE_UNARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "to_int",
+        args: CORE_UNARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "to_bool",
+        args: CORE_UNARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "type_of",
+        args: CORE_UNARY_NUM_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
         module: "io",
         op: "read_text",
         args: IO_READ_TEXT_ARGS,
@@ -1908,6 +2505,54 @@ pub const OP_SPECS: &[OpSpec] = &[
         module: "time",
         op: "diff",
         args: TIME_DIFF_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "time",
+        op: "sleep",
+        args: TIME_SLEEP_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "regex",
+        op: "test",
+        args: REGEX_MATCH_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "regex",
+        op: "find",
+        args: REGEX_MATCH_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "regex",
+        op: "find_all",
+        args: REGEX_FIND_ALL_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "regex",
+        op: "replace",
+        args: REGEX_REPLACE_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "regex",
+        op: "split",
+        args: REGEX_FIND_ALL_ARGS,
         effect: SignatureEffect::Pure,
         input_schema_ref: None,
         output_schema_ref: None,
@@ -3481,12 +4126,110 @@ const TIME_DIFF_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
     },
 ];
 
+const CORE_LEN_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[ObjectFieldSpec {
+    name: "len",
+    ty: ArgType::Number,
+    required: true,
+}];
+
+const CORE_TYPE_OF_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[ObjectFieldSpec {
+    name: "type",
+    ty: ArgType::String,
+    required: true,
+}];
+
+const TIME_SLEEP_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[ObjectFieldSpec {
+    name: "slept_ms",
+    ty: ArgType::Number,
+    required: true,
+}];
+
+const REGEX_TEST_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[ObjectFieldSpec {
+    name: "matched",
+    ty: ArgType::Boolean,
+    required: true,
+}];
+
+const REGEX_FIND_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "matched",
+        ty: ArgType::Boolean,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "start",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "end",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "groups",
+        ty: ArgType::Array,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "named",
+        ty: ArgType::Object,
+        required: true,
+    },
+];
+
+const REGEX_FIND_ALL_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "count",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "matches",
+        ty: ArgType::Array,
+        required: true,
+    },
+];
+
+const REGEX_REPLACE_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "replaced",
+        ty: ArgType::Boolean,
+        required: true,
+    },
+];
+
 pub fn op_output_object_fields(module: &str, op: &str) -> Option<&'static [ObjectFieldSpec]> {
     match (module, op) {
         ("time", "now") | ("time", "parse") | ("time", "add") => Some(TIME_TIMESTAMP_OUTPUT_FIELDS),
         ("time", "unix") => Some(TIME_UNIX_OUTPUT_FIELDS),
         ("time", "format") => Some(TIME_FORMAT_OUTPUT_FIELDS),
         ("time", "diff") => Some(TIME_DIFF_OUTPUT_FIELDS),
+        ("time", "sleep") => Some(TIME_SLEEP_OUTPUT_FIELDS),
+        ("regex", "test") => Some(REGEX_TEST_OUTPUT_FIELDS),
+        ("regex", "find") => Some(REGEX_FIND_OUTPUT_FIELDS),
+        ("regex", "find_all") => Some(REGEX_FIND_ALL_OUTPUT_FIELDS),
+        ("regex", "replace") => Some(REGEX_REPLACE_OUTPUT_FIELDS),
+        ("core", "len") => Some(CORE_LEN_OUTPUT_FIELDS),
+        ("core", "type_of") => Some(CORE_TYPE_OF_OUTPUT_FIELDS),
+        ("core", "neq")
+        | ("core", "starts_with")
+        | ("core", "ends_with")
+        | ("core", "to_bool") => Some(CORE_BOOL_VALUE_OUTPUT_FIELDS),
+        ("core", "pad_start") | ("core", "pad_end") | ("core", "to_string") => {
+            Some(CORE_TEXT_OUTPUT_FIELDS)
+        }
+        ("core", "omit") => Some(DYNAMIC_OBJECT_OUTPUT_FIELDS),
         ("core", "echo") => Some(CORE_MESSAGE_OUTPUT_FIELDS),
         ("core", "pack_state_data") => Some(CORE_STATE_DATA_OUTPUT_FIELDS),
         ("core", "eq") | ("core", "lt") | ("core", "gt") | ("core", "gte") | ("core", "lte") => {

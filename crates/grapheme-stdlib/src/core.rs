@@ -601,6 +601,646 @@ fn bump_field(args: &JsonValue, delta: i64) -> JsonValue {
     JsonValue::Object(input)
 }
 
+// --- Batch 2 math operations ---
+
+pub fn mul(args: &JsonValue) -> JsonValue {
+    if let (Some(a), Some(b)) = (core_arg_i64(args, "a"), core_arg_i64(args, "b"))
+        && let Some(prod) = a.checked_mul(b)
+    {
+        return json!(prod);
+    }
+    let Some(a) = core_arg_f64(args, "a") else {
+        return json!({ "error": "missing numeric arg: a" });
+    };
+    let Some(b) = core_arg_f64(args, "b") else {
+        return json!({ "error": "missing numeric arg: b" });
+    };
+    json!(a * b)
+}
+
+pub fn div(args: &JsonValue) -> JsonValue {
+    let Some(a) = core_arg_f64(args, "a") else {
+        return json!({ "error": "missing numeric arg: a" });
+    };
+    let Some(b) = core_arg_f64(args, "b") else {
+        return json!({ "error": "missing numeric arg: b" });
+    };
+    if b == 0.0 {
+        return json!({ "error": "division by zero" });
+    }
+    json!(a / b)
+}
+
+pub fn modulo(args: &JsonValue) -> JsonValue {
+    if let (Some(a), Some(b)) = (core_arg_i64(args, "a"), core_arg_i64(args, "b")) {
+        if b == 0 {
+            return json!({ "error": "modulo by zero" });
+        }
+        return json!(a % b);
+    }
+    let Some(a) = core_arg_f64(args, "a") else {
+        return json!({ "error": "missing numeric arg: a" });
+    };
+    let Some(b) = core_arg_f64(args, "b") else {
+        return json!({ "error": "missing numeric arg: b" });
+    };
+    if b == 0.0 {
+        return json!({ "error": "modulo by zero" });
+    }
+    json!(a % b)
+}
+
+pub fn abs(args: &JsonValue) -> JsonValue {
+    if let Some(i) = core_value_i64(args)
+        && let Some(v) = i.checked_abs()
+    {
+        return json!(v);
+    }
+    let Some(v) = core_value_f64(args) else {
+        return json!({ "error": "missing numeric value" });
+    };
+    json!(v.abs())
+}
+
+pub fn round(args: &JsonValue) -> JsonValue {
+    let Some(v) = core_value_f64(args) else {
+        return json!({ "error": "missing numeric value" });
+    };
+    let precision = args
+        .get("precision")
+        .and_then(|p| p.as_u64())
+        .unwrap_or(0) as i32;
+    if precision == 0 {
+        let rounded = v.round();
+        if rounded.is_finite() && rounded >= i64::MIN as f64 && rounded <= i64::MAX as f64 {
+            return json!(rounded as i64);
+        }
+        return json!(rounded);
+    }
+    let factor = 10f64.powi(precision.min(12));
+    json!((v * factor).round() / factor)
+}
+
+pub fn floor(args: &JsonValue) -> JsonValue {
+    let Some(v) = core_value_f64(args) else {
+        return json!({ "error": "missing numeric value" });
+    };
+    let f = v.floor();
+    if f.is_finite() && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+        json!(f as i64)
+    } else {
+        json!(f)
+    }
+}
+
+pub fn ceil(args: &JsonValue) -> JsonValue {
+    let Some(v) = core_value_f64(args) else {
+        return json!({ "error": "missing numeric value" });
+    };
+    let c = v.ceil();
+    if c.is_finite() && c >= i64::MIN as f64 && c <= i64::MAX as f64 {
+        json!(c as i64)
+    } else {
+        json!(c)
+    }
+}
+
+pub fn min(args: &JsonValue) -> JsonValue {
+    if let (Some(a), Some(b)) = (core_arg_i64(args, "a"), core_arg_i64(args, "b")) {
+        return json!(a.min(b));
+    }
+    let Some(a) = core_arg_f64(args, "a") else {
+        return json!({ "error": "missing numeric arg: a" });
+    };
+    let Some(b) = core_arg_f64(args, "b") else {
+        return json!({ "error": "missing numeric arg: b" });
+    };
+    json!(a.min(b))
+}
+
+pub fn max(args: &JsonValue) -> JsonValue {
+    if let (Some(a), Some(b)) = (core_arg_i64(args, "a"), core_arg_i64(args, "b")) {
+        return json!(a.max(b));
+    }
+    let Some(a) = core_arg_f64(args, "a") else {
+        return json!({ "error": "missing numeric arg: a" });
+    };
+    let Some(b) = core_arg_f64(args, "b") else {
+        return json!({ "error": "missing numeric arg: b" });
+    };
+    json!(a.max(b))
+}
+
+pub fn clamp(args: &JsonValue) -> JsonValue {
+    let Some(lo) = core_arg_f64(args, "min") else {
+        return json!({ "error": "missing numeric arg: min" });
+    };
+    let Some(hi) = core_arg_f64(args, "max") else {
+        return json!({ "error": "missing numeric arg: max" });
+    };
+    if lo > hi {
+        return json!({ "error": "clamp min must be <= max" });
+    }
+    if let (Some(v), Some(lo_i), Some(hi_i)) = (
+        core_value_i64(args),
+        core_arg_i64(args, "min"),
+        core_arg_i64(args, "max"),
+    ) {
+        return json!(v.clamp(lo_i, hi_i));
+    }
+    let Some(v) = core_value_f64(args) else {
+        return json!({ "error": "missing numeric value" });
+    };
+    json!(v.clamp(lo, hi))
+}
+
+pub fn neq(args: &JsonValue) -> JsonValue {
+    let a = args.get("a").cloned().unwrap_or(JsonValue::Null);
+    let b = args.get("b").cloned().unwrap_or(JsonValue::Null);
+    json!({ "value": a != b })
+}
+
+// --- Batch 2 collection & object operations ---
+
+pub fn len(args: &JsonValue) -> JsonValue {
+    let target = args
+        .get("input")
+        .or_else(|| args.get("items"))
+        .or_else(|| args.get("text"))
+        .or_else(|| args.get("value"))
+        .or_else(|| args.get("__input"))
+        .unwrap_or(&JsonValue::Null);
+
+    let count = match target {
+        JsonValue::Array(items) => items.len(),
+        JsonValue::Object(map) => map.len(),
+        JsonValue::String(s) => s.chars().count(),
+        JsonValue::Null => 0,
+        _ => 1,
+    };
+    json!({ "len": count })
+}
+
+pub fn first(args: &JsonValue) -> JsonValue {
+    core_items(args).into_iter().next().unwrap_or(JsonValue::Null)
+}
+
+pub fn last(args: &JsonValue) -> JsonValue {
+    core_items(args).into_iter().last().unwrap_or(JsonValue::Null)
+}
+
+pub fn slice(args: &JsonValue) -> JsonValue {
+    let target = args
+        .get("items")
+        .or_else(|| args.get("text"))
+        .or_else(|| args.get("input"))
+        .or_else(|| args.get("__input"));
+
+    let resolve_idx = |idx: i64, total: usize| -> usize {
+        if idx < 0 {
+            let abs = idx.unsigned_abs() as usize;
+            total.saturating_sub(abs)
+        } else {
+            (idx as usize).min(total)
+        }
+    };
+
+    match target {
+        Some(JsonValue::String(s)) => {
+            let chars: Vec<char> = s.chars().collect();
+            let total = chars.len();
+            let start = args
+                .get("start")
+                .and_then(|v| v.as_i64())
+                .map(|i| resolve_idx(i, total))
+                .unwrap_or(0);
+            let end = args
+                .get("end")
+                .and_then(|v| v.as_i64())
+                .map(|i| resolve_idx(i, total))
+                .unwrap_or(total);
+            let out: String = if start < end {
+                chars[start..end].iter().collect()
+            } else {
+                String::new()
+            };
+            json!({ "text": out })
+        }
+        Some(JsonValue::Array(items)) => {
+            let total = items.len();
+            let start = args
+                .get("start")
+                .and_then(|v| v.as_i64())
+                .map(|i| resolve_idx(i, total))
+                .unwrap_or(0);
+            let end = args
+                .get("end")
+                .and_then(|v| v.as_i64())
+                .map(|i| resolve_idx(i, total))
+                .unwrap_or(total);
+            if start < end {
+                JsonValue::Array(items[start..end].to_vec())
+            } else {
+                JsonValue::Array(Vec::new())
+            }
+        }
+        _ => JsonValue::Array(Vec::new()),
+    }
+}
+
+pub fn take(args: &JsonValue) -> JsonValue {
+    let items = core_items(args);
+    let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    JsonValue::Array(items.into_iter().take(count).collect())
+}
+
+pub fn skip(args: &JsonValue) -> JsonValue {
+    let items = core_items(args);
+    let count = args.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    JsonValue::Array(items.into_iter().skip(count).collect())
+}
+
+pub fn reverse(args: &JsonValue) -> JsonValue {
+    let mut items = core_items(args);
+    items.reverse();
+    JsonValue::Array(items)
+}
+
+pub fn sort_by(args: &JsonValue) -> JsonValue {
+    let mut items = core_items(args);
+    let field = args.get("field").and_then(|v| v.as_str());
+    let desc = args.get("desc").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    items.sort_by(|a, b| {
+        let va = match field {
+            Some(path) => json_get_path_value(a, path).unwrap_or(JsonValue::Null),
+            None => a.clone(),
+        };
+        let vb = match field {
+            Some(path) => json_get_path_value(b, path).unwrap_or(JsonValue::Null),
+            None => b.clone(),
+        };
+        let ord = compare_json_values(&va, &vb);
+        if desc { ord.reverse() } else { ord }
+    });
+
+    JsonValue::Array(items)
+}
+
+pub fn unique(args: &JsonValue) -> JsonValue {
+    let items = core_items(args);
+    let field = args.get("field").and_then(|v| v.as_str());
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+
+    for item in items {
+        let key = match field {
+            Some(path) => json_get_path_value(&item, path).unwrap_or(JsonValue::Null),
+            None => item.clone(),
+        };
+        if !seen.contains(&key) {
+            seen.push(key);
+            out.push(item);
+        }
+    }
+
+    JsonValue::Array(out)
+}
+
+pub fn flatten(args: &JsonValue) -> JsonValue {
+    let items = core_items(args);
+    let depth = args.get("depth").and_then(|v| v.as_i64()).unwrap_or(1);
+    let mut out = Vec::new();
+    flatten_into(&items, depth, &mut out);
+    JsonValue::Array(out)
+}
+
+pub fn concat(args: &JsonValue) -> JsonValue {
+    let left = args
+        .get("left")
+        .or_else(|| args.get("__input"))
+        .cloned()
+        .unwrap_or(JsonValue::Null);
+    let right = args
+        .get("right")
+        .or_else(|| args.get("items"))
+        .cloned()
+        .unwrap_or(JsonValue::Null);
+
+    match (left, right) {
+        (JsonValue::Array(mut l), JsonValue::Array(r)) => {
+            l.extend(r);
+            JsonValue::Array(l)
+        }
+        (JsonValue::Array(mut l), other) if !other.is_null() => {
+            l.push(other);
+            JsonValue::Array(l)
+        }
+        (JsonValue::String(l), JsonValue::String(r)) => json!({ "text": format!("{l}{r}") }),
+        (JsonValue::String(l), other) => {
+            json!({ "text": format!("{l}{}", core_scalar_to_key(&other)) })
+        }
+        (JsonValue::Null, JsonValue::Array(r)) => JsonValue::Array(r),
+        (l, r) => JsonValue::Array(vec![l, r]),
+    }
+}
+
+pub fn keys(args: &JsonValue) -> JsonValue {
+    let obj = args
+        .get("input")
+        .and_then(|v| v.as_object())
+        .or_else(|| args.get("__input").and_then(|v| v.as_object()));
+    match obj {
+        Some(map) => JsonValue::Array(map.keys().map(|k| JsonValue::String(k.clone())).collect()),
+        None => JsonValue::Array(Vec::new()),
+    }
+}
+
+pub fn values(args: &JsonValue) -> JsonValue {
+    let obj = args
+        .get("input")
+        .and_then(|v| v.as_object())
+        .or_else(|| args.get("__input").and_then(|v| v.as_object()));
+    match obj {
+        Some(map) => JsonValue::Array(map.values().cloned().collect()),
+        None => JsonValue::Array(Vec::new()),
+    }
+}
+
+pub fn entries(args: &JsonValue) -> JsonValue {
+    let obj = args
+        .get("input")
+        .and_then(|v| v.as_object())
+        .or_else(|| args.get("__input").and_then(|v| v.as_object()));
+    match obj {
+        Some(map) => JsonValue::Array(
+            map.iter()
+                .map(|(k, v)| json!({ "key": k, "value": v }))
+                .collect(),
+        ),
+        None => JsonValue::Array(Vec::new()),
+    }
+}
+
+pub fn omit(args: &JsonValue) -> JsonValue {
+    let mut input = args
+        .get("input")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .or_else(|| args.get("__input").and_then(|v| v.as_object()).cloned())
+        .unwrap_or_default();
+
+    let fields = args
+        .get("fields")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    for field in fields.iter().filter_map(|v| v.as_str()) {
+        input.remove(field);
+    }
+    JsonValue::Object(input)
+}
+
+pub fn coalesce(args: &JsonValue) -> JsonValue {
+    if let Some(arr) = args.get("values").and_then(|v| v.as_array()) {
+        for item in arr {
+            if !item.is_null() {
+                return item.clone();
+            }
+        }
+        return args.get("default").cloned().unwrap_or(JsonValue::Null);
+    }
+
+    if let Some(v) = args.get("value")
+        && !v.is_null()
+    {
+        return v.clone();
+    }
+    if let Some(v) = args.get("__input")
+        && !v.is_null()
+    {
+        return v.clone();
+    }
+    args.get("default").cloned().unwrap_or(JsonValue::Null)
+}
+
+// --- Batch 2 string operations ---
+
+pub fn starts_with(args: &JsonValue) -> JsonValue {
+    let text = core_arg_text(args, "text");
+    let prefix = args.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+    json!({ "value": text.starts_with(prefix) })
+}
+
+pub fn ends_with(args: &JsonValue) -> JsonValue {
+    let text = core_arg_text(args, "text");
+    let suffix = args.get("suffix").and_then(|v| v.as_str()).unwrap_or("");
+    json!({ "value": text.ends_with(suffix) })
+}
+
+pub fn lines(args: &JsonValue) -> JsonValue {
+    let text = core_arg_text(args, "text");
+    JsonValue::Array(
+        text.lines()
+            .map(|line| JsonValue::String(line.to_string()))
+            .collect(),
+    )
+}
+
+pub fn pad_start(args: &JsonValue) -> JsonValue {
+    let text = core_arg_text(args, "text");
+    let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let fill = args
+        .get("fill")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(" ");
+    let current_len = text.chars().count();
+    if current_len >= width {
+        return json!({ "text": text });
+    }
+    let needed = width - current_len;
+    let pad: String = fill.chars().cycle().take(needed).collect();
+    json!({ "text": format!("{pad}{text}") })
+}
+
+pub fn pad_end(args: &JsonValue) -> JsonValue {
+    let text = core_arg_text(args, "text");
+    let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let fill = args
+        .get("fill")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(" ");
+    let current_len = text.chars().count();
+    if current_len >= width {
+        return json!({ "text": text });
+    }
+    let needed = width - current_len;
+    let pad: String = fill.chars().cycle().take(needed).collect();
+    json!({ "text": format!("{text}{pad}") })
+}
+
+// --- Batch 2 type conversions & inspection ---
+
+pub fn to_string(args: &JsonValue) -> JsonValue {
+    let val = args
+        .get("value")
+        .or_else(|| args.get("__input"))
+        .unwrap_or(&JsonValue::Null);
+    json!({ "text": core_scalar_to_key(val) })
+}
+
+pub fn to_number(args: &JsonValue) -> JsonValue {
+    let val = args
+        .get("value")
+        .or_else(|| args.get("__input"))
+        .unwrap_or(&JsonValue::Null);
+    match val {
+        JsonValue::Number(n) => JsonValue::Number(n.clone()),
+        JsonValue::Bool(b) => json!(if *b { 1 } else { 0 }),
+        JsonValue::String(s) => {
+            let trimmed = s.trim();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                json!(i)
+            } else if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+            {
+                json!(f)
+            } else {
+                json!({ "error": format!("cannot convert '{s}' to number") })
+            }
+        }
+        other => json!({ "error": format!("cannot convert {} to number", json_type_name(other)) }),
+    }
+}
+
+pub fn to_int(args: &JsonValue) -> JsonValue {
+    let val = args
+        .get("value")
+        .or_else(|| args.get("__input"))
+        .unwrap_or(&JsonValue::Null);
+    match val {
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                json!(i)
+            } else if let Some(f) = n.as_f64()
+                && f.is_finite()
+            {
+                json!(f.trunc() as i64)
+            } else {
+                json!({ "error": "cannot convert number to integer" })
+            }
+        }
+        JsonValue::Bool(b) => json!(if *b { 1 } else { 0 }),
+        JsonValue::String(s) => {
+            let trimmed = s.trim();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                json!(i)
+            } else if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+            {
+                json!(f.trunc() as i64)
+            } else {
+                json!({ "error": format!("cannot convert '{s}' to integer") })
+            }
+        }
+        other => json!({ "error": format!("cannot convert {} to integer", json_type_name(other)) }),
+    }
+}
+
+pub fn to_bool(args: &JsonValue) -> JsonValue {
+    let val = args
+        .get("value")
+        .or_else(|| args.get("__input"))
+        .unwrap_or(&JsonValue::Null);
+    let b = match val {
+        JsonValue::Bool(b) => *b,
+        JsonValue::Null => false,
+        JsonValue::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        JsonValue::String(s) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "" | "false" | "0" | "no" | "off" | "null"
+        ),
+        JsonValue::Array(a) => !a.is_empty(),
+        JsonValue::Object(o) => !o.is_empty(),
+    };
+    json!({ "value": b })
+}
+
+pub fn type_of(args: &JsonValue) -> JsonValue {
+    let val = args
+        .get("value")
+        .or_else(|| args.get("__input"))
+        .unwrap_or(&JsonValue::Null);
+    json!({ "type": json_type_name(val) })
+}
+
+fn core_arg_i64(args: &JsonValue, key: &str) -> Option<i64> {
+    args.get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+}
+
+fn core_value_i64(args: &JsonValue) -> Option<i64> {
+    core_arg_i64(args, "value").or_else(|| {
+        args.get("__input")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+    })
+}
+
+fn core_value_f64(args: &JsonValue) -> Option<f64> {
+    core_arg_f64(args, "value").or_else(|| {
+        args.get("__input")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())))
+    })
+}
+
+fn json_type_name(val: &JsonValue) -> &'static str {
+    match val {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+    }
+}
+
+fn compare_json_values(a: &JsonValue, b: &JsonValue) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (JsonValue::Null, JsonValue::Null) => Ordering::Equal,
+        (JsonValue::Null, _) => Ordering::Less,
+        (_, JsonValue::Null) => Ordering::Greater,
+        (JsonValue::Bool(x), JsonValue::Bool(y)) => x.cmp(y),
+        (JsonValue::Number(x), JsonValue::Number(y)) => {
+            if let (Some(xi), Some(yi)) = (x.as_i64(), y.as_i64()) {
+                xi.cmp(&yi)
+            } else {
+                x.as_f64()
+                    .unwrap_or(0.0)
+                    .total_cmp(&y.as_f64().unwrap_or(0.0))
+            }
+        }
+        (JsonValue::String(x), JsonValue::String(y)) => x.cmp(y),
+        _ => core_scalar_to_key(a).cmp(&core_scalar_to_key(b)),
+    }
+}
+
+fn flatten_into(items: &[JsonValue], depth: i64, out: &mut Vec<JsonValue>) {
+    for item in items {
+        if let JsonValue::Array(nested) = item
+            && depth != 0
+        {
+            let next_depth = if depth < 0 { -1 } else { depth - 1 };
+            flatten_into(nested, next_depth, out);
+        } else {
+            out.push(item.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,4 +1282,62 @@ mod tests {
         let out = tap(&json!({ "__input": { "value": 1 }, "message": "ignored" }));
         assert_eq!(out, json!({ "value": 1 }));
     }
+
+    #[test]
+    fn math_ops_cover_mul_div_mod_round_clamp_and_neq() {
+        assert_eq!(mul(&json!({ "a": 1_797_873_523_000i64, "b": 1_000_000 })), json!(1_797_873_523_000_000_000i64));
+        assert_eq!(div(&json!({ "a": 10, "b": 4 })), json!(2.5));
+        assert!(div(&json!({ "a": 1, "b": 0 }))["error"].is_string());
+        assert_eq!(modulo(&json!({ "a": 17, "b": 5 })), json!(2));
+        assert_eq!(abs(&json!({ "value": -42 })), json!(42));
+        assert_eq!(round(&json!({ "value": 12.3456, "precision": 2 })), json!(12.35));
+        assert_eq!(floor(&json!({ "value": 3.9 })), json!(3));
+        assert_eq!(ceil(&json!({ "value": 3.1 })), json!(4));
+        assert_eq!(min(&json!({ "a": 5, "b": 2 })), json!(2));
+        assert_eq!(max(&json!({ "a": 5, "b": 2 })), json!(5));
+        assert_eq!(clamp(&json!({ "value": 150, "min": 0, "max": 100 })), json!(100));
+        assert_eq!(neq(&json!({ "a": 1, "b": 2 })), json!({ "value": true }));
+    }
+
+    #[test]
+    fn collection_object_string_and_cast_ops_work() {
+        assert_eq!(len(&json!({ "__input": [1, 2, 3] })), json!({ "len": 3 }));
+        assert_eq!(first(&json!({ "__input": ["a", "b"] })), json!("a"));
+        assert_eq!(last(&json!({ "__input": ["a", "b"] })), json!("b"));
+        assert_eq!(slice(&json!({ "__input": [10, 20, 30, 40], "start": 1, "end": -1 })), json!([20, 30]));
+        assert_eq!(slice(&json!({ "text": "grapheme", "start": 0, "end": 4 })), json!({ "text": "grap" }));
+        assert_eq!(take(&json!({ "__input": [1, 2, 3, 4], "count": 2 })), json!([1, 2]));
+        assert_eq!(skip(&json!({ "__input": [1, 2, 3, 4], "count": 2 })), json!([3, 4]));
+        assert_eq!(reverse(&json!({ "__input": [1, 2, 3] })), json!([3, 2, 1]));
+
+        let sorted = sort_by(&json!({
+            "__input": [{ "n": 3 }, { "n": 1 }, { "n": 2 }],
+            "field": "n",
+            "desc": true
+        }));
+        assert_eq!(sorted, json!([{ "n": 3 }, { "n": 2 }, { "n": 1 }]));
+
+        let uniq = unique(&json!({
+            "__input": [{ "id": 1, "v": "a" }, { "id": 1, "v": "b" }, { "id": 2, "v": "c" }],
+            "field": "id"
+        }));
+        assert_eq!(uniq.as_array().unwrap().len(), 2);
+
+        assert_eq!(flatten(&json!({ "__input": [[1, 2], [3, [4]]] })), json!([1, 2, 3, [4]]));
+        assert_eq!(flatten(&json!({ "__input": [[1, 2], [3, [4]]], "depth": -1 })), json!([1, 2, 3, 4]));
+        assert_eq!(concat(&json!({ "__input": [1, 2], "right": [3, 4] })), json!([1, 2, 3, 4]));
+        assert_eq!(omit(&json!({ "__input": { "a": 1, "secret": "x" }, "fields": ["secret"] })), json!({ "a": 1 }));
+        assert_eq!(coalesce(&json!({ "values": [null, null, "fallback"] })), json!("fallback"));
+        assert_eq!(starts_with(&json!({ "text": "loki-api", "prefix": "loki" })), json!({ "value": true }));
+        assert_eq!(ends_with(&json!({ "text": "loki-api", "suffix": "api" })), json!({ "value": true }));
+        assert_eq!(lines(&json!({ "text": "a\nb\r\nc" })), json!(["a", "b", "c"]));
+        assert_eq!(pad_start(&json!({ "text": "7", "width": 3, "fill": "0" })), json!({ "text": "007" }));
+        assert_eq!(pad_end(&json!({ "text": "ok", "width": 5, "fill": "." })), json!({ "text": "ok..." }));
+        assert_eq!(to_string(&json!({ "value": 42 })), json!({ "text": "42" }));
+        assert_eq!(to_number(&json!({ "value": "3.5" })), json!(3.5));
+        assert_eq!(to_int(&json!({ "value": "1734790000" })), json!(1734790000i64));
+        assert_eq!(to_bool(&json!({ "value": "false" })), json!({ "value": false }));
+        assert_eq!(type_of(&json!({ "value": [1, 2] })), json!({ "type": "array" }));
+    }
 }
+
