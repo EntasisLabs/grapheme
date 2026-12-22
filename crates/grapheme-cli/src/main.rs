@@ -49,6 +49,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod dev;
 mod mount;
 mod pkg;
+mod verify_test;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunOutputMode {
@@ -463,6 +464,8 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
         && args[1] != "telemetry"
         && args[1] != "session"
         && args[1] != "dev"
+        && args[1] != "verify"
+        && args[1] != "test"
         && (args[1].ends_with(".gr") || Path::new(&args[1]).is_file())
     {
         return emit_parse(&args[1], DiscoveryOutputMode::Yaml);
@@ -480,6 +483,8 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
         }
         "session" => emit_session_cmd(&args[2..]),
         "dev" => dev::dev_command(&args[2..]),
+        "verify" => verify_test::verify_command(&args[2..]),
+        "test" => verify_test::test_command(&args[2..]),
         "modules" => emit_modules_cmd(&args[2..]),
         "capabilities" => emit_capabilities_cmd(&args[2..]),
         "install" => pkg::install_command(&args[2..]),
@@ -3585,6 +3590,12 @@ fn print_usage() {
     );
     eprintln!("               [--trace-profile lean|debug] [--trace-steps N]");
     eprintln!("               [--trace-projection minimal|full] [--trace-max-string-bytes N]");
+    eprintln!(
+        "  grapheme verify [<file.gr|dir> ...] [--filter <pattern>] [--catalog file.json] [--json]"
+    );
+    eprintln!(
+        "  grapheme test [<file.gr|dir> ...] [--filter <pattern>] [--tests-only|--proofs-only] [--catalog file.json] [--json]"
+    );
     eprintln!("  grapheme modules [--yaml|--json]");
     eprintln!(
         "  grapheme modules search <query> [--explain] [--detail concise|full] [--top N] [--min-score X] [--include-experimental] [--yaml|--json]"

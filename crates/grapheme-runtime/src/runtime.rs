@@ -1184,6 +1184,30 @@ impl RuntimeEngine {
                                 )));
                             }
 
+                            if module.as_deref() == Some("core") && op == "assert" {
+                                let ok = call_args
+                                    .get("condition")
+                                    .and_then(JsonValue::as_bool)
+                                    .unwrap_or(false);
+                                if !ok {
+                                    let message = call_args
+                                        .get("message")
+                                        .and_then(JsonValue::as_str)
+                                        .map(|m| format!("assertion failed: {m}"))
+                                        .unwrap_or_else(|| "assertion failed".to_string());
+                                    return Ok(Some(fail_execution(
+                                        state,
+                                        *step_index,
+                                        capability,
+                                        "ASSERTION_FAILED",
+                                        message,
+                                        ExecutionOutcome::FatalFailure,
+                                        base_context,
+                                    )));
+                                }
+                                continue;
+                            }
+
                             if let Err(err) = self.options.policy_guard.check(&resolved, &call_args)
                             {
                                 let message = err.to_string();

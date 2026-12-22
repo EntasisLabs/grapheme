@@ -1,0 +1,1281 @@
+//! Test runner and proof verification entrypoints for `grapheme test` and `grapheme verify`.
+//!
+//! Executes `test <Name> [on <Target>] { ... }` blocks with scoped capability
+//! mocking (`mock`), denials (`deny`), call spies (`called`), store scenario
+//! driving (`given`, `run`, `refused`), and statement/pipeline execution.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use grapheme_artifact::{ExecutionOutcome, build_artifact_from_mir};
+use grapheme_compiler::ast::{
+    BinaryOp, CapRef, Cond, Definition, MatchPattern, SExpr, Stmt, TestDef, TestExpr,
+    TestMockOutcome, TestRunCall, TestStmt, UnaryOp, Value, ValueExpr,
+};
+use grapheme_compiler::hir::HirExecutable;
+use grapheme_compiler::{CompilationArtifact, VerificationReport, verify_program};
+use grapheme_runtime::{
+    CapabilityCall, CapabilityHost, HostCallError, MockRule, MockingCapabilityHost, PolicyGuard,
+    RecordedCall, RuntimeEngine, StoreSession,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value as JsonValue};
+
+use crate::{GraphemeEngine, GraphemeSdkError};
+
+/// Options controlling `grapheme test` execution.
+#[derive(Debug, Clone, Default)]
+pub struct TestRunOptions {
+    /// Optional substring filter matching test/proof names or target names.
+    pub filter: Option<String>,
+    /// Run `test` blocks (default: true).
+    pub run_tests: bool,
+    /// Run `proof` verification blocks (default: true).
+    pub run_proofs: bool,
+}
+
+impl TestRunOptions {
+    pub fn all() -> Self {
+        Self {
+            filter: None,
+            run_tests: true,
+            run_proofs: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestCaseResult {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub passed: bool,
+    pub assertions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    pub duration_ms: u128,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestReport {
+    pub passed: bool,
+    pub total: usize,
+    pub passed_count: usize,
+    pub failed_count: usize,
+    pub cases: Vec<TestCaseResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestSuiteReport {
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proofs: Option<VerificationReport>,
+}
+
+/// Run `test` blocks and/or `proof` verification over a compiled program.
+pub fn run_test_suite(
+    engine: &GraphemeEngine,
+    compilation: &CompilationArtifact,
+    options: &TestRunOptions,
+) -> TestSuiteReport {
+    let tests = if options.run_tests {
+        Some(run_tests_on_artifact(
+            engine,
+            compilation,
+            options.filter.as_deref(),
+        ))
+    } else {
+        None
+    };
+
+    let proofs = if options.run_proofs {
+        Some(verify_program(compilation, options.filter.as_deref()))
+    } else {
+        None
+    };
+
+    let tests_ok = tests.as_ref().is_none_or(|t| t.passed);
+    let proofs_ok = proofs.as_ref().is_none_or(|p| p.passed);
+
+    TestSuiteReport {
+        passed: tests_ok && proofs_ok,
+        tests,
+        proofs,
+    }
+}
+
+fn run_tests_on_artifact(
+    engine: &GraphemeEngine,
+    compilation: &CompilationArtifact,
+    filter: Option<&str>,
+) -> TestReport {
+    let mut cases = Vec::new();
+    for def in &compilation.ast.definitions {
+        if let Definition::Test(test) = def {
+            if let Some(needle) = filter {
+                let target_match = test.target.as_deref().is_some_and(|t| t.contains(needle));
+                if !test.name.contains(needle) && !target_match {
+                    continue;
+                }
+            }
+            cases.push(run_single_test(engine, compilation, test));
+        }
+    }
+    let total = cases.len();
+    let passed_count = cases.iter().filter(|c| c.passed).count();
+    let failed_count = total - passed_count;
+    TestReport {
+        passed: failed_count == 0,
+        total,
+        passed_count,
+        failed_count,
+        cases,
+    }
+}
+
+enum TargetMode {
+    Standalone,
+    Store(String),
+    Executable(String),
+}
+
+struct TestCtx<'a> {
+    engine: &'a GraphemeEngine,
+    compilation: &'a CompilationArtifact,
+    mode: TargetMode,
+    locals: HashMap<String, JsonValue>,
+    last_result: JsonValue,
+    given_state: Option<JsonValue>,
+    store_session: Option<StoreSession>,
+    mock_rules: Vec<(String, Option<String>, MockRule)>,
+    recorded_calls: Arc<Mutex<Vec<RecordedCall>>>,
+    assertions: usize,
+}
+
+#[derive(Debug, Clone)]
+enum ExecOutcome {
+    Ok(JsonValue),
+    Failed {
+        error_type: Option<String>,
+        message: String,
+    },
+}
+
+fn run_single_test(
+    engine: &GraphemeEngine,
+    compilation: &CompilationArtifact,
+    test: &TestDef,
+) -> TestCaseResult {
+    let start = Instant::now();
+
+    let mode = match &test.target {
+        None => TargetMode::Standalone,
+        Some(target) => {
+            if compilation.mir.stores.iter().any(|s| s.name == *target) {
+                TargetMode::Store(target.clone())
+            } else if compilation
+                .hir
+                .executable_defs
+                .iter()
+                .any(|e| e.name == *target)
+            {
+                TargetMode::Executable(target.clone())
+            } else {
+                return TestCaseResult {
+                    name: test.name.clone(),
+                    target: test.target.clone(),
+                    passed: false,
+                    assertions: 0,
+                    failure: Some(format!("test target '{target}' not found")),
+                    duration_ms: start.elapsed().as_millis(),
+                };
+            }
+        }
+    };
+
+    let store_session = match &mode {
+        TargetMode::Store(_) => {
+            let entry = compilation.mir.functions.first().map(|f| f.name.as_str());
+            let artifact = match build_artifact_from_mir(&compilation.mir, entry) {
+                Ok(a) => a,
+                Err(err) => {
+                    return TestCaseResult {
+                        name: test.name.clone(),
+                        target: test.target.clone(),
+                        passed: false,
+                        assertions: 0,
+                        failure: Some(format!("failed to build store artifact: {err}")),
+                        duration_ms: start.elapsed().as_millis(),
+                    };
+                }
+            };
+            match StoreSession::new(artifact) {
+                Ok(session) => Some(session),
+                Err(err) => {
+                    return TestCaseResult {
+                        name: test.name.clone(),
+                        target: test.target.clone(),
+                        passed: false,
+                        assertions: 0,
+                        failure: Some(format!("failed to initialize store session: {err}")),
+                        duration_ms: start.elapsed().as_millis(),
+                    };
+                }
+            }
+        }
+        _ => None,
+    };
+
+    let mut ctx = TestCtx {
+        engine,
+        compilation,
+        mode,
+        locals: HashMap::new(),
+        last_result: JsonValue::Null,
+        given_state: None,
+        store_session,
+        mock_rules: Vec::new(),
+        recorded_calls: Arc::new(Mutex::new(Vec::new())),
+        assertions: 0,
+    };
+
+    for stmt in &test.body {
+        if let Err(failure) = ctx.exec_stmt(stmt) {
+            return TestCaseResult {
+                name: test.name.clone(),
+                target: test.target.clone(),
+                passed: false,
+                assertions: ctx.assertions,
+                failure: Some(failure),
+                duration_ms: start.elapsed().as_millis(),
+            };
+        }
+    }
+
+    TestCaseResult {
+        name: test.name.clone(),
+        target: test.target.clone(),
+        passed: true,
+        assertions: ctx.assertions,
+        failure: None,
+        duration_ms: start.elapsed().as_millis(),
+    }
+}
+
+impl TestCtx<'_> {
+    fn exec_stmt(&mut self, stmt: &TestStmt) -> Result<(), String> {
+        match stmt {
+            TestStmt::Mock { cap, outcome, .. } => {
+                let rule = match outcome {
+                    TestMockOutcome::Return(expr) => {
+                        let val = self.eval_expr(expr)?;
+                        MockRule::Return(val)
+                    }
+                    TestMockOutcome::Fail(msg) => MockRule::Fail(msg.clone()),
+                };
+                self.mock_rules
+                    .push((cap.module.clone(), cap.op.clone(), rule));
+                Ok(())
+            }
+            TestStmt::Deny { cap, .. } => {
+                self.mock_rules
+                    .push((cap.module.clone(), cap.op.clone(), MockRule::Deny));
+                Ok(())
+            }
+            TestStmt::Given { fields, .. } => {
+                let mut map = Map::new();
+                for (k, v_expr) in fields {
+                    map.insert(k.clone(), self.eval_expr(v_expr)?);
+                }
+                if let TargetMode::Store(store_name) = &self.mode {
+                    let store_name = store_name.clone();
+                    if let Some(session) = self.store_session.as_mut() {
+                        session
+                            .hydrate_state(&store_name, &map)
+                            .map_err(|e| format!("given failed: {e}"))?;
+                    }
+                } else {
+                    self.given_state = Some(JsonValue::Object(map));
+                }
+                Ok(())
+            }
+            TestStmt::Let {
+                name,
+                run_call,
+                expr,
+                ..
+            } => {
+                let val = if let Some(call) = run_call {
+                    match self.exec_run_call(call)? {
+                        ExecOutcome::Ok(v) => v,
+                        ExecOutcome::Failed { message, .. } => {
+                            return Err(format!("run failed in `let {name}`: {message}"));
+                        }
+                    }
+                } else if let Some(e) = expr {
+                    self.eval_expr(e)?
+                } else {
+                    JsonValue::Null
+                };
+                self.locals.insert(name.clone(), val);
+                Ok(())
+            }
+            TestStmt::Run { call, .. } => match self.exec_run_call(call)? {
+                ExecOutcome::Ok(_) => Ok(()),
+                ExecOutcome::Failed { message, .. } => Err(format!("run failed: {message}")),
+            },
+            TestStmt::Assert {
+                expr,
+                message,
+                source,
+                ..
+            } => {
+                self.assertions += 1;
+                let val = self.eval_expr(expr)?;
+                if val == JsonValue::Bool(true) {
+                    Ok(())
+                } else {
+                    let label = if let Some(msg) = message {
+                        format!("assertion failed: {msg} (`{source}` evaluated to {val})")
+                    } else {
+                        format!("assertion failed: `{source}` evaluated to {val}")
+                    };
+                    Err(label)
+                }
+            }
+        }
+    }
+
+    fn exec_run_call(&mut self, call: &TestRunCall) -> Result<ExecOutcome, String> {
+        let mut arg_map = Map::new();
+        for (k, v_expr) in &call.args {
+            arg_map.insert(k.clone(), self.eval_expr(v_expr)?);
+        }
+        let args_json = JsonValue::Object(arg_map);
+
+        match &self.mode {
+            TargetMode::Store(store_name) => {
+                let store_name = store_name.clone();
+                let action = call.target.clone().ok_or_else(|| {
+                    format!("`run` inside test on store '{store_name}' requires an action name (e.g. `run Pay`)")
+                })?;
+                // Check if action is a read-only query or a store mutation/task.
+                let is_store_query = self.compilation.hir.executable_defs.iter().any(|e| {
+                    e.name == action
+                        && e.store.as_deref() == Some(store_name.as_str())
+                        && matches!(e.kind, grapheme_compiler::hir::HirExecutableKind::Query)
+                });
+                if is_store_query {
+                    let snap = self
+                        .store_session
+                        .as_ref()
+                        .unwrap()
+                        .snapshot(&store_name)
+                        .map_err(|e| e.to_string())?;
+                    let outcome = self.exec_executable(&action, args_json, Some(snap))?;
+                    if let ExecOutcome::Ok(ref v) = outcome {
+                        self.last_result = v.clone();
+                    }
+                    return Ok(outcome);
+                }
+
+                let mut base_host = self.make_base_host();
+                let mut mock_host = MockingCapabilityHost::new(
+                    base_host.as_mut(),
+                    self.mock_rules.clone(),
+                    Arc::clone(&self.recorded_calls),
+                );
+                let mut opts = self.engine.runtime_options.clone();
+                opts.policy_guard = self.test_policy_guard();
+                let res = self.store_session.as_mut().unwrap().invoke(
+                    &action,
+                    if args_json.as_object().is_some_and(|m| m.is_empty()) {
+                        None
+                    } else {
+                        Some(args_json)
+                    },
+                    opts,
+                    &mut mock_host,
+                );
+                match res {
+                    Ok(_) => {
+                        let snap = self
+                            .store_session
+                            .as_ref()
+                            .unwrap()
+                            .snapshot(&store_name)
+                            .map_err(|e| e.to_string())?;
+                        self.last_result = snap.clone();
+                        Ok(ExecOutcome::Ok(snap))
+                    }
+                    Err(err) => Ok(ExecOutcome::Failed {
+                        error_type: None,
+                        message: err.to_string(),
+                    }),
+                }
+            }
+            TargetMode::Executable(default_target) => {
+                let target_name = call
+                    .target
+                    .clone()
+                    .unwrap_or_else(|| default_target.clone());
+                let initial = self.given_state.clone();
+                let outcome = self.exec_executable(&target_name, args_json, initial)?;
+                if let ExecOutcome::Ok(ref v) = outcome {
+                    self.last_result = v.clone();
+                }
+                Ok(outcome)
+            }
+            TargetMode::Standalone => {
+                let target_name = call.target.clone().ok_or_else(|| {
+                    "standalone test `run` requires a target name (e.g. `run MyQuery(...)`)"
+                        .to_string()
+                })?;
+                let initial = self.given_state.clone();
+                let outcome = self.exec_executable(&target_name, args_json, initial)?;
+                if let ExecOutcome::Ok(ref v) = outcome {
+                    self.last_result = v.clone();
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    fn make_base_host(&self) -> Box<dyn CapabilityHost + Send> {
+        if let Some(factory) = &self.engine.host_factory {
+            factory()
+        } else {
+            Box::new(crate::StdlibHost {
+                capability_observer: self.engine.capability_observer.clone(),
+                capability_interceptor: self.engine.capability_interceptor.clone(),
+            })
+        }
+    }
+
+    /// Build a PolicyGuard for test execution: keeps unmocked real capabilities fail-closed
+    /// while admitting only capabilities explicitly mocked in this test so they reach
+    /// `MockingCapabilityHost` (which intercepts them before any real host I/O runs).
+    fn test_policy_guard(&self) -> PolicyGuard {
+        let mut guard = self.engine.runtime_options.policy_guard.clone();
+        for (module, op, rule) in &self.mock_rules {
+            if matches!(rule, MockRule::Deny) {
+                continue;
+            }
+            guard.mocked_ops.push((module.clone(), op.clone()));
+        }
+        guard
+    }
+
+    fn exec_executable(
+        &mut self,
+        name: &str,
+        args: JsonValue,
+        initial_state: Option<JsonValue>,
+    ) -> Result<ExecOutcome, String> {
+        // Statement-body executables execute through our built-in statement interpreter.
+        if let Some(hir_fn) = self
+            .compilation
+            .hir
+            .executable_defs
+            .iter()
+            .find(|e| e.name == name)
+            && !hir_fn.statements.is_empty()
+        {
+            return self.exec_statement_fn(hir_fn, &args);
+        }
+
+        let artifact = build_artifact_from_mir(&self.compilation.mir, Some(name))
+            .map_err(|e| format!("failed to build artifact for '{name}': {e}"))?;
+        let mut runtime_options = self.engine.runtime_options.clone();
+        runtime_options.policy_guard = self.test_policy_guard();
+        runtime_options.initial_state_current = initial_state;
+        runtime_options.entrypoint_args = Some(args);
+
+        let runtime = RuntimeEngine::new(runtime_options);
+        let mut base_host = self.make_base_host();
+        let mut mock_host = MockingCapabilityHost::new(
+            base_host.as_mut(),
+            self.mock_rules.clone(),
+            Arc::clone(&self.recorded_calls),
+        );
+
+        let (state, exec_result) = runtime
+            .execute_artifact(&artifact, &mut mock_host)
+            .map_err(|e| format!("runtime error executing '{name}': {e}"))?;
+
+        if matches!(exec_result.outcome, ExecutionOutcome::Succeeded) {
+            Ok(ExecOutcome::Ok(state.current))
+        } else {
+            let msg = exec_result
+                .message
+                .unwrap_or_else(|| format!("{:?}", exec_result.outcome));
+            Ok(ExecOutcome::Failed {
+                error_type: None,
+                message: msg,
+            })
+        }
+    }
+
+    fn exec_statement_fn(
+        &mut self,
+        hir_fn: &HirExecutable,
+        args: &JsonValue,
+    ) -> Result<ExecOutcome, String> {
+        let mut env: HashMap<String, JsonValue> = HashMap::new();
+        let arg_obj = args.as_object();
+        for param in &hir_fn.params {
+            let val = arg_obj
+                .and_then(|m| m.get(&param.name))
+                .cloned()
+                .or_else(|| param.default.clone())
+                .ok_or_else(|| {
+                    format!(
+                        "missing required argument '{}' for '{}'",
+                        param.name, hir_fn.name
+                    )
+                })?;
+            env.insert(param.name.clone(), val);
+        }
+
+        let mut base_host = self.make_base_host();
+        let mut mock_host = MockingCapabilityHost::new(
+            base_host.as_mut(),
+            self.mock_rules.clone(),
+            Arc::clone(&self.recorded_calls),
+        );
+
+        match eval_stmt_block(
+            &hir_fn.statements,
+            &mut env,
+            self.compilation,
+            &mut mock_host,
+        ) {
+            StmtFlow::Next => Ok(ExecOutcome::Ok(JsonValue::Null)),
+            StmtFlow::Return(v) => Ok(ExecOutcome::Ok(v)),
+            StmtFlow::Fail {
+                error_type,
+                message,
+            } => Ok(ExecOutcome::Failed {
+                error_type,
+                message,
+            }),
+        }
+    }
+
+    fn eval_expr(&mut self, expr: &TestExpr) -> Result<JsonValue, String> {
+        match expr {
+            TestExpr::Value(v) => self.eval_value(v),
+            TestExpr::Called(cap) => {
+                let count = self
+                    .recorded_calls
+                    .lock()
+                    .map(|log| {
+                        log.iter()
+                            .filter(|c| cap_ref_matches(cap, c.module.as_deref(), &c.op))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                Ok(JsonValue::from(count as i64))
+            }
+            TestExpr::Refused { action, args } => {
+                let call = TestRunCall {
+                    target: Some(action.clone()),
+                    args: args.clone(),
+                };
+                match self.exec_run_call(&call)? {
+                    ExecOutcome::Ok(_) => Ok(JsonValue::Bool(false)),
+                    ExecOutcome::Failed { .. } => Ok(JsonValue::Bool(true)),
+                }
+            }
+            TestExpr::Fails(call) => match self.exec_run_call(call)? {
+                ExecOutcome::Ok(_) => Ok(JsonValue::Bool(false)),
+                ExecOutcome::Failed { .. } => Ok(JsonValue::Bool(true)),
+            },
+            TestExpr::Throws { error_type, call } => match self.exec_run_call(call)? {
+                ExecOutcome::Ok(_) => Ok(JsonValue::Bool(false)),
+                ExecOutcome::Failed {
+                    error_type: got,
+                    message,
+                } => match error_type {
+                    None => Ok(JsonValue::Bool(true)),
+                    Some(want) => Ok(JsonValue::Bool(
+                        got.as_deref() == Some(want.as_str()) || message.contains(want.as_str()),
+                    )),
+                },
+            },
+            TestExpr::StructLit { fields, .. } | TestExpr::Object(fields) => {
+                let mut map = Map::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_expr(v)?);
+                }
+                Ok(JsonValue::Object(map))
+            }
+            TestExpr::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.eval_expr(item)?);
+                }
+                Ok(JsonValue::Array(out))
+            }
+            TestExpr::Unary { op, expr } => {
+                let v = self.eval_expr(expr)?;
+                eval_unary_json(*op, &v)
+            }
+            TestExpr::Binary { op, left, right } => {
+                let l = self.eval_expr(left)?;
+                if *op == BinaryOp::And && l == JsonValue::Bool(false) {
+                    return Ok(JsonValue::Bool(false));
+                }
+                if *op == BinaryOp::Or && l == JsonValue::Bool(true) {
+                    return Ok(JsonValue::Bool(true));
+                }
+                let r = self.eval_expr(right)?;
+                eval_binary_json(*op, &l, &r)
+            }
+            TestExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let c = self.eval_expr(cond)?;
+                if c == JsonValue::Bool(true) {
+                    self.eval_expr(then_expr)
+                } else {
+                    self.eval_expr(else_expr)
+                }
+            }
+        }
+    }
+
+    fn lookup_name(&self, name: &str) -> Option<JsonValue> {
+        if let Some(v) = self.locals.get(name) {
+            return Some(v.clone());
+        }
+        if name == "result" {
+            return Some(self.last_result.clone());
+        }
+        if let TargetMode::Store(store_name) = &self.mode
+            && let Some(session) = &self.store_session
+            && let Ok(JsonValue::Object(map)) = session.snapshot(store_name)
+            && let Some(v) = map.get(name)
+        {
+            return Some(v.clone());
+        }
+        None
+    }
+
+    fn lookup_path(&self, path: &str) -> Option<JsonValue> {
+        let mut segments = path.split('.');
+        let head = segments.next()?;
+        let mut cur = if head == "state" {
+            if let TargetMode::Store(store_name) = &self.mode {
+                self.store_session
+                    .as_ref()
+                    .and_then(|s| s.snapshot(store_name).ok())?
+            } else {
+                self.last_result.clone()
+            }
+        } else {
+            self.lookup_name(head)?
+        };
+        for seg in segments {
+            cur = cur.get(seg)?.clone();
+        }
+        Some(cur)
+    }
+
+    fn eval_value(&self, val: &Value) -> Result<JsonValue, String> {
+        match val {
+            Value::Null => Ok(JsonValue::Null),
+            Value::Bool(b) => Ok(JsonValue::Bool(*b)),
+            Value::Int(i) => Ok(JsonValue::from(*i)),
+            Value::Float(f) => Ok(JsonValue::from(*f)),
+            Value::String(s) => Ok(JsonValue::String(s.clone())),
+            Value::Variable(name) => self
+                .lookup_path(name)
+                .ok_or_else(|| format!("undefined variable '${name}' in test")),
+            Value::Symbol(sym) => Ok(self
+                .lookup_name(sym)
+                .unwrap_or_else(|| JsonValue::String(sym.clone()))),
+            Value::Path(path) => self
+                .lookup_path(path)
+                .ok_or_else(|| format!("undefined path '{path}' in test")),
+            Value::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.eval_value(item)?);
+                }
+                Ok(JsonValue::Array(out))
+            }
+            Value::Object(fields) => {
+                let mut map = Map::new();
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_value(v)?);
+                }
+                Ok(JsonValue::Object(map))
+            }
+            Value::Expr(expr) => match expr.as_ref() {
+                ValueExpr::Unary(op, inner) => {
+                    let v = self.eval_value(inner)?;
+                    eval_unary_json(*op, &v)
+                }
+                ValueExpr::Binary(op, l, r) => {
+                    let lv = self.eval_value(l)?;
+                    let rv = self.eval_value(r)?;
+                    eval_binary_json(*op, &lv, &rv)
+                }
+                ValueExpr::If(c, t, e) => {
+                    if self.eval_value(c)? == JsonValue::Bool(true) {
+                        self.eval_value(t)
+                    } else {
+                        self.eval_value(e)
+                    }
+                }
+            },
+            Value::Length(_) => Err("style length is not a runtime test value".to_string()),
+        }
+    }
+}
+
+fn cap_ref_matches(cap: &CapRef, module: Option<&str>, op: &str) -> bool {
+    if module != Some(cap.module.as_str()) {
+        return false;
+    }
+    match &cap.op {
+        Some(target_op) => target_op == op,
+        None => true,
+    }
+}
+
+// ── Lightweight Statement-Body Interpreter (for `test`) ───────
+
+enum StmtFlow {
+    Next,
+    Return(JsonValue),
+    Fail {
+        error_type: Option<String>,
+        message: String,
+    },
+}
+
+fn eval_stmt_block(
+    stmts: &[Stmt],
+    env: &mut HashMap<String, JsonValue>,
+    compilation: &CompilationArtifact,
+    host: &mut dyn CapabilityHost,
+) -> StmtFlow {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let { name, expr, .. } => match eval_sexpr(expr, env, compilation, host) {
+                Ok(v) => {
+                    env.insert(name.clone(), v);
+                }
+                Err(fail) => return fail,
+            },
+            Stmt::Assert { cond, message, .. } => match eval_sexpr(cond, env, compilation, host) {
+                Ok(JsonValue::Bool(true)) => {}
+                Ok(other) => {
+                    let msg = message
+                        .as_deref()
+                        .map(|m| format!("assertion failed: {m}"))
+                        .unwrap_or_else(|| format!("assertion failed (got {other})"));
+                    return StmtFlow::Fail {
+                        error_type: Some("AssertionError".to_string()),
+                        message: msg,
+                    };
+                }
+                Err(fail) => return fail,
+            },
+            Stmt::Fail { name, fields, .. } => {
+                let mut msg = name.clone();
+                for (k, e) in fields {
+                    if let Ok(JsonValue::String(s)) = eval_sexpr(e, env, compilation, host)
+                        && k == "message"
+                    {
+                        msg = s;
+                    }
+                }
+                return StmtFlow::Fail {
+                    error_type: Some(name.clone()),
+                    message: msg,
+                };
+            }
+            Stmt::Return { expr, .. } => {
+                let val = match expr {
+                    Some(e) => match eval_sexpr(e, env, compilation, host) {
+                        Ok(v) => v,
+                        Err(fail) => return fail,
+                    },
+                    None => JsonValue::Null,
+                };
+                return StmtFlow::Return(val);
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let branch = match cond {
+                    Cond::Expr(ce) => match eval_sexpr(ce, env, compilation, host) {
+                        Ok(v) => v == JsonValue::Bool(true),
+                        Err(fail) => return fail,
+                    },
+                    Cond::Is {
+                        expr,
+                        ty_name,
+                        binding,
+                    } => match eval_sexpr(expr, env, compilation, host) {
+                        Ok(v) => {
+                            let matched = v.get("__error_type").and_then(JsonValue::as_str)
+                                == Some(ty_name.as_str());
+                            if matched {
+                                env.insert(binding.clone(), v);
+                            }
+                            matched
+                        }
+                        Err(StmtFlow::Fail {
+                            error_type,
+                            message,
+                        }) if error_type.as_deref() == Some(ty_name.as_str()) => {
+                            env.insert(binding.clone(), serde_json::json!({ "message": message }));
+                            true
+                        }
+                        Err(fail) => return fail,
+                    },
+                };
+                if branch {
+                    match eval_stmt_block(then_body, env, compilation, host) {
+                        StmtFlow::Next => {}
+                        other => return other,
+                    }
+                } else if let Some(eb) = else_body {
+                    match eval_stmt_block(eb, env, compilation, host) {
+                        StmtFlow::Next => {}
+                        other => return other,
+                    }
+                }
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let res = eval_sexpr(scrutinee, env, compilation, host);
+                for arm in arms {
+                    let matched = match (&arm.pattern, &res) {
+                        (MatchPattern::Wildcard, _) => true,
+                        (
+                            MatchPattern::Type { name, binding },
+                            Err(StmtFlow::Fail {
+                                error_type,
+                                message,
+                            }),
+                        ) if error_type.as_deref() == Some(name.as_str()) => {
+                            env.insert(binding.clone(), serde_json::json!({ "message": message }));
+                            true
+                        }
+                        (MatchPattern::Type { binding, .. }, Ok(v)) => {
+                            env.insert(binding.clone(), v.clone());
+                            true
+                        }
+                        _ => false,
+                    };
+                    if matched {
+                        if let Some(b) = &arm.block {
+                            match eval_stmt_block(b, env, compilation, host) {
+                                StmtFlow::Next => break,
+                                other => return other,
+                            }
+                        } else if let Some(e) = &arm.expr {
+                            match eval_sexpr(e, env, compilation, host) {
+                                Ok(_) => break,
+                                Err(fail) => return fail,
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::Expr { expr, .. } => {
+                if let Err(fail) = eval_sexpr(expr, env, compilation, host) {
+                    return fail;
+                }
+            }
+        }
+    }
+    StmtFlow::Next
+}
+
+fn eval_sexpr(
+    expr: &SExpr,
+    env: &mut HashMap<String, JsonValue>,
+    compilation: &CompilationArtifact,
+    host: &mut dyn CapabilityHost,
+) -> Result<JsonValue, StmtFlow> {
+    match expr {
+        SExpr::Value(v) => eval_plain_value(v, env).map_err(|m| StmtFlow::Fail {
+            error_type: None,
+            message: m,
+        }),
+        SExpr::Name(name) => Ok(env
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| JsonValue::String(name.clone()))),
+        SExpr::Field { base, field } => {
+            let bv = eval_sexpr(base, env, compilation, host)?;
+            Ok(bv.get(field).cloned().unwrap_or(JsonValue::Null))
+        }
+        SExpr::Struct { fields, .. } | SExpr::Object(fields) => {
+            let mut map = Map::new();
+            for (k, e) in fields {
+                map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?);
+            }
+            Ok(JsonValue::Object(map))
+        }
+        SExpr::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(eval_sexpr(item, env, compilation, host)?);
+            }
+            Ok(JsonValue::Array(out))
+        }
+        SExpr::Unary(op, inner) => {
+            let v = eval_sexpr(inner, env, compilation, host)?;
+            eval_unary_json(*op, &v).map_err(|m| StmtFlow::Fail {
+                error_type: None,
+                message: m,
+            })
+        }
+        SExpr::Binary(op, l, r) => {
+            let lv = eval_sexpr(l, env, compilation, host)?;
+            let rv = eval_sexpr(r, env, compilation, host)?;
+            eval_binary_json(*op, &lv, &rv).map_err(|m| StmtFlow::Fail {
+                error_type: None,
+                message: m,
+            })
+        }
+        SExpr::If {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            if eval_sexpr(cond, env, compilation, host)? == JsonValue::Bool(true) {
+                eval_sexpr(then_expr, env, compilation, host)
+            } else {
+                eval_sexpr(else_expr, env, compilation, host)
+            }
+        }
+        SExpr::Question(inner) => eval_sexpr(inner, env, compilation, host),
+        SExpr::Call { module, name, args } => {
+            let mut arg_map = Map::new();
+            for (k, e) in args {
+                arg_map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?);
+            }
+            if let Some(m) = module {
+                let cap = format!("{m}.{name}");
+                let call = CapabilityCall {
+                    module: Some(m.clone()),
+                    op: name.clone(),
+                    capability: cap,
+                    arg_count: arg_map.len() as u16,
+                    args: JsonValue::Object(arg_map),
+                    step_index: 0,
+                };
+                host.call(&call).map_err(|e| match e {
+                    HostCallError::Retryable(msg) | HostCallError::Fatal(msg) => StmtFlow::Fail {
+                        error_type: None,
+                        message: msg,
+                    },
+                })
+            } else if let Some(callee) = compilation
+                .hir
+                .executable_defs
+                .iter()
+                .find(|e| e.name == *name)
+            {
+                let mut inner_env = HashMap::new();
+                for param in &callee.params {
+                    if let Some(v) = arg_map
+                        .get(&param.name)
+                        .cloned()
+                        .or_else(|| param.default.clone())
+                    {
+                        inner_env.insert(param.name.clone(), v);
+                    }
+                }
+                match eval_stmt_block(&callee.statements, &mut inner_env, compilation, host) {
+                    StmtFlow::Return(v) => Ok(v),
+                    StmtFlow::Next => Ok(JsonValue::Null),
+                    fail @ StmtFlow::Fail { .. } => Err(fail),
+                }
+            } else {
+                Err(StmtFlow::Fail {
+                    error_type: None,
+                    message: format!("unknown call '{name}'"),
+                })
+            }
+        }
+        SExpr::Match { scrutinee, arms } => {
+            let res = eval_sexpr(scrutinee, env, compilation, host);
+            for arm in arms {
+                let matched = match (&arm.pattern, &res) {
+                    (MatchPattern::Wildcard, _) => true,
+                    (
+                        MatchPattern::Type { name, binding },
+                        Err(StmtFlow::Fail {
+                            error_type,
+                            message,
+                        }),
+                    ) if error_type.as_deref() == Some(name.as_str()) => {
+                        env.insert(binding.clone(), serde_json::json!({ "message": message }));
+                        true
+                    }
+                    (MatchPattern::Type { binding, .. }, Ok(v)) => {
+                        env.insert(binding.clone(), v.clone());
+                        true
+                    }
+                    _ => false,
+                };
+                if matched && let Some(e) = &arm.expr {
+                    return eval_sexpr(e, env, compilation, host);
+                }
+            }
+            res
+        }
+    }
+}
+
+fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<JsonValue, String> {
+    match val {
+        Value::Null => Ok(JsonValue::Null),
+        Value::Bool(b) => Ok(JsonValue::Bool(*b)),
+        Value::Int(i) => Ok(JsonValue::from(*i)),
+        Value::Float(f) => Ok(JsonValue::from(*f)),
+        Value::String(s) => Ok(JsonValue::String(s.clone())),
+        Value::Variable(v) => env
+            .get(v)
+            .cloned()
+            .ok_or_else(|| format!("undefined variable '${v}'")),
+        Value::Symbol(s) => Ok(env
+            .get(s)
+            .cloned()
+            .unwrap_or_else(|| JsonValue::String(s.clone()))),
+        Value::Path(p) => {
+            let mut segs = p.split('.');
+            let head = segs.next().unwrap();
+            let mut cur = env
+                .get(head)
+                .cloned()
+                .ok_or_else(|| format!("undefined path '{p}'"))?;
+            for s in segs {
+                cur = cur.get(s).cloned().unwrap_or(JsonValue::Null);
+            }
+            Ok(cur)
+        }
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(eval_plain_value(item, env)?);
+            }
+            Ok(JsonValue::Array(out))
+        }
+        Value::Object(fields) => {
+            let mut map = Map::new();
+            for (k, v) in fields {
+                map.insert(k.clone(), eval_plain_value(v, env)?);
+            }
+            Ok(JsonValue::Object(map))
+        }
+        Value::Expr(expr) => match expr.as_ref() {
+            ValueExpr::Unary(op, inner) => eval_unary_json(*op, &eval_plain_value(inner, env)?),
+            ValueExpr::Binary(op, l, r) => {
+                eval_binary_json(*op, &eval_plain_value(l, env)?, &eval_plain_value(r, env)?)
+            }
+            ValueExpr::If(c, t, e) => {
+                if eval_plain_value(c, env)? == JsonValue::Bool(true) {
+                    eval_plain_value(t, env)
+                } else {
+                    eval_plain_value(e, env)
+                }
+            }
+        },
+        Value::Length(_) => Err("style length cannot be evaluated at runtime".to_string()),
+    }
+}
+
+fn eval_unary_json(op: UnaryOp, v: &JsonValue) -> Result<JsonValue, String> {
+    match (op, v) {
+        (UnaryOp::Not, JsonValue::Bool(b)) => Ok(JsonValue::Bool(!b)),
+        (UnaryOp::Neg, JsonValue::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                Ok(JsonValue::from(-i))
+            } else if let Some(f) = n.as_f64() {
+                Ok(JsonValue::from(-f))
+            } else {
+                Err("invalid numeric negation".to_string())
+            }
+        }
+        _ => Err(format!("invalid unary op {op:?} on {v}")),
+    }
+}
+
+fn eval_binary_json(op: BinaryOp, l: &JsonValue, r: &JsonValue) -> Result<JsonValue, String> {
+    match op {
+        BinaryOp::Eq => Ok(JsonValue::Bool(json_eq(l, r))),
+        BinaryOp::Ne => Ok(JsonValue::Bool(!json_eq(l, r))),
+        BinaryOp::And => match (l.as_bool(), r.as_bool()) {
+            (Some(a), Some(b)) => Ok(JsonValue::Bool(a && b)),
+            _ => Err(format!("`&&` expects Bool operands, got {l} and {r}")),
+        },
+        BinaryOp::Or => match (l.as_bool(), r.as_bool()) {
+            (Some(a), Some(b)) => Ok(JsonValue::Bool(a || b)),
+            _ => Err(format!("`||` expects Bool operands, got {l} and {r}")),
+        },
+        BinaryOp::Add => match (l, r) {
+            (JsonValue::Number(a), JsonValue::Number(b)) => {
+                num_binop(a, b, |x, y| x + y, |x, y| x + y)
+            }
+            (JsonValue::String(a), JsonValue::String(b)) => {
+                Ok(JsonValue::String(format!("{a}{b}")))
+            }
+            _ => Err(format!("`+` cannot add {l} and {r}")),
+        },
+        BinaryOp::Sub => match (l.as_number(), r.as_number()) {
+            (Some(a), Some(b)) => num_binop(a, b, |x, y| x - y, |x, y| x - y),
+            _ => Err(format!("`-` expects numbers, got {l} and {r}")),
+        },
+        BinaryOp::Mul => match (l.as_number(), r.as_number()) {
+            (Some(a), Some(b)) => num_binop(a, b, |x, y| x * y, |x, y| x * y),
+            _ => Err(format!("`*` expects numbers, got {l} and {r}")),
+        },
+        BinaryOp::Div => match (l.as_number(), r.as_number()) {
+            (Some(a), Some(b)) => {
+                if b.as_f64() == Some(0.0) {
+                    return Err("division by zero".to_string());
+                }
+                num_binop(a, b, |x, y| x / y, |x, y| x / y)
+            }
+            _ => Err(format!("`/` expects numbers, got {l} and {r}")),
+        },
+        BinaryOp::Rem => match (l.as_number(), r.as_number()) {
+            (Some(a), Some(b)) => {
+                if b.as_f64() == Some(0.0) {
+                    return Err("modulo by zero".to_string());
+                }
+                num_binop(a, b, |x, y| x % y, |x, y| x % y)
+            }
+            _ => Err(format!("`%` expects numbers, got {l} and {r}")),
+        },
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            match (l.as_f64(), r.as_f64()) {
+                (Some(a), Some(b)) => Ok(JsonValue::Bool(match op {
+                    BinaryOp::Lt => a < b,
+                    BinaryOp::Le => a <= b,
+                    BinaryOp::Gt => a > b,
+                    BinaryOp::Ge => a >= b,
+                    _ => unreachable!(),
+                })),
+                _ => Err(format!("comparison expects numbers, got {l} and {r}")),
+            }
+        }
+    }
+}
+
+fn json_eq(a: &JsonValue, b: &JsonValue) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => (x - y).abs() < f64::EPSILON,
+        _ => a == b,
+    }
+}
+
+fn num_binop(
+    a: &serde_json::Number,
+    b: &serde_json::Number,
+    fi: impl FnOnce(i64, i64) -> i64,
+    ff: impl FnOnce(f64, f64) -> f64,
+) -> Result<JsonValue, String> {
+    if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+        Ok(JsonValue::from(fi(x, y)))
+    } else if let (Some(x), Some(y)) = (a.as_f64(), b.as_f64()) {
+        Ok(JsonValue::from(ff(x, y)))
+    } else {
+        Err("numeric overflow".to_string())
+    }
+}
+
+// ── Public SDK helpers on GraphemeEngine ──────────────────────
+
+fn compile_for_check_source(
+    source: &str,
+    options: grapheme_compiler::CompileOptions,
+) -> Result<CompilationArtifact, GraphemeSdkError> {
+    let ast = grapheme_compiler::parse(source)?;
+    let compilation = grapheme_compiler::compile_program(ast, options)?;
+    Ok(compilation)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn compile_for_check_file(
+    path: &std::path::Path,
+    mut options: grapheme_compiler::CompileOptions,
+) -> Result<CompilationArtifact, GraphemeSdkError> {
+    let source = std::fs::read_to_string(path).map_err(|err| {
+        grapheme_compiler::CompilerError::parse_error(format!(
+            "failed to read '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if options.source_path.is_none() {
+        options.source_path = Some(path.to_path_buf());
+    }
+    compile_for_check_source(&source, options)
+}
+
+impl GraphemeEngine {
+    /// Verify all `proof` blocks in Grapheme source code (optionally filtered by name).
+    pub fn verify_source(
+        &self,
+        source: &str,
+        filter: Option<&str>,
+    ) -> Result<VerificationReport, GraphemeSdkError> {
+        let compilation =
+            compile_for_check_source(source, self.compiler_options.compile_options.clone())?;
+        Ok(verify_program(&compilation, filter))
+    }
+
+    /// Verify all `proof` blocks in a `.gr` file on disk (resolving local and `@/` imports).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn verify_file(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        filter: Option<&str>,
+    ) -> Result<VerificationReport, GraphemeSdkError> {
+        let compilation =
+            compile_for_check_file(path.as_ref(), self.compiler_options.compile_options.clone())?;
+        Ok(verify_program(&compilation, filter))
+    }
+
+    /// Run `test` blocks and/or `proof` blocks in Grapheme source code.
+    pub fn run_tests_source(
+        &self,
+        source: &str,
+        options: &TestRunOptions,
+    ) -> Result<TestSuiteReport, GraphemeSdkError> {
+        let compilation =
+            compile_for_check_source(source, self.compiler_options.compile_options.clone())?;
+        Ok(run_test_suite(self, &compilation, options))
+    }
+
+    /// Run `test` blocks and/or `proof` blocks in a `.gr` file on disk (resolving imports).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn run_tests_file(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        options: &TestRunOptions,
+    ) -> Result<TestSuiteReport, GraphemeSdkError> {
+        let compilation =
+            compile_for_check_file(path.as_ref(), self.compiler_options.compile_options.clone())?;
+        Ok(run_test_suite(self, &compilation, options))
+    }
+}

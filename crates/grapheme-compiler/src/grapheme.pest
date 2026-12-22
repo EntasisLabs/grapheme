@@ -375,6 +375,7 @@ inline_target_step = {
     transition_step
     | apply_step
     | set_step
+    | assert_step
     | struct_init_step
     | call_step
     | field_call
@@ -515,7 +516,7 @@ return_stmt = { kw_return ~ stmt_expr? }
 // A call, a name, or `expr?`. Literals stay on the query expression-body path.
 expr_stmt = { stmt_path ~ "?"? }
 
-stmt = { let_stmt | fail_stmt | if_stmt | match_stmt | return_stmt | expr_stmt }
+stmt = { let_stmt | fail_stmt | if_stmt | match_stmt | return_stmt | assert_stmt | expr_stmt }
 
 stmt_list = { stmt ~ (";"? ~ stmt)* ~ ";"? }
 
@@ -527,10 +528,10 @@ error_def = { kw_error ~ ident ~ "{" ~ error_fields ~ "}" }
 
 // The pipe operator |> chains steps left to right
 // Each step receives the AgentState from the previous
-pipe_step = { "|>" ~ (match_step | if_step | transition_step | apply_step | set_step | struct_init_step | using_step | call_step | field_call) }
+pipe_step = { "|>" ~ (match_step | if_step | transition_step | apply_step | set_step | assert_step | struct_init_step | using_step | call_step | field_call) }
 
 pipeline = {
-    (match_step | if_step | transition_step | apply_step | set_step | struct_init_step | using_step | call_step | field_call) ~ pipe_step*
+    (match_step | if_step | transition_step | apply_step | set_step | assert_step | struct_init_step | using_step | call_step | field_call) ~ pipe_step*
 }
 
 // ── Top-Level Definitions ─────────────────────────────────────
@@ -635,6 +636,165 @@ using_decl = {
     "using" ~ using_mutability ~ "$" ~ ident ~ ":" ~ ident ~ (arg_list | object_value)
 }
 
+// ── Tests, Asserts & Proofs ───────────────────────────────────
+
+kw_assert                = @{ "assert" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_test                  = @{ "test" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_proof                 = @{ "proof" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_mock                  = @{ "mock" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_deny                  = @{ "deny" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_given                 = @{ "given" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_run                   = @{ "run" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_called                = @{ "called" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_refused               = @{ "refused" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_fails                 = @{ "fails" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_invariant             = @{ "invariant" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_requires              = @{ "requires" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_ensures               = @{ "ensures" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_pure                  = @{ "pure" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_forbids               = @{ "forbids" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_allows_only           = @{ "allows_only" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_never_throws          = @{ "never_throws" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_throws_only           = @{ "throws_only" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_terminates            = @{ "terminates" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_reachable             = @{ "reachable" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_never                 = @{ "never" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_no_dead_states        = @{ "no_dead_states" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_all_transitions_valid = @{ "all_transitions_valid" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+assert_step = { kw_assert ~ value ~ ("," ~ string_lit)? }
+assert_stmt = { kw_assert ~ stmt_expr ~ ("," ~ string_lit)? }
+
+cap_ref = { ident ~ ("." ~ ident)? }
+
+// ── Test blocks (`test Name [on Target] { ... }`) ──
+
+test_stmt_kw = _{ kw_mock | kw_deny | kw_given | kw_let | kw_run | kw_assert }
+test_named_arg = { ident ~ ":" ~ test_expr }
+test_arg_list = { "(" ~ (test_named_arg ~ ("," ~ test_named_arg)* ~ ","?)? ~ ")" }
+test_run_target = { !test_stmt_kw ~ qualified_ident }
+test_run_call = { kw_run ~ test_run_target? ~ test_arg_list? }
+test_called_expr = { kw_called ~ "(" ~ cap_ref ~ ")" }
+test_refused_expr = { kw_refused ~ "(" ~ qualified_ident ~ test_arg_list? ~ ")" }
+test_fails_expr = { kw_fails ~ test_run_call }
+test_throws_expr = { kw_throws ~ (!kw_run ~ qualified_ident)? ~ test_run_call }
+test_struct_lit = { qualified_ident ~ test_object }
+
+test_expr = { test_if_expr | test_or_expr }
+test_if_expr = { kw_if ~ test_expr ~ kw_then ~ test_expr ~ kw_else ~ test_expr }
+test_or_expr = { test_and_expr ~ (or_op ~ test_and_expr)* }
+test_and_expr = { test_cmp_expr ~ (and_op ~ test_cmp_expr)* }
+test_cmp_expr = { test_add_expr ~ (value_cmp_op ~ test_add_expr)? }
+test_add_expr = { test_mul_expr ~ (add_op ~ test_mul_expr)* }
+test_mul_expr = { test_unary_expr ~ (mul_op ~ test_unary_expr)* }
+test_unary_expr = { unary_op* ~ test_primary }
+test_primary = _{
+    test_called_expr
+  | test_refused_expr
+  | test_fails_expr
+  | test_throws_expr
+  | string_lit
+  | float_lit
+  | int_lit
+  | bool_lit
+  | null_lit
+  | variable
+  | test_paren
+  | test_struct_lit
+  | path_value
+  | symbol_lit
+  | test_list
+  | test_object
+}
+test_paren = { "(" ~ test_expr ~ ")" }
+test_list = { "[" ~ (test_expr ~ ("," ~ test_expr)* ~ ","?)? ~ "]" }
+test_object = { "{" ~ (test_object_field ~ ("," ~ test_object_field)* ~ ","?)? ~ "}" }
+test_object_field = { ident ~ ":" ~ test_expr }
+
+test_mock_stmt = { kw_mock ~ cap_ref ~ ("=>" ~ test_expr | kw_fails ~ string_lit) }
+test_deny_stmt = { kw_deny ~ cap_ref }
+test_given_stmt = { kw_given ~ test_object }
+test_let_stmt = { kw_let ~ ident ~ "=" ~ (test_run_call | test_expr) }
+test_run_stmt = { test_run_call }
+test_assert_stmt = { kw_assert ~ test_expr ~ ("," ~ string_lit)? }
+
+test_stmt = {
+    test_mock_stmt
+  | test_deny_stmt
+  | test_given_stmt
+  | test_let_stmt
+  | test_run_stmt
+  | test_assert_stmt
+}
+
+test_def = {
+    kw_test ~ ident ~ (kw_on ~ qualified_ident)? ~ "{"
+    ~ (test_stmt ~ ";"?)*
+    ~ "}"
+}
+
+// ── Proof blocks (`proof Name on Target { ... }`) ──
+
+implies_op = { "=>" }
+proof_expr = { proof_implies_expr }
+proof_implies_expr = { proof_or_expr ~ (implies_op ~ proof_implies_expr)? }
+proof_or_expr = { proof_and_expr ~ (or_op ~ proof_and_expr)* }
+proof_and_expr = { proof_cmp_expr ~ (and_op ~ proof_cmp_expr)* }
+proof_cmp_expr = { proof_add_expr ~ (value_cmp_op ~ proof_add_expr)? }
+proof_add_expr = { proof_mul_expr ~ (add_op ~ proof_mul_expr)* }
+proof_mul_expr = { proof_unary_expr ~ (mul_op ~ proof_unary_expr)* }
+proof_unary_expr = { unary_op* ~ proof_primary }
+proof_primary = _{
+    string_lit
+  | float_lit
+  | int_lit
+  | bool_lit
+  | null_lit
+  | variable
+  | proof_paren
+  | path_value
+  | symbol_lit
+  | list_value
+  | object_value
+}
+proof_paren = { "(" ~ proof_expr ~ ")" }
+
+proof_invariant_clause = { kw_invariant ~ proof_expr }
+proof_requires_clause = { kw_requires ~ proof_expr }
+proof_ensures_clause = { kw_ensures ~ proof_expr }
+proof_pure_clause = { kw_pure }
+proof_forbids_clause = { kw_forbids ~ cap_ref ~ ("," ~ cap_ref)* }
+proof_allows_only_clause = { kw_allows_only ~ cap_ref ~ ("," ~ cap_ref)* }
+proof_never_throws_clause = { kw_never_throws }
+proof_throws_only_clause = { kw_throws_only ~ "{" ~ (qualified_ident ~ ("," ~ qualified_ident)* ~ ","?)? ~ "}" }
+proof_terminates_clause = { kw_terminates }
+proof_reachable_clause = { kw_reachable ~ ident }
+proof_never_clause = { kw_never ~ ident ~ "->" ~ ident }
+proof_no_dead_states_clause = { kw_no_dead_states }
+proof_all_transitions_valid_clause = { kw_all_transitions_valid }
+
+proof_clause = {
+    proof_invariant_clause
+  | proof_requires_clause
+  | proof_ensures_clause
+  | proof_pure_clause
+  | proof_forbids_clause
+  | proof_allows_only_clause
+  | proof_never_throws_clause
+  | proof_throws_only_clause
+  | proof_terminates_clause
+  | proof_reachable_clause
+  | proof_never_clause
+  | proof_no_dead_states_clause
+  | proof_all_transitions_valid_clause
+}
+
+proof_def = {
+    kw_proof ~ ident ~ kw_on ~ qualified_ident ~ "{"
+    ~ (proof_clause ~ ";"?)*
+    ~ "}"
+}
+
 // ── Program Root ──────────────────────────────────────────────
 
 definition = {
@@ -647,6 +807,8 @@ definition = {
         | node_def
     | fragment_def
   | subscription_def
+    | test_def
+    | proof_def
     | struct_def
     | error_def
     | enum_def

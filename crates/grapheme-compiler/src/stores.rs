@@ -513,6 +513,7 @@ fn lower_store_step(
             }
             lower_to_set_fields(step);
         }
+        (Some("core"), "assert") => {}
         (Some("core"), _) if read_only => {}
         (Some("core"), op) if allow_effects => {
             // Tasks may call pure core helpers (echo, value, …) between applies.

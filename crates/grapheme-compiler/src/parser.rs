@@ -161,6 +161,8 @@ fn parse_program(pair: Pair<Rule>, state: &mut ParseState) -> Result<Program, Gr
                     Rule::subscription_def => {
                         definitions.push(Definition::Subscription(parse_subscription(def, state)?))
                     }
+                    Rule::test_def => definitions.push(Definition::Test(parse_test_def(def)?)),
+                    Rule::proof_def => definitions.push(Definition::Proof(parse_proof_def(def)?)),
                     Rule::struct_def => {
                         definitions.push(Definition::Struct(parse_struct_def(def)?))
                     }
@@ -1919,6 +1921,11 @@ fn parse_pipeline(pair: Pair<Rule>, state: &mut ParseState) -> Result<Pipeline, 
             Rule::set_step => {
                 steps.push(PipelineStep::Field(parse_set_step_as_set_fields_call(p)?))
             }
+            Rule::assert_step => {
+                steps.push(PipelineStep::Field(parse_assert_step_as_core_assert_call(
+                    p,
+                )?))
+            }
             Rule::struct_init_step => {
                 steps.push(PipelineStep::StructInit(parse_struct_init_step(p)?))
             }
@@ -1942,6 +1949,9 @@ fn parse_pipeline(pair: Pair<Rule>, state: &mut ParseState) -> Result<Pipeline, 
                     )),
                     Rule::set_step => steps.push(PipelineStep::Field(
                         parse_set_step_as_set_fields_call(inner)?,
+                    )),
+                    Rule::assert_step => steps.push(PipelineStep::Field(
+                        parse_assert_step_as_core_assert_call(inner)?,
                     )),
                     Rule::struct_init_step => {
                         steps.push(PipelineStep::StructInit(parse_struct_init_step(inner)?))
@@ -2236,6 +2246,7 @@ fn parse_branch_target_value(
         | Rule::transition_step
         | Rule::apply_step
         | Rule::set_step
+        | Rule::assert_step
         | Rule::struct_init_step
         | Rule::field_call
         | Rule::call_step
@@ -2349,6 +2360,9 @@ fn parse_inline_target_step(
             step_pair,
         )?)),
         Rule::set_step => Ok(PipelineStep::Field(parse_set_step_as_set_fields_call(
+            step_pair,
+        )?)),
+        Rule::assert_step => Ok(PipelineStep::Field(parse_assert_step_as_core_assert_call(
             step_pair,
         )?)),
         Rule::struct_init_step => Ok(PipelineStep::StructInit(parse_struct_init_step(step_pair)?)),
@@ -2893,6 +2907,7 @@ fn parse_stmt(pair: Pair<Rule>) -> Result<Stmt, GraphemeError> {
         Rule::if_stmt => parse_if_stmt(inner, span),
         Rule::match_stmt => parse_match_stmt(inner, span),
         Rule::return_stmt => parse_return_stmt(inner, span),
+        Rule::assert_stmt => parse_assert_stmt(inner, span),
         Rule::expr_stmt => Ok(Stmt::Expr {
             expr: parse_expr_stmt(inner)?,
             span,
@@ -3313,6 +3328,592 @@ fn parse_stmt_path(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
         _ => Err(GraphemeError::parse_error(format!(
             "cannot call or build '{}'",
             idents.join(".")
+        ))),
+    }
+}
+
+// ── Tests, Asserts & Proofs ───────────────────────────────────
+
+fn parse_assert_step_as_core_assert_call(pair: Pair<Rule>) -> Result<FieldCall, GraphemeError> {
+    let mut cond = None;
+    let mut message = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::value => cond = Some(parse_value(child)?),
+            Rule::string_lit => message = Some(parse_string_lit(child)),
+            Rule::kw_assert => {}
+            _ => {}
+        }
+    }
+    let cond = cond
+        .ok_or_else(|| GraphemeError::parse_error("assert step missing condition".to_string()))?;
+    let mut args = vec![("condition".to_string(), cond)];
+    if let Some(msg) = message {
+        args.push(("message".to_string(), Value::String(msg)));
+    }
+    Ok(FieldCall {
+        module: Some("core".to_string()),
+        name: "assert".to_string(),
+        args,
+        directives: vec![],
+        selection: None,
+    })
+}
+
+fn parse_assert_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut cond = None;
+    let mut message = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::stmt_expr => cond = Some(parse_stmt_expr(child)?),
+            Rule::string_lit => message = Some(parse_string_lit(child)),
+            Rule::kw_assert => {}
+            _ => {}
+        }
+    }
+    let cond = cond
+        .ok_or_else(|| GraphemeError::parse_error("assert statement missing condition".to_string()))?;
+    Ok(Stmt::Assert {
+        cond,
+        message,
+        span,
+    })
+}
+
+fn parse_cap_ref(pair: Pair<Rule>) -> Result<CapRef, GraphemeError> {
+    let mut idents = pair
+        .into_inner()
+        .filter(|p| p.as_rule() == Rule::ident)
+        .map(|p| p.as_str().to_string());
+    let module = idents
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("expected capability module name".to_string()))?;
+    let op = idents.next();
+    Ok(CapRef { module, op })
+}
+
+fn parse_test_def(pair: Pair<Rule>) -> Result<TestDef, GraphemeError> {
+    let span = Some(source_pos(&pair));
+    let mut name = None;
+    let mut target = None;
+    let mut body = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident if name.is_none() => name = Some(child.as_str().to_string()),
+            Rule::qualified_ident => target = Some(child.as_str().to_string()),
+            Rule::test_stmt => body.push(parse_test_stmt(child)?),
+            _ => {}
+        }
+    }
+    Ok(TestDef {
+        name: name.ok_or_else(|| GraphemeError::parse_error("test missing name".to_string()))?,
+        target,
+        body,
+        span,
+    })
+}
+
+fn parse_test_stmt(pair: Pair<Rule>) -> Result<TestStmt, GraphemeError> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("empty test statement".to_string()))?;
+    let span = source_pos(&inner);
+    match inner.as_rule() {
+        Rule::test_mock_stmt => {
+            let mut cap = None;
+            let mut ret_expr = None;
+            let mut fail_msg = None;
+            for child in inner.into_inner() {
+                match child.as_rule() {
+                    Rule::cap_ref => cap = Some(parse_cap_ref(child)?),
+                    Rule::test_expr => ret_expr = Some(parse_test_expr(child)?),
+                    Rule::string_lit => fail_msg = Some(parse_string_lit(child)),
+                    _ => {}
+                }
+            }
+            let cap = cap
+                .ok_or_else(|| GraphemeError::parse_error("mock missing capability".to_string()))?;
+            let outcome = if let Some(msg) = fail_msg {
+                TestMockOutcome::Fail(msg)
+            } else if let Some(expr) = ret_expr {
+                TestMockOutcome::Return(expr)
+            } else {
+                return Err(GraphemeError::parse_error(
+                    "mock missing return value or failure message".to_string(),
+                ));
+            };
+            Ok(TestStmt::Mock { cap, outcome, span })
+        }
+        Rule::test_deny_stmt => {
+            let cap = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::cap_ref)
+                .ok_or_else(|| GraphemeError::parse_error("deny missing capability".to_string()))?;
+            Ok(TestStmt::Deny {
+                cap: parse_cap_ref(cap)?,
+                span,
+            })
+        }
+        Rule::test_given_stmt => {
+            let obj = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::test_object)
+                .ok_or_else(|| GraphemeError::parse_error("given missing object".to_string()))?;
+            Ok(TestStmt::Given {
+                fields: parse_test_object_fields(obj)?,
+                span,
+            })
+        }
+        Rule::test_let_stmt => {
+            let mut name = None;
+            let mut run_call = None;
+            let mut expr = None;
+            for child in inner.into_inner() {
+                match child.as_rule() {
+                    Rule::ident if name.is_none() => name = Some(child.as_str().to_string()),
+                    Rule::test_run_call => run_call = Some(parse_test_run_call(child)?),
+                    Rule::test_expr => expr = Some(parse_test_expr(child)?),
+                    _ => {}
+                }
+            }
+            Ok(TestStmt::Let {
+                name: name.ok_or_else(|| {
+                    GraphemeError::parse_error("test let missing binding name".to_string())
+                })?,
+                run_call,
+                expr,
+                span,
+            })
+        }
+        Rule::test_run_stmt => {
+            let call = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::test_run_call)
+                .ok_or_else(|| GraphemeError::parse_error("test run missing call".to_string()))?;
+            Ok(TestStmt::Run {
+                call: parse_test_run_call(call)?,
+                span,
+            })
+        }
+        Rule::test_assert_stmt => {
+            let mut expr = None;
+            let mut source = String::new();
+            let mut message = None;
+            for child in inner.into_inner() {
+                match child.as_rule() {
+                    Rule::test_expr => {
+                        source = child.as_str().trim().to_string();
+                        expr = Some(parse_test_expr(child)?);
+                    }
+                    Rule::string_lit => message = Some(parse_string_lit(child)),
+                    _ => {}
+                }
+            }
+            Ok(TestStmt::Assert {
+                expr: expr.ok_or_else(|| {
+                    GraphemeError::parse_error("test assert missing expression".to_string())
+                })?,
+                message,
+                source,
+                span,
+            })
+        }
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_test_run_call(pair: Pair<Rule>) -> Result<TestRunCall, GraphemeError> {
+    let mut target = None;
+    let mut args = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::test_run_target => target = Some(child.as_str().trim().to_string()),
+            Rule::test_arg_list => args = parse_test_arg_list(child)?,
+            _ => {}
+        }
+    }
+    Ok(TestRunCall { target, args })
+}
+
+fn parse_test_arg_list(pair: Pair<Rule>) -> Result<Vec<(String, TestExpr)>, GraphemeError> {
+    let mut out = Vec::new();
+    for child in pair.into_inner() {
+        if child.as_rule() == Rule::test_named_arg {
+            let mut it = child.into_inner();
+            let key = it.next().unwrap().as_str().to_string();
+            let val = parse_test_expr(it.next().unwrap())?;
+            out.push((key, val));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_test_object_fields(pair: Pair<Rule>) -> Result<Vec<(String, TestExpr)>, GraphemeError> {
+    let mut out = Vec::new();
+    for child in pair.into_inner() {
+        if child.as_rule() == Rule::test_object_field {
+            let mut it = child.into_inner();
+            let key = it.next().unwrap().as_str().to_string();
+            let val = parse_test_expr(it.next().unwrap())?;
+            out.push((key, val));
+        }
+    }
+    Ok(out)
+}
+
+fn parse_test_expr(pair: Pair<Rule>) -> Result<TestExpr, GraphemeError> {
+    match pair.as_rule() {
+        Rule::test_expr => {
+            let inner = pair.into_inner().next().unwrap();
+            parse_test_expr(inner)
+        }
+        Rule::test_if_expr => {
+            let mut exprs = pair
+                .into_inner()
+                .filter(|p| p.as_rule() == Rule::test_expr);
+            let cond = parse_test_expr(exprs.next().unwrap())?;
+            let then_expr = parse_test_expr(exprs.next().unwrap())?;
+            let else_expr = parse_test_expr(exprs.next().unwrap())?;
+            Ok(TestExpr::If {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            })
+        }
+        Rule::test_or_expr
+        | Rule::test_and_expr
+        | Rule::test_cmp_expr
+        | Rule::test_add_expr
+        | Rule::test_mul_expr => {
+            let mut items = pair.into_inner();
+            let mut acc = parse_test_expr(items.next().unwrap())?;
+            while let Some(op_pair) = items.next() {
+                let op = binary_op_from_str(op_pair.as_str())?;
+                let rhs = parse_test_expr(items.next().unwrap())?;
+                acc = TestExpr::Binary {
+                    op,
+                    left: Box::new(acc),
+                    right: Box::new(rhs),
+                };
+            }
+            Ok(acc)
+        }
+        Rule::test_unary_expr => {
+            let mut ops = Vec::new();
+            let mut operand = None;
+            for child in pair.into_inner() {
+                match child.as_rule() {
+                    Rule::unary_op => ops.push(match child.as_str() {
+                        "!" => UnaryOp::Not,
+                        "-" => UnaryOp::Neg,
+                        other => {
+                            return Err(GraphemeError::parse_error(format!(
+                                "unknown unary op '{other}'"
+                            )));
+                        }
+                    }),
+                    _ => operand = Some(parse_test_expr(child)?),
+                }
+            }
+            let mut acc = operand.unwrap();
+            for op in ops.into_iter().rev() {
+                acc = TestExpr::Unary {
+                    op,
+                    expr: Box::new(acc),
+                };
+            }
+            Ok(acc)
+        }
+        Rule::test_called_expr => {
+            let cap = pair
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::cap_ref)
+                .ok_or_else(|| {
+                    GraphemeError::parse_error("called(...) missing capability".to_string())
+                })?;
+            Ok(TestExpr::Called(parse_cap_ref(cap)?))
+        }
+        Rule::test_refused_expr => {
+            let mut action = None;
+            let mut args = Vec::new();
+            for child in pair.into_inner() {
+                match child.as_rule() {
+                    Rule::qualified_ident => action = Some(child.as_str().to_string()),
+                    Rule::test_arg_list => args = parse_test_arg_list(child)?,
+                    _ => {}
+                }
+            }
+            Ok(TestExpr::Refused {
+                action: action.ok_or_else(|| {
+                    GraphemeError::parse_error("refused(...) missing action name".to_string())
+                })?,
+                args,
+            })
+        }
+        Rule::test_fails_expr => {
+            let call = pair
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::test_run_call)
+                .ok_or_else(|| {
+                    GraphemeError::parse_error("fails missing run(...) call".to_string())
+                })?;
+            Ok(TestExpr::Fails(Box::new(parse_test_run_call(call)?)))
+        }
+        Rule::test_throws_expr => {
+            let mut error_type = None;
+            let mut call = None;
+            for child in pair.into_inner() {
+                match child.as_rule() {
+                    Rule::qualified_ident => error_type = Some(child.as_str().to_string()),
+                    Rule::test_run_call => call = Some(parse_test_run_call(child)?),
+                    _ => {}
+                }
+            }
+            Ok(TestExpr::Throws {
+                error_type,
+                call: Box::new(call.ok_or_else(|| {
+                    GraphemeError::parse_error("throws missing run(...) call".to_string())
+                })?),
+            })
+        }
+        Rule::test_struct_lit => {
+            let mut name = None;
+            let mut fields = Vec::new();
+            for child in pair.into_inner() {
+                match child.as_rule() {
+                    Rule::qualified_ident => name = Some(child.as_str().to_string()),
+                    Rule::test_object => fields = parse_test_object_fields(child)?,
+                    _ => {}
+                }
+            }
+            Ok(TestExpr::StructLit {
+                name: name.unwrap_or_default(),
+                fields,
+            })
+        }
+        Rule::test_paren => parse_test_expr(pair.into_inner().next().unwrap()),
+        Rule::test_list => {
+            let mut out = Vec::new();
+            for child in pair.into_inner() {
+                if child.as_rule() == Rule::test_expr {
+                    out.push(parse_test_expr(child)?);
+                }
+            }
+            Ok(TestExpr::List(out))
+        }
+        Rule::test_object => Ok(TestExpr::Object(parse_test_object_fields(pair)?)),
+        _ => Ok(TestExpr::Value(parse_value_expr(pair)?)),
+    }
+}
+
+fn parse_proof_def(pair: Pair<Rule>) -> Result<ProofDef, GraphemeError> {
+    let span = Some(source_pos(&pair));
+    let mut name = None;
+    let mut target = None;
+    let mut clauses = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident if name.is_none() => name = Some(child.as_str().to_string()),
+            Rule::qualified_ident => target = Some(child.as_str().to_string()),
+            Rule::proof_clause => clauses.push(parse_proof_clause(child)?),
+            _ => {}
+        }
+    }
+    Ok(ProofDef {
+        name: name.ok_or_else(|| GraphemeError::parse_error("proof missing name".to_string()))?,
+        target: target
+            .ok_or_else(|| GraphemeError::parse_error("proof missing `on Target`".to_string()))?,
+        clauses,
+        span,
+    })
+}
+
+fn parse_proof_clause(pair: Pair<Rule>) -> Result<ProofClause, GraphemeError> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("empty proof clause".to_string()))?;
+    let span = source_pos(&inner);
+    match inner.as_rule() {
+        Rule::proof_invariant_clause => {
+            let expr_pair = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::proof_expr)
+                .ok_or_else(|| {
+                    GraphemeError::parse_error("invariant missing expression".to_string())
+                })?;
+            let source = expr_pair.as_str().trim().to_string();
+            Ok(ProofClause::Invariant {
+                expr: parse_proof_expr(expr_pair)?,
+                source,
+                span,
+            })
+        }
+        Rule::proof_requires_clause => {
+            let expr_pair = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::proof_expr)
+                .ok_or_else(|| {
+                    GraphemeError::parse_error("requires missing expression".to_string())
+                })?;
+            let source = expr_pair.as_str().trim().to_string();
+            Ok(ProofClause::Requires {
+                expr: parse_proof_expr(expr_pair)?,
+                source,
+                span,
+            })
+        }
+        Rule::proof_ensures_clause => {
+            let expr_pair = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::proof_expr)
+                .ok_or_else(|| {
+                    GraphemeError::parse_error("ensures missing expression".to_string())
+                })?;
+            let source = expr_pair.as_str().trim().to_string();
+            Ok(ProofClause::Ensures {
+                expr: parse_proof_expr(expr_pair)?,
+                source,
+                span,
+            })
+        }
+        Rule::proof_pure_clause => Ok(ProofClause::Pure { span }),
+        Rule::proof_forbids_clause => {
+            let mut caps = Vec::new();
+            for child in inner.into_inner() {
+                if child.as_rule() == Rule::cap_ref {
+                    caps.push(parse_cap_ref(child)?);
+                }
+            }
+            Ok(ProofClause::Forbids { caps, span })
+        }
+        Rule::proof_allows_only_clause => {
+            let mut caps = Vec::new();
+            for child in inner.into_inner() {
+                if child.as_rule() == Rule::cap_ref {
+                    caps.push(parse_cap_ref(child)?);
+                }
+            }
+            Ok(ProofClause::AllowsOnly { caps, span })
+        }
+        Rule::proof_never_throws_clause => Ok(ProofClause::NeverThrows { span }),
+        Rule::proof_throws_only_clause => {
+            let errors = inner
+                .into_inner()
+                .filter(|p| p.as_rule() == Rule::qualified_ident)
+                .map(|p| p.as_str().to_string())
+                .collect();
+            Ok(ProofClause::ThrowsOnly { errors, span })
+        }
+        Rule::proof_terminates_clause => Ok(ProofClause::Terminates { span }),
+        Rule::proof_reachable_clause => {
+            let state = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::ident)
+                .ok_or_else(|| GraphemeError::parse_error("reachable missing state".to_string()))?
+                .as_str()
+                .to_string();
+            Ok(ProofClause::Reachable { state, span })
+        }
+        Rule::proof_never_clause => {
+            let mut idents = inner
+                .into_inner()
+                .filter(|p| p.as_rule() == Rule::ident)
+                .map(|p| p.as_str().to_string());
+            let from = idents
+                .next()
+                .ok_or_else(|| GraphemeError::parse_error("never missing source state".to_string()))?;
+            let to = idents
+                .next()
+                .ok_or_else(|| GraphemeError::parse_error("never missing target state".to_string()))?;
+            Ok(ProofClause::NeverTransition { from, to, span })
+        }
+        Rule::proof_no_dead_states_clause => Ok(ProofClause::NoDeadStates { span }),
+        Rule::proof_all_transitions_valid_clause => Ok(ProofClause::AllTransitionsValid { span }),
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_proof_expr(pair: Pair<Rule>) -> Result<ProofExpr, GraphemeError> {
+    match pair.as_rule() {
+        Rule::proof_expr => parse_proof_expr(pair.into_inner().next().unwrap()),
+        Rule::proof_implies_expr => {
+            let mut items = pair.into_inner();
+            let lhs = parse_proof_expr(items.next().unwrap())?;
+            if let Some(_op) = items.next() {
+                let rhs = parse_proof_expr(items.next().unwrap())?;
+                Ok(ProofExpr::Implies(Box::new(lhs), Box::new(rhs)))
+            } else {
+                Ok(lhs)
+            }
+        }
+        Rule::proof_or_expr
+        | Rule::proof_and_expr
+        | Rule::proof_cmp_expr
+        | Rule::proof_add_expr
+        | Rule::proof_mul_expr => {
+            let mut items = pair.into_inner();
+            let mut acc = parse_proof_expr(items.next().unwrap())?;
+            while let Some(op_pair) = items.next() {
+                let op = binary_op_from_str(op_pair.as_str())?;
+                let rhs = parse_proof_expr(items.next().unwrap())?;
+                acc = ProofExpr::Binary {
+                    op,
+                    left: Box::new(acc),
+                    right: Box::new(rhs),
+                };
+            }
+            Ok(acc)
+        }
+        Rule::proof_unary_expr => {
+            let mut ops = Vec::new();
+            let mut operand = None;
+            for child in pair.into_inner() {
+                match child.as_rule() {
+                    Rule::unary_op => ops.push(match child.as_str() {
+                        "!" => UnaryOp::Not,
+                        "-" => UnaryOp::Neg,
+                        other => {
+                            return Err(GraphemeError::parse_error(format!(
+                                "unknown unary op '{other}'"
+                            )));
+                        }
+                    }),
+                    _ => operand = Some(parse_proof_expr(child)?),
+                }
+            }
+            let mut acc = operand.unwrap();
+            for op in ops.into_iter().rev() {
+                acc = ProofExpr::Unary {
+                    op,
+                    expr: Box::new(acc),
+                };
+            }
+            Ok(acc)
+        }
+        Rule::proof_paren => parse_proof_expr(pair.into_inner().next().unwrap()),
+        _ => Ok(ProofExpr::Value(parse_value_expr(pair)?)),
+    }
+}
+
+fn binary_op_from_str(op: &str) -> Result<BinaryOp, GraphemeError> {
+    match op {
+        "||" => Ok(BinaryOp::Or),
+        "&&" => Ok(BinaryOp::And),
+        "==" => Ok(BinaryOp::Eq),
+        "!=" => Ok(BinaryOp::Ne),
+        ">=" => Ok(BinaryOp::Ge),
+        "<=" => Ok(BinaryOp::Le),
+        ">" => Ok(BinaryOp::Gt),
+        "<" => Ok(BinaryOp::Lt),
+        "+" => Ok(BinaryOp::Add),
+        "-" => Ok(BinaryOp::Sub),
+        "*" => Ok(BinaryOp::Mul),
+        "/" => Ok(BinaryOp::Div),
+        "%" => Ok(BinaryOp::Rem),
+        other => Err(GraphemeError::parse_error(format!(
+            "unknown binary operator '{other}'"
         ))),
     }
 }
