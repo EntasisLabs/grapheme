@@ -3,15 +3,18 @@
   "scopeName": "source.grapheme",
   "patterns": [
     { "include": "#comments" },
+    { "include": "#strings" },
     { "include": "#imports" },
     { "include": "#declarations" },
     { "include": "#directives" },
     { "include": "#moduleCalls" },
+    { "include": "#oldAccess" },
     { "include": "#variables" },
+    { "include": "#namedArgs" },
     { "include": "#keywords" },
     { "include": "#control" },
     { "include": "#types" },
-    { "include": "#strings" },
+    { "include": "#uiElements" },
     { "include": "#numbers" },
     { "include": "#operators" }
   ],
@@ -25,23 +28,68 @@
         }
       ]
     },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.gr",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            { "include": "#stringInterpolation" },
+            {
+              "name": "constant.character.escape.gr",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.gr",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "include": "#stringInterpolation" },
+            {
+              "name": "constant.character.escape.gr",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "stringInterpolation": {
+      "patterns": [
+        {
+          "name": "meta.interpolation.gr",
+          "match": "(\\{)(\\$?[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*)(\\})",
+          "captures": {
+            "1": { "name": "punctuation.section.embedded.begin.gr" },
+            "2": { "name": "variable.other.gr" },
+            "3": { "name": "punctuation.section.embedded.end.gr" }
+          }
+        }
+      ]
+    },
     "imports": {
       "patterns": [
         {
           "name": "meta.import.named.gr",
-          "match": "\\bimport\\s+\\{[^}]+\\}\\s+from\\s+(\"[^\"]+\")",
+          "match": "\\b(import)\\s+\\{([^}]+)\\}\\s+(from)\\s+(\"[^\"]+\")",
           "captures": {
-            "1": { "name": "string.quoted.double.gr" }
+            "1": { "name": "keyword.control.import.gr" },
+            "2": { "name": "variable.other.readwrite.gr" },
+            "3": { "name": "keyword.control.from.gr" },
+            "4": { "name": "string.quoted.double.gr" }
           }
         },
         {
           "name": "meta.import.gr",
-          "match": "\\bimport\\s+(types\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s+from\\s+(\"[^\"]+\")",
+          "match": "\\b(import)\\s+(types\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s+(from)\\s+(\"[^\"]+\")",
           "captures": {
-            "0": { "name": "meta.import.gr" },
-            "1": { "name": "storage.modifier.gr" },
-            "2": { "name": "entity.name.namespace.gr" },
-            "3": { "name": "string.quoted.double.gr" }
+            "1": { "name": "keyword.control.import.gr" },
+            "2": { "name": "storage.modifier.gr" },
+            "3": { "name": "entity.name.namespace.gr" },
+            "4": { "name": "keyword.control.from.gr" },
+            "5": { "name": "string.quoted.double.gr" }
           }
         }
       ]
@@ -62,6 +110,14 @@
           "captures": {
             "1": { "name": "storage.type.gr" },
             "2": { "name": "entity.name.type.gr" }
+          }
+        },
+        {
+          "name": "meta.definition.const.gr",
+          "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.const.gr" },
+            "2": { "name": "entity.name.constant.gr" }
           }
         }
       ]
@@ -89,6 +145,17 @@
         }
       ]
     },
+    "oldAccess": {
+      "patterns": [
+        {
+          "name": "meta.verification.old.gr",
+          "match": "\\b(old)(?=\\.|\\()",
+          "captures": {
+            "1": { "name": "variable.language.old.gr" }
+          }
+        }
+      ]
+    },
     "variables": {
       "patterns": [
         {
@@ -97,11 +164,21 @@
         }
       ]
     },
+    "namedArgs": {
+      "patterns": [
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=:(?!:))",
+          "captures": {
+            "1": { "name": "variable.parameter.gr" }
+          }
+        }
+      ]
+    },
     "keywords": {
       "patterns": [
         {
           "name": "keyword.control.gr",
-          "match": "\\b(import|from|as|private|const|glyph|query|mutation|task|view|state|state_machine|enum|error|theme|style|iterator|subscription|fragment|on|schema|type|types|struct|propose|module|test|proof|transition|terminal|apply|throws)\\b"
+          "match": "\\b(import|from|as|private|const|glyph|query|mutation|task|view|state|state_machine|enum|error|theme|style|below|dark|set|iterator|subscription|fragment|on|schema|type|types|struct|propose|module|test|proof|transition|terminal|apply|throws)\\b"
         },
         {
           "name": "keyword.other.verification.gr",
@@ -125,7 +202,7 @@
       "patterns": [
         {
           "name": "support.type.builtin.gr",
-          "match": "\\b(String|Float|Int|Bool|Object|Any|Json|JsonValue)\\b"
+          "match": "\\b(String|Float|Int|Bool|Object|List|Any|Json|JsonValue|Void)\\b"
         },
         {
           "name": "entity.name.type.namespaced.gr",
@@ -145,22 +222,11 @@
         }
       ]
     },
-    "strings": {
+    "uiElements": {
       "patterns": [
         {
-          "name": "string.quoted.double.gr",
-          "begin": "\"",
-          "end": "\"",
-          "patterns": [
-            {
-              "name": "meta.interpolation.gr",
-              "match": "\\{\\$[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)*\\}"
-            },
-            {
-              "name": "constant.character.escape.gr",
-              "match": "\\\\."
-            }
-          ]
+          "name": "support.class.ui.gr",
+          "match": "\\b(Column|Row|Box|Stack|Scroll|Text|Button|TextField|Image|Spacer|Divider|Link|Code|CodeEditor)\\b"
         }
       ]
     },
@@ -168,7 +234,7 @@
       "patterns": [
         {
           "name": "constant.numeric.gr",
-          "match": "\\b-?\\d+(?:\\.\\d+)?\\b"
+          "match": "\\b-?\\d+(?:\\.\\d+)?(?:px|rem|em|vw|vh|ch|%)?\\b"
         }
       ]
     },
@@ -179,8 +245,8 @@
           "match": "\\|>"
         },
         {
-          "name": "keyword.operator.assignment.gr",
-          "match": ":"
+          "name": "keyword.operator.range.gr",
+          "match": "\\.\\.=|\\.\\."
         },
         {
           "name": "keyword.operator.arrow.gr",
@@ -193,6 +259,10 @@
         {
           "name": "keyword.operator.logical.gr",
           "match": "&&|\\|\\||!"
+        },
+        {
+          "name": "keyword.operator.assignment.gr",
+          "match": ":"
         },
         {
           "name": "keyword.operator.arithmetic.gr",
