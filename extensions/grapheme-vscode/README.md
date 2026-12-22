@@ -1,6 +1,6 @@
 # Grapheme VS Code Extension
 
-VS Code language support for Grapheme Lang (`.gr`) powered by `grapheme-lsp` **0.14.0**.
+VS Code language support for Grapheme Lang (`.gr`) powered by `grapheme-lsp` **0.15.0**.
 
 ## Runtime Model
 
@@ -12,34 +12,26 @@ Binary resolution order:
 2. bundled binary at `server/grapheme-lsp` (or `.exe` on Windows)
 3. auto-download from GitHub Releases into VS Code global storage
 
-Set `grapheme.lsp.releaseTag` to `v0.14.0` (or `latest`) when using auto-download.
+Set `grapheme.lsp.releaseTag` to `v0.15.0` (or `latest`) when using auto-download.
 
 ## Supported Features
 
-- diagnostics from parser errors
-- document formatting via LSP
-- syntax grammar and language configuration for `.gr`
-- transform op hover hints with typed return-shape info
-- transform op completion hints (triggered by `.`) with return-shape details
-- **`$current` field completion (0.6.0+)** — infers envelope fields (`data`, `meta`, `error`) and `$current.data.*` payload fields from the prior pipeline op
-- go-to-definition for top-level executable references
-- document symbols for glyph/query/iterator/mutation/subscription definitions
-- snippet completions for common language constructs
-- find references for symbols across open `.gr` files
-- rename symbol support for top-level executable references
-- signature help while typing transform operation arguments (includes envelope + `data.*` output fields for capability ops)
-
-Notes:
-
-- references/rename/definition use workspace indexing for `.gr` files, including unopened files
-- envelope hints work best in untyped `query { ... |> module.op ... }` pipelines after a capability op
+- **Humanized diagnostics & Quick Fixes** — readable parse/type errors with full-token underlines, Levenshtein *"did you mean ...?"* hints, one-click Quick Fixes (missing imports, typo replacements), and `proof`/`test` scaffold refactors
+- **Live static `proof` verification & CodeLens** — real-time proof diagnostics (`grapheme-proof`) and clickable `✓` / `✗` / `?` Proof and `▶` Test CodeLens actions
+- **Context-aware autocomplete** — tailored to cursor scope (`import` paths & `{ named }` members, `proof {}` + `old.<field>`, `test {}`, `view {}` + mounted UI catalogs, `style {}`, `transition -> <Variant>`, unused named-arg keys, `$current.*`, and imported `.gr` namespaces)
+- **Single-pass semantic highlighting & TextMate grammar** — string-aware highlighting with `{...}` interpolations, triple-quoted strings, fluid lengths, enums, directives, and `semanticTokenScopes`
+- **Rich hover & named-parameter signature help** — stdlib ops, mounted capability ops, local/imported user symbols, store fields, and proof/test keywords
+- **Cross-file navigation & workspace tooling** — Go-to-Definition (`ns.Member`, `ns::Type`, named imports, import paths), Find References, Rename Symbol, full Document Symbols, and formatting
+- **Built-in CLI runner & Status Bar menu** — Verify Proofs, Run Tests & Proofs, Run File, and Restart Language Server from the editor title bar, context menu, CodeLens, or `$(beaker) Grapheme` status bar item (executed via `vscode.ProcessExecution`)
+- **Automatic `grapheme.toml` & mounted capability watching** — loads mounted `ElementCatalog` and `CapabilityCatalog` manifests automatically
 
 ## Settings
 
-- `grapheme.lsp.binaryPath`
-- `grapheme.lsp.releaseRepo`
-- `grapheme.lsp.releaseTag` — use `v0.14.0` for this release train
-- `grapheme.lsp.autoDownload`
+- `grapheme.cli.binaryPath` — path to the `grapheme` CLI binary used by CodeLens and runner commands (default: `grapheme`)
+- `grapheme.lsp.binaryPath` — explicit path to a local `grapheme-lsp` binary
+- `grapheme.lsp.releaseRepo` — GitHub `owner/repo` hosting release assets (default: `entasislabs/grapheme`)
+- `grapheme.lsp.releaseTag` — use `v0.15.0` or `latest`
+- `grapheme.lsp.autoDownload` — automatically download `grapheme-lsp` when missing
 
 ## Expected Release Asset Names
 
@@ -73,6 +65,3 @@ npx --yes @vscode/vsce package --allow-missing-repository
 
 - LSP quickstart: `docs/internal/lsp/quickstart.md`
 - Release guide: `docs/internal/release/lsp-release.md`
-- 0.8.0 cut checklist: `docs/internal/release/release-0.8.0.md`
-- 0.7.1 cut checklist: `docs/internal/release/release-0.7.1.md`
-- 0.6.0 platform overview: `docs/internal/roadmaps/release-0.6.0-extensible-platform.md`

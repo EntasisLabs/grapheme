@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-22
+
+Every publishable workspace crate is **0.15.0**. Intra-workspace dependency requirements match. The VS Code extension is **0.15.0** (not published to a marketplace).
+
+This is a major feature release introducing static `proof` verification (`grapheme verify`) and native `test` / `assert` / `forall` / `fuzz` blocks (`grapheme test`), multi-file modules and imports (`./`, `../`, `@/`), three major stdlib waves (`http`, `url`, `encode`, `json.stringify`, `regex`, `time.sleep`, `env`, native host `io`, `csv.stringify`, `yaml.stringify`, `html.select`, `core.uuid`, and expanded `core` math/collections/strings), and Cargo/Roslyn-grade `grapheme-lsp` and VS Code polish. Publish all ten crates in one pass via `./scripts/publish-crates.sh`, then tag `v0.15.0` to publish prebuilt CLI binaries (6 platforms), `grapheme-lsp` binaries (6 platforms), the VS Code VSIX, and `SHA256SUMS`.
+
+### Added
+
+- **Static `proof` verification & `grapheme verify` (#93, #94).** Added first-class `proof <Name> on <Target> { ... }` blocks and `grapheme verify` CLI checking effect/capability bounds (`pure`, `forbids`, `allows_only`), error bounds (`never_throws`, `throws_only`), termination (`terminates`), state-machine safety (`no_dead_states`, `all_transitions_valid`, `reachable`, `never`), store `invariant`s, and path-sensitive `requires`/`ensures` contracts. Phase 2 adds relational pre-state `old.<field>` / `old(expr)` reasoning, exact affine conservation proofs (`LinearForm`), multi-pass cross-function contract composition, and live editor proof diagnostics + CodeLens badges (`✓` / `✗` / `?`).
+- **Native `test`, `assert`, `forall`, and `fuzz` testing (`grapheme test`) (#93, #94).** Added inline runtime `assert <expr> [, "message"]` (which also feeds static proof facts) and `test <Name> [on <Target>] { ... }` blocks with capability `mock`/`deny`, store `given` overrides, `run(...)`, `refused`/`called` predicates, property-based `forall x in <domain>` with automatic shrinking on failure, and deterministic `fuzz N steps [seed: S]` store random walks checking invariants at every step.
+- **Multi-file modules & imports (#92).** Added full module loading for named (`import { Foo, Bar as Baz } from "./mod.gr"`), namespace (`import ns from "./mod.gr"`), and project-root (`"@/lib/helper.gr"`) imports across all definition kinds (`query`, `mutation`, `task`, `state`, `struct`, `enum`, `error`, `view`, `style`, `theme`, `const`), with `private` visibility enforcement, cycle detection, and LSP unsaved-buffer overlay resolution.
+- **Stdlib Batch 1 — `http` upgrades, `url`, `encode`, and `json.stringify` (#89).** Upgraded `http` with encoded query `params`, `headers`, `auth`, `timeout_ms`, and `put`/`patch`/`delete`/`head`/`request`; added `url.{encode, decode, query_stringify, query_parse, build, parse}`, `encode.{base64, base64_decode, hex, hex_decode, sha256, hmac_sha256}`, and `json.stringify`.
+- **Stdlib Batch 2 — expanded `core`, `regex`, and `time.sleep` (#90).** Expanded `core` with math, collection, string, and cast operations; added `regex.{test, find, find_all, replace, split}` and `time.sleep`.
+- **Stdlib Batch 3 — policy-gated `env` & native host `io`, `csv.stringify`, `yaml.stringify`, `html.select`, and `core.uuid` (#91).** Added fail-closed `env.{get, require, has, list}`, native host `io.{read_text, write_text, append_text, list_dir, exists, stat, mkdir, remove}`, `csv.stringify`, `yaml.stringify`, `html.select` (CSS selectors), and RFC 9562 `core.uuid` (v4/v7).
+- **Cargo/Roslyn-grade LSP & VS Code polish (#95).**
+  - *Diagnostics & Quick Fixes:* Humanized parse errors (no raw Pest ASCII art), full-token span underlines, Levenshtein *"did you mean ...?"* hints, structured diagnostic codes, one-click Quick Fixes (missing stdlib imports, typo replacements, `$param` fixes), and Refactor actions to scaffold `proof` and `test` blocks.
+  - *Context-aware autocomplete:* Scoped completions for top-level declarations, import paths & `{ named }` members, type/target positions, `proof {}` + `old.<field>`, `test {}`, `view {}` + mounted `ElementCatalog`, `style {}`, `transition -> <Variant>`, unused named-arg keys, and imported `.gr` namespaces, with expanded trigger characters (`.`, `:`, `(`, `"`, `$`, `>`).
+  - *Syntax highlighting & navigation:* Single-pass, strictly monotonic, string-aware semantic tokenizer (fixing `"https://..."` URL splitting and overlapping spans) with 14 token types, `{...}` interpolations, fluid lengths, and upgraded TextMate grammar; richer hover (user symbols, store fields, proof/test keywords), named-parameter signature help, full Document Symbols, and cross-file Go-to-Definition.
+  - *VS Code UX:* Wired CodeLens (`grapheme.verifyProof` / `grapheme.runTest` via `vscode.ProcessExecution`), editor title/context runner buttons (`Verify`, `Test`, `Run`, `Restart LSP`), status bar quick menu, `grapheme.cli.binaryPath` setting, `**/grapheme.toml` watcher, `semanticTokenScopes`, and folding/indentation rules.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.15.0 |
+| `grapheme-stdlib` | 0.15.0 |
+| `grapheme-aot-container` | 0.15.0 |
+| `grapheme-runtime` | 0.15.0 |
+| `grapheme-compiler` | 0.15.0 |
+| `grapheme-sdk` | 0.15.0 |
+| `grapheme-wasm` | 0.15.0 |
+| `grapheme-lsp` | 0.15.0 |
+| `grapheme-cli` | 0.15.0 |
+| `grapheme-artifact` | 0.15.0 |
+
 ## [0.14.1] - 2026-12-21
 
 Every publishable workspace crate is **0.14.1**. Intra-workspace dependency requirements match. The VS Code extension is **0.14.1** (not published to a marketplace).
