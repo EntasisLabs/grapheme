@@ -1,6 +1,6 @@
 [package]
 name = "grapheme-cli"
-version = "0.14.1"
+version = "0.15.0"
 edition = "2024"
 # SurrealDB 4.1 uses `std::hint::cold_path`, stable in Rust 1.95, and the
 # default CLI enables the surreal feature. grapheme-ui's rust-version is
@@ -39,12 +39,12 @@ sha2 = "0.10"
 tar = "0.4"
 toml = "0.8"
 ureq = "3.3"
-grapheme-compiler = { path = "../grapheme-compiler", version = "0.14.1", default-features = false, features = ["full"] }
-grapheme-runtime = { path = "../grapheme-runtime", version = "0.14.1", default-features = false, features = ["wasix-runtime", "full"] }
-grapheme-artifact = { path = "../grapheme-artifact", version = "0.14.1" }
-grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.14.1" }
-grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.14.1", features = ["full"] }
-grapheme-sdk = { path = "../grapheme-sdk", version = "0.14.1", default-features = false, features = ["full"] }
+grapheme-compiler = { path = "../grapheme-compiler", version = "0.15.0", default-features = false, features = ["full"] }
+grapheme-runtime = { path = "../grapheme-runtime", version = "0.15.0", default-features = false, features = ["wasix-runtime", "full"] }
+grapheme-artifact = { path = "../grapheme-artifact", version = "0.15.0" }
+grapheme-aot-container = { path = "../grapheme-aot-container", version = "0.15.0" }
+grapheme-stdlib = { path = "../grapheme-stdlib", version = "0.15.0", features = ["full"] }
+grapheme-sdk = { path = "../grapheme-sdk", version = "0.15.0", default-features = false, features = ["full"] }
 # Optional: only the `ui` feature links it. grapheme-ui 0.5.0 depends on
 # grapheme-runtime, grapheme-sdk, and grapheme-artifact ^0.13.0, which does not
 # include 0.14.0, so `--features ui` links the published 0.13 crates beside
