@@ -789,6 +789,24 @@ pub enum TestMockOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TestForallDomain {
+    IntRange {
+        start: Box<TestExpr>,
+        end: Box<TestExpr>,
+        inclusive: bool,
+    },
+    Bool,
+    Enum(String),
+    Values(Vec<TestExpr>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestForallBinding {
+    pub name: String,
+    pub domain: TestForallDomain,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TestStmt {
     Mock {
         cap: CapRef,
@@ -827,6 +845,24 @@ pub enum TestStmt {
         #[serde(skip, default = "unknown_span")]
         span: SourcePos,
     },
+    Forall {
+        bindings: Vec<TestForallBinding>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cases: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u64>,
+        body: Vec<TestStmt>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Fuzz {
+        steps: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u64>,
+        body: Vec<TestStmt>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -840,10 +876,13 @@ pub struct TestDef {
 }
 
 /// Predicate expression inside `proof` clauses (`invariant`, `requires`, `ensures`).
-/// Preserves explicit implication `a => b` for path-condition narrowing.
+/// Preserves explicit implication `a => b` and pre-state `old.field` / `old(expr)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProofExpr {
     Value(Value),
+    /// Pre-state value (`old.field` or `old(expr)`), evaluated in the state
+    /// immediately before a mutation or action step.
+    Old(Box<ProofExpr>),
     Implies(Box<ProofExpr>, Box<ProofExpr>),
     Unary {
         op: UnaryOp,
@@ -922,6 +961,26 @@ pub enum ProofClause {
         #[serde(skip, default = "unknown_span")]
         span: SourcePos,
     },
+}
+
+impl ProofClause {
+    pub fn span(&self) -> SourcePos {
+        match self {
+            Self::Invariant { span, .. }
+            | Self::Requires { span, .. }
+            | Self::Ensures { span, .. }
+            | Self::Pure { span }
+            | Self::Forbids { span, .. }
+            | Self::AllowsOnly { span, .. }
+            | Self::NeverThrows { span }
+            | Self::ThrowsOnly { span, .. }
+            | Self::Terminates { span }
+            | Self::Reachable { span, .. }
+            | Self::NeverTransition { span, .. }
+            | Self::NoDeadStates { span }
+            | Self::AllTransitionsValid { span } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

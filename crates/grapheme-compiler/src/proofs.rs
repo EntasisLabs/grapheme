@@ -21,13 +21,36 @@ use serde_json::Value as JsonValue;
 
 use crate::ast::{
     BinaryOp, CapRef, Cond, Definition, EnumDef, ProofClause, ProofDef, ProofExpr, SExpr,
-    StateMachineDef, Stmt, StoreDef, StructDef, UnaryOp, Value, ValueExpr,
+    SourcePos, StateMachineDef, Stmt, StoreDef, StructDef, UnaryOp, Value, ValueExpr,
 };
+use crate::error::SourceSpan;
 use crate::hir::HirExecutable;
 use crate::pipeline::CompilationArtifact;
 
 const INT_MIN: i128 = -1_000_000_000_000;
 const INT_MAX: i128 = 1_000_000_000_000;
+
+/// Verified contract summary of an executable (`requires` + proved `ensures`)
+/// used to compose proofs across function calls without inlining opaque bodies.
+#[derive(Debug, Clone)]
+struct FunctionContract {
+    params: Vec<String>,
+    requires: Vec<ProofExpr>,
+    ensures: Vec<ProofExpr>,
+}
+
+fn source_pos_to_span(pos: SourcePos) -> Option<SourceSpan> {
+    if pos.line == 0 {
+        None
+    } else {
+        Some(SourceSpan {
+            line: pos.line,
+            column: pos.column,
+            end_line: pos.line,
+            end_column: pos.column,
+        })
+    }
+}
 
 /// Outcome of verifying a single clause inside a `proof` block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +72,8 @@ impl ClauseStatus {
 pub struct ClauseReport {
     pub clause: String,
     pub status: ClauseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +82,8 @@ pub struct ProofReport {
     pub target: String,
     pub passed: bool,
     pub clauses: Vec<ClauseReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,19 +97,96 @@ pub struct VerificationReport {
 }
 
 /// Verify all `proof` definitions in a compiled artifact (optionally filtered by name substring).
+///
+/// Runs up to 3 fixed-point passes over all proofs so proved `ensures` contracts on callees
+/// can be composed into proofs on callers — even when `--filter` narrows the returned report.
 pub fn verify_program(artifact: &CompilationArtifact, filter: Option<&str>) -> VerificationReport {
-    let mut proofs = Vec::new();
-    for def in &artifact.ast.definitions {
-        if let Definition::Proof(proof) = def {
-            if let Some(needle) = filter
-                && !proof.name.contains(needle)
-                && !proof.target.contains(needle)
+    let all_proof_defs: Vec<&ProofDef> = artifact
+        .ast
+        .definitions
+        .iter()
+        .filter_map(|def| match def {
+            Definition::Proof(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+
+    let mut contracts: HashMap<String, FunctionContract> = HashMap::new();
+    let mut all_reports: Vec<ProofReport> = Vec::new();
+
+    for _pass in 0..3 {
+        let prev_contracts_len = contracts.len();
+        let prev_ensures_count: usize = contracts.values().map(|c| c.ensures.len()).sum();
+
+        all_reports.clear();
+        for proof in &all_proof_defs {
+            let report = verify_single_proof(artifact, proof, &contracts);
+            // If this proof targets an executable and has proved `ensures` clauses,
+            // publish them into `contracts` for callers in subsequent passes.
+            if let Some(TargetKind::Executable(hir_fn, _)) = resolve_target(artifact, &proof.target)
             {
-                continue;
+                let requires: Vec<ProofExpr> = proof
+                    .clauses
+                    .iter()
+                    .filter_map(|c| match c {
+                        ProofClause::Requires { expr, .. } => Some(expr.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut proved_ensures = Vec::new();
+                for (clause, crep) in proof.clauses.iter().zip(report.clauses.iter()) {
+                    if let ProofClause::Ensures { expr, .. } = clause
+                        && crep.status.is_proved()
+                        && !proof_expr_has_old(expr)
+                    {
+                        proved_ensures.push(expr.clone());
+                    }
+                }
+                if !proved_ensures.is_empty() {
+                    let params: Vec<String> = hir_fn
+                        .params
+                        .iter()
+                        .map(|p| p.name.clone())
+                        .collect();
+                    let entry = contracts
+                        .entry(hir_fn.name.clone())
+                        .or_insert_with(|| FunctionContract {
+                            params,
+                            requires: requires.clone(),
+                            ensures: Vec::new(),
+                        });
+                    // Only merge ensures from the same precondition set to stay sound.
+                    if entry.requires.len() == requires.len() {
+                        for e in proved_ensures {
+                            if entry.ensures.len() < 16 {
+                                entry.ensures.push(e);
+                            }
+                        }
+                    }
+                }
             }
-            proofs.push(verify_single_proof(artifact, proof));
+            all_reports.push(report);
+        }
+
+        let new_ensures_count: usize = contracts.values().map(|c| c.ensures.len()).sum();
+        let all_passed = all_reports.iter().all(|r| r.passed);
+        if all_passed
+            || (contracts.len() == prev_contracts_len && new_ensures_count == prev_ensures_count)
+        {
+            break;
         }
     }
+
+    let proofs: Vec<ProofReport> = all_reports
+        .into_iter()
+        .filter(|proof| {
+            if let Some(needle) = filter {
+                proof.name.contains(needle) || proof.target.contains(needle)
+            } else {
+                true
+            }
+        })
+        .collect();
 
     let total_proofs = proofs.len();
     let passed_proofs = proofs.iter().filter(|p| p.passed).count();
@@ -133,7 +237,12 @@ fn resolve_target<'a>(artifact: &'a CompilationArtifact, name: &str) -> Option<T
     None
 }
 
-fn verify_single_proof(artifact: &CompilationArtifact, proof: &ProofDef) -> ProofReport {
+fn verify_single_proof(
+    artifact: &CompilationArtifact,
+    proof: &ProofDef,
+    contracts: &HashMap<String, FunctionContract>,
+) -> ProofReport {
+    let proof_span = proof.span.and_then(source_pos_to_span);
     let Some(target) = resolve_target(artifact, &proof.target) else {
         return ProofReport {
             name: proof.name.clone(),
@@ -144,7 +253,9 @@ fn verify_single_proof(artifact: &CompilationArtifact, proof: &ProofDef) -> Proo
                 status: ClauseStatus::Error {
                     reason: format!("proof target '{}' not found", proof.target),
                 },
+                span: proof_span,
             }],
+            span: proof_span,
         };
     };
 
@@ -157,14 +268,27 @@ fn verify_single_proof(artifact: &CompilationArtifact, proof: &ProofDef) -> Proo
         })
         .collect();
 
+    // Collect non-relational (1-state) invariants from the same proof block so
+    // relational invariants (referencing `old`) can assume the store's state invariants.
+    let state_invariants: Vec<&ProofExpr> = proof
+        .clauses
+        .iter()
+        .filter_map(|c| match c {
+            ProofClause::Invariant { expr, .. } if !proof_expr_has_old(expr) => Some(expr),
+            _ => None,
+        })
+        .collect();
+
     let mut clause_reports = Vec::new();
     for clause in &proof.clauses {
-        let report = match clause {
+        let clause_span = source_pos_to_span(clause.span());
+        let mut report = match clause {
             ProofClause::Requires { source, .. } => ClauseReport {
                 clause: format!("requires {source}"),
                 status: ClauseStatus::Proved {
                     detail: "precondition assumed for ensures clauses".to_string(),
                 },
+                span: clause_span,
             },
             ProofClause::Pure { .. } => verify_pure(artifact, &target),
             ProofClause::Forbids { caps, .. } => verify_forbids(artifact, &target, caps),
@@ -180,13 +304,19 @@ fn verify_single_proof(artifact: &CompilationArtifact, proof: &ProofDef) -> Proo
             ProofClause::AllTransitionsValid { .. } => {
                 verify_all_transitions_valid(artifact, &target)
             }
-            ProofClause::Invariant { expr, source, .. } => {
-                verify_invariant(artifact, &target, expr, source)
-            }
+            ProofClause::Invariant { expr, source, .. } => verify_invariant(
+                artifact,
+                &target,
+                expr,
+                source,
+                &state_invariants,
+                contracts,
+            ),
             ProofClause::Ensures { expr, source, .. } => {
-                verify_ensures(artifact, &target, &requires, expr, source)
+                verify_ensures(artifact, &target, &requires, expr, source, contracts)
             }
         };
+        report.span = clause_span;
         clause_reports.push(report);
     }
 
@@ -196,6 +326,7 @@ fn verify_single_proof(artifact: &CompilationArtifact, proof: &ProofDef) -> Proo
         target: proof.target.clone(),
         passed,
         clauses: clause_reports,
+        span: proof_span,
     }
 }
 
@@ -496,6 +627,7 @@ fn verify_pure(artifact: &CompilationArtifact, target: &TargetKind<'_>) -> Claus
         Ok(r) => r,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: "pure".to_string(),
                 status: ClauseStatus::Error { reason },
             };
@@ -505,6 +637,7 @@ fn verify_pure(artifact: &CompilationArtifact, target: &TargetKind<'_>) -> Claus
     for call in &calls {
         if !is_pure_op(&call.module, &call.op) {
             return ClauseReport {
+                span: None,
                 clause: "pure".to_string(),
                 status: ClauseStatus::Refuted {
                     counterexample: format!(
@@ -518,6 +651,7 @@ fn verify_pure(artifact: &CompilationArtifact, target: &TargetKind<'_>) -> Claus
         }
     }
     ClauseReport {
+        span: None,
         clause: "pure".to_string(),
         status: ClauseStatus::Proved {
             detail: format!(
@@ -544,6 +678,7 @@ fn verify_forbids(
         Ok(r) => r,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Error { reason },
             };
@@ -553,6 +688,7 @@ fn verify_forbids(
     for call in &calls {
         if caps.iter().any(|c| cap_matches(c, &call.module, &call.op)) {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Refuted {
                     counterexample: format!(
@@ -566,6 +702,7 @@ fn verify_forbids(
         }
     }
     ClauseReport {
+        span: None,
         clause: label,
         status: ClauseStatus::Proved {
             detail: format!(
@@ -592,6 +729,7 @@ fn verify_allows_only(
         Ok(r) => r,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Error { reason },
             };
@@ -604,6 +742,7 @@ fn verify_allows_only(
         }
         if !caps.iter().any(|c| cap_matches(c, &call.module, &call.op)) {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Refuted {
                     counterexample: format!(
@@ -617,6 +756,7 @@ fn verify_allows_only(
         }
     }
     ClauseReport {
+        span: None,
         clause: label,
         status: ClauseStatus::Proved {
             detail: format!(
@@ -644,6 +784,7 @@ fn verify_never_throws(artifact: &CompilationArtifact, target: &TargetKind<'_>) 
         Ok(r) => r,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: "never_throws".to_string(),
                 status: ClauseStatus::Error { reason },
             };
@@ -653,6 +794,7 @@ fn verify_never_throws(artifact: &CompilationArtifact, target: &TargetKind<'_>) 
         let thrown = collect_declared_throws(root);
         if !thrown.is_empty() {
             return ClauseReport {
+                span: None,
                 clause: "never_throws".to_string(),
                 status: ClauseStatus::Refuted {
                     counterexample: format!(
@@ -665,6 +807,7 @@ fn verify_never_throws(artifact: &CompilationArtifact, target: &TargetKind<'_>) 
         }
     }
     ClauseReport {
+        span: None,
         clause: "never_throws".to_string(),
         status: ClauseStatus::Proved {
             detail: format!("0 declared error throws across {} target(s)", roots.len()),
@@ -682,6 +825,7 @@ fn verify_throws_only(
         Ok(r) => r,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Error { reason },
             };
@@ -692,6 +836,7 @@ fn verify_throws_only(
         for err in collect_declared_throws(root) {
             if !allowed_set.contains(err.as_str()) {
                 return ClauseReport {
+                    span: None,
                     clause: label,
                     status: ClauseStatus::Refuted {
                         counterexample: format!(
@@ -704,6 +849,7 @@ fn verify_throws_only(
         }
     }
     ClauseReport {
+        span: None,
         clause: label,
         status: ClauseStatus::Proved {
             detail: "all declared error types contained in allowed set".to_string(),
@@ -716,6 +862,7 @@ fn verify_terminates(artifact: &CompilationArtifact, target: &TargetKind<'_>) ->
         Ok(r) => r,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: "terminates".to_string(),
                 status: ClauseStatus::Error { reason },
             };
@@ -749,6 +896,7 @@ fn verify_terminates(artifact: &CompilationArtifact, target: &TargetKind<'_>) ->
                 && loop_cfg.max.is_none()
             {
                 return ClauseReport {
+                    span: None,
                     clause: "terminates".to_string(),
                     status: ClauseStatus::Refuted {
                         counterexample: format!(
@@ -829,6 +977,7 @@ fn verify_terminates(artifact: &CompilationArtifact, target: &TargetKind<'_>) ->
             &mut done,
         ) {
             return ClauseReport {
+                span: None,
                 clause: "terminates".to_string(),
                 status: ClauseStatus::Refuted {
                     counterexample: format!(
@@ -841,6 +990,7 @@ fn verify_terminates(artifact: &CompilationArtifact, target: &TargetKind<'_>) ->
     }
 
     ClauseReport {
+        span: None,
         clause: "terminates".to_string(),
         status: ClauseStatus::Proved {
             detail: format!(
@@ -1292,6 +1442,7 @@ fn verify_reachable(
         Ok(g) => g,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Error { reason },
             };
@@ -1299,6 +1450,7 @@ fn verify_reachable(
     };
     if !graph.states.iter().any(|s| s == state) {
         return ClauseReport {
+            span: None,
             clause: label,
             status: ClauseStatus::Error {
                 reason: format!("state '{state}' is not a variant of '{}'", graph.field_name),
@@ -1307,6 +1459,7 @@ fn verify_reachable(
     }
     if let Some(path) = bfs_path(&graph.active_edges, &graph.initial, state, false) {
         ClauseReport {
+            span: None,
             clause: label,
             status: ClauseStatus::Proved {
                 detail: format!("witness path: {}", path.join(" -> ")),
@@ -1314,6 +1467,7 @@ fn verify_reachable(
         }
     } else {
         ClauseReport {
+            span: None,
             clause: label,
             status: ClauseStatus::Refuted {
                 counterexample: format!(
@@ -1336,6 +1490,7 @@ fn verify_never_transition(
         Ok(g) => g,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Error { reason },
             };
@@ -1344,6 +1499,7 @@ fn verify_never_transition(
     for s in [from, to] {
         if !graph.states.iter().any(|st| st == s) {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Error {
                     reason: format!("state '{s}' is not a variant of '{}'", graph.field_name),
@@ -1353,6 +1509,7 @@ fn verify_never_transition(
     }
     if let Some(path) = bfs_path(&graph.active_edges, from, to, true) {
         ClauseReport {
+            span: None,
             clause: label,
             status: ClauseStatus::Refuted {
                 counterexample: format!("transition path exists: {}", path.join(" -> ")),
@@ -1360,6 +1517,7 @@ fn verify_never_transition(
         }
     } else {
         ClauseReport {
+            span: None,
             clause: label,
             status: ClauseStatus::Proved {
                 detail: format!("no path from '{from}' can ever reach '{to}'"),
@@ -1374,6 +1532,7 @@ fn verify_no_dead_states(artifact: &CompilationArtifact, target: &TargetKind<'_>
         Ok(g) => g,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Error { reason },
             };
@@ -1382,6 +1541,7 @@ fn verify_no_dead_states(artifact: &CompilationArtifact, target: &TargetKind<'_>
     for state in &graph.states {
         if bfs_path(&graph.active_edges, &graph.initial, state, false).is_none() {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Refuted {
                     counterexample: format!(
@@ -1397,6 +1557,7 @@ fn verify_no_dead_states(artifact: &CompilationArtifact, target: &TargetKind<'_>
             .is_some_and(|nexts| !nexts.is_empty());
         if !graph.terminals.contains(state) && !has_outgoing {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Refuted {
                     counterexample: format!(
@@ -1407,6 +1568,7 @@ fn verify_no_dead_states(artifact: &CompilationArtifact, target: &TargetKind<'_>
         }
     }
     ClauseReport {
+        span: None,
         clause: label,
         status: ClauseStatus::Proved {
             detail: format!(
@@ -1424,6 +1586,7 @@ fn verify_all_transitions_valid(
     let label = "all_transitions_valid".to_string();
     let TargetKind::Store(store, _) = target else {
         return ClauseReport {
+            span: None,
             clause: label,
             status: ClauseStatus::Error {
                 reason: "all_transitions_valid requires a state store target".to_string(),
@@ -1434,6 +1597,7 @@ fn verify_all_transitions_valid(
         Ok(g) => g,
         Err(reason) => {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Error { reason },
             };
@@ -1458,6 +1622,7 @@ fn verify_all_transitions_valid(
             && from_states.is_empty()
         {
             return ClauseReport {
+                span: None,
                 clause: label,
                 status: ClauseStatus::Refuted {
                     counterexample: format!(
@@ -1474,6 +1639,7 @@ fn verify_all_transitions_valid(
                 .any(|nexts| nexts.contains(target_state));
             if !has_edge {
                 return ClauseReport {
+                    span: None,
                     clause: label,
                     status: ClauseStatus::Refuted {
                         counterexample: format!(
@@ -1486,6 +1652,7 @@ fn verify_all_transitions_valid(
         }
     }
     ClauseReport {
+        span: None,
         clause: label,
         status: ClauseStatus::Proved {
             detail: format!(
@@ -1636,15 +1803,90 @@ impl SymVal {
     }
 }
 
-/// Symbolic state carrying variable domains + affine difference constraints `a - b <= c`.
+/// Affine integer linear form: `constant + sum(coeff_i * var_i)`.
+/// Enables exact algebraic proofs of equalities, deltas, and conservation laws
+/// (e.g. `balance + escrow == old(balance + escrow)`, `balance == old.balance + $amount`)
+/// in pure Rust with zero external SMT solver dependencies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct LinearForm {
+    constant: i128,
+    terms: BTreeMap<String, i128>,
+}
+
+impl LinearForm {
+    fn constant(c: i128) -> Self {
+        Self {
+            constant: c,
+            terms: BTreeMap::new(),
+        }
+    }
+
+    fn var(name: impl Into<String>) -> Self {
+        let mut terms = BTreeMap::new();
+        terms.insert(name.into(), 1);
+        Self { constant: 0, terms }
+    }
+
+    fn add(&self, other: &Self) -> Self {
+        let mut terms = self.terms.clone();
+        for (k, &v) in &other.terms {
+            let next = terms.get(k).copied().unwrap_or(0).saturating_add(v);
+            if next == 0 {
+                terms.remove(k);
+            } else {
+                terms.insert(k.clone(), next);
+            }
+        }
+        Self {
+            constant: self.constant.saturating_add(other.constant),
+            terms,
+        }
+    }
+
+    fn neg(&self) -> Self {
+        let terms = self
+            .terms
+            .iter()
+            .map(|(k, &v)| (k.clone(), v.saturating_neg()))
+            .collect();
+        Self {
+            constant: self.constant.saturating_neg(),
+            terms,
+        }
+    }
+
+    fn sub(&self, other: &Self) -> Self {
+        self.add(&other.neg())
+    }
+
+    fn scale(&self, factor: i128) -> Self {
+        if factor == 0 {
+            return Self::constant(0);
+        }
+        let terms = self
+            .terms
+            .iter()
+            .filter_map(|(k, &v)| {
+                let p = v.saturating_mul(factor);
+                (p != 0).then(|| (k.clone(), p))
+            })
+            .collect();
+        Self {
+            constant: self.constant.saturating_mul(factor),
+            terms,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SymEnv {
     vars: BTreeMap<String, SymVal>,
-    /// Difference constraints: `(a, b) -> c` meaning `a - b <= c`.
+    /// Relational difference constraints: `(a, b) -> c` means `a - b <= c`.
     diffs: BTreeMap<(String, String), i128>,
-    /// Optional linear expression alias: `var -> (lhs, op, rhs)` so `balance' = balance - amount`
-    /// can consult `diffs` like `amount - balance <= 0`!
-    linear_defs: BTreeMap<String, (String, BinaryOp, String)>,
+    /// Affine definitions `var -> LinearForm` over base/pre-state symbols.
+    affine_defs: BTreeMap<String, LinearForm>,
+    /// Counter for fresh symbolic call-result names.
+    call_counter: usize,
     unsat: bool,
 }
 
@@ -1653,7 +1895,8 @@ impl SymEnv {
         Self {
             vars: BTreeMap::new(),
             diffs: BTreeMap::new(),
-            linear_defs: BTreeMap::new(),
+            affine_defs: BTreeMap::new(),
+            call_counter: 0,
             unsat: false,
         }
     }
@@ -1665,8 +1908,53 @@ impl SymEnv {
         let key = name.into();
         // Invalidate stale diff constraints mentioning `key` when reassigned.
         self.diffs.retain(|(a, b), _| a != &key && b != &key);
-        self.linear_defs.remove(&key);
+        // Any affine def that referenced `key` directly is no longer valid unless `key`
+        // was already expanded into `__old__*` / base vars (which `eval_linear` always does).
+        self.affine_defs.remove(&key);
         self.vars.insert(key, val);
+    }
+
+    fn set_with_linear(
+        &mut self,
+        name: impl Into<String>,
+        val: SymVal,
+        linear: Option<LinearForm>,
+    ) {
+        let key = name.into();
+        self.set(key.clone(), val);
+        if let Some(lf) = linear {
+            // Avoid self-referential cycle if `lf` mentions `key` itself.
+            if !lf.terms.contains_key(&key) {
+                self.affine_defs.insert(key, lf);
+            }
+        }
+    }
+
+    /// Snapshot every current variable `x` into `__old__x`, preserving exact
+    /// equality constraints (`x == __old__x`) for relational `old.field` / `old(expr)` proofs.
+    fn snapshot_old_vars(&mut self) {
+        let snapshot: Vec<(String, SymVal)> = self
+            .vars
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__old__"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (name, val) in snapshot {
+            let old_name = format!("__old__{name}");
+            let is_int = matches!(val, SymVal::Int(_));
+            self.vars.insert(old_name.clone(), val);
+            if is_int {
+                self.diffs.insert((name.clone(), old_name.clone()), 0);
+                self.diffs.insert((old_name.clone(), name.clone()), 0);
+                self.affine_defs
+                    .insert(name.clone(), LinearForm::var(old_name));
+            }
+        }
+    }
+
+    fn fresh_call_var(&mut self) -> String {
+        self.call_counter += 1;
+        format!("__call_res_{}", self.call_counter)
     }
 
     fn add_diff(&mut self, a: &str, b: &str, c: i128) {
@@ -1735,28 +2023,240 @@ impl SymEnv {
     fn get(&self, name: &str) -> Option<&SymVal> {
         self.vars.get(name)
     }
+
+    /// Resolve a variable into its expanded `LinearForm` over base/pre-state symbols.
+    fn linear_of_var(&self, name: &str) -> Option<LinearForm> {
+        if let Some(lf) = self.affine_defs.get(name) {
+            return Some(lf.clone());
+        }
+        match self.vars.get(name) {
+            Some(SymVal::Int(iv)) if iv.min == iv.max => Some(LinearForm::constant(iv.min)),
+            Some(SymVal::Int(_)) => Some(LinearForm::var(name)),
+            _ => None,
+        }
+    }
+
+    /// Evaluate the integer interval of a `LinearForm` using `vars` and `diffs`.
+    fn eval_linear_interval(&self, lf: &LinearForm) -> Option<IntInterval> {
+        // Fast path: pure constant (e.g. `balance + escrow - old(balance + escrow) == 0`!).
+        if lf.terms.is_empty() {
+            return Some(IntInterval::exact(lf.constant));
+        }
+        // Special 2-term difference `c + k*a - k*b` (k > 0): use exact diff bounds if available!
+        if lf.terms.len() == 2 {
+            let mut it = lf.terms.iter();
+            let (k1, &c1) = it.next().unwrap();
+            let (k2, &c2) = it.next().unwrap();
+            if c1 == -c2 {
+                let (pos, neg, scale) = if c1 > 0 {
+                    (k1.as_str(), k2.as_str(), c1)
+                } else {
+                    (k2.as_str(), k1.as_str(), c2)
+                };
+                if let (Some(SymVal::Int(ip)), Some(SymVal::Int(in_))) =
+                    (self.vars.get(pos), self.vars.get(neg))
+                {
+                    let mut lo = ip.min.saturating_sub(in_.max);
+                    let mut hi = ip.max.saturating_sub(in_.min);
+                    if let Some(&ub) = self.diffs.get(&(pos.to_string(), neg.to_string())) {
+                        hi = hi.min(ub);
+                    }
+                    if let Some(&lb_neg) = self.diffs.get(&(neg.to_string(), pos.to_string())) {
+                        lo = lo.max(lb_neg.saturating_neg());
+                    }
+                    let scaled_lo = lo.saturating_mul(scale).saturating_add(lf.constant);
+                    let scaled_hi = hi.saturating_mul(scale).saturating_add(lf.constant);
+                    return Some(IntInterval {
+                        min: scaled_lo.max(INT_MIN),
+                        max: scaled_hi.min(INT_MAX),
+                    });
+                }
+            }
+        }
+        let mut acc = IntInterval::exact(lf.constant);
+        for (name, &coeff) in &lf.terms {
+            let SymVal::Int(iv) = self.vars.get(name)? else {
+                return None;
+            };
+            let term_iv = if coeff >= 0 {
+                IntInterval {
+                    min: iv.min.saturating_mul(coeff).max(INT_MIN),
+                    max: iv.max.saturating_mul(coeff).min(INT_MAX),
+                }
+            } else {
+                IntInterval {
+                    min: iv.max.saturating_mul(coeff).max(INT_MIN),
+                    max: iv.min.saturating_mul(coeff).min(INT_MAX),
+                }
+            };
+            acc = acc.add(term_iv);
+        }
+        Some(acc)
+    }
+}
+
+/// Try to express an AST `Value` as an affine `LinearForm` under `env`.
+fn eval_linear_value(env: &SymEnv, val: &Value, enums: &HashSet<String>) -> Option<LinearForm> {
+    match val {
+        Value::Int(i) => Some(LinearForm::constant(*i as i128)),
+        Value::Variable(v) => {
+            let key = v.strip_prefix("state.").unwrap_or(v);
+            env.linear_of_var(key)
+        }
+        Value::Symbol(s) if !enums.contains(s) => env.linear_of_var(s),
+        Value::Path(p) => env.linear_of_var(p),
+        Value::Expr(expr) => match expr.as_ref() {
+            ValueExpr::Unary(UnaryOp::Neg, inner) => {
+                Some(eval_linear_value(env, inner, enums)?.neg())
+            }
+            ValueExpr::Binary(BinaryOp::Add, l, r) => Some(
+                eval_linear_value(env, l, enums)?.add(&eval_linear_value(env, r, enums)?),
+            ),
+            ValueExpr::Binary(BinaryOp::Sub, l, r) => Some(
+                eval_linear_value(env, l, enums)?.sub(&eval_linear_value(env, r, enums)?),
+            ),
+            ValueExpr::Binary(BinaryOp::Mul, l, r) => {
+                let lf = eval_linear_value(env, l, enums)?;
+                let rf = eval_linear_value(env, r, enums)?;
+                if lf.terms.is_empty() {
+                    Some(rf.scale(lf.constant))
+                } else if rf.terms.is_empty() {
+                    Some(lf.scale(rf.constant))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn proof_expr_has_old(expr: &ProofExpr) -> bool {
+    match expr {
+        ProofExpr::Old(_) => true,
+        ProofExpr::Value(_) => false,
+        ProofExpr::Implies(a, b) => proof_expr_has_old(a) || proof_expr_has_old(b),
+        ProofExpr::Unary { expr, .. } => proof_expr_has_old(expr),
+        ProofExpr::Binary { left, right, .. } => {
+            proof_expr_has_old(left) || proof_expr_has_old(right)
+        }
+    }
+}
+
+/// Prefix all variable/field references inside a `Value` with `__old__` for `old(...)`.
+fn rewrite_value_to_old(val: &Value, enums: &HashSet<String>) -> Value {
+    match val {
+        Value::Variable(v) => {
+            let key = v.strip_prefix("state.").unwrap_or(v);
+            Value::Symbol(format!("__old__{key}"))
+        }
+        Value::Symbol(s) if !enums.contains(s) => Value::Symbol(format!("__old__{s}")),
+        Value::Path(p) => Value::Path(format!("__old__{p}")),
+        Value::Expr(expr) => Value::Expr(Box::new(match expr.as_ref() {
+            ValueExpr::Unary(op, inner) => {
+                ValueExpr::Unary(*op, rewrite_value_to_old(inner, enums))
+            }
+            ValueExpr::Binary(op, l, r) => ValueExpr::Binary(
+                *op,
+                rewrite_value_to_old(l, enums),
+                rewrite_value_to_old(r, enums),
+            ),
+            ValueExpr::If(c, t, e) => ValueExpr::If(
+                rewrite_value_to_old(c, enums),
+                rewrite_value_to_old(t, enums),
+                rewrite_value_to_old(e, enums),
+            ),
+        })),
+        other => other.clone(),
+    }
 }
 
 /// Convert a `ProofExpr` into a normalized `Value` (except top-level `Implies` handled specially).
-fn proof_expr_to_value(expr: &ProofExpr) -> Value {
+fn proof_expr_to_value(expr: &ProofExpr, enums: &HashSet<String>) -> Value {
     match expr {
         ProofExpr::Value(v) => v.clone(),
+        ProofExpr::Old(inner) => {
+            let inner_val = proof_expr_to_value(inner, enums);
+            rewrite_value_to_old(&inner_val, enums)
+        }
         ProofExpr::Implies(a, b) => Value::Expr(Box::new(ValueExpr::Binary(
             BinaryOp::Or,
             Value::Expr(Box::new(ValueExpr::Unary(
                 UnaryOp::Not,
-                proof_expr_to_value(a),
+                proof_expr_to_value(a, enums),
             ))),
-            proof_expr_to_value(b),
+            proof_expr_to_value(b, enums),
         ))),
-        ProofExpr::Unary { op, expr } => {
-            Value::Expr(Box::new(ValueExpr::Unary(*op, proof_expr_to_value(expr))))
-        }
+        ProofExpr::Unary { op, expr } => Value::Expr(Box::new(ValueExpr::Unary(
+            *op,
+            proof_expr_to_value(expr, enums),
+        ))),
         ProofExpr::Binary { op, left, right } => Value::Expr(Box::new(ValueExpr::Binary(
             *op,
-            proof_expr_to_value(left),
-            proof_expr_to_value(right),
+            proof_expr_to_value(left, enums),
+            proof_expr_to_value(right, enums),
         ))),
+    }
+}
+
+/// Substitute parameter/result names inside a `ProofExpr` with caller `Value`s
+/// when instantiating a verified callee contract.
+fn substitute_proof_expr(
+    expr: &ProofExpr,
+    subst: &HashMap<String, Value>,
+    enums: &HashSet<String>,
+) -> ProofExpr {
+    match expr {
+        ProofExpr::Value(v) => ProofExpr::Value(substitute_value(v, subst, enums)),
+        ProofExpr::Old(inner) => {
+            ProofExpr::Old(Box::new(substitute_proof_expr(inner, subst, enums)))
+        }
+        ProofExpr::Implies(a, b) => ProofExpr::Implies(
+            Box::new(substitute_proof_expr(a, subst, enums)),
+            Box::new(substitute_proof_expr(b, subst, enums)),
+        ),
+        ProofExpr::Unary { op, expr } => ProofExpr::Unary {
+            op: *op,
+            expr: Box::new(substitute_proof_expr(expr, subst, enums)),
+        },
+        ProofExpr::Binary { op, left, right } => ProofExpr::Binary {
+            op: *op,
+            left: Box::new(substitute_proof_expr(left, subst, enums)),
+            right: Box::new(substitute_proof_expr(right, subst, enums)),
+        },
+    }
+}
+
+fn substitute_value(
+    val: &Value,
+    subst: &HashMap<String, Value>,
+    enums: &HashSet<String>,
+) -> Value {
+    match val {
+        Value::Variable(v) => {
+            let key = v.strip_prefix("state.").unwrap_or(v);
+            subst.get(key).cloned().unwrap_or_else(|| val.clone())
+        }
+        Value::Symbol(s) if !enums.contains(s) => {
+            subst.get(s).cloned().unwrap_or_else(|| val.clone())
+        }
+        Value::Expr(expr) => Value::Expr(Box::new(match expr.as_ref() {
+            ValueExpr::Unary(op, inner) => {
+                ValueExpr::Unary(*op, substitute_value(inner, subst, enums))
+            }
+            ValueExpr::Binary(op, l, r) => ValueExpr::Binary(
+                *op,
+                substitute_value(l, subst, enums),
+                substitute_value(r, subst, enums),
+            ),
+            ValueExpr::If(c, t, e) => ValueExpr::If(
+                substitute_value(c, subst, enums),
+                substitute_value(t, subst, enums),
+                substitute_value(e, subst, enums),
+            ),
+        })),
+        other => other.clone(),
     }
 }
 
@@ -1795,7 +2295,7 @@ fn check_proof_expr(env: &SymEnv, expr: &ProofExpr, enums: &HashSet<String>) -> 
             }
         }
         _ => {
-            let val = proof_expr_to_value(expr);
+            let val = proof_expr_to_value(expr, enums);
             eval_bool_value(env, &val, enums)
         }
     }
@@ -1807,7 +2307,7 @@ fn assume_proof_expr(
     truth: bool,
     enums: &HashSet<String>,
 ) -> SymEnv {
-    let val = proof_expr_to_value(expr);
+    let val = proof_expr_to_value(expr, enums);
     assume_value(env, &val, truth, enums)
 }
 
@@ -2063,6 +2563,26 @@ fn eval_bool_value(env: &SymEnv, val: &Value, enums: &HashSet<String>) -> Truth 
                     }
                 }
 
+                // Second, check exact affine linear form `lhs - rhs <op> 0`!
+                // Proves conservation laws (`balance + escrow == old(balance + escrow)`),
+                // exact deltas (`balance == old.balance + $amount`), and monotonicity (`balance > old.balance`).
+                if let (Some(lf), Some(rf)) = (
+                    eval_linear_value(env, left, enums),
+                    eval_linear_value(env, right, enums),
+                ) {
+                    let diff_form = lf.sub(&rf);
+                    if let Some(iv) = env.eval_linear_interval(&diff_form) {
+                        let lin_truth = eval_sym_cmp(
+                            *op,
+                            &SymVal::Int(iv),
+                            &SymVal::Int(IntInterval::exact(0)),
+                        );
+                        if !matches!(lin_truth, Truth::Unknown(_)) {
+                            return lin_truth;
+                        }
+                    }
+                }
+
                 let lv = eval_sym_value(env, left, enums);
                 let rv = eval_sym_value(env, right, enums);
                 eval_sym_cmp(*op, &lv, &rv)
@@ -2273,6 +2793,17 @@ fn negate_cmp(op: BinaryOp) -> BinaryOp {
     }
 }
 
+fn identity_alias(env: &SymEnv, name: &str) -> Option<String> {
+    let lf = env.affine_defs.get(name)?;
+    if lf.constant == 0 && lf.terms.len() == 1 {
+        let (base, &coeff) = lf.terms.iter().next()?;
+        if coeff == 1 && base != name {
+            return Some(base.clone());
+        }
+    }
+    None
+}
+
 fn apply_cmp_assumption(
     env: &mut SymEnv,
     op: BinaryOp,
@@ -2280,22 +2811,33 @@ fn apply_cmp_assumption(
     right: &Value,
     enums: &HashSet<String>,
 ) {
-    // 1. Both variables -> add difference constraint
+    // 1. Both variables -> add difference constraint (and mirror to any live 1-to-1 pre-state alias).
     if let (Some(la), Some(rb)) = (
         var_name_of_value(left, enums),
         var_name_of_value(right, enums),
     ) {
-        match op {
-            BinaryOp::Le => env.add_diff(&la, &rb, 0),
-            BinaryOp::Lt => env.add_diff(&la, &rb, -1),
-            BinaryOp::Ge => env.add_diff(&rb, &la, 0),
-            BinaryOp::Gt => env.add_diff(&rb, &la, -1),
-            BinaryOp::Eq => {
-                env.add_diff(&la, &rb, 0);
-                env.add_diff(&rb, &la, 0);
+        let la_alias = identity_alias(env, &la);
+        let rb_alias = identity_alias(env, &rb);
+        let pairs = [
+            Some((la.clone(), rb.clone())),
+            la_alias
+                .as_ref()
+                .map(|a| (a.clone(), rb_alias.clone().unwrap_or_else(|| rb.clone()))),
+            rb_alias.as_ref().map(|b| (la.clone(), b.clone())),
+        ];
+        for (a, b) in pairs.into_iter().flatten() {
+            match op {
+                BinaryOp::Le => env.add_diff(&a, &b, 0),
+                BinaryOp::Lt => env.add_diff(&a, &b, -1),
+                BinaryOp::Ge => env.add_diff(&b, &a, 0),
+                BinaryOp::Gt => env.add_diff(&b, &a, -1),
+                BinaryOp::Eq => {
+                    env.add_diff(&a, &b, 0);
+                    env.add_diff(&b, &a, 0);
+                }
+                BinaryOp::Ne => {}
+                _ => {}
             }
-            BinaryOp::Ne => {}
-            _ => {}
         }
         return;
     }
@@ -2367,6 +2909,15 @@ fn narrow_var_against_val(env: &mut SymEnv, name: &str, op: BinaryOp, rv: &SymVa
                 env.unsat = true;
             }
             env.vars.insert(name.to_string(), SymVal::Int(next));
+            if let Some(alias) = identity_alias(env, name)
+                && let Some(SymVal::Int(a_iv)) = env.vars.get(&alias).cloned()
+            {
+                let tightened = a_iv.intersect(next);
+                if tightened.is_empty() {
+                    env.unsat = true;
+                }
+                env.vars.insert(alias, SymVal::Int(tightened));
+            }
         }
         (SymVal::Bool(cur_b), SymVal::Bool(Some(target_b))) => {
             let want = match op {
@@ -2484,9 +3035,11 @@ fn bind_param_into_env(
 
 /// Execute a statement body symbolically, returning all normal-return `(env, Option<result_val>)` paths.
 fn sym_exec_stmts(
+    artifact: &CompilationArtifact,
     stmts: &[Stmt],
     env: SymEnv,
     enums: &HashSet<String>,
+    contracts: &HashMap<String, FunctionContract>,
 ) -> Vec<(SymEnv, Option<SymVal>)> {
     if env.unsat {
         return Vec::new();
@@ -2502,9 +3055,9 @@ fn sym_exec_stmts(
             }
             match stmt {
                 Stmt::Let { name, expr, .. } => {
-                    let paths = sym_eval_sexpr(expr, cur, enums);
-                    for (mut p_env, val, rel_var) in paths {
-                        p_env.set(name.clone(), val);
+                    let paths = sym_eval_sexpr(artifact, expr, cur, enums, contracts);
+                    for (mut p_env, val, rel_var, lin) in paths {
+                        p_env.set_with_linear(name.clone(), val, lin);
                         if let Some(src) = rel_var {
                             p_env.add_diff(name, &src, 0);
                             p_env.add_diff(&src, name, 0);
@@ -2528,8 +3081,10 @@ fn sym_exec_stmts(
                 }
                 Stmt::Return { expr, .. } => {
                     if let Some(e) = expr {
-                        for (mut p_env, val, rel_var) in sym_eval_sexpr(e, cur, enums) {
-                            p_env.set("result", val.clone());
+                        for (mut p_env, val, rel_var, lin) in
+                            sym_eval_sexpr(artifact, e, cur, enums, contracts)
+                        {
+                            p_env.set_with_linear("result", val.clone(), lin);
                             if let Some(src) = rel_var {
                                 p_env.add_diff("result", &src, 0);
                                 p_env.add_diff(&src, "result", 0);
@@ -2560,7 +3115,9 @@ fn sym_exec_stmts(
                         Cond::Is { .. } => (cur.clone(), cur.clone()),
                     };
                     if !t_env.unsat {
-                        for (end_env, ret) in sym_exec_stmts(then_body, t_env, enums) {
+                        for (end_env, ret) in
+                            sym_exec_stmts(artifact, then_body, t_env, enums, contracts)
+                        {
                             if ret.is_some() {
                                 returned.push((end_env, ret));
                             } else {
@@ -2570,7 +3127,9 @@ fn sym_exec_stmts(
                     }
                     if !e_env.unsat {
                         if let Some(eb) = else_body {
-                            for (end_env, ret) in sym_exec_stmts(eb, e_env, enums) {
+                            for (end_env, ret) in
+                                sym_exec_stmts(artifact, eb, e_env, enums, contracts)
+                            {
                                 if ret.is_some() {
                                     returned.push((end_env, ret));
                                 } else {
@@ -2585,7 +3144,9 @@ fn sym_exec_stmts(
                 Stmt::Match { arms, .. } => {
                     for arm in arms {
                         if let Some(b) = &arm.block {
-                            for (end_env, ret) in sym_exec_stmts(b, cur.clone(), enums) {
+                            for (end_env, ret) in
+                                sym_exec_stmts(artifact, b, cur.clone(), enums, contracts)
+                            {
                                 if ret.is_some() {
                                     returned.push((end_env, ret));
                                 } else {
@@ -2598,7 +3159,8 @@ fn sym_exec_stmts(
                     }
                 }
                 Stmt::Expr { expr, .. } => {
-                    for (p_env, val, _) in sym_eval_sexpr(expr, cur, enums) {
+                    for (p_env, val, _, _) in sym_eval_sexpr(artifact, expr, cur, enums, contracts)
+                    {
                         let _ = val;
                         next_active.push(p_env);
                     }
@@ -2614,12 +3176,105 @@ fn sym_exec_stmts(
     returned
 }
 
-/// Evaluate an `SExpr` symbolically, splitting on `if` expressions for path precision!
+/// Apply a verified callee contract (`requires` + proved `ensures`) at a call site.
+fn apply_callee_contract(
+    artifact: &CompilationArtifact,
+    callee_name: &str,
+    arg_values: &HashMap<String, Value>,
+    mut env: SymEnv,
+    enums: &HashSet<String>,
+    contracts: &HashMap<String, FunctionContract>,
+) -> Result<(SymEnv, SymVal, Option<String>, Option<LinearForm>), String> {
+    let Some(contract) = contracts.get(callee_name) else {
+        return Err(format!("call '{callee_name}' has no verified proof contract"));
+    };
+
+    let mut subst: HashMap<String, Value> = HashMap::new();
+    for p in &contract.params {
+        if let Some(v) = arg_values.get(p) {
+            subst.insert(p.clone(), v.clone());
+        }
+    }
+
+    // Soundness gate: every `requires` on the callee MUST be entailed by caller's `env`.
+    for req in &contract.requires {
+        let inst_req = substitute_proof_expr(req, &subst, enums);
+        if check_proof_expr(&env, &inst_req, enums) != Truth::AlwaysTrue {
+            return Err(format!(
+                "precondition of '{callee_name}' not established at call site"
+            ));
+        }
+    }
+
+    // Allocate fresh symbolic return variable typed by callee output signature (if declared).
+    let res_var = env.fresh_call_var();
+    let initial_sv = artifact
+        .hir
+        .executable_defs
+        .iter()
+        .find(|e| e.name == callee_name)
+        .and_then(|e| e.output_type.as_ref())
+        .map(|ty| sym_val_for_type(artifact, ty))
+        .unwrap_or_else(|| SymVal::Int(IntInterval::unbounded()));
+    env.set(res_var.clone(), initial_sv);
+
+    subst.insert("result".to_string(), Value::Symbol(res_var.clone()));
+
+    let mut result_linear: Option<LinearForm> = None;
+    for ens in &contract.ensures {
+        let inst_ens = substitute_proof_expr(ens, &subst, enums);
+        env = assume_proof_expr(&env, &inst_ens, true, enums);
+
+        // If `ens` asserts an exact equality `result == <linear_expr>`, record it in `affine_defs`!
+        let val = proof_expr_to_value(&inst_ens, enums);
+        if let Value::Expr(box_e) = &val
+            && let ValueExpr::Binary(BinaryOp::Eq, l, r) = box_e.as_ref()
+        {
+            if var_name_of_value(l, enums).as_deref() == Some(res_var.as_str()) {
+                if let Some(lf) = eval_linear_value(&env, r, enums) {
+                    if let Some(iv) = env.eval_linear_interval(&lf)
+                        && let Some(SymVal::Int(cur_iv)) = env.get(&res_var).cloned()
+                    {
+                        let tightened = cur_iv.intersect(iv);
+                        env.vars.insert(res_var.clone(), SymVal::Int(tightened));
+                    }
+                    result_linear = Some(lf);
+                }
+            } else if var_name_of_value(r, enums).as_deref() == Some(res_var.as_str())
+                && let Some(lf) = eval_linear_value(&env, l, enums)
+            {
+                if let Some(iv) = env.eval_linear_interval(&lf)
+                    && let Some(SymVal::Int(cur_iv)) = env.get(&res_var).cloned()
+                {
+                    let tightened = cur_iv.intersect(iv);
+                    env.vars.insert(res_var.clone(), SymVal::Int(tightened));
+                }
+                result_linear = Some(lf);
+            }
+        }
+    }
+
+    if let Some(ref lf) = result_linear
+        && !lf.terms.contains_key(&res_var)
+    {
+        env.affine_defs.insert(res_var.clone(), lf.clone());
+    }
+    let sv = env
+        .get(&res_var)
+        .cloned()
+        .unwrap_or_else(|| SymVal::Unknown(format!("call '{callee_name}'")));
+    let final_lin = result_linear.or_else(|| env.linear_of_var(&res_var));
+    Ok((env, sv, Some(res_var), final_lin))
+}
+
+/// Evaluate an `SExpr` symbolically, splitting on `if` expressions and composing callee contracts!
 fn sym_eval_sexpr(
+    artifact: &CompilationArtifact,
     expr: &SExpr,
     env: SymEnv,
     enums: &HashSet<String>,
-) -> Vec<(SymEnv, SymVal, Option<String>)> {
+    contracts: &HashMap<String, FunctionContract>,
+) -> Vec<(SymEnv, SymVal, Option<String>, Option<LinearForm>)> {
     match expr {
         SExpr::If {
             cond,
@@ -2636,28 +3291,47 @@ fn sym_eval_sexpr(
             };
             let mut out = Vec::new();
             if !t_env.unsat {
-                out.extend(sym_eval_sexpr(then_expr, t_env, enums));
+                out.extend(sym_eval_sexpr(artifact, then_expr, t_env, enums, contracts));
             }
             if !e_env.unsat {
-                out.extend(sym_eval_sexpr(else_expr, e_env, enums));
+                out.extend(sym_eval_sexpr(artifact, else_expr, e_env, enums, contracts));
             }
             out
         }
-        SExpr::Call { module, name, .. } => {
+        SExpr::Call { module, name, args } => {
+            if module.is_none() && contracts.contains_key(name) {
+                let mut arg_vals = HashMap::new();
+                for (k, a_expr) in args {
+                    if let Some(v) = sexpr_to_value(a_expr) {
+                        arg_vals.insert(k.clone(), v);
+                    }
+                }
+                match apply_callee_contract(artifact, name, &arg_vals, env.clone(), enums, contracts)
+                {
+                    Ok(res) => return vec![res],
+                    Err(reason) => return vec![(env, SymVal::Unknown(reason), None, None)],
+                }
+            }
             let src = match module {
                 Some(m) => format!("external capability '{m}.{name}'"),
                 None => format!("call '{name}'"),
             };
-            vec![(env, SymVal::Unknown(src), None)]
+            vec![(env, SymVal::Unknown(src), None, None)]
         }
-        SExpr::Question(inner) => sym_eval_sexpr(inner, env, enums),
+        SExpr::Question(inner) => sym_eval_sexpr(artifact, inner, env, enums, contracts),
         _ => {
             if let Some(v) = sexpr_to_value(expr) {
                 let rel = var_name_of_value(&v, enums);
                 let sv = eval_sym_value(&env, &v, enums);
-                vec![(env, sv, rel)]
+                let lin = eval_linear_value(&env, &v, enums);
+                vec![(env, sv, rel, lin)]
             } else {
-                vec![(env, SymVal::Unknown("complex expression".to_string()), None)]
+                vec![(
+                    env,
+                    SymVal::Unknown("complex expression".to_string()),
+                    None,
+                    None,
+                )]
             }
         }
     }
@@ -2703,6 +3377,7 @@ fn sym_exec_mir(
     func: &MirFunction,
     env: SymEnv,
     enums: &HashSet<String>,
+    contracts: &HashMap<String, FunctionContract>,
 ) -> Vec<(SymEnv, Option<SymVal>)> {
     let mut paths = vec![(env, None)];
     let mir_by_name: HashMap<&str, &MirFunction> = artifact
@@ -2737,7 +3412,8 @@ fn sym_exec_mir(
                                 for (mut p_env, sv, rel) in
                                     sym_eval_value_split(&val_ast, cur_env, enums)
                                 {
-                                    p_env.set("result", sv.clone());
+                                    let lin = eval_linear_value(&p_env, &val_ast, enums);
+                                    p_env.set_with_linear("result", sv.clone(), lin);
                                     if let Some(src) = rel {
                                         p_env.add_diff("result", &src, 0);
                                         p_env.add_diff(&src, "result", 0);
@@ -2751,20 +3427,32 @@ fn sym_exec_mir(
                             let mut next_env = cur_env.clone();
                             if let Some(fields) = args.get("fields").and_then(JsonValue::as_object)
                             {
-                                // Evaluate all RHS expressions against pre-step `cur_env`!
+                                // Evaluate all RHS expressions & affine linear forms against pre-step `cur_env`!
                                 let mut evaluated = Vec::new();
                                 for (k, v_json) in fields {
                                     if let Some(v_ast) = json_to_value(v_json) {
-                                        evaluated.push((
-                                            k.clone(),
-                                            eval_sym_value(&cur_env, &v_ast, enums),
-                                        ));
+                                        let lin = eval_linear_value(&cur_env, &v_ast, enums);
+                                        let mut sv = eval_sym_value(&cur_env, &v_ast, enums);
+                                        // Tighten interval from exact linear form if sharper (e.g., `balance - amount` with `amount <= balance`)!
+                                        if let Some(ref lf) = lin
+                                            && let Some(iv) = cur_env.eval_linear_interval(lf)
+                                        {
+                                            sv = match sv {
+                                                SymVal::Int(old_iv) => {
+                                                    SymVal::Int(old_iv.intersect(iv))
+                                                }
+                                                _ => SymVal::Int(iv),
+                                            };
+                                        }
+                                        evaluated.push((k.clone(), sv, lin));
                                     } else {
-                                        evaluated.push((k.clone(), SymVal::from_json(v_json)));
+                                        let sv = SymVal::from_json(v_json);
+                                        let lin = sv.as_exact_int().map(LinearForm::constant);
+                                        evaluated.push((k.clone(), sv, lin));
                                     }
                                 }
-                                for (k, sv) in evaluated {
-                                    next_env.set(k, sv);
+                                for (k, sv, lin) in evaluated {
+                                    next_env.set_with_linear(k, sv, lin);
                                 }
                             }
                             next_paths.push((next_env, cur_res));
@@ -2772,8 +3460,43 @@ fn sym_exec_mir(
                             .as_deref()
                             .is_some_and(|m| m.eq_ignore_ascii_case("call"))
                         {
-                            if let Some(callee) = mir_by_name.get(op.as_str()) {
-                                next_paths.extend(sym_exec_mir(artifact, callee, cur_env, enums));
+                            // Prefer verified contract summary when present; otherwise inline MIR callee.
+                            if contracts.contains_key(op) {
+                                let mut arg_vals = HashMap::new();
+                                if let Some(obj) = args.as_object() {
+                                    for (k, v) in obj {
+                                        if let Some(val) = json_to_value(v) {
+                                            arg_vals.insert(k.clone(), val);
+                                        }
+                                    }
+                                }
+                                match apply_callee_contract(
+                                    artifact,
+                                    op,
+                                    &arg_vals,
+                                    cur_env.clone(),
+                                    enums,
+                                    contracts,
+                                ) {
+                                    Ok((mut next_env, sv, rel, lin)) => {
+                                        next_env.set_with_linear("result", sv.clone(), lin);
+                                        if let Some(src) = rel {
+                                            next_env.add_diff("result", &src, 0);
+                                            next_env.add_diff(&src, "result", 0);
+                                        }
+                                        next_paths.push((next_env, Some(sv)));
+                                    }
+                                    Err(reason) => {
+                                        let mut next_env = cur_env;
+                                        let unk = SymVal::Unknown(reason);
+                                        next_env.set("result", unk.clone());
+                                        next_paths.push((next_env, Some(unk)));
+                                    }
+                                }
+                            } else if let Some(callee) = mir_by_name.get(op.as_str()) {
+                                next_paths.extend(sym_exec_mir(
+                                    artifact, callee, cur_env, enums, contracts,
+                                ));
                             } else {
                                 next_paths
                                     .push((cur_env, Some(SymVal::Unknown(format!("call '{op}'")))))
@@ -2809,13 +3532,14 @@ fn sym_exec_mir(
                         if !t_env.unsat
                             && let Some(tf) = mir_by_name.get(then_target.as_str())
                         {
-                            next_paths.extend(sym_exec_mir(artifact, tf, t_env, enums));
+                            next_paths.extend(sym_exec_mir(artifact, tf, t_env, enums, contracts));
                         }
                         if !e_env.unsat {
                             if let Some(et) = else_target
                                 && let Some(ef) = mir_by_name.get(et.as_str())
                             {
-                                next_paths.extend(sym_exec_mir(artifact, ef, e_env, enums));
+                                next_paths
+                                    .extend(sym_exec_mir(artifact, ef, e_env, enums, contracts));
                             } else {
                                 next_paths.push((e_env, cur_res));
                             }
@@ -2840,7 +3564,9 @@ fn sym_exec_mir(
                                     && let MirMatchTarget::Target(tn) = &case.then_target
                                     && let Some(tf) = mir_by_name.get(tn.as_str())
                                 {
-                                    next_paths.extend(sym_exec_mir(artifact, tf, case_env, enums));
+                                    next_paths.extend(sym_exec_mir(
+                                        artifact, tf, case_env, enums, contracts,
+                                    ));
                                 }
                             }
                         }
@@ -2848,7 +3574,13 @@ fn sym_exec_mir(
                             && let MirMatchTarget::Target(dn) = default_target
                             && let Some(df) = mir_by_name.get(dn.as_str())
                         {
-                            next_paths.extend(sym_exec_mir(artifact, df, default_env, enums));
+                            next_paths.extend(sym_exec_mir(
+                                artifact,
+                                df,
+                                default_env,
+                                enums,
+                                contracts,
+                            ));
                         }
                     }
                     MirInst::UsingEnter { .. } | MirInst::UsingExit { .. } => {
@@ -2989,13 +3721,21 @@ fn json_to_value(json: &JsonValue) -> Option<Value> {
 fn format_env_witness(env: &SymEnv, filter_keys: Option<&HashSet<String>>) -> String {
     let mut parts = Vec::new();
     for (k, v) in &env.vars {
+        if k.starts_with("__call_res_") {
+            continue;
+        }
         if let Some(allowed) = filter_keys
             && !allowed.contains(k)
         {
             continue;
         }
+        let display_k = if let Some(rest) = k.strip_prefix("__old__") {
+            format!("old.{rest}")
+        } else {
+            k.clone()
+        };
         let s = match v {
-            SymVal::Int(iv) if iv.min == iv.max => format!("{k} = {}", iv.min),
+            SymVal::Int(iv) if iv.min == iv.max => format!("{display_k} = {}", iv.min),
             SymVal::Int(iv) => {
                 // Pick a concrete sample value inside the interval (prefer boundary 0, min, max, or 1).
                 let sample = if iv.min > INT_MIN {
@@ -3006,22 +3746,22 @@ fn format_env_witness(env: &SymEnv, filter_keys: Option<&HashSet<String>>) -> St
                     0
                 };
                 format!(
-                    "{k} = {sample} (in [{}..{}])",
+                    "{display_k} = {sample} (in [{}..{}])",
                     fmt_bound(iv.min),
                     fmt_bound(iv.max)
                 )
             }
-            SymVal::Bool(Some(b)) => format!("{k} = {b}"),
-            SymVal::Bool(None) => format!("{k} = false"),
+            SymVal::Bool(Some(b)) => format!("{display_k} = {b}"),
+            SymVal::Bool(None) => format!("{display_k} = false"),
             SymVal::Enum(set) => {
                 let first = set.iter().next().cloned().unwrap_or_default();
-                format!("{k} = {first}")
+                format!("{display_k} = {first}")
             }
-            SymVal::Str(StrDom::Exact(s)) => format!("{k} = \"{s}\""),
-            SymVal::Str(StrDom::NonEmpty) => format!("{k} = \"x\""),
-            SymVal::Str(StrDom::Any) => format!("{k} = \"\""),
-            SymVal::Null => format!("{k} = null"),
-            SymVal::Unknown(u) => format!("{k} = <{u}>"),
+            SymVal::Str(StrDom::Exact(s)) => format!("{display_k} = \"{s}\""),
+            SymVal::Str(StrDom::NonEmpty) => format!("{display_k} = \"x\""),
+            SymVal::Str(StrDom::Any) => format!("{display_k} = \"\""),
+            SymVal::Null => format!("{display_k} = null"),
+            SymVal::Unknown(u) => format!("{display_k} = <{u}>"),
         };
         parts.push(s);
     }
@@ -3043,9 +3783,12 @@ fn verify_invariant(
     target: &TargetKind<'_>,
     expr: &ProofExpr,
     source: &str,
+    state_invariants: &[&ProofExpr],
+    contracts: &HashMap<String, FunctionContract>,
 ) -> ClauseReport {
     let label = format!("invariant {source}");
     let enums = collect_all_enum_variants(artifact);
+    let is_relational = proof_expr_has_old(expr);
 
     match target {
         TargetKind::Store(store, mir_store) => {
@@ -3055,10 +3798,11 @@ fn verify_invariant(
                     status: ClauseStatus::Error {
                         reason: format!("compiled store '{}' not found in MIR", store.name),
                     },
+                    span: None,
                 };
             };
 
-            // 1. Check initial state satisfies invariant.
+            // 1. Check initial state satisfies invariant (with old.field == field for relational invariants).
             let mut init_env = SymEnv::new();
             for field in &mir_store.fields {
                 let sv = if find_enum(artifact, &field.type_name).is_some()
@@ -3072,6 +3816,9 @@ fn verify_invariant(
                 };
                 init_env.set(field.name.clone(), sv);
             }
+            if is_relational {
+                init_env.snapshot_old_vars();
+            }
             match check_proof_expr(&init_env, expr, &enums) {
                 Truth::AlwaysTrue => {}
                 Truth::AlwaysFalse => {
@@ -3084,6 +3831,7 @@ fn verify_invariant(
                                 format_env_witness(&init_env, None)
                             ),
                         },
+                        span: None,
                     };
                 }
                 Truth::Unknown(reason) => {
@@ -3097,12 +3845,13 @@ fn verify_invariant(
                                 )
                             }),
                         },
+                        span: None,
                     };
                 }
             }
 
-            // 2. Inductive step: for EVERY mutation on this store, assume invariant on pre-state
-            //    and prove post-state preserves invariant across all feasible paths!
+            // 2. Inductive step: for EVERY mutation on this store, assume 1-state invariants on
+            //    pre-state, snapshot pre-state into `__old__*`, and prove post-state preserves `expr`!
             let store_mutations: Vec<&MirFunction> = artifact
                 .mir
                 .functions
@@ -3135,13 +3884,21 @@ fn verify_invariant(
                         bind_param_into_env(artifact, &mut pre_env, &param.name, &param.type_ref);
                     }
                 }
-                // Assume the invariant holds in the pre-state (inductive hypothesis).
-                let pre_env = assume_proof_expr(&pre_env, expr, true, &enums);
+                // Assume 1-state invariants as inductive hypotheses on the pre-state.
+                if !is_relational {
+                    pre_env = assume_proof_expr(&pre_env, expr, true, &enums);
+                }
+                for inv in state_invariants {
+                    pre_env = assume_proof_expr(&pre_env, inv, true, &enums);
+                }
 
-                // Split finite lifecycle enum states so state-dependent invariants are precise.
+                // Split finite lifecycle enum states so state-dependent & relational invariants are precise.
                 let start_envs = split_enum_fields(pre_env, &store.fields, artifact);
-                for start_env in start_envs {
-                    let post_paths = sym_exec_mir(artifact, mut_fn, start_env, &enums);
+                for mut start_env in start_envs {
+                    if is_relational {
+                        start_env.snapshot_old_vars();
+                    }
+                    let post_paths = sym_exec_mir(artifact, mut_fn, start_env, &enums, contracts);
                     for (post_env, _) in post_paths {
                         match check_proof_expr(&post_env, expr, &enums) {
                             Truth::AlwaysTrue => {}
@@ -3155,10 +3912,10 @@ fn verify_invariant(
                                             format_env_witness(&post_env, None)
                                         ),
                                     },
+                                    span: None,
                                 };
                             }
                             Truth::Unknown(reason) => {
-                                // Check if a boundary witness actually violates the invariant!
                                 if let Some(witness) =
                                     try_find_counterexample(&post_env, expr, &enums)
                                 {
@@ -3170,6 +3927,7 @@ fn verify_invariant(
                                                 mut_fn.name
                                             ),
                                         },
+                                        span: None,
                                     };
                                 }
                                 return ClauseReport {
@@ -3183,6 +3941,7 @@ fn verify_invariant(
                                             )
                                         }),
                                     },
+                                    span: None,
                                 };
                             }
                         }
@@ -3193,12 +3952,21 @@ fn verify_invariant(
             ClauseReport {
                 clause: label,
                 status: ClauseStatus::Proved {
-                    detail: format!(
-                        "holds in initial state and inductively across all {} mutation(s) on '{}'",
-                        store_mutations.len(),
-                        store.name
-                    ),
+                    detail: if is_relational {
+                        format!(
+                            "relational transition invariant verified across all {} mutation(s) on '{}'",
+                            store_mutations.len(),
+                            store.name
+                        )
+                    } else {
+                        format!(
+                            "holds in initial state and inductively across all {} mutation(s) on '{}'",
+                            store_mutations.len(),
+                            store.name
+                        )
+                    },
                 },
+                span: None,
             }
         }
         TargetKind::Struct(st) => {
@@ -3227,6 +3995,7 @@ fn verify_invariant(
                                     format_env_witness(&env, None)
                                 ),
                             },
+                            span: None,
                         };
                     }
                     Truth::Unknown(reason) => {
@@ -3240,6 +4009,7 @@ fn verify_invariant(
                                     )
                                 }),
                             },
+                            span: None,
                         };
                     }
                 }
@@ -3253,6 +4023,7 @@ fn verify_invariant(
                         st.name
                     ),
                 },
+                span: None,
             }
         }
         _ => ClauseReport {
@@ -3260,6 +4031,7 @@ fn verify_invariant(
             status: ClauseStatus::Error {
                 reason: "invariant requires a state store or struct target".to_string(),
             },
+            span: None,
         },
     }
 }
@@ -3396,6 +4168,7 @@ fn verify_ensures(
     requires: &[&ProofExpr],
     expr: &ProofExpr,
     source: &str,
+    contracts: &HashMap<String, FunctionContract>,
 ) -> ClauseReport {
     let label = format!("ensures {source}");
     let TargetKind::Executable(hir_fn, mir_fn) = target else {
@@ -3405,24 +4178,30 @@ fn verify_ensures(
                 reason: "ensures requires an executable target (query, mutation, task, iterator)"
                     .to_string(),
             },
+            span: None,
         };
     };
 
     let enums = collect_all_enum_variants(artifact);
     let mut pre_env = SymEnv::new();
 
-    // If bound to a store, bind store fields symbolically too.
-    if let Some(store_name) = &hir_fn.store
-        && let Some(store) = artifact.ast.definitions.iter().find_map(|d| match d {
-            Definition::Store(s) if s.name == *store_name => Some(s),
+    // If bound to a store, bind store fields symbolically (respecting `from_states` guards).
+    let store_def = hir_fn.store.as_deref().and_then(|store_name| {
+        artifact.ast.definitions.iter().find_map(|d| match d {
+            Definition::Store(s) if s.name == store_name => Some(s),
             _ => None,
         })
-    {
+    });
+    if let Some(store) = store_def {
         for field in &store.fields {
-            pre_env.set(
-                field.name.clone(),
-                sym_val_for_type(artifact, &field.type_ref),
-            );
+            let mut sv = sym_val_for_type(artifact, &field.type_ref);
+            if let Some(mf) = mir_fn
+                && let Some(allowed_states) = mf.from_states.get(&field.name)
+                && !allowed_states.is_empty()
+            {
+                sv = SymVal::Enum(allowed_states.iter().cloned().collect());
+            }
+            pre_env.set(field.name.clone(), sv);
         }
     }
 
@@ -3436,18 +4215,38 @@ fn verify_ensures(
         pre_env = assume_proof_expr(&pre_env, req, true, &enums);
     }
 
-    let exit_paths = if !hir_fn.statements.is_empty() {
-        sym_exec_stmts(&hir_fn.statements, pre_env, &enums)
-    } else if let Some(mf) = mir_fn {
-        sym_exec_mir(artifact, mf, pre_env, &enums)
+    let start_envs = if let Some(store) = store_def {
+        split_enum_fields(pre_env, &store.fields, artifact)
     } else {
-        return ClauseReport {
-            clause: label,
-            status: ClauseStatus::Error {
-                reason: format!("executable '{}' has no analyzable body", hir_fn.name),
-            },
-        };
+        vec![pre_env]
     };
+
+    let mut exit_paths = Vec::new();
+    for mut start_env in start_envs {
+        // Snapshot pre-state into `__old__*` so `ensures` can refer to `old.field` / `old(expr)`!
+        if proof_expr_has_old(expr) || store_def.is_some() {
+            start_env.snapshot_old_vars();
+        }
+        if !hir_fn.statements.is_empty() {
+            exit_paths.extend(sym_exec_stmts(
+                artifact,
+                &hir_fn.statements,
+                start_env,
+                &enums,
+                contracts,
+            ));
+        } else if let Some(mf) = mir_fn {
+            exit_paths.extend(sym_exec_mir(artifact, mf, start_env, &enums, contracts));
+        } else {
+            return ClauseReport {
+                clause: label,
+                status: ClauseStatus::Error {
+                    reason: format!("executable '{}' has no analyzable body", hir_fn.name),
+                },
+                span: None,
+            };
+        }
+    }
 
     let mut checked_paths = 0usize;
     for (end_env, _) in exit_paths {
@@ -3467,6 +4266,7 @@ fn verify_ensures(
                             format_env_witness(&end_env, None)
                         ),
                     },
+                    span: None,
                 };
             }
             Truth::Unknown(reason) => {
@@ -3479,6 +4279,7 @@ fn verify_ensures(
                                 hir_fn.name
                             ),
                         },
+                        span: None,
                     };
                 }
                 return ClauseReport {
@@ -3492,6 +4293,7 @@ fn verify_ensures(
                             )
                         }),
                     },
+                    span: None,
                 };
             }
         }
@@ -3502,6 +4304,7 @@ fn verify_ensures(
         status: ClauseStatus::Proved {
             detail: format!("verified across {checked_paths} symbolic execution path(s)"),
         },
+        span: None,
     }
 }
 
@@ -3520,7 +4323,11 @@ fn try_find_counterexample(
     // Try two candidate concrete environments: lower-bound corner & upper-bound corner.
     for pick_high in [false, true] {
         let mut concrete = SymEnv::new();
+        // 1. Assign base (non-affine-derived) variables first.
         for (k, v) in &env.vars {
+            if env.affine_defs.contains_key(k) {
+                continue;
+            }
             let cv = match v {
                 SymVal::Int(iv) => {
                     let pt = if pick_high {
@@ -3560,7 +4367,36 @@ fn try_find_counterexample(
             };
             concrete.set(k.clone(), cv);
         }
-        // Verify candidate respects all difference constraints in `env`!
+        // 2. Compute affine-derived variables directly from their exact linear formulas!
+        let mut affine_ok = true;
+        for (k, lf) in &env.affine_defs {
+            let mut sum = lf.constant;
+            let mut all_present = true;
+            for (var, &coeff) in &lf.terms {
+                if let Some(v) = concrete.get(var).and_then(SymVal::as_exact_int) {
+                    sum = sum.saturating_add(v.saturating_mul(coeff));
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if !all_present {
+                affine_ok = false;
+                break;
+            }
+            // Ensure derived concrete value stays inside its symbolic interval.
+            if let Some(SymVal::Int(iv)) = env.vars.get(k)
+                && (sum < iv.min || sum > iv.max)
+            {
+                affine_ok = false;
+                break;
+            }
+            concrete.set(k.clone(), SymVal::Int(IntInterval::exact(sum)));
+        }
+        if !affine_ok {
+            continue;
+        }
+        // 3. Verify candidate respects all difference constraints in `env`!
         let respects_diffs = env.diffs.iter().all(|((a, b), &c)| {
             match (
                 concrete.get(a).and_then(SymVal::as_exact_int),
@@ -3772,5 +4608,176 @@ proof PriceAlwaysPositive on RemotePrice {
             "expected honest Unprovable diagnostic, got: {:?}",
             report.proofs[0]
         );
+    }
+
+    #[test]
+    fn proves_relational_old_conservation_monotonicity_and_terminal_preservation() {
+        let src = r#"
+enum DealStatus { Open, Settled }
+
+state_machine DealFlow on DealStatus {
+    transition Open -> Settled
+    terminal Settled
+}
+
+state EscrowAccount {
+    status: DealStatus = Open
+    balance: Int = 100
+    escrow: Int = 0
+}
+
+mutation Lock($amount: Int) on EscrowAccount {
+    assert $amount > 0
+    assert $amount <= $balance
+    apply {
+        balance: $balance - $amount,
+        escrow: $escrow + $amount
+    }
+}
+
+mutation Release($amount: Int) on EscrowAccount {
+    assert $amount > 0
+    assert $amount <= $escrow
+    apply {
+        balance: $balance + $amount,
+        escrow: $escrow - $amount
+    }
+}
+
+mutation Settle on EscrowAccount {
+    transition $status -> Settled
+}
+
+proof EscrowSafety on EscrowAccount {
+    invariant balance >= 0
+    invariant escrow >= 0
+    invariant balance + escrow == old(balance + escrow)
+    invariant old.status == Settled => status == Settled
+}
+
+proof LockContract on Lock {
+    ensures balance < old.balance
+    ensures escrow == old(escrow) + $amount
+    ensures balance + escrow == old(balance + escrow)
+}
+
+proof BrokenMonotonic on EscrowAccount {
+    invariant balance >= old.balance
+}
+"#;
+        let artifact = compile(src).expect("should compile");
+        let report = verify_program(&artifact, None);
+
+        let escrow = report
+            .proofs
+            .iter()
+            .find(|p| p.name == "EscrowSafety")
+            .expect("EscrowSafety");
+        assert!(escrow.passed, "EscrowSafety should pass: {escrow:#?}");
+        assert!(escrow.span.is_some(), "expected proof span");
+        assert!(escrow.clauses.iter().all(|c| c.span.is_some()));
+
+        let lock = report
+            .proofs
+            .iter()
+            .find(|p| p.name == "LockContract")
+            .expect("LockContract");
+        assert!(lock.passed, "LockContract should pass: {lock:#?}");
+
+        let broken = report
+            .proofs
+            .iter()
+            .find(|p| p.name == "BrokenMonotonic")
+            .expect("BrokenMonotonic");
+        assert!(
+            !broken.passed,
+            "BrokenMonotonic must fail because Lock decreases balance: {broken:#?}"
+        );
+        assert!(
+            matches!(&broken.clauses[0].status, ClauseStatus::Refuted { .. }),
+            "expected Refuted for BrokenMonotonic, got: {:?}",
+            broken.clauses[0]
+        );
+    }
+
+    #[test]
+    fn composes_verified_callee_contracts_and_rejects_unproved_preconditions() {
+        let src = r#"
+query Double(x: Int) on Any -> Int {
+    let out = x + x
+    return out
+}
+
+query QuadrupleSafe(n: Int) on Any -> Int {
+    assert n >= 1
+    let d = Double(x: n)
+    let q = Double(x: d)
+    return q
+}
+
+query QuadrupleUnsafe(n: Int) on Any -> Int {
+    let d = Double(x: n)
+    return d
+}
+
+proof QuadSafeContract on QuadrupleSafe {
+    ensures result >= 4
+    ensures result == n + n + n + n
+}
+
+proof DoubleContract on Double {
+    requires x >= 0
+    ensures result >= 0
+    ensures result == x + x
+}
+
+proof QuadUnsafeContract on QuadrupleUnsafe {
+    ensures result >= 0
+}
+"#;
+        let artifact = compile(src).expect("should compile");
+        // Even though QuadSafeContract appears BEFORE DoubleContract in source order,
+        // fixed-point multi-pass verification composes DoubleContract into QuadSafeContract!
+        let report = verify_program(&artifact, None);
+
+        let double_p = report
+            .proofs
+            .iter()
+            .find(|p| p.name == "DoubleContract")
+            .unwrap();
+        assert!(double_p.passed, "DoubleContract should pass: {double_p:#?}");
+
+        let quad_safe = report
+            .proofs
+            .iter()
+            .find(|p| p.name == "QuadSafeContract")
+            .unwrap();
+        assert!(
+            quad_safe.passed,
+            "QuadSafeContract should compose DoubleContract: {quad_safe:#?}"
+        );
+
+        let quad_unsafe = report
+            .proofs
+            .iter()
+            .find(|p| p.name == "QuadUnsafeContract")
+            .unwrap();
+        assert!(
+            !quad_unsafe.passed,
+            "QuadUnsafeContract must not assume DoubleContract without establishing x >= 0: {quad_unsafe:#?}"
+        );
+        assert!(
+            matches!(
+                &quad_unsafe.clauses[0].status,
+                ClauseStatus::Unprovable { reason } if reason.contains("precondition")
+            ),
+            "expected precondition Unprovable, got: {:?}",
+            quad_unsafe.clauses[0]
+        );
+
+        // Filtering to QuadSafeContract still succeeds because contracts are built across all proofs!
+        let filtered = verify_program(&artifact, Some("QuadSafeContract"));
+        assert!(filtered.passed, "filtered QuadSafeContract should pass: {filtered:#?}");
+        assert_eq!(filtered.total_proofs, 1);
     }
 }

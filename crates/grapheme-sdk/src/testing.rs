@@ -10,10 +10,11 @@ use std::time::Instant;
 
 use grapheme_artifact::{ExecutionOutcome, build_artifact_from_mir};
 use grapheme_compiler::ast::{
-    BinaryOp, CapRef, Cond, Definition, MatchPattern, SExpr, Stmt, TestDef, TestExpr,
-    TestMockOutcome, TestRunCall, TestStmt, UnaryOp, Value, ValueExpr,
+    BinaryOp, CapRef, Cond, Definition, MatchPattern, SExpr, ScalarKind, Stmt, TestDef, TestExpr,
+    TestForallBinding, TestForallDomain, TestMockOutcome, TestRunCall, TestStmt, TypeRef, UnaryOp,
+    Value, ValueExpr,
 };
-use grapheme_compiler::hir::HirExecutable;
+use grapheme_compiler::hir::{HirExecutable, HirExecutableKind};
 use grapheme_compiler::{CompilationArtifact, VerificationReport, verify_program};
 use grapheme_runtime::{
     CapabilityCall, CapabilityHost, HostCallError, MockRule, MockingCapabilityHost, PolicyGuard,
@@ -346,7 +347,365 @@ impl TestCtx<'_> {
                     Err(label)
                 }
             }
+            TestStmt::Forall {
+                bindings,
+                cases,
+                seed,
+                body,
+                ..
+            } => self.exec_forall(bindings, *cases, *seed, body),
+            TestStmt::Fuzz {
+                steps, seed, body, ..
+            } => self.exec_fuzz(*steps, *seed, body),
         }
+    }
+
+    fn exec_forall(
+        &mut self,
+        bindings: &[TestForallBinding],
+        cases: Option<usize>,
+        seed: Option<u64>,
+        body: &[TestStmt],
+    ) -> Result<(), String> {
+        let mut domains = Vec::with_capacity(bindings.len());
+        for b in bindings {
+            let dom = self.resolve_forall_domain(&b.domain)?;
+            domains.push((b.name.clone(), dom));
+        }
+        if domains.is_empty() {
+            return Ok(());
+        }
+
+        // Compute Cartesian product size to choose exhaustive vs deterministic sampling.
+        let mut total_combos: usize = 1;
+        for (_, dom) in &domains {
+            let sz = dom.len();
+            if sz == 0 {
+                return Err("forall domain is empty".to_string());
+            }
+            total_combos = total_combos.saturating_mul(sz);
+        }
+
+        let seed_val = seed.unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let mut rng = SplitMix64::new(seed_val);
+
+        let candidates: Vec<Vec<JsonValue>> = if cases.is_none() && total_combos <= 256 {
+            // Exhaustive Cartesian product for small domains.
+            let mut combos = vec![Vec::with_capacity(domains.len())];
+            for (_, dom) in &domains {
+                let all_vals = dom.all_values();
+                let mut next = Vec::with_capacity(combos.len() * all_vals.len());
+                for prefix in &combos {
+                    for v in &all_vals {
+                        let mut row = prefix.clone();
+                        row.push(v.clone());
+                        next.push(row);
+                    }
+                }
+                combos = next;
+            }
+            combos
+        } else {
+            let num_cases = cases.unwrap_or(64).max(1);
+            let mut samples = Vec::with_capacity(num_cases);
+            // Always probe boundary corners first (all-min, all-max, zero-if-in-range).
+            samples.push(domains.iter().map(|(_, d)| d.min_value()).collect());
+            if num_cases >= 2 {
+                samples.push(domains.iter().map(|(_, d)| d.max_value()).collect());
+            }
+            if num_cases >= 3 {
+                samples.push(domains.iter().map(|(_, d)| d.zero_or_min_value()).collect());
+            }
+            while samples.len() < num_cases {
+                samples.push(domains.iter().map(|(_, d)| d.sample(&mut rng)).collect());
+            }
+            samples
+        };
+
+        let saved_locals = self.locals.clone();
+        let saved_given = self.given_state.clone();
+        let saved_store_snap = self.snapshot_store_state();
+
+        for assignment in candidates {
+            if let Err(initial_err) = self.run_forall_case(
+                &domains,
+                &assignment,
+                body,
+                &saved_locals,
+                &saved_given,
+                saved_store_snap.as_ref(),
+            ) {
+                // Automatic shrinking toward simpler/smaller counterexample!
+                let mut best = assignment;
+                let mut best_err = initial_err;
+                let mut shrink_steps = 0usize;
+
+                'shrink: for _round in 0..64 {
+                    for idx in 0..domains.len() {
+                        let (_, ref dom) = domains[idx];
+                        for smaller in dom.shrink_candidates(&best[idx]) {
+                            let mut trial = best.clone();
+                            trial[idx] = smaller;
+                            if let Err(err) = self.run_forall_case(
+                                &domains,
+                                &trial,
+                                body,
+                                &saved_locals,
+                                &saved_given,
+                                saved_store_snap.as_ref(),
+                            ) {
+                                best = trial;
+                                best_err = err;
+                                shrink_steps += 1;
+                                continue 'shrink;
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                // Restore outer test state before returning failure.
+                self.restore_state(&saved_locals, &saved_given, saved_store_snap.as_ref());
+                let formatted_ce = domains
+                    .iter()
+                    .zip(best.iter())
+                    .map(|((name, _), val)| format!("{name} = {val}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "forall failed (minimal counterexample: {formatted_ce}; shrunk in {shrink_steps} step(s), seed {seed_val}): {best_err}"
+                ));
+            }
+        }
+
+        self.restore_state(&saved_locals, &saved_given, saved_store_snap.as_ref());
+        Ok(())
+    }
+
+    fn run_forall_case(
+        &mut self,
+        domains: &[(String, ResolvedDomain)],
+        assignment: &[JsonValue],
+        body: &[TestStmt],
+        saved_locals: &HashMap<String, JsonValue>,
+        saved_given: &Option<JsonValue>,
+        saved_store_snap: Option<&Map<String, JsonValue>>,
+    ) -> Result<(), String> {
+        self.restore_state(saved_locals, saved_given, saved_store_snap);
+        for ((name, _), val) in domains.iter().zip(assignment.iter()) {
+            self.locals.insert(name.clone(), val.clone());
+        }
+        for stmt in body {
+            self.exec_stmt(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn snapshot_store_state(&self) -> Option<Map<String, JsonValue>> {
+        if let TargetMode::Store(store_name) = &self.mode
+            && let Some(session) = self.store_session.as_ref()
+            && let Ok(JsonValue::Object(map)) = session.snapshot(store_name)
+        {
+            return Some(map);
+        }
+        None
+    }
+
+    fn restore_state(
+        &mut self,
+        saved_locals: &HashMap<String, JsonValue>,
+        saved_given: &Option<JsonValue>,
+        saved_store_snap: Option<&Map<String, JsonValue>>,
+    ) {
+        self.locals = saved_locals.clone();
+        self.given_state = saved_given.clone();
+        if let (TargetMode::Store(store_name), Some(map)) = (&self.mode, saved_store_snap)
+            && let Some(session) = self.store_session.as_mut()
+        {
+            let _ = session.hydrate_state(store_name, map);
+        }
+    }
+
+    fn resolve_forall_domain(&mut self, domain: &TestForallDomain) -> Result<ResolvedDomain, String> {
+        match domain {
+            TestForallDomain::IntRange {
+                start,
+                end,
+                inclusive,
+            } => {
+                let lo = self
+                    .eval_expr(start)?
+                    .as_i64()
+                    .ok_or_else(|| "forall range start must evaluate to Int".to_string())?;
+                let hi_raw = self
+                    .eval_expr(end)?
+                    .as_i64()
+                    .ok_or_else(|| "forall range end must evaluate to Int".to_string())?;
+                let hi = if *inclusive { hi_raw } else { hi_raw - 1 };
+                if lo > hi {
+                    return Err(format!(
+                        "forall Int range {lo}..{} is empty",
+                        if *inclusive {
+                            format!("={hi_raw}")
+                        } else {
+                            hi_raw.to_string()
+                        }
+                    ));
+                }
+                Ok(ResolvedDomain::IntRange { lo, hi })
+            }
+            TestForallDomain::Bool => Ok(ResolvedDomain::Values(vec![
+                JsonValue::Bool(false),
+                JsonValue::Bool(true),
+            ])),
+            TestForallDomain::Enum(name) => {
+                let def = self
+                    .compilation
+                    .ast
+                    .definitions
+                    .iter()
+                    .find_map(|d| match d {
+                        Definition::Enum(e) if e.name == *name => Some(e),
+                        _ => None,
+                    })
+                    .ok_or_else(|| format!("forall enum domain '{name}' not found"))?;
+                let vals = def
+                    .members
+                    .iter()
+                    .map(|m| JsonValue::String(m.clone()))
+                    .collect();
+                Ok(ResolvedDomain::Values(vals))
+            }
+            TestForallDomain::Values(exprs) => {
+                let mut vals = Vec::with_capacity(exprs.len());
+                for e in exprs {
+                    vals.push(self.eval_expr(e)?);
+                }
+                Ok(ResolvedDomain::Values(vals))
+            }
+        }
+    }
+
+    fn exec_fuzz(
+        &mut self,
+        steps: usize,
+        seed: Option<u64>,
+        body: &[TestStmt],
+    ) -> Result<(), String> {
+        let store_name = match &self.mode {
+            TargetMode::Store(name) => name.clone(),
+            _ => {
+                return Err(
+                    "fuzz requires a state store target (`test Name on Store`)".to_string(),
+                );
+            }
+        };
+
+        let mutations: Vec<&HirExecutable> = self
+            .compilation
+            .hir
+            .executable_defs
+            .iter()
+            .filter(|e| {
+                e.store.as_deref() == Some(store_name.as_str())
+                    && matches!(e.kind, HirExecutableKind::Mutation)
+            })
+            .collect();
+        if mutations.is_empty() {
+            return Err(format!(
+                "fuzz found no mutations targeting store '{store_name}'"
+            ));
+        }
+
+        let seed_val = seed.unwrap_or(0x5EED_F022_1234_5678);
+        let mut rng = SplitMix64::new(seed_val);
+        let mut trace: Vec<String> = Vec::new();
+
+        // Check body invariants on initial state (step 0) before any mutation runs.
+        for stmt in body {
+            if let Err(err) = self.exec_stmt(stmt) {
+                return Err(format!(
+                    "fuzz failed on initial state (step 0, seed {seed_val}): {err}"
+                ));
+            }
+        }
+
+        for step in 1..=steps {
+            let mut committed_step: Option<String> = None;
+            // Try up to 8 random argument draws across shuffled mutations before concluding
+            // the store is in a terminal state (guards on numeric params may reject some draws).
+            'attempt: for _attempt in 0..8 {
+                let mut order: Vec<usize> = (0..mutations.len()).collect();
+                for i in (1..order.len()).rev() {
+                    let j = rng.gen_usize(i + 1);
+                    order.swap(i, j);
+                }
+
+                for idx in order {
+                    let mut_fn = mutations[idx];
+                    let mut args_map = Map::new();
+                    let mut arg_parts = Vec::new();
+                    for param in &mut_fn.params {
+                        let val = synth_fuzz_value(&param.type_ref, self.compilation, &mut rng);
+                        arg_parts.push(format!("{}: {val}", param.name));
+                        args_map.insert(param.name.clone(), val);
+                    }
+                    let args_opt = if args_map.is_empty() {
+                        None
+                    } else {
+                        Some(JsonValue::Object(args_map))
+                    };
+
+                    let mut base_host = self.make_base_host();
+                    let mut mock_host = MockingCapabilityHost::new(
+                        base_host.as_mut(),
+                        self.mock_rules.clone(),
+                        Arc::clone(&self.recorded_calls),
+                    );
+                    let mut opts = self.engine.runtime_options.clone();
+                    opts.policy_guard = self.test_policy_guard();
+
+                    let session = self
+                        .store_session
+                        .as_mut()
+                        .ok_or_else(|| "missing store session".to_string())?;
+                    if session
+                        .invoke(&mut_fn.name, args_opt, opts, &mut mock_host)
+                        .is_ok()
+                    {
+                        let label = if arg_parts.is_empty() {
+                            mut_fn.name.clone()
+                        } else {
+                            format!("{}({})", mut_fn.name, arg_parts.join(", "))
+                        };
+                        committed_step = Some(label);
+                        break 'attempt;
+                    }
+                }
+            }
+
+            let Some(step_label) = committed_step else {
+                // Reached a terminal/dead state where every mutation refused; walk ends cleanly.
+                break;
+            };
+            trace.push(step_label);
+
+            for stmt in body {
+                if let Err(err) = self.exec_stmt(stmt) {
+                    let formatted_trace = trace
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| format!("  {}. {s}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Err(format!(
+                        "fuzz failed at step {step} (seed {seed_val}): {err}\ntrace:\n{formatted_trace}"
+                    ));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn exec_run_call(&mut self, call: &TestRunCall) -> Result<ExecOutcome, String> {
@@ -1201,6 +1560,206 @@ fn num_binop(
         Ok(JsonValue::from(ff(x, y)))
     } else {
         Err("numeric overflow".to_string())
+    }
+}
+
+// ── Property-Based (`forall`) & State-Machine (`fuzz`) Helpers ──
+
+/// Deterministic, zero-dependency, wasm32-compatible PRNG (SplitMix64).
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_add(0x9E37_79B9_7F4A_7C15))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn gen_usize(&mut self, upper_exclusive: usize) -> usize {
+        if upper_exclusive <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper_exclusive
+    }
+
+    fn gen_range_i64(&mut self, lo: i64, hi_inclusive: i64) -> i64 {
+        if lo >= hi_inclusive {
+            return lo;
+        }
+        let span = (hi_inclusive as i128 - lo as i128 + 1) as u128;
+        let offset = (self.next_u64() as u128) % span;
+        (lo as i128 + offset as i128) as i64
+    }
+}
+
+enum ResolvedDomain {
+    IntRange { lo: i64, hi: i64 },
+    Values(Vec<JsonValue>),
+}
+
+impl ResolvedDomain {
+    fn len(&self) -> usize {
+        match self {
+            Self::IntRange { lo, hi } => {
+                if lo > hi {
+                    0
+                } else {
+                    let span = (*hi as i128) - (*lo as i128) + 1;
+                    usize::try_from(span).unwrap_or(usize::MAX)
+                }
+            }
+            Self::Values(v) => v.len(),
+        }
+    }
+
+    fn all_values(&self) -> Vec<JsonValue> {
+        match self {
+            Self::IntRange { lo, hi } => (*lo..=*hi).map(JsonValue::from).collect(),
+            Self::Values(v) => v.clone(),
+        }
+    }
+
+    fn min_value(&self) -> JsonValue {
+        match self {
+            Self::IntRange { lo, .. } => JsonValue::from(*lo),
+            Self::Values(v) => v.first().cloned().unwrap_or(JsonValue::Null),
+        }
+    }
+
+    fn max_value(&self) -> JsonValue {
+        match self {
+            Self::IntRange { hi, .. } => JsonValue::from(*hi),
+            Self::Values(v) => v.last().cloned().unwrap_or(JsonValue::Null),
+        }
+    }
+
+    fn zero_or_min_value(&self) -> JsonValue {
+        match self {
+            Self::IntRange { lo, hi } => {
+                if *lo <= 0 && 0 <= *hi {
+                    JsonValue::from(0i64)
+                } else {
+                    JsonValue::from(*lo)
+                }
+            }
+            Self::Values(v) => v.first().cloned().unwrap_or(JsonValue::Null),
+        }
+    }
+
+    fn sample(&self, rng: &mut SplitMix64) -> JsonValue {
+        match self {
+            Self::IntRange { lo, hi } => JsonValue::from(rng.gen_range_i64(*lo, *hi)),
+            Self::Values(v) => {
+                let idx = rng.gen_usize(v.len());
+                v[idx].clone()
+            }
+        }
+    }
+
+    /// Generate strictly simpler/smaller candidate values for counterexample shrinking.
+    fn shrink_candidates(&self, cur: &JsonValue) -> Vec<JsonValue> {
+        match self {
+            Self::IntRange { lo, hi } => {
+                let Some(val) = cur.as_i64() else {
+                    return Vec::new();
+                };
+                // Shrink target is `0` when in range, otherwise the bound closest to 0.
+                let target = if *lo <= 0 && 0 <= *hi {
+                    0
+                } else if *lo > 0 {
+                    *lo
+                } else {
+                    *hi
+                };
+                if val == target {
+                    return Vec::new();
+                }
+                let mut out = Vec::new();
+                // 1. Jump straight to target.
+                out.push(target);
+                // 2. Binary-search halving toward target.
+                let mut step = (val as i128 - target as i128) / 2;
+                while step != 0 {
+                    let cand = (target as i128 + step) as i64;
+                    if cand != val && cand >= *lo && cand <= *hi && !out.contains(&cand) {
+                        out.push(cand);
+                    }
+                    step /= 2;
+                }
+                // 3. Single step toward target (catches sharp thresholds like `x >= 50`).
+                let one_closer = if val > target { val - 1 } else { val + 1 };
+                if one_closer != val
+                    && one_closer >= *lo
+                    && one_closer <= *hi
+                    && !out.contains(&one_closer)
+                {
+                    out.push(one_closer);
+                }
+                out.into_iter().map(JsonValue::from).collect()
+            }
+            Self::Values(vals) => {
+                let Some(pos) = vals.iter().position(|v| v == cur) else {
+                    return Vec::new();
+                };
+                vals[..pos].to_vec()
+            }
+        }
+    }
+}
+
+fn synth_fuzz_value(
+    type_ref: &TypeRef,
+    compilation: &CompilationArtifact,
+    rng: &mut SplitMix64,
+) -> JsonValue {
+    match type_ref {
+        TypeRef::Scalar(ScalarKind::Int, _) => {
+            // Mix edge cases and random small integers so guards and overflow boundaries get hit.
+            match rng.gen_usize(10) {
+                0 => JsonValue::from(0i64),
+                1 => JsonValue::from(1i64),
+                2 => JsonValue::from(-1i64),
+                3 => JsonValue::from(10i64),
+                4 => JsonValue::from(50i64),
+                5 => JsonValue::from(100i64),
+                _ => JsonValue::from(rng.gen_range_i64(-25, 125)),
+            }
+        }
+        TypeRef::Scalar(ScalarKind::Float, _) => {
+            let choices = [0.0, 1.0, -1.0, 0.5, 10.5, 100.0];
+            JsonValue::from(choices[rng.gen_usize(choices.len())])
+        }
+        TypeRef::Scalar(ScalarKind::Bool, _) => JsonValue::Bool(rng.gen_usize(2) == 1),
+        TypeRef::Scalar(ScalarKind::String, _) => {
+            let choices = ["", "a", "item", "test-1", "alpha"];
+            JsonValue::String(choices[rng.gen_usize(choices.len())].to_string())
+        }
+        TypeRef::Named(name, _) => {
+            if let Some(enum_def) = compilation.ast.definitions.iter().find_map(|d| match d {
+                Definition::Enum(e) if e.name == *name => Some(e),
+                _ => None,
+            }) && !enum_def.members.is_empty()
+            {
+                let idx = rng.gen_usize(enum_def.members.len());
+                return JsonValue::String(enum_def.members[idx].clone());
+            }
+            JsonValue::Null
+        }
+        TypeRef::List(inner, _) => {
+            let len = rng.gen_usize(3);
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                out.push(synth_fuzz_value(inner, compilation, rng));
+            }
+            JsonValue::Array(out)
+        }
+        _ => JsonValue::Null,
     }
 }
 

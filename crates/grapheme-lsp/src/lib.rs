@@ -140,6 +140,9 @@ impl LanguageServer for Backend {
                 definition_provider: Some(OneOf::Left(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+                code_lens_provider: Some(CodeLensOptions {
+                    resolve_provider: Some(false),
+                }),
                 ..ServerCapabilities::default()
             },
         })
@@ -647,6 +650,33 @@ impl LanguageServer for Backend {
             .collect::<Vec<_>>();
 
         Ok(Some(DocumentSymbolResponse::Flat(symbols)))
+    }
+
+    async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
+        let uri = params.text_document.uri;
+        let text = {
+            let docs = self.documents.lock().await;
+            match docs.get(&uri) {
+                Some(content) => content.clone(),
+                None => return Ok(None),
+            }
+        };
+        let roots = self.workspace_roots.lock().await.clone();
+        let open_docs = self.documents.lock().await.clone();
+        let (mounted_elements, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+        let root_paths: Vec<PathBuf> = roots
+            .iter()
+            .filter_map(|url| url.to_file_path().ok())
+            .collect();
+        let lenses = code_lens_for_source_at(
+            &text,
+            uri.to_file_path().ok(),
+            &open_docs,
+            &root_paths,
+            mounted_elements,
+            mounted_caps,
+        );
+        Ok(Some(lenses))
     }
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
@@ -2379,6 +2409,18 @@ fn is_keyword(value: &str) -> bool {
             | "mock"
             | "deny"
             | "given"
+            | "run"
+            | "forall"
+            | "fuzz"
+            | "steps"
+            | "seed"
+            | "cases"
+            | "old"
+            | "in"
+            | "called"
+            | "refused"
+            | "fails"
+            | "throws"
             | "pure"
             | "forbids"
             | "allows_only"
@@ -2392,6 +2434,18 @@ fn is_keyword(value: &str) -> bool {
             | "invariant"
             | "requires"
             | "ensures"
+            | "enum"
+            | "state_machine"
+            | "transition"
+            | "terminal"
+            | "apply"
+            | "error"
+            | "fail"
+            | "let"
+            | "if"
+            | "match"
+            | "as"
+            | "private"
             | "true"
             | "false"
             | "null"
@@ -2805,14 +2859,13 @@ fn diagnostics_for_source(
     )
 }
 
-fn diagnostics_for_source_at(
-    text: &str,
+fn build_lsp_compile_options(
     source_path: Option<PathBuf>,
     open_docs: &HashMap<Url, String>,
     workspace_roots: &[PathBuf],
     mounted_elements: Option<grapheme_compiler::ElementCatalog>,
     mounted_caps: grapheme_compiler::CapabilityCatalog,
-) -> Vec<Diagnostic> {
+) -> grapheme_compiler::CompileOptions {
     let mut compile_options = grapheme_compiler::CompileOptions::default();
     if let Some(elements) = mounted_elements {
         compile_options.element_catalog = elements;
@@ -2850,13 +2903,99 @@ fn diagnostics_for_source_at(
             ));
         }
     }
-    let options = grapheme_compiler::CompilerOptions {
-        compile_options,
-        ..grapheme_compiler::CompilerOptions::default()
-    };
+    compile_options
+}
 
-    match grapheme_compiler::Compiler::compile_source(text, options) {
-        Ok(_) => Vec::new(),
+fn compile_for_lsp(
+    text: &str,
+    compile_options: grapheme_compiler::CompileOptions,
+) -> std::result::Result<grapheme_compiler::CompilationArtifact, grapheme_compiler::CompilerError> {
+    let ast = grapheme_compiler::parse(text)?;
+    grapheme_compiler::compile_program(ast, compile_options)
+}
+
+fn span_to_line_range(text: &str, span: Option<grapheme_compiler::SourceSpan>) -> Range {
+    match span {
+        Some(span) => {
+            let line = span.line.saturating_sub(1);
+            let start_col = span.column.saturating_sub(1);
+            let line_text = text_line(text, line as usize).unwrap_or("");
+            let end_col = line_len(line_text).max(start_col + 1);
+            Range::new(Position::new(line, start_col), Position::new(line, end_col))
+        }
+        None => full_document_range(text),
+    }
+}
+
+fn diagnostics_for_source_at(
+    text: &str,
+    source_path: Option<PathBuf>,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
+    mounted_elements: Option<grapheme_compiler::ElementCatalog>,
+    mounted_caps: grapheme_compiler::CapabilityCatalog,
+) -> Vec<Diagnostic> {
+    let compile_options = build_lsp_compile_options(
+        source_path,
+        open_docs,
+        workspace_roots,
+        mounted_elements,
+        mounted_caps,
+    );
+
+    match compile_for_lsp(text, compile_options) {
+        Ok(compilation) => {
+            let has_proofs = compilation
+                .ast
+                .definitions
+                .iter()
+                .any(|d| matches!(d, grapheme_compiler::ast::Definition::Proof(_)));
+            if !has_proofs {
+                return Vec::new();
+            }
+            let report = grapheme_compiler::verify_program(&compilation, None);
+            let mut diags = Vec::new();
+            for proof in &report.proofs {
+                for clause in &proof.clauses {
+                    let (severity, message) = match &clause.status {
+                        grapheme_compiler::ClauseStatus::Proved { .. } => continue,
+                        grapheme_compiler::ClauseStatus::Refuted { counterexample } => (
+                            DiagnosticSeverity::ERROR,
+                            format!(
+                                "proof '{}' refuted `{}`: {}",
+                                proof.name, clause.clause, counterexample
+                            ),
+                        ),
+                        grapheme_compiler::ClauseStatus::Error { reason } => (
+                            DiagnosticSeverity::ERROR,
+                            format!(
+                                "proof '{}' error in `{}`: {}",
+                                proof.name, clause.clause, reason
+                            ),
+                        ),
+                        grapheme_compiler::ClauseStatus::Unprovable { reason } => (
+                            DiagnosticSeverity::WARNING,
+                            format!(
+                                "proof '{}' unprovable `{}`: {}",
+                                proof.name, clause.clause, reason
+                            ),
+                        ),
+                    };
+                    diags.push(Diagnostic {
+                        range: span_to_line_range(text, clause.span.or(proof.span)),
+                        severity: Some(severity),
+                        code: None,
+                        code_description: None,
+                        source: Some("grapheme-proof".to_string()),
+                        message,
+                        related_information: None,
+                        tags: None,
+                        data: None,
+                    });
+                }
+            }
+            diags
+        }
         Err(err) => {
             let structured = err.diagnostics();
             if structured.is_empty() {
@@ -2898,6 +3037,97 @@ fn diagnostics_for_source_at(
                 .collect()
         }
     }
+}
+
+fn code_lens_for_source_at(
+    text: &str,
+    source_path: Option<PathBuf>,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
+    mounted_elements: Option<grapheme_compiler::ElementCatalog>,
+    mounted_caps: grapheme_compiler::CapabilityCatalog,
+) -> Vec<CodeLens> {
+    let compile_options = build_lsp_compile_options(
+        source_path,
+        open_docs,
+        workspace_roots,
+        mounted_elements,
+        mounted_caps,
+    );
+    let Ok(compilation) = compile_for_lsp(text, compile_options) else {
+        return Vec::new();
+    };
+
+    let mut lenses = Vec::new();
+    let report = grapheme_compiler::verify_program(&compilation, None);
+    for proof in &report.proofs {
+        let total = proof.clauses.len();
+        let proved = proof
+            .clauses
+            .iter()
+            .filter(|c| c.status.is_proved())
+            .count();
+        let refuted = proof
+            .clauses
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.status,
+                    grapheme_compiler::ClauseStatus::Refuted { .. }
+                        | grapheme_compiler::ClauseStatus::Error { .. }
+                )
+            })
+            .count();
+        let unprovable = total.saturating_sub(proved + refuted);
+
+        let title = if proof.passed {
+            format!("✓ Proof {}: {proved}/{total} clauses proved", proof.name)
+        } else if refuted > 0 {
+            format!(
+                "✗ Proof {}: {proved}/{total} proved ({refuted} refuted)",
+                proof.name
+            )
+        } else {
+            format!(
+                "? Proof {}: {proved}/{total} proved ({unprovable} unprovable)",
+                proof.name
+            )
+        };
+
+        lenses.push(CodeLens {
+            range: span_to_line_range(text, proof.span),
+            command: Some(Command {
+                title,
+                command: "grapheme.verifyProof".to_string(),
+                arguments: None,
+            }),
+            data: None,
+        });
+    }
+
+    for def in &compilation.ast.definitions {
+        if let grapheme_compiler::ast::Definition::Test(test_def) = def {
+            let span = test_def.span.and_then(|pos| {
+                (pos.line > 0).then_some(grapheme_compiler::SourceSpan {
+                    line: pos.line,
+                    column: pos.column,
+                    end_line: pos.line,
+                    end_column: pos.column,
+                })
+            });
+            lenses.push(CodeLens {
+                range: span_to_line_range(text, span),
+                command: Some(Command {
+                    title: format!("▶ Test {}", test_def.name),
+                    command: "grapheme.runTest".to_string(),
+                    arguments: None,
+                }),
+                data: None,
+            });
+        }
+    }
+
+    lenses
 }
 
 fn mounted_op_hover(
@@ -3259,6 +3489,88 @@ test ClampWorks on Clamp {
                 ("ClampBounded", "proof"),
                 ("ClampWorks", "test"),
             ]
+        );
+    }
+
+    #[test]
+    fn live_proof_diagnostics_and_code_lens() {
+        let src = r#"
+import http from "grapheme/http"
+
+query Safe(n: Int) {
+    assert n >= 0
+    if n > 10 {
+        return 10
+    }
+    return n
+}
+
+query Remote {
+    http.get(url: "https://example.com")
+}
+
+proof SafeProved on Safe {
+    pure
+    ensures result >= 0 && result <= 10
+}
+
+proof SafeRefuted on Safe {
+    ensures result >= 5
+}
+
+proof RemoteUnprovable on Remote {
+    ensures result >= 0
+}
+
+test SafeWorks on Safe {
+    let y = run(n: 20)
+    assert y == 10
+}
+"#;
+        let diags = diagnostics_for_source(src, None, grapheme_compiler::CapabilityCatalog::empty());
+        assert_eq!(diags.len(), 2, "expected 1 refuted ERROR + 1 unprovable WARNING: {diags:?}");
+        assert!(
+            diags.iter().any(|d| d.severity == Some(DiagnosticSeverity::ERROR)
+                && d.source.as_deref() == Some("grapheme-proof")
+                && d.message.contains("SafeRefuted")
+                && d.message.contains("refuted")),
+            "expected refuted ERROR diagnostic: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.severity == Some(DiagnosticSeverity::WARNING)
+                && d.source.as_deref() == Some("grapheme-proof")
+                && d.message.contains("RemoteUnprovable")
+                && d.message.contains("unprovable")),
+            "expected unprovable WARNING diagnostic: {diags:?}"
+        );
+
+        let lenses = code_lens_for_source_at(
+            src,
+            None,
+            &HashMap::new(),
+            &[],
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+        );
+        let titles: Vec<&str> = lenses
+            .iter()
+            .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
+            .collect();
+        assert!(
+            titles.iter().any(|t| t.starts_with("✓ Proof SafeProved: 2/2")),
+            "expected proved badge: {titles:?}"
+        );
+        assert!(
+            titles.iter().any(|t| t.starts_with("✗ Proof SafeRefuted: 0/1") && t.contains("1 refuted")),
+            "expected refuted badge: {titles:?}"
+        );
+        assert!(
+            titles.iter().any(|t| t.starts_with("? Proof RemoteUnprovable: 0/1") && t.contains("1 unprovable")),
+            "expected unprovable badge: {titles:?}"
+        );
+        assert!(
+            titles.contains(&"▶ Test SafeWorks"),
+            "expected test CodeLens: {titles:?}"
         );
     }
 }

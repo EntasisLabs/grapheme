@@ -25,7 +25,8 @@ use crate::ast::{
     IteratorDef, MatchArm, MatchPattern, MutationDef, NamedStyleDef, Pipeline, PipelineStep,
     Program, ProofClause, ProofDef, ProofExpr, QueryDef, SExpr, SelectedField, SelectionSet,
     StateMachineDef, Stmt, StoreDef, StructDef, StructInitStep, SubscriptionDef, TagDef, TaskDef,
-    TestDef, TestExpr, TestMockOutcome, TestRunCall, TestStmt, TypeRef, UsingBinding, UsingDecl,
+    TestDef, TestExpr, TestForallBinding, TestForallDomain, TestMockOutcome, TestRunCall, TestStmt,
+    TypeRef, UsingBinding, UsingDecl,
     UsingStep, Value, ValueExpr, VariableDef, ViewDef, ViewElement, ViewEvent, ViewParam,
     ViewStyle, ViewStyleBelow, ViewStyleItem, ViewStyleState,
 };
@@ -1784,6 +1785,69 @@ fn rewrite_test_stmt(
             source,
             span,
         }),
+        TestStmt::Forall {
+            bindings,
+            cases,
+            seed,
+            body,
+            span,
+        } => {
+            let bindings = bindings
+                .into_iter()
+                .map(|b| {
+                    let domain = match b.domain {
+                        TestForallDomain::IntRange {
+                            start,
+                            end,
+                            inclusive,
+                        } => TestForallDomain::IntRange {
+                            start: Box::new(rewrite_test_expr(*start, scope, module_id)?),
+                            end: Box::new(rewrite_test_expr(*end, scope, module_id)?),
+                            inclusive,
+                        },
+                        TestForallDomain::Bool => TestForallDomain::Bool,
+                        TestForallDomain::Enum(name) => {
+                            TestForallDomain::Enum(scope.resolve_name_if_present(&name, module_id)?)
+                        }
+                        TestForallDomain::Values(items) => TestForallDomain::Values(
+                            items
+                                .into_iter()
+                                .map(|e| rewrite_test_expr(e, scope, module_id))
+                                .collect::<Result<Vec<_>, _>>()?,
+                        ),
+                    };
+                    Ok(TestForallBinding {
+                        name: b.name,
+                        domain,
+                    })
+                })
+                .collect::<Result<Vec<_>, GraphemeError>>()?;
+            let body = body
+                .into_iter()
+                .map(|s| rewrite_test_stmt(s, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(TestStmt::Forall {
+                bindings,
+                cases,
+                seed,
+                body,
+                span,
+            })
+        }
+        TestStmt::Fuzz {
+            steps,
+            seed,
+            body,
+            span,
+        } => Ok(TestStmt::Fuzz {
+            steps,
+            seed,
+            body: body
+                .into_iter()
+                .map(|s| rewrite_test_stmt(s, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+            span,
+        }),
     }
 }
 
@@ -1931,6 +1995,9 @@ fn rewrite_proof_expr(
             &HashSet::new(),
             module_id,
         )?)),
+        ProofExpr::Old(inner) => Ok(ProofExpr::Old(Box::new(rewrite_proof_expr(
+            *inner, scope, module_id,
+        )?))),
         ProofExpr::Implies(lhs, rhs) => Ok(ProofExpr::Implies(
             Box::new(rewrite_proof_expr(*lhs, scope, module_id)?),
             Box::new(rewrite_proof_expr(*rhs, scope, module_id)?),

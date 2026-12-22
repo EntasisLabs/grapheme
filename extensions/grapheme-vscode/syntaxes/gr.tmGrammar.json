@@ -28,6 +28,13 @@
     "imports": {
       "patterns": [
         {
+          "name": "meta.import.named.gr",
+          "match": "\\bimport\\s+\\{[^}]+\\}\\s+from\\s+(\"[^\"]+\")",
+          "captures": {
+            "1": { "name": "string.quoted.double.gr" }
+          }
+        },
+        {
           "name": "meta.import.gr",
           "match": "\\bimport\\s+(types\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s+from\\s+(\"[^\"]+\")",
           "captures": {
@@ -43,7 +50,7 @@
       "patterns": [
         {
           "name": "meta.definition.executable.gr",
-          "match": "\\b(glyph|query|mutation|iterator|subscription)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(glyph|query|mutation|task|view|iterator|subscription|test|proof)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.executable.gr" },
             "2": { "name": "entity.name.function.gr" }
@@ -51,10 +58,10 @@
         },
         {
           "name": "meta.definition.struct.gr",
-          "match": "\\bstruct\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(struct|state|state_machine|enum|error|theme|style)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
-            "0": { "name": "meta.definition.struct.gr" },
-            "1": { "name": "entity.name.type.gr" }
+            "1": { "name": "storage.type.gr" },
+            "2": { "name": "entity.name.type.gr" }
           }
         }
       ]
@@ -94,7 +101,11 @@
       "patterns": [
         {
           "name": "keyword.control.gr",
-          "match": "\\b(import|from|glyph|query|mutation|iterator|subscription|fragment|on|schema|type|types|struct|propose|module)\\b"
+          "match": "\\b(import|from|as|private|const|glyph|query|mutation|task|view|state|state_machine|enum|error|theme|style|iterator|subscription|fragment|on|schema|type|types|struct|propose|module|test|proof|transition|terminal|apply|throws)\\b"
+        },
+        {
+          "name": "keyword.other.verification.gr",
+          "match": "\\b(assert|mock|deny|given|run|forall|fuzz|steps|seed|cases|old|called|refused|fails|pure|forbids|allows_only|never_throws|throws_only|terminates|reachable|never|no_dead_states|all_transitions_valid|invariant|requires|ensures)\\b"
         },
         {
           "name": "constant.language.gr",
@@ -106,7 +117,7 @@
       "patterns": [
         {
           "name": "keyword.control.flow.gr",
-          "match": "\\b(return|then|else|when)\\b"
+          "match": "\\b(let|if|match|for|in|return|fail|then|else|when)\\b"
         }
       ]
     },
