@@ -182,6 +182,23 @@ impl GraphemeEngineBuilder {
         self
     }
 
+    /// Set the entry source file path for resolving relative (`./`, `../`) and
+    /// project-root (`@/`) `.gr` imports.
+    pub fn with_source_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.compiler_options.compile_options.source_path = Some(path.into());
+        self
+    }
+
+    /// Set a custom [`grapheme_compiler::ModuleResolver`] (e.g.
+    /// [`grapheme_compiler::MemoryModuleResolver`] or [`grapheme_compiler::FsModuleResolver`]).
+    pub fn with_module_resolver(
+        mut self,
+        resolver: std::sync::Arc<dyn grapheme_compiler::ModuleResolver>,
+    ) -> Self {
+        self.compiler_options.compile_options.module_resolver = Some(resolver);
+        self
+    }
+
     /// Check view elements against a data-only catalog document.
     ///
     /// `json` is `{ "$catalog": "<name>", "elements": [ ... ] }`. The compiler
@@ -411,6 +428,38 @@ impl GraphemeEngine {
             capability_observer: self.capability_observer.clone(),
             capability_interceptor: self.capability_interceptor.clone(),
         })
+    }
+
+    /// Compile `path` from disk (resolving relative and `@/` imports) and
+    /// return the artifact envelope.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn compile_file(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<ArtifactEnvelope, GraphemeSdkError> {
+        let compiled = Compiler::compile_file(path.as_ref(), self.compiler_options.clone())?;
+        Ok(compiled.artifact)
+    }
+
+    /// Compile and execute a `.gr` file from disk (resolving local and `@/` imports).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn execute_file(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<ExecuteResultPayload, GraphemeSdkError> {
+        let compiled = Compiler::compile_file(path.as_ref(), self.compiler_options.clone())?;
+        self.execute_compiled(&compiled)
+    }
+
+    /// Compile a `.gr` file from disk (resolving local and `@/` imports) and
+    /// open a headless store session over its `state` stores.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn store_session_file(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<GraphemeStoreSession, GraphemeSdkError> {
+        let compiled = Compiler::compile_file(path.as_ref(), self.compiler_options.clone())?;
+        self.store_session_for_artifact(compiled.artifact)
     }
 
     /// Compile and execute source in one call.
@@ -4176,5 +4225,147 @@ query MakeUuid {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn multi_file_modules_workflow_and_ui_store_session_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!(
+            "grapheme_sdk_modules_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lib_dir = tmp.join("lib");
+        let shared_dir = tmp.join("shared");
+        let routes_dir = tmp.join("routes");
+        fs::create_dir_all(&lib_dir).expect("mkdir lib");
+        fs::create_dir_all(&shared_dir).expect("mkdir shared");
+        fs::create_dir_all(&routes_dir).expect("mkdir routes");
+        fs::write(tmp.join("grapheme.toml"), "[project]\nname = \"demo\"\n")
+            .expect("write grapheme.toml");
+
+        // 1. Multi-file workflow: relative namespace import + `@/` named aliased import
+        fs::write(
+            lib_dir.join("greeter.gr"),
+            r#"
+import core from "grapheme/core"
+
+query Greet($who: String = "world") {
+    core.echo(message: "hello {$who}")
 }
 
+query Shout {
+    core.upper(text: $state.message)
+}
+"#,
+        )
+        .expect("write greeter.gr");
+
+        let main_workflow = routes_dir.join("main.gr");
+        fs::write(
+            &main_workflow,
+            r#"
+import greeter from "../lib/greeter.gr"
+import { Shout as Yell } from "@/lib/greeter"
+
+query Main {
+    greeter.Greet(who: "grapheme")
+    |> Yell()
+}
+"#,
+        )
+        .expect("write main.gr");
+
+        let engine = GraphemeEngine::builder().build();
+        let wf_out = engine
+            .execute_file(&main_workflow)
+            .expect("multi-file workflow should execute");
+        assert_eq!(
+            wf_out.final_state["current"]["text"],
+            serde_json::json!("HELLO GRAPHEME")
+        );
+
+        // 2. Multi-file UI app: shared const, theme, named style, store, mutation, and view across 3 files
+        fs::write(
+            shared_dir.join("theme.gr"),
+            r##"
+const PANEL_TITLE = "Shared Counter"
+
+theme SiteTheme {
+    ink: "#111111"
+    paper: "#fafafa"
+}
+
+style Card {
+    padding: 16
+    fill: SiteTheme.paper
+}
+"##,
+        )
+        .expect("write theme.gr");
+
+        fs::write(
+            shared_dir.join("counter.gr"),
+            r#"
+import { PANEL_TITLE, SiteTheme, Card } from "@/shared/theme.gr"
+
+state Counter {
+    n: Int = 0
+}
+
+mutation Bump on Counter {
+    apply { n: $n + 1 }
+}
+
+view CounterPanel on Counter {
+    Column {
+        style Card
+        Text(PANEL_TITLE) { style { color: SiteTheme.ink } }
+        Text("count={$n}")
+        Button(label: "Add") { on click: Bump }
+    }
+}
+"#,
+        )
+        .expect("write counter.gr");
+
+        let page_file = routes_dir.join("home.gr");
+        fs::write(
+            &page_file,
+            r#"
+import { SiteTheme } from "@/shared/theme.gr"
+import { Counter, CounterPanel } from "../shared/counter.gr"
+
+glyph Home on Counter theme SiteTheme {
+    CounterPanel
+}
+"#,
+        )
+        .expect("write home.gr");
+
+        let mut session = engine
+            .store_session_file(&page_file)
+            .expect("multi-file store_session_file should compile and open");
+        let snap0 = session.mount(Some("Home")).expect("mount Home");
+        let ir0 = serde_json::to_string(&snap0.ir).unwrap();
+        assert!(ir0.contains("Shared Counter"), "{ir0}");
+        assert!(ir0.contains("count=0"), "{ir0}");
+
+        // Invoke the imported `Bump` mutation through the rendered Button action!
+        let click_id = snap0
+            .actions
+            .iter()
+            .find(|a| a.event == "click")
+            .map(|a| a.id.clone())
+            .expect("click action from imported view");
+        session
+            .invoke_action(&click_id, None)
+            .expect("invoke imported Bump mutation");
+
+        let snap1 = session.mount(Some("Home")).expect("re-mount Home");
+        let ir1 = serde_json::to_string(&snap1.ir).unwrap();
+        assert!(ir1.contains("count=1"), "{ir1}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

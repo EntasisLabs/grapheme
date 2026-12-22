@@ -2085,6 +2085,7 @@ fn run_program(file_path: &str, run_options: RunOptions) -> Result<(), CompilerE
     let mut compiler_options = CompilerOptions::default();
     compiler_options.compile_options.executable_kind_policy_mode =
         run_options.executable_kind_policy_mode;
+    compiler_options.compile_options.source_path = Some(PathBuf::from(file_path));
     if let Some(elements) = mounted_elements {
         compiler_options.compile_options.element_catalog = elements;
     }
@@ -3155,15 +3156,17 @@ fn emit_session_cmd(args: &[String]) -> Result<(), CompilerError> {
 
     let source = read_source(&file_path)?;
     let mut engine_builder = GraphemeEngine::builder();
+    let mut compile_opts = grapheme_compiler::CompileOptions {
+        source_path: Some(PathBuf::from(&file_path)),
+        ..grapheme_compiler::CompileOptions::default()
+    };
     if let Some(catalog) = element_catalog {
-        engine_builder = engine_builder.with_compiler_options(CompilerOptions {
-            compile_options: grapheme_compiler::CompileOptions {
-                element_catalog: catalog,
-                ..grapheme_compiler::CompileOptions::default()
-            },
-            ..CompilerOptions::default()
-        });
+        compile_opts.element_catalog = catalog;
     }
+    engine_builder = engine_builder.with_compiler_options(CompilerOptions {
+        compile_options: compile_opts,
+        ..CompilerOptions::default()
+    });
     let engine = engine_builder.build();
     let sdk_error = |e: grapheme_sdk::GraphemeSdkError| CompilerError::RuntimeError(e.to_string());
     let mut session = engine.store_session(&source).map_err(sdk_error)?;
@@ -3320,11 +3323,13 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
                 .or(mounted_elements)
                 .unwrap_or_else(ElementCatalog::builtin),
             capability_catalog: mounted_capabilities,
+            source_path: Some(PathBuf::from(&file_path)),
             ..grapheme_compiler::CompileOptions::default()
         },
         ..CompilerOptions::default()
     };
-    let compilation = Compiler::compile_source(&source, compiler_options)?.compilation;
+    let compiled = Compiler::compile_source(&source, compiler_options)?;
+    let compilation = compiled.compilation;
 
     if emit_target != "aot" && aot_stage != AotStageSelection::StageA {
         return Err(CompilerError::RuntimeError(
@@ -3341,14 +3346,10 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
             output_mode,
         )?,
         "artifact" => {
-            let artifact = grapheme_artifact::build_artifact_from_mir(&compilation.mir, None)
-                .map_err(|e| CompilerError::ArtifactEmitError(e.to_string()))?;
-            print_discovery(&artifact, output_mode)?;
+            print_discovery(&compiled.artifact, output_mode)?;
         }
         "aot" => {
-            let artifact = grapheme_artifact::build_artifact_from_mir(&compilation.mir, None)
-                .map_err(|e| CompilerError::ArtifactEmitError(e.to_string()))?;
-            let stage_a = grapheme_artifact::build_aot_from_artifact(&artifact)
+            let stage_a = grapheme_artifact::build_aot_from_artifact(&compiled.artifact)
                 .map_err(|e| CompilerError::ArtifactEmitError(e.to_string()))?;
             let aot = match aot_stage {
                 AotStageSelection::StageA => stage_a,
@@ -3422,14 +3423,15 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
     }
 
     let source = read_source(&file_path)?;
-    let ast = grapheme_compiler::parse(&source)?;
-    let compile_options = grapheme_compiler::CompileOptions {
-        element_catalog: element_catalog.unwrap_or_else(ElementCatalog::builtin),
-        ..grapheme_compiler::CompileOptions::default()
+    let compiler_options = CompilerOptions {
+        compile_options: grapheme_compiler::CompileOptions {
+            element_catalog: element_catalog.unwrap_or_else(ElementCatalog::builtin),
+            source_path: Some(PathBuf::from(&file_path)),
+            ..grapheme_compiler::CompileOptions::default()
+        },
+        ..CompilerOptions::default()
     };
-    let compilation = grapheme_compiler::compile_program(ast, compile_options)?;
-    let artifact = grapheme_artifact::build_artifact_from_mir(&compilation.mir, None)
-        .map_err(|e| CompilerError::ArtifactEmitError(e.to_string()))?;
+    let artifact = Compiler::compile_source(&source, compiler_options)?.artifact;
     let stage_a = grapheme_artifact::build_aot_from_artifact(&artifact)
         .map_err(|e| CompilerError::ArtifactEmitError(e.to_string()))?;
     let aot = match aot_stage {

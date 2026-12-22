@@ -112,6 +112,8 @@ pub struct HirImport {
     pub kind: ImportKind,
     pub alias: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<crate::ast::ImportItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +278,7 @@ pub(crate) fn lower_from_ast_with_catalog(
             kind: i.kind.clone(),
             alias: i.alias.clone(),
             path: i.path.clone(),
+            items: i.items.clone(),
         })
         .collect::<Vec<_>>();
 

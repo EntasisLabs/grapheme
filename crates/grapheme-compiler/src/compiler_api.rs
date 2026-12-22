@@ -64,6 +64,37 @@ impl Compiler {
         })
     }
 
+    /// Compile a `.gr` file from disk, resolving relative (`./`, `../`) and
+    /// project-root (`@/`) imports automatically.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn compile_file(
+        path: &std::path::Path,
+        mut options: CompilerOptions,
+    ) -> Result<CompiledScript, CompilerError> {
+        let source = std::fs::read_to_string(path).map_err(|err| {
+            CompilerError::parse_error(format!("failed to read '{}': {err}", path.display()))
+        })?;
+        if options.compile_options.source_path.is_none() {
+            options.compile_options.source_path = Some(path.to_path_buf());
+        }
+        Self::compile_source(&source, options)
+    }
+
+    /// Compile a `.gr` file from disk into Stage A AOT.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn compile_file_to_aot(
+        path: &std::path::Path,
+        mut options: CompilerOptions,
+    ) -> Result<CompiledAotScript, CompilerError> {
+        let source = std::fs::read_to_string(path).map_err(|err| {
+            CompilerError::parse_error(format!("failed to read '{}': {err}", path.display()))
+        })?;
+        if options.compile_options.source_path.is_none() {
+            options.compile_options.source_path = Some(path.to_path_buf());
+        }
+        Self::compile_source_to_aot(&source, options)
+    }
+
     /// Compile source into Stage A AOT.
     pub fn compile_source_to_aot(
         source: &str,
@@ -151,12 +182,12 @@ fn glyph_entrypoint(
                 Definition::Query(q)
                     if !crate::stores::is_store_bound(ast, q.signature.as_ref()) =>
                 {
-                    Some(format!("query {}", q.name))
+                    Some((format!("query {}", q.name), q.name.clone()))
                 }
                 Definition::Mutation(m)
                     if !crate::stores::is_store_bound(ast, m.signature.as_ref()) =>
                 {
-                    Some(format!("mutation {}", m.name))
+                    Some((format!("mutation {}", m.name), m.name.clone()))
                 }
                 _ => None,
             })
@@ -165,8 +196,16 @@ fn glyph_entrypoint(
         if executable_roots.len() > 1 {
             return Err(CompilerError::type_error(format!(
                 "ambiguous entrypoint: file has multiple query/mutation roots ({}) and no glyph; add `glyph <Name> {{ ... }}` or pass an explicit entrypoint",
-                executable_roots.join(", ")
+                executable_roots
+                    .iter()
+                    .map(|(label, _)| label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
+        }
+
+        if executable_roots.len() == 1 {
+            return Ok(Some(executable_roots[0].1.clone()));
         }
     }
 

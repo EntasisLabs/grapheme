@@ -446,18 +446,32 @@ pub struct ModuleProposal {
     pub ops: Vec<OpDef>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImportKind {
     Module,
     Types,
+    Named,
 }
 
-/// A resolved import: import Foo from "grapheme/foo"
+/// One named binding in `import { Name [as Alias], ... } from "./path.gr"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportItem {
+    pub name: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+}
+
+/// An import declaration:
+/// - `import Foo from "grapheme/foo"` or `import loki from "./lib/loki.gr"` (`Module`)
+/// - `import types Domain from "./domain.gr"` (`Types`)
+/// - `import { Nav, SiteTheme, QueryLogs as FetchLogs } from "./site.gr"` (`Named`)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportDecl {
     pub kind: ImportKind,
     pub alias: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ImportItem>,
 }
 
 // ── Selection Sets ────────────────────────────────────────────

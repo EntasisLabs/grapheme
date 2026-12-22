@@ -1,5 +1,9 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use crate::ast::Program;
 use crate::error::GraphemeError;
+use crate::modules::{self, ModuleResolver};
 use crate::verifier::ExecutableKindPolicyMode;
 use crate::verifier::LintWarning;
 use grapheme_artifact::{CapabilityPolicy, MirProgram};
@@ -21,6 +25,12 @@ pub struct CompileOptions {
     /// workflow steps. Loaded from `grapheme.capability/v1` manifests or
     /// `{ "modules": [ ... ] }` documents via [`crate::CapabilityCatalog::parse`].
     pub capability_catalog: crate::CapabilityCatalog,
+    /// Optional path of the entry `.gr` source file, used to resolve relative
+    /// (`./`, `../`) and project-root (`@/`) imports when compiling from disk.
+    pub source_path: Option<PathBuf>,
+    /// Optional pluggable resolver for `.gr` file imports (overrides disk lookup
+    /// for WASM/virtual workspaces, LSP unsaved overlays, and tests).
+    pub module_resolver: Option<Arc<dyn ModuleResolver>>,
 }
 
 impl Default for CompileOptions {
@@ -30,6 +40,8 @@ impl Default for CompileOptions {
             executable_kind_policy_mode: ExecutableKindPolicyMode::Compatibility,
             element_catalog: crate::ElementCatalog::builtin(),
             capability_catalog: crate::CapabilityCatalog::empty(),
+            source_path: None,
+            module_resolver: None,
         }
     }
 }
@@ -46,6 +58,7 @@ pub fn compile_program(
     ast: Program,
     options: CompileOptions,
 ) -> Result<CompilationArtifact, GraphemeError> {
+    let ast = modules::link_program(ast, &options)?;
     let hir = hir::lower_from_ast_with_catalog(&ast, &options.element_catalog)?;
     let lint_warnings = verifier::verify_hir_with_lints_mode_catalogs(
         &hir,
