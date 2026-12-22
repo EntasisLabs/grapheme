@@ -14,7 +14,7 @@ homepage = "https://github.com/entasislabs/grapheme"
 default = ["host"]
 # Wasm-safe profile: core/json always + csv/yaml/html transforms.
 wasm = ["transforms"]
-transforms = ["dep:csv", "dep:serde_yaml", "dep:html-to-markdown-rs"]
+transforms = ["dep:csv", "dep:serde_yaml", "dep:html-to-markdown-rs", "dep:scraper"]
 host = ["transforms", "http", "web", "net", "email", "sql", "surreal"]
 http = ["dep:ehttp", "dep:webpki-roots", "dep:rustls-webpki", "dep:rustls"]
 web = ["dep:reqwest", "dep:scraper", "dep:url", "http", "dep:tokio", "dep:webpki-root-certs", "transforms"]

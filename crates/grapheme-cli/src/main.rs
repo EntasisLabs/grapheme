@@ -305,7 +305,7 @@ const PLUGIN_BUILD_SPECS: &[PluginBuildSpec] = &[
     },
 ];
 
-const HOST_PREFERRED_MODULES: &[&str] = &["http", "tcp", "smtp"];
+const HOST_PREFERRED_MODULES: &[&str] = &["http", "tcp", "smtp", "io"];
 
 fn stage_b_default_imports() -> Vec<String> {
     grapheme_aot_container::default_allowed_imports()
@@ -2661,6 +2661,18 @@ fn collect_printable_lines_into(value: &JsonValue, out: &mut Vec<String>) {
 }
 
 fn policy_guard_from_env() -> PolicyGuard {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let allowed_env_vars = match env::var("GRAPHEME_ALLOWED_ENV_VARS") {
+        Ok(raw) => raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Err(_) => vec!["*".to_string()],
+    };
+    let allowed_fs_read_roots = parse_path_roots_env("GRAPHEME_ALLOWED_FS_READ_ROOTS", &cwd);
+    let allowed_fs_write_roots = parse_path_roots_env("GRAPHEME_ALLOWED_FS_WRITE_ROOTS", &cwd);
+
     PolicyGuard {
         allowed_http_domains: parse_csv_env("GRAPHEME_ALLOWED_HTTP_DOMAINS"),
         allowed_tcp_targets: parse_csv_env("GRAPHEME_ALLOWED_TCP_TARGETS"),
@@ -2668,7 +2680,23 @@ fn policy_guard_from_env() -> PolicyGuard {
         allowed_secret_names: parse_csv_env("GRAPHEME_ALLOWED_SECRETS"),
         allowed_sql_connections: parse_csv_env("GRAPHEME_ALLOWED_SQL_CONNECTIONS"),
         allowed_surreal_connections: parse_csv_env("GRAPHEME_ALLOWED_SURREAL_CONNECTIONS"),
+        allowed_env_vars,
+        project_root: Some(cwd),
+        allowed_fs_read_roots,
+        allowed_fs_write_roots,
         ..PolicyGuard::default()
+    }
+}
+
+fn parse_path_roots_env(var: &str, default_root: &Path) -> Vec<PathBuf> {
+    match env::var(var) {
+        Ok(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+        Err(_) => vec![default_root.to_path_buf()],
     }
 }
 
