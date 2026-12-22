@@ -15,7 +15,9 @@
 pub mod capability;
 pub mod core;
 pub mod encode;
+pub mod env;
 pub mod envelope;
+pub mod io;
 pub mod json;
 pub mod regex;
 pub mod registry;

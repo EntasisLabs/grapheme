@@ -1177,6 +1177,117 @@ pub fn type_of(args: &JsonValue) -> JsonValue {
     json!({ "type": json_type_name(val) })
 }
 
+/// Generates an RFC 9562 UUID (`version`: `"v4"` default, or `"v7"` time-ordered).
+pub fn uuid(args: &JsonValue) -> JsonValue {
+    let version = args
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("v4")
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut bytes = random_uuid_bytes();
+    match version.as_str() {
+        "v4" | "4" => {
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            let formatted = format_uuid(&bytes);
+            json!({
+                "uuid": formatted,
+                "value": formatted,
+                "version": "v4",
+            })
+        }
+        "v7" | "7" => {
+            let ms = current_unix_ms_for_uuid();
+            bytes[0] = ((ms >> 40) & 0xff) as u8;
+            bytes[1] = ((ms >> 32) & 0xff) as u8;
+            bytes[2] = ((ms >> 24) & 0xff) as u8;
+            bytes[3] = ((ms >> 16) & 0xff) as u8;
+            bytes[4] = ((ms >> 8) & 0xff) as u8;
+            bytes[5] = (ms & 0xff) as u8;
+            bytes[6] = (bytes[6] & 0x0f) | 0x70;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            let formatted = format_uuid(&bytes);
+            json!({
+                "uuid": formatted,
+                "value": formatted,
+                "version": "v7",
+            })
+        }
+        other => json!({
+            "error": format!("unsupported uuid version '{other}' (expected 'v4' or 'v7')")
+        }),
+    }
+}
+
+fn random_uuid_bytes() -> [u8; 16] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+
+    let mut seed = Vec::with_capacity(64);
+    seed.extend_from_slice(&seq.to_le_bytes());
+    seed.extend_from_slice(&current_unix_nanos_for_uuid().to_le_bytes());
+
+    // RandomState::new() draws OS CSPRNG entropy on Linux, macOS, Windows, and WASI.
+    for i in 0..4u64 {
+        let state = RandomState::new();
+        let mut h = state.build_hasher();
+        h.write_u64(seq.wrapping_add(i));
+        seed.extend_from_slice(&h.finish().to_le_bytes());
+    }
+
+    let digest = crate::encode::sha256_bytes(&seed);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn current_unix_ms_for_uuid() -> u64 {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FALLBACK_MS: AtomicU64 = AtomicU64::new(1_700_000_000_000);
+        FALLBACK_MS.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+fn current_unix_nanos_for_uuid() -> u128 {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        current_unix_ms_for_uuid() as u128 * 1_000_000
+    }
+}
+
+fn format_uuid(b: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        b[6], b[7],
+        b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15],
+    )
+}
+
 fn core_arg_i64(args: &JsonValue, key: &str) -> Option<i64> {
     args.get(key)
         .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
@@ -1338,6 +1449,30 @@ mod tests {
         assert_eq!(to_int(&json!({ "value": "1734790000" })), json!(1734790000i64));
         assert_eq!(to_bool(&json!({ "value": "false" })), json!({ "value": false }));
         assert_eq!(type_of(&json!({ "value": [1, 2] })), json!({ "type": "array" }));
+    }
+
+    #[test]
+    fn uuid_v4_and_v7_format_and_uniqueness() {
+        let a = uuid(&json!({}));
+        let b = uuid(&json!({ "version": "v4" }));
+        let ua = a["uuid"].as_str().expect("uuid a");
+        let ub = b["uuid"].as_str().expect("uuid b");
+        assert_eq!(ua.len(), 36);
+        assert_eq!(&ua[14..15], "4");
+        assert!(matches!(&ua[19..20], "8" | "9" | "a" | "b"));
+        assert_ne!(ua, ub);
+        assert_eq!(a["value"], a["uuid"]);
+        assert_eq!(a["version"], "v4");
+
+        let v7 = uuid(&json!({ "version": "v7" }));
+        let u7 = v7["uuid"].as_str().expect("uuid v7");
+        assert_eq!(u7.len(), 36);
+        assert_eq!(&u7[14..15], "7");
+        assert!(matches!(&u7[19..20], "8" | "9" | "a" | "b"));
+        assert_eq!(v7["version"], "v7");
+
+        let bad = uuid(&json!({ "version": "v9" }));
+        assert!(bad.get("error").is_some());
     }
 }
 

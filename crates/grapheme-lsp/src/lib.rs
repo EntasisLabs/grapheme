@@ -1256,6 +1256,22 @@ fn signature_summary(spec: &OpSpec) -> &'static str {
             "Replaces regex matches in text (supports $1/$name capture expansion)."
         }
         ("regex", "split") => "Splits text on matches of a regular expression pattern.",
+        ("core", "uuid") => "Generates an RFC 9562 UUID (v4 random by default, or v7 time-ordered).",
+        ("env", "get") => "Reads an environment variable (policy-gated) with optional default fallback.",
+        ("env", "require") => "Reads a required environment variable (policy-gated), returning ok: false if missing.",
+        ("env", "has") => "Checks whether an environment variable is set (policy-gated).",
+        ("env", "list") => "Lists environment variables (policy-gated), optionally filtered by prefix.",
+        ("io", "read_text") => "Reads a UTF-8 text file (policy-gated to allowed roots).",
+        ("io", "write_text") => "Writes UTF-8 text to a file (policy-gated, optional create_dirs).",
+        ("io", "append_text") => "Appends UTF-8 text to a file (policy-gated, optional create_dirs).",
+        ("io", "list_dir") => "Lists sorted directory entries (policy-gated, optional recursive walk).",
+        ("io", "exists") => "Checks whether a filesystem path exists and whether it is a file or directory.",
+        ("io", "stat") => "Returns file size, type, and modification timestamp in milliseconds.",
+        ("io", "mkdir") => "Creates a directory (recursive by default, policy-gated).",
+        ("io", "remove") => "Removes a file or directory (policy-gated; recursive required for non-empty dirs).",
+        ("csv", "stringify") => "Serializes an array of objects or rows into RFC 4180 CSV text.",
+        ("yaml", "stringify") => "Serializes any JSON/Grapheme value into YAML text.",
+        ("html", "select") => "Queries HTML with a CSS selector, returning matched elements, texts, and attributes.",
         _ => "Operation from shared signature registry.",
     }
 }
