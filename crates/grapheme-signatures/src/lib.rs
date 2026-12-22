@@ -703,6 +703,11 @@ const CORE_PAD_ARGS: &[ArgSpec] = &[
         required: false,
     },
 ];
+const CORE_UUID_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "version",
+    ty: ArgType::String,
+    required: false,
+}];
 
 const IO_READ_TEXT_ARGS: &[ArgSpec] = &[ArgSpec {
     name: "path",
@@ -720,9 +725,73 @@ const IO_WRITE_TEXT_ARGS: &[ArgSpec] = &[
         ty: ArgType::String,
         required: true,
     },
+    ArgSpec {
+        name: "create_dirs",
+        ty: ArgType::Boolean,
+        required: false,
+    },
 ];
-const IO_LIST_DIR_ARGS: &[ArgSpec] = &[ArgSpec {
+const IO_LIST_DIR_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "path",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "recursive",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+const IO_PATH_ARGS: &[ArgSpec] = &[ArgSpec {
     name: "path",
+    ty: ArgType::String,
+    required: true,
+}];
+const IO_PATH_RECURSIVE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "path",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "recursive",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+
+const ENV_GET_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "name",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "default",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+const ENV_REQUIRE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "name",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "allow_empty",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
+const ENV_HAS_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "name",
+    ty: ArgType::String,
+    required: true,
+}];
+const ENV_LIST_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "prefix",
     ty: ArgType::String,
     required: false,
 }];
@@ -1157,6 +1226,28 @@ const HTML_CLEAN_TEXT_ARGS: &[ArgSpec] = &[
         required: false,
     },
 ];
+const HTML_SELECT_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "html",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "selector",
+        ty: ArgType::String,
+        required: true,
+    },
+    ArgSpec {
+        name: "attr",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "limit",
+        ty: ArgType::Number,
+        required: false,
+    },
+];
 const JSON_PARSE_ARGS: &[ArgSpec] = &[ArgSpec {
     name: "text",
     ty: ArgType::String,
@@ -1509,9 +1600,36 @@ const CSV_TO_LIST_ARGS: &[ArgSpec] = &[ArgSpec {
     ty: ArgType::String,
     required: false,
 }];
+const CSV_STRINGIFY_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "rows",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "headers",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "delimiter",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "include_headers",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+];
 const YAML_TO_JSON_ARGS: &[ArgSpec] = &[ArgSpec {
     name: "text",
     ty: ArgType::String,
+    required: false,
+}];
+const YAML_STRINGIFY_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "value",
+    ty: ArgType::Any,
     required: false,
 }];
 const DB_QUERY_ARGS: &[ArgSpec] = &[
@@ -2462,6 +2580,14 @@ pub const OP_SPECS: &[OpSpec] = &[
         output_schema_ref: None,
     },
     OpSpec {
+        module: "core",
+        op: "uuid",
+        args: CORE_UUID_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
         module: "io",
         op: "read_text",
         args: IO_READ_TEXT_ARGS,
@@ -2479,8 +2605,80 @@ pub const OP_SPECS: &[OpSpec] = &[
     },
     OpSpec {
         module: "io",
+        op: "append_text",
+        args: IO_WRITE_TEXT_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "io",
         op: "list_dir",
         args: IO_LIST_DIR_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "io",
+        op: "exists",
+        args: IO_PATH_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "io",
+        op: "stat",
+        args: IO_PATH_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "io",
+        op: "mkdir",
+        args: IO_PATH_RECURSIVE_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "io",
+        op: "remove",
+        args: IO_PATH_RECURSIVE_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "env",
+        op: "get",
+        args: ENV_GET_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "env",
+        op: "require",
+        args: ENV_REQUIRE_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "env",
+        op: "has",
+        args: ENV_HAS_ARGS,
+        effect: SignatureEffect::Io,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "env",
+        op: "list",
+        args: ENV_LIST_ARGS,
         effect: SignatureEffect::Io,
         input_schema_ref: None,
         output_schema_ref: None,
@@ -2766,6 +2964,14 @@ pub const OP_SPECS: &[OpSpec] = &[
         output_schema_ref: None,
     },
     OpSpec {
+        module: "html",
+        op: "select",
+        args: HTML_SELECT_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
         module: "json",
         op: "parse",
         args: JSON_PARSE_ARGS,
@@ -2982,9 +3188,25 @@ pub const OP_SPECS: &[OpSpec] = &[
         output_schema_ref: None,
     },
     OpSpec {
+        module: "csv",
+        op: "stringify",
+        args: CSV_STRINGIFY_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
         module: "yaml",
         op: "to_json",
         args: YAML_TO_JSON_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "yaml",
+        op: "stringify",
+        args: YAML_STRINGIFY_ARGS,
         effect: SignatureEffect::Pure,
         input_schema_ref: None,
         output_schema_ref: None,
@@ -3296,15 +3518,16 @@ pub fn op_output_type(module: &str, op: &str) -> ArgType {
         | ("core", "upper")
         | ("core", "contains")
         | ("core", "set_path")
-        | ("core", "has_path") => ArgType::Object,
-        ("io", "list_dir") => ArgType::Array,
-        ("io", "read_text") | ("io", "write_text") => ArgType::Object,
-        ("http", "get") | ("http", "post") => ArgType::Object,
+        | ("core", "has_path")
+        | ("core", "uuid") => ArgType::Object,
+        ("io", _) | ("env", _) => ArgType::Object,
+        ("http", _) => ArgType::Object,
         ("web", _) | ("websearch", _) => ArgType::Object,
         ("tcp", _) | ("smtp", _) | ("email", _) => ArgType::Object,
         ("sql", _) | ("surreal", _) => ArgType::Object,
         ("secrets", _) | ("memory", _) | ("docs", _) => ArgType::Object,
         ("html", _) => ArgType::Object,
+        ("json", "stringify") | ("csv", "stringify") | ("yaml", "stringify") => ArgType::Object,
         ("json", "parse") | ("yaml", "to_json") => ArgType::Any,
         ("csv", "to_list") => ArgType::Array,
         ("data", _) | ("pdf", _) | ("image", _) | ("plot", _) | ("media", _) => ArgType::Object,
@@ -3850,6 +4073,98 @@ const HTML_CLEAN_TEXT_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
     },
 ];
 
+const HTML_SELECT_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "matches",
+        ty: ArgType::Array,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "texts",
+        ty: ArgType::Array,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "values",
+        ty: ArgType::Array,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "first",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "count",
+        ty: ArgType::Number,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const CSV_STRINGIFY_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "rows",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "columns",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const YAML_STRINGIFY_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "text",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const CORE_UUID_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "uuid",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "value",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "version",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
 const IO_READ_TEXT_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
     ObjectFieldSpec {
         name: "ok",
@@ -3864,6 +4179,11 @@ const IO_READ_TEXT_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
     ObjectFieldSpec {
         name: "text",
         ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "bytes",
+        ty: ArgType::Number,
         required: false,
     },
     ObjectFieldSpec {
@@ -3893,6 +4213,228 @@ const IO_WRITE_TEXT_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
         name: "error",
         ty: ArgType::String,
         required: false,
+    },
+];
+
+const IO_LIST_DIR_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "ok",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "path",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "entries",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "count",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const IO_EXISTS_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "ok",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "path",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "exists",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "is_file",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "is_dir",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const IO_STAT_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "ok",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "path",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "exists",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "is_file",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "is_dir",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "size_bytes",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "modified_ms",
+        ty: ArgType::Number,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const IO_MKDIR_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "ok",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "path",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const IO_REMOVE_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "ok",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "path",
+        ty: ArgType::String,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "removed",
+        ty: ArgType::Boolean,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const ENV_GET_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "name",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "present",
+        ty: ArgType::Boolean,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const ENV_REQUIRE_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "ok",
+        ty: ArgType::Boolean,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "name",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "value",
+        ty: ArgType::Any,
+        required: false,
+    },
+    ObjectFieldSpec {
+        name: "error",
+        ty: ArgType::String,
+        required: false,
+    },
+];
+
+const ENV_HAS_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "name",
+        ty: ArgType::String,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "present",
+        ty: ArgType::Boolean,
+        required: true,
+    },
+];
+
+const ENV_LIST_OUTPUT_FIELDS: &[ObjectFieldSpec] = &[
+    ObjectFieldSpec {
+        name: "vars",
+        ty: ArgType::Object,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "keys",
+        ty: ArgType::Array,
+        required: true,
+    },
+    ObjectFieldSpec {
+        name: "count",
+        ty: ArgType::Number,
+        required: true,
     },
 ];
 
@@ -4776,6 +5318,7 @@ pub fn op_output_object_fields(module: &str, op: &str) -> Option<&'static [Objec
         ("core", "validate_schema") => Some(CORE_VALIDATE_SCHEMA_OUTPUT_FIELDS),
         ("core", "contains") => Some(CORE_CONTAINS_OUTPUT_FIELDS),
         ("core", "has_path") => Some(CORE_HAS_PATH_OUTPUT_FIELDS),
+        ("core", "uuid") => Some(CORE_UUID_OUTPUT_FIELDS),
         ("core", "apply_lane")
         | ("core", "group_by")
         | ("core", "merge")
@@ -4819,9 +5362,23 @@ pub fn op_output_object_fields(module: &str, op: &str) -> Option<&'static [Objec
 
         ("html", "to_md") => Some(HTML_TO_MD_OUTPUT_FIELDS),
         ("html", "clean_text") => Some(HTML_CLEAN_TEXT_OUTPUT_FIELDS),
+        ("html", "select") => Some(HTML_SELECT_OUTPUT_FIELDS),
+
+        ("csv", "stringify") => Some(CSV_STRINGIFY_OUTPUT_FIELDS),
+        ("yaml", "stringify") => Some(YAML_STRINGIFY_OUTPUT_FIELDS),
 
         ("io", "read_text") => Some(IO_READ_TEXT_OUTPUT_FIELDS),
-        ("io", "write_text") => Some(IO_WRITE_TEXT_OUTPUT_FIELDS),
+        ("io", "write_text") | ("io", "append_text") => Some(IO_WRITE_TEXT_OUTPUT_FIELDS),
+        ("io", "list_dir") => Some(IO_LIST_DIR_OUTPUT_FIELDS),
+        ("io", "exists") => Some(IO_EXISTS_OUTPUT_FIELDS),
+        ("io", "stat") => Some(IO_STAT_OUTPUT_FIELDS),
+        ("io", "mkdir") => Some(IO_MKDIR_OUTPUT_FIELDS),
+        ("io", "remove") => Some(IO_REMOVE_OUTPUT_FIELDS),
+
+        ("env", "get") => Some(ENV_GET_OUTPUT_FIELDS),
+        ("env", "require") => Some(ENV_REQUIRE_OUTPUT_FIELDS),
+        ("env", "has") => Some(ENV_HAS_OUTPUT_FIELDS),
+        ("env", "list") => Some(ENV_LIST_OUTPUT_FIELDS),
 
         ("secrets", "get_secret_handle") => Some(SECRETS_GET_OUTPUT_FIELDS),
         ("secrets", "sign_request") => Some(SECRETS_SIGN_OUTPUT_FIELDS),

@@ -2125,6 +2125,11 @@ fn module_search_guidance(module_id: &str) -> ModuleSearchGuidance {
             use_when: "You need pattern matching, log line extraction, redaction, or regex splitting.",
             avoid_when: "Simple substring checks (core.contains/starts_with/replace) are sufficient.",
         },
+        "env" => ModuleSearchGuidance {
+            summary: "Policy-gated environment variable lookup, presence checks, and prefix listing.",
+            use_when: "You need runtime configuration, API base URLs, or tokens from environment variables.",
+            avoid_when: "Values are static inputs or managed by a dedicated secret vault.",
+        },
         "secrets" => ModuleSearchGuidance {
             summary: "Secret handling and signing-oriented capability flows.",
             use_when: "You need governed secret retrieval or signing operations.",
@@ -3996,6 +4001,180 @@ query QueryLoki {
             loki_out.final_state["current"][0]["stream"]["app"],
             serde_json::json!("api")
         );
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn batch3_env_io_stringify_html_uuid_end_to_end() {
+        // 1. Fail-closed PolicyGuard refuses env.* and io.* by default.
+        let strict_engine = GraphemeEngine::builder().build();
+        let env_src = r#"
+import env from "grapheme/env"
+
+query ReadPath {
+    env.get(name: "PATH")
+}
+"#;
+        let denied_env = strict_engine
+            .execute_source(env_src)
+            .expect("denied env call returns structured FatalFailure");
+        assert!(matches!(
+            denied_env.execution.outcome,
+            ExecutionOutcome::FatalFailure
+        ));
+        assert!(
+            denied_env
+                .execution
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains("env module is disabled")
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "grapheme_sdk_batch3_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).expect("create tempdir");
+        let file_path = tmp.join("sub/report.csv");
+
+        let denied_io_src = format!(
+            r#"
+import io from "grapheme/io"
+
+query WriteDenied {{
+    io.write_text(path: "{}", text: "nope", create_dirs: true)
+}}
+"#,
+            file_path.to_string_lossy().replace('\\', "/")
+        );
+        let denied_io = strict_engine
+            .execute_source(&denied_io_src)
+            .expect("denied io call returns structured FatalFailure");
+        assert!(matches!(
+            denied_io.execution.outcome,
+            ExecutionOutcome::FatalFailure
+        ));
+        assert!(
+            denied_io
+                .execution
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains("io.write is denied")
+        );
+
+        // 2. Policy-granted engine runs env.*, io.*, csv.stringify, yaml.stringify,
+        //    html.select, and core.uuid end-to-end.
+        let granted_engine = GraphemeEngine::builder()
+            .with_policy_guard(PolicyGuard::from_grants(
+                &tmp,
+                &[
+                    "env:PATH".to_string(),
+                    "io.read:./".to_string(),
+                    "io.write:./".to_string(),
+                ],
+            ))
+            .build();
+
+        let env_ok = granted_engine
+            .execute_source(env_src)
+            .expect("granted env.get should succeed");
+        assert_eq!(env_ok.final_state["current"]["present"], serde_json::json!(true));
+
+        let csv_io_src = format!(
+            r#"
+import csv from "grapheme/csv"
+import io from "grapheme/io"
+
+query WriteAndReadCsv {{
+    csv.stringify(
+        rows: [
+            {{ name: "alpha", count: 2 }},
+            {{ name: "beta", count: 5 }}
+        ],
+        headers: ["name", "count"]
+    )
+    |> io.write_text(path: "{}", text: $state.text, create_dirs: true)
+    |> io.read_text(path: "{}")
+    |> csv.to_list(text: $state.text)
+}}
+"#,
+            file_path.to_string_lossy().replace('\\', "/"),
+            file_path.to_string_lossy().replace('\\', "/"),
+        );
+        let csv_out = granted_engine
+            .execute_source(&csv_io_src)
+            .expect("csv + io pipeline should succeed");
+        assert_eq!(
+            csv_out.final_state["current"],
+            serde_json::json!([
+                { "name": "alpha", "count": "2" },
+                { "name": "beta", "count": "5" }
+            ])
+        );
+
+        let yaml_src = r#"
+import yaml from "grapheme/yaml"
+
+query YamlRoundTrip {
+    yaml.stringify(value: { app: "grapheme", ok: true })
+    |> yaml.to_json(text: $state.text)
+}
+"#;
+        let yaml_out = granted_engine
+            .execute_source(yaml_src)
+            .expect("yaml pipeline should execute");
+        assert_eq!(
+            yaml_out.final_state["current"],
+            serde_json::json!({ "app": "grapheme", "ok": true })
+        );
+
+        let html_src = r#"
+import html from "grapheme/html"
+
+query SelectLinks {
+    html.select(
+        html: "<nav><a href=\"/docs\">Docs</a><a href=\"/play\">Play</a></nav>",
+        selector: "nav a",
+        attr: "href"
+    )
+}
+"#;
+        let html_out = granted_engine
+            .execute_source(html_src)
+            .expect("html.select pipeline should execute");
+        assert_eq!(
+            html_out.final_state["current"]["values"],
+            serde_json::json!(["/docs", "/play"])
+        );
+
+        let uuid_src = r#"
+import core from "grapheme/core"
+
+query MakeUuid {
+    core.uuid(version: "v7")
+}
+"#;
+        let uuid_out = granted_engine
+            .execute_source(uuid_src)
+            .expect("core.uuid pipeline should execute");
+        assert_eq!(
+            uuid_out.final_state["current"]["version"],
+            serde_json::json!("v7")
+        );
+        assert_eq!(
+            uuid_out.final_state["current"]["uuid"]
+                .as_str()
+                .unwrap()
+                .len(),
+            36
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
 

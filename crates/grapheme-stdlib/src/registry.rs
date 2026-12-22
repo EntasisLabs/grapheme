@@ -1,4 +1,7 @@
-use crate::{core, encode, json as json_mod, regex as regex_mod, time, url as url_mod};
+use crate::{
+    core, encode, env as env_mod, io as io_mod, json as json_mod, regex as regex_mod, time,
+    url as url_mod,
+};
 use serde_json::Value as JsonValue;
 
 #[cfg(any(feature = "http", feature = "net", feature = "web"))]
@@ -33,6 +36,14 @@ const REGISTERED_MODULES: &[RegisteredModule] = &[
     RegisteredModule {
         module_id: "core",
         handler: dispatch_core,
+    },
+    RegisteredModule {
+        module_id: "io",
+        handler: dispatch_io,
+    },
+    RegisteredModule {
+        module_id: "env",
+        handler: dispatch_env,
     },
     RegisteredModule {
         module_id: "json",
@@ -408,6 +419,10 @@ const CORE_OPS: &[RegisteredOp] = &[
         op: "type_of",
         handler: core::type_of,
     },
+    RegisteredOp {
+        op: "uuid",
+        handler: core::uuid,
+    },
 ];
 
 const JSON_OPS: &[RegisteredOp] = &[
@@ -529,17 +544,83 @@ const ENCODE_OPS: &[RegisteredOp] = &[
     },
 ];
 
-#[cfg(feature = "transforms")]
-const CSV_OPS: &[RegisteredOp] = &[RegisteredOp {
-    op: "to_list",
-    handler: csv::to_list,
-}];
+const IO_OPS: &[RegisteredOp] = &[
+    RegisteredOp {
+        op: "read_text",
+        handler: io_mod::read_text,
+    },
+    RegisteredOp {
+        op: "write_text",
+        handler: io_mod::write_text,
+    },
+    RegisteredOp {
+        op: "append_text",
+        handler: io_mod::append_text,
+    },
+    RegisteredOp {
+        op: "list_dir",
+        handler: io_mod::list_dir,
+    },
+    RegisteredOp {
+        op: "exists",
+        handler: io_mod::exists,
+    },
+    RegisteredOp {
+        op: "stat",
+        handler: io_mod::stat,
+    },
+    RegisteredOp {
+        op: "mkdir",
+        handler: io_mod::mkdir,
+    },
+    RegisteredOp {
+        op: "remove",
+        handler: io_mod::remove,
+    },
+];
+
+const ENV_OPS: &[RegisteredOp] = &[
+    RegisteredOp {
+        op: "get",
+        handler: env_mod::get,
+    },
+    RegisteredOp {
+        op: "require",
+        handler: env_mod::require,
+    },
+    RegisteredOp {
+        op: "has",
+        handler: env_mod::has,
+    },
+    RegisteredOp {
+        op: "list",
+        handler: env_mod::list,
+    },
+];
 
 #[cfg(feature = "transforms")]
-const YAML_OPS: &[RegisteredOp] = &[RegisteredOp {
-    op: "to_json",
-    handler: yaml::to_json,
-}];
+const CSV_OPS: &[RegisteredOp] = &[
+    RegisteredOp {
+        op: "to_list",
+        handler: csv::to_list,
+    },
+    RegisteredOp {
+        op: "stringify",
+        handler: csv::stringify,
+    },
+];
+
+#[cfg(feature = "transforms")]
+const YAML_OPS: &[RegisteredOp] = &[
+    RegisteredOp {
+        op: "to_json",
+        handler: yaml::to_json,
+    },
+    RegisteredOp {
+        op: "stringify",
+        handler: yaml::stringify,
+    },
+];
 
 #[cfg(feature = "transforms")]
 const HTML_OPS: &[RegisteredOp] = &[
@@ -550,6 +631,10 @@ const HTML_OPS: &[RegisteredOp] = &[
     RegisteredOp {
         op: "clean_text",
         handler: html::clean_text,
+    },
+    RegisteredOp {
+        op: "select",
+        handler: html::select,
     },
 ];
 
@@ -566,6 +651,8 @@ pub fn dispatch(module: &str, op: &str, args: &JsonValue) -> Option<JsonValue> {
 pub fn is_registered_op(module: &str, op: &str) -> bool {
     match module {
         "core" => CORE_OPS.iter().any(|entry| entry.op == op),
+        "io" => IO_OPS.iter().any(|entry| entry.op == op),
+        "env" => ENV_OPS.iter().any(|entry| entry.op == op),
         "json" => JSON_OPS.iter().any(|entry| entry.op == op),
         "time" => TIME_OPS.iter().any(|entry| entry.op == op),
         "url" => URL_OPS.iter().any(|entry| entry.op == op),
@@ -622,6 +709,8 @@ pub fn is_registered_op(module: &str, op: &str) -> bool {
 pub fn registered_ops_for_module(module: &str) -> Vec<&'static str> {
     match module {
         "core" => CORE_OPS.iter().map(|entry| entry.op).collect(),
+        "io" => IO_OPS.iter().map(|entry| entry.op).collect(),
+        "env" => ENV_OPS.iter().map(|entry| entry.op).collect(),
         "json" => JSON_OPS.iter().map(|entry| entry.op).collect(),
         "time" => TIME_OPS.iter().map(|entry| entry.op).collect(),
         "url" => URL_OPS.iter().map(|entry| entry.op).collect(),
@@ -681,6 +770,14 @@ pub fn is_explicitly_unsupported_signature_op(module: &str, op: &str) -> bool {
 
 fn dispatch_core(op: &str, args: &JsonValue) -> Option<JsonValue> {
     dispatch_table(op, args, CORE_OPS)
+}
+
+fn dispatch_io(op: &str, args: &JsonValue) -> Option<JsonValue> {
+    dispatch_table(op, args, IO_OPS)
+}
+
+fn dispatch_env(op: &str, args: &JsonValue) -> Option<JsonValue> {
+    dispatch_table(op, args, ENV_OPS)
 }
 
 #[cfg(feature = "http")]
@@ -1187,6 +1284,8 @@ mod tests {
 
     const SIGNATURE_SCOPE_MODULES: &[&str] = &[
         "core",
+        "io",
+        "env",
         "http",
         "web",
         "websearch",

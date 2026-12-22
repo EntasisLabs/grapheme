@@ -13,17 +13,20 @@ pub struct PolicyGuard {
     pub allowed_secret_names: Vec<String>,
     pub allowed_sql_connections: Vec<String>,
     pub allowed_surreal_connections: Vec<String>,
+    /// Allowlist of environment variable names or prefix wildcards (`*`, `LOKI_*`)
+    /// permitted for `env.*`. Empty means `env.*` is denied (fail-closed).
+    pub allowed_env_vars: Vec<String>,
     /// Optional project root used to resolve relative paths in `check_fs_read`
     /// and `check_fs_watch`.
     pub project_root: Option<PathBuf>,
     /// Bind address allowlist for `net.http_serve` (e.g. `127.0.0.1:*`, `localhost:4173`).
     /// Empty means `net.listen` is denied (fail-closed).
     pub allowed_listen_addrs: Vec<String>,
-    /// Canonical/normalized directory roots permitted for host `fs.*` reads.
-    /// Empty means `fs.read` is denied (fail-closed).
+    /// Canonical/normalized directory roots permitted for host `fs.*` and `io.*` reads.
+    /// Empty means `fs.read` / `io.read` is denied (fail-closed).
     pub allowed_fs_read_roots: Vec<PathBuf>,
-    /// Canonical/normalized directory roots permitted for host `fs.write_*` writes.
-    /// Empty means `fs.write` is denied (fail-closed).
+    /// Canonical/normalized directory roots permitted for host `fs.write_*` and `io.*` writes.
+    /// Empty means `fs.write` / `io.write` is denied (fail-closed).
     pub allowed_fs_write_roots: Vec<PathBuf>,
     /// Canonical/normalized directory roots permitted for host `fs.watch`.
     /// Empty means `fs.watch` is denied (fail-closed).
@@ -37,7 +40,7 @@ pub struct PolicyGuard {
 impl PolicyGuard {
     /// Construct a fail-closed `PolicyGuard` from capability grant strings
     /// (e.g. `net.listen:127.0.0.1:*`, `fs.read:./`, `fs.write:./out`,
-    /// `fs.watch:./routes`, `compiler.compile`, `exec.native`).
+    /// `fs.watch:./routes`, `env:LOKI_*`, `compiler.compile`, `exec.native`).
     pub fn from_grants(project_root: &Path, grants: &[String]) -> Self {
         let mut guard = Self {
             project_root: Some(canonicalize_or_normalize(project_root)),
@@ -56,22 +59,28 @@ impl PolicyGuard {
                 if !pattern.is_empty() {
                     guard.allowed_listen_addrs.push(pattern.to_string());
                 }
-            } else if trimmed == "fs.read" {
+            } else if trimmed == "fs.read" || trimmed == "io.read" {
                 guard
                     .allowed_fs_read_roots
                     .push(resolve_grant_root(project_root, "."));
-            } else if let Some(root) = trimmed.strip_prefix("fs.read:") {
+            } else if let Some(root) = trimmed
+                .strip_prefix("fs.read:")
+                .or_else(|| trimmed.strip_prefix("io.read:"))
+            {
                 let root = root.trim();
                 if !root.is_empty() {
                     guard
                         .allowed_fs_read_roots
                         .push(resolve_grant_root(project_root, root));
                 }
-            } else if trimmed == "fs.write" {
+            } else if trimmed == "fs.write" || trimmed == "io.write" {
                 guard
                     .allowed_fs_write_roots
                     .push(resolve_grant_root(project_root, "."));
-            } else if let Some(root) = trimmed.strip_prefix("fs.write:") {
+            } else if let Some(root) = trimmed
+                .strip_prefix("fs.write:")
+                .or_else(|| trimmed.strip_prefix("io.write:"))
+            {
                 let root = root.trim();
                 if !root.is_empty() {
                     guard
@@ -88,6 +97,13 @@ impl PolicyGuard {
                     guard
                         .allowed_fs_watch_roots
                         .push(resolve_grant_root(project_root, root));
+                }
+            } else if trimmed == "env" || trimmed == "env:*" {
+                guard.allowed_env_vars.push("*".to_string());
+            } else if let Some(pattern) = trimmed.strip_prefix("env:") {
+                let pattern = pattern.trim();
+                if !pattern.is_empty() {
+                    guard.allowed_env_vars.push(pattern.to_string());
                 }
             } else if trimmed == "compiler.compile" || trimmed.starts_with("compiler.compile:") {
                 guard.allow_compiler_compile = true;
@@ -118,6 +134,52 @@ impl PolicyGuard {
             }
             ("sql", _) => self.check_sql(args),
             ("surreal", _) => self.check_surreal(args),
+            ("env", "get" | "require" | "has") => {
+                let name = args
+                    .get("name")
+                    .or_else(|| args.get("__input"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RuntimeError::RuntimeError("policy: missing env name arg".to_string())
+                    })?;
+                self.check_env_var(name)
+            }
+            ("env", "list") => {
+                let prefix = args.get("prefix").and_then(|v| v.as_str());
+                self.check_env_list(prefix)
+            }
+            ("io", "read_text" | "exists" | "stat") => {
+                let path = args
+                    .get("path")
+                    .or_else(|| args.get("__input"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RuntimeError::RuntimeError("policy: missing io path arg".to_string())
+                    })?;
+                self.check_io_read(Path::new(path)).map(|_| ())
+            }
+            ("io", "list_dir") => {
+                let path = args
+                    .get("path")
+                    .or_else(|| args.get("__input"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(".");
+                self.check_io_read(Path::new(path)).map(|_| ())
+            }
+            ("io", "write_text" | "append_text" | "mkdir" | "remove") => {
+                let path = args
+                    .get("path")
+                    .or_else(|| args.get("__input"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RuntimeError::RuntimeError("policy: missing io write path arg".to_string())
+                    })?;
+                self.check_io_write(Path::new(path)).map(|_| ())
+            }
             ("net", "http_serve") => {
                 let bind = args.get("bind").and_then(|v| v.as_str()).ok_or_else(|| {
                     RuntimeError::RuntimeError(
@@ -207,6 +269,66 @@ impl PolicyGuard {
             path.to_path_buf()
         };
         check_path_under_roots(&candidate, &self.allowed_fs_write_roots, "fs.write")
+    }
+
+    /// Verify that an `io.*` read path stays inside one of `allowed_fs_read_roots`.
+    /// Relative paths resolve against process cwd (matching `std::fs`).
+    pub fn check_io_read(&self, path: &Path) -> Result<PathBuf, RuntimeError> {
+        check_path_under_roots(path, &self.allowed_fs_read_roots, "io.read")
+    }
+
+    /// Verify that an `io.*` write path stays inside one of `allowed_fs_write_roots`.
+    /// Relative paths resolve against process cwd (matching `std::fs`).
+    pub fn check_io_write(&self, path: &Path) -> Result<PathBuf, RuntimeError> {
+        check_path_under_roots(path, &self.allowed_fs_write_roots, "io.write")
+    }
+
+    /// Verify that reading environment variable `name` is permitted by `allowed_env_vars`.
+    pub fn check_env_var(&self, name: &str) -> Result<(), RuntimeError> {
+        if self.allowed_env_vars.is_empty() {
+            return Err(RuntimeError::RuntimeError(
+                "policy: env module is disabled (no allowed env vars configured)".to_string(),
+            ));
+        }
+        for pattern in &self.allowed_env_vars {
+            let pat = pattern.trim();
+            if pat == "*" || pat == name {
+                return Ok(());
+            }
+            if let Some(prefix) = pat.strip_suffix('*')
+                && name.starts_with(prefix)
+            {
+                return Ok(());
+            }
+        }
+        Err(RuntimeError::RuntimeError(format!(
+            "policy: env var '{name}' is not allowed"
+        )))
+    }
+
+    /// Verify that listing environment variables (optionally under `prefix`) is permitted.
+    pub fn check_env_list(&self, prefix: Option<&str>) -> Result<(), RuntimeError> {
+        if self.allowed_env_vars.is_empty() {
+            return Err(RuntimeError::RuntimeError(
+                "policy: env module is disabled (no allowed env vars configured)".to_string(),
+            ));
+        }
+        if self.allowed_env_vars.iter().any(|p| p.trim() == "*") {
+            return Ok(());
+        }
+        if let Some(req_prefix) = prefix.filter(|s| !s.is_empty()) {
+            for pattern in &self.allowed_env_vars {
+                let pat = pattern.trim();
+                if let Some(pat_prefix) = pat.strip_suffix('*')
+                    && req_prefix.starts_with(pat_prefix)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        Err(RuntimeError::RuntimeError(
+            "policy: env.list is denied (requires '*' or matching prefix allowlist)".to_string(),
+        ))
     }
 
     /// Verify that `path` stays inside one of `allowed_fs_watch_roots`.
@@ -636,5 +758,38 @@ mod tests {
         assert!(guard.check_fs_watch(&root.join("public")).is_err());
         assert!(guard.check_compiler_compile().is_ok());
         assert!(guard.check_native_exec().is_err());
+    }
+
+    #[test]
+    fn env_and_io_fail_closed_and_enforce_allowlists() {
+        let default_guard = PolicyGuard::default();
+        assert!(default_guard.check_env_var("PATH").is_err());
+        assert!(default_guard.check_env_list(None).is_err());
+        assert!(default_guard.check_io_read(Path::new("/tmp")).is_err());
+        assert!(default_guard.check_io_write(Path::new("/tmp/a")).is_err());
+
+        let root = std::env::temp_dir().join("grapheme_policy_env_io_test");
+        let guard = PolicyGuard::from_grants(
+            &root,
+            &[
+                "env:LOKI_*".to_string(),
+                "env:APP_ENV".to_string(),
+                "io.read:./".to_string(),
+                "io.write:./out".to_string(),
+            ],
+        );
+
+        assert!(guard.check_env_var("LOKI_URL").is_ok());
+        assert!(guard.check_env_var("APP_ENV").is_ok());
+        assert!(guard.check_env_var("AWS_SECRET_ACCESS_KEY").is_err());
+        assert!(guard.check_env_list(Some("LOKI_")).is_ok());
+        assert!(guard.check_env_list(Some("LOKI_PROD_")).is_ok());
+        assert!(guard.check_env_list(Some("AWS_")).is_err());
+        assert!(guard.check_env_list(None).is_err());
+
+        assert!(guard.check_io_read(&root.join("data.json")).is_ok());
+        assert!(guard.check_io_read(&root.join("../etc/passwd")).is_err());
+        assert!(guard.check_io_write(&root.join("out/report.csv")).is_ok());
+        assert!(guard.check_io_write(&root.join("data.json")).is_err());
     }
 }

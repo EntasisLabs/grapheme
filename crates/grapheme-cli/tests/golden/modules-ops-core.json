@@ -2708,6 +2708,52 @@
     {
       "args": [
         {
+          "name": "version",
+          "required": false,
+          "ty": "string"
+        }
+      ],
+      "effect": "pure",
+      "input_object_type": {
+        "kind": "object",
+        "properties": {
+          "version": {
+            "required": false,
+            "ty": "string"
+          }
+        },
+        "required": []
+      },
+      "module_id": "core",
+      "op": "uuid",
+      "output_object_type": {
+        "kind": "object",
+        "properties": {
+          "error": {
+            "required": false,
+            "ty": "string"
+          },
+          "uuid": {
+            "required": false,
+            "ty": "string"
+          },
+          "value": {
+            "required": false,
+            "ty": "string"
+          },
+          "version": {
+            "required": false,
+            "ty": "string"
+          }
+        },
+        "required": []
+      },
+      "output_type": "object",
+      "stability": "stable"
+    },
+    {
+      "args": [
+        {
           "name": "required",
           "required": true,
           "ty": "array"

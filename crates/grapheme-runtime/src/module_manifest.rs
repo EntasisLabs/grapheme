@@ -60,6 +60,7 @@ pub fn core_v1_manifests() -> Vec<ModuleManifest> {
         module_yaml(),
         module_docs(),
         module_io(),
+        module_env(),
         module_http(),
         module_web(),
         module_websearch(),
@@ -293,13 +294,25 @@ fn module_io() -> ModuleManifest {
     ModuleManifest {
         module_id: "io".to_string(),
         version: "1.0.0".to_string(),
-        abi: ModuleAbi::WasixV1,
+        abi: ModuleAbi::MirV1,
         entrypoint: "io.main".to_string(),
         exported_ops: exported_ops_for("io"),
         required_capabilities: vec![
             "io.read.workspace".to_string(),
             "io.write.workspace".to_string(),
         ],
+        limits: limits_standard(),
+    }
+}
+
+fn module_env() -> ModuleManifest {
+    ModuleManifest {
+        module_id: "env".to_string(),
+        version: "1.0.0".to_string(),
+        abi: ModuleAbi::MirV1,
+        entrypoint: "env.main".to_string(),
+        exported_ops: exported_ops_for("env"),
+        required_capabilities: vec!["env.read".to_string()],
         limits: limits_standard(),
     }
 }
@@ -501,6 +514,8 @@ mod tests {
 
     const STDLIB_SCOPE_MODULES: &[&str] = &[
         "core",
+        "io",
+        "env",
         "http",
         "web",
         "websearch",
