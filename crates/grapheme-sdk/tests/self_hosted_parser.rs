@@ -747,16 +747,16 @@ fn canonical_rust_proof_clause(clause: &ProofClause, target_method: Option<&str>
     let (kind, args): (&str, Vec<String>) = match clause {
         ProofClause::Pure { .. } => (
             "pure",
-            target_method.map(|m| vec![m.to_string()]).unwrap_or_default(),
+            target_method
+                .map(|m| vec![m.to_string()])
+                .unwrap_or_default(),
         ),
-        ProofClause::Forbids { caps, .. } => (
-            "forbids",
-            caps.iter().map(ast::CapRef::label).collect(),
-        ),
-        ProofClause::AllowsOnly { caps, .. } => (
-            "allows_only",
-            caps.iter().map(ast::CapRef::label).collect(),
-        ),
+        ProofClause::Forbids { caps, .. } => {
+            ("forbids", caps.iter().map(ast::CapRef::label).collect())
+        }
+        ProofClause::AllowsOnly { caps, .. } => {
+            ("allows_only", caps.iter().map(ast::CapRef::label).collect())
+        }
         ProofClause::NeverThrows { .. } => ("never_throws", vec![]),
         ProofClause::ThrowsOnly { errors, .. } => ("throws_only", errors.clone()),
         ProofClause::Terminates { .. } => ("terminates", vec![]),
