@@ -91,6 +91,19 @@ pub struct HirStructField {
 pub struct HirEnumDef {
     pub name: String,
     pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<crate::ast::EnumVariantDef>,
+}
+
+impl HirEnumDef {
+    /// True if this enum has only unit variants (backward-compatible string wire format).
+    pub fn is_unit_only(&self) -> bool {
+        self.variants.is_empty()
+            || self
+                .variants
+                .iter()
+                .all(|v| matches!(v.kind, crate::ast::EnumVariantKind::Unit))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,10 +260,17 @@ pub(crate) fn lower_from_ast_with_catalog(
             Definition::Enum(enum_def) => Some(HirEnumDef {
                 name: enum_def.name.clone(),
                 members: enum_def.members.clone(),
+                variants: enum_def.variants.clone(),
             }),
             _ => None,
         })
         .collect::<Vec<_>>();
+
+    let unit_enums: HashSet<String> = enum_defs
+        .iter()
+        .filter(|e| e.is_unit_only())
+        .map(|e| e.name.clone())
+        .collect();
 
     let state_machines = program
         .definitions
@@ -315,6 +335,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     None,
                     &fragment_defs,
                     false,
+                    &unit_enums,
                 )?,
             }),
             Definition::Glyph(_) => {}
@@ -323,7 +344,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Query,
                     name: q.name.clone(),
-                    params: lower_params(&q.variables),
+                    params: lower_params(&q.variables, &unit_enums),
                     input_type: q.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: q.signature.as_ref().and_then(|sig| sig.output.clone()),
                     loop_directive_count: loop_directive_count(&directives),
@@ -349,6 +370,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                         first_recursive_max_depth(first_recursive_args(&directives).as_ref()),
                         &fragment_defs,
                         has_core_default_directive(&directives),
+                        &unit_enums,
                     )?,
                 })
             }
@@ -357,7 +379,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Mutation,
                     name: m.name.clone(),
-                    params: lower_params(&m.variables),
+                    params: lower_params(&m.variables, &unit_enums),
                     input_type: m.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: m.signature.as_ref().and_then(|sig| sig.output.clone()),
                     loop_directive_count: loop_directive_count(&directives),
@@ -383,6 +405,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                         first_recursive_max_depth(first_recursive_args(&directives).as_ref()),
                         &fragment_defs,
                         has_core_default_directive(&directives),
+                        &unit_enums,
                     )?,
                 })
             }
@@ -391,7 +414,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Task,
                     name: t.name.clone(),
-                    params: lower_params(&t.variables),
+                    params: lower_params(&t.variables, &unit_enums),
                     input_type: t.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: t.signature.as_ref().and_then(|sig| sig.output.clone()),
                     loop_directive_count: loop_directive_count(&directives),
@@ -417,6 +440,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                         first_recursive_max_depth(first_recursive_args(&directives).as_ref()),
                         &fragment_defs,
                         has_core_default_directive(&directives),
+                        &unit_enums,
                     )?,
                 })
             }
@@ -425,7 +449,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Subscription,
                     name: s.name.clone(),
-                    params: lower_params(&s.variables),
+                    params: lower_params(&s.variables, &unit_enums),
                     input_type: s.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: s.signature.as_ref().and_then(|sig| sig.output.clone()),
                     loop_directive_count: loop_directive_count(&directives),
@@ -451,6 +475,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                         first_recursive_max_depth(first_recursive_args(&directives).as_ref()),
                         &fragment_defs,
                         has_core_default_directive(&directives),
+                        &unit_enums,
                     )?,
                 })
             }
@@ -459,7 +484,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Fragment,
                     name: f.name.clone(),
-                    params: lower_params(&f.variables),
+                    params: lower_params(&f.variables, &unit_enums),
                     input_type: f.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: f.signature.as_ref().and_then(|sig| sig.output.clone()),
                     loop_directive_count: loop_directive_count(&directives),
@@ -485,6 +510,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                         first_recursive_max_depth(first_recursive_args(&directives).as_ref()),
                         &fragment_defs,
                         has_core_default_directive(&directives),
+                        &unit_enums,
                     )?,
                 })
             }
@@ -638,6 +664,7 @@ fn lower_pipelines(
     recursive_max_depth: Option<u32>,
     fragment_defs: &HashMap<String, &FragmentDef>,
     default_core_module: bool,
+    unit_enums: &HashSet<String>,
 ) -> Result<Vec<HirPipeline>, GraphemeError> {
     let mut expansion_stack = Vec::new();
     pipelines
@@ -660,6 +687,7 @@ fn lower_pipelines(
                     recursive_max_depth,
                     default_core_module,
                     &mut next_scope_id,
+                    unit_enums,
                 )?);
             }
 
@@ -737,11 +765,12 @@ fn lower_step(
     recursive_max_depth: Option<u32>,
     default_core_module: bool,
     next_scope_id: &mut u32,
+    unit_enums: &HashSet<String>,
 ) -> Result<Vec<HirStep>, GraphemeError> {
     match step {
         PipelineStep::Field(field) => {
             if field.module.is_none() && executable_names.contains(&field.name) {
-                let mut args = lower_args(&field.args);
+                let mut args = lower_args_with_unit_enums(&field.args, unit_enums);
                 maybe_inject_recursive_max_depth(
                     &mut args,
                     executable_name,
@@ -775,13 +804,13 @@ fn lower_step(
                 op: field.name.clone(),
                 module: resolved_module,
                 arg_count: field.args.len(),
-                args: lower_args(&field.args),
+                args: lower_args_with_unit_enums(&field.args, unit_enums),
                 has_selection: field.selection.is_some(),
                 capability,
             }])
         }
         PipelineStep::Call(call) => {
-            let mut args = lower_args(&call.args);
+            let mut args = lower_args_with_unit_enums(&call.args, unit_enums);
             maybe_inject_recursive_max_depth(
                 &mut args,
                 executable_name,
@@ -798,7 +827,8 @@ fn lower_step(
             }])
         }
         PipelineStep::StructInit(init) => {
-            let fields_value = value_to_json(&Value::Object(init.fields.clone()));
+            let fields_value =
+                value_to_json_with_unit_enums(&Value::Object(init.fields.clone()), unit_enums);
             let mut args = Map::new();
             args.insert("fields".to_string(), fields_value);
             Ok(vec![HirStep {
@@ -818,7 +848,10 @@ fn lower_step(
             for binding in &using_step.bindings {
                 let mut fields = Map::new();
                 for (key, value) in &binding.fields {
-                    fields.insert(key.clone(), value_to_json(value));
+                    fields.insert(
+                        key.clone(),
+                        value_to_json_with_unit_enums(value, unit_enums),
+                    );
                 }
                 let mut activation = Map::new();
                 activation.insert("tag".to_string(), JsonValue::String(binding.tag.clone()));
@@ -861,6 +894,7 @@ fn lower_step(
                         recursive_max_depth,
                         default_core_module,
                         next_scope_id,
+                        unit_enums,
                     )?);
                 }
             }
@@ -881,13 +915,16 @@ fn lower_step(
     }
 }
 
-fn lower_params(variables: &[VariableDef]) -> Vec<HirParam> {
+fn lower_params(variables: &[VariableDef], unit_enums: &HashSet<String>) -> Vec<HirParam> {
     variables
         .iter()
         .map(|variable| HirParam {
             name: variable.name.clone(),
             type_ref: variable.type_ref.clone(),
-            default: variable.default.as_ref().map(value_to_json),
+            default: variable
+                .default
+                .as_ref()
+                .map(|v| value_to_json_with_unit_enums(v, unit_enums)),
             required: variable.default.is_none(),
             bare: variable.bare,
         })
@@ -895,9 +932,17 @@ fn lower_params(variables: &[VariableDef]) -> Vec<HirParam> {
 }
 
 fn lower_args(args: &[(String, Value)]) -> JsonValue {
+    let empty = HashSet::new();
+    lower_args_with_unit_enums(args, &empty)
+}
+
+fn lower_args_with_unit_enums(
+    args: &[(String, Value)],
+    unit_enums: &HashSet<String>,
+) -> JsonValue {
     let mut object = Map::new();
     for (k, v) in args {
-        object.insert(k.clone(), value_to_json(v));
+        object.insert(k.clone(), value_to_json_with_unit_enums(v, unit_enums));
     }
     JsonValue::Object(object)
 }
@@ -1058,6 +1103,18 @@ fn maybe_inject_recursive_max_depth(
 }
 
 pub(crate) fn value_to_json(value: &Value) -> JsonValue {
+    let empty = HashSet::new();
+    value_to_json_with_unit_enums(value, &empty)
+}
+
+pub(crate) fn value_to_json_with_unit_enums(
+    value: &Value,
+    unit_enums: &HashSet<String>,
+) -> JsonValue {
+    let operand = |v: &Value| match v {
+        Value::Symbol(name) => JsonValue::from(name.clone()),
+        other => value_to_json_with_unit_enums(other, unit_enums),
+    };
     match value {
         Value::Int(v) => JsonValue::from(*v),
         Value::Float(v) => JsonValue::from(*v),
@@ -1082,39 +1139,74 @@ pub(crate) fn value_to_json(value: &Value) -> JsonValue {
             object.insert("$path".to_string(), JsonValue::from(path.clone()));
             JsonValue::Object(object)
         }
-        Value::List(items) => JsonValue::Array(items.iter().map(value_to_json).collect()),
+        Value::List(items) => JsonValue::Array(
+            items
+                .iter()
+                .map(|i| value_to_json_with_unit_enums(i, unit_enums))
+                .collect(),
+        ),
+        Value::Tuple(items) => {
+            let args: Vec<JsonValue> = items.iter().map(operand).collect();
+            serde_json::json!({ "$expr": { "op": "tuple.from", "args": args } })
+        }
+        Value::Variant {
+            enum_name,
+            variant,
+            payload,
+        } => match payload {
+            crate::ast::ValueVariantPayload::Unit => {
+                if unit_enums.contains(enum_name) {
+                    JsonValue::from(variant.clone())
+                } else {
+                    serde_json::json!({
+                        "$expr": { "op": "variant.unit", "args": [enum_name, variant] }
+                    })
+                }
+            }
+            crate::ast::ValueVariantPayload::Tuple(elems) => {
+                let mut args = Vec::with_capacity(elems.len() + 2);
+                args.push(JsonValue::from(enum_name.clone()));
+                args.push(JsonValue::from(variant.clone()));
+                for elem in elems {
+                    args.push(operand(elem));
+                }
+                serde_json::json!({
+                    "$expr": { "op": "variant.tuple", "args": args }
+                })
+            }
+            crate::ast::ValueVariantPayload::Record(fields) => {
+                let mut args = Vec::with_capacity(fields.len() * 2 + 2);
+                args.push(JsonValue::from(enum_name.clone()));
+                args.push(JsonValue::from(variant.clone()));
+                for (k, v) in fields {
+                    args.push(JsonValue::from(k.clone()));
+                    args.push(operand(v));
+                }
+                serde_json::json!({
+                    "$expr": { "op": "variant.record", "args": args }
+                })
+            }
+        },
         Value::Map { entries, .. } => {
             let mut args = Vec::with_capacity(entries.len() * 2);
             for (k, v) in entries {
-                args.push(match k {
-                    Value::Symbol(name) => JsonValue::from(name.clone()),
-                    other => value_to_json(other),
-                });
-                args.push(match v {
-                    Value::Symbol(name) => JsonValue::from(name.clone()),
-                    other => value_to_json(other),
-                });
+                args.push(operand(k));
+                args.push(operand(v));
             }
             serde_json::json!({ "$expr": { "op": "map.from", "args": args } })
         }
         Value::Set { items, .. } => {
-            let args: Vec<JsonValue> = items
-                .iter()
-                .map(|item| match item {
-                    Value::Symbol(name) => JsonValue::from(name.clone()),
-                    other => value_to_json(other),
-                })
-                .collect();
+            let args: Vec<JsonValue> = items.iter().map(operand).collect();
             serde_json::json!({ "$expr": { "op": "set.from", "args": args } })
         }
         Value::Object(fields) => {
             let mut object = Map::new();
             for (k, v) in fields {
-                object.insert(k.clone(), value_to_json(v));
+                object.insert(k.clone(), value_to_json_with_unit_enums(v, unit_enums));
             }
             JsonValue::Object(object)
         }
-        Value::Expr(expr) => expr_to_json(expr),
+        Value::Expr(expr) => expr_to_json_with_unit_enums(expr, unit_enums),
         Value::Length(length) => crate::style::length_to_json(length),
     }
 }
@@ -1122,10 +1214,13 @@ pub(crate) fn value_to_json(value: &Value) -> JsonValue {
 /// Lowers an expression to `{"$expr": {"op": .., "args": [..]}}`. Enum
 /// members written as bare symbols become strings, matching how they are
 /// stored at runtime.
-fn expr_to_json(expr: &crate::ast::ValueExpr) -> JsonValue {
+fn expr_to_json_with_unit_enums(
+    expr: &crate::ast::ValueExpr,
+    unit_enums: &HashSet<String>,
+) -> JsonValue {
     let operand = |value: &Value| match value {
         Value::Symbol(name) => JsonValue::from(name.clone()),
-        other => value_to_json(other),
+        other => value_to_json_with_unit_enums(other, unit_enums),
     };
     let (op, args) = match expr {
         crate::ast::ValueExpr::Unary(op, value) => (op.as_str(), vec![operand(value)]),
@@ -1134,6 +1229,9 @@ fn expr_to_json(expr: &crate::ast::ValueExpr) -> JsonValue {
         }
         crate::ast::ValueExpr::If(cond, then, otherwise) => {
             ("if", vec![operand(cond), operand(then), operand(otherwise)])
+        }
+        crate::ast::ValueExpr::TupleIndex { tuple, index } => {
+            ("tuple.get", vec![operand(tuple), JsonValue::from(*index)])
         }
         crate::ast::ValueExpr::MethodCall {
             receiver,

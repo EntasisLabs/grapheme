@@ -972,12 +972,43 @@ impl TestCtx<'_> {
                 }
                 Ok(JsonValue::Object(map))
             }
-            TestExpr::List(items) => {
+            TestExpr::List(items) | TestExpr::Tuple(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(self.eval_expr(item)?);
                 }
                 Ok(JsonValue::Array(out))
+            }
+            TestExpr::TupleIndex { tuple, index } => {
+                let tv = self.eval_expr(tuple)?;
+                let Some(items) = tv.as_array() else {
+                    return Err(format!(
+                        "tuple index '.{index}' requires a tuple, found {tv}"
+                    ));
+                };
+                items.get(*index).cloned().ok_or_else(|| {
+                    format!(
+                        "tuple index '.{index}' out of bounds (len {})",
+                        items.len()
+                    )
+                })
+            }
+            TestExpr::VariantTuple { variant, args, .. } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.eval_expr(a)?);
+                }
+                Ok(serde_json::json!({ "$variant": variant, "$values": vals }))
+            }
+            TestExpr::VariantRecord {
+                variant, fields, ..
+            } => {
+                let mut map = Map::new();
+                map.insert("$variant".to_string(), JsonValue::String(variant.clone()));
+                for (k, v) in fields {
+                    map.insert(k.clone(), self.eval_expr(v)?);
+                }
+                Ok(JsonValue::Object(map))
             }
             TestExpr::Map(entries) => {
                 let mut pairs = Vec::with_capacity(entries.len());
@@ -1102,13 +1133,41 @@ impl TestCtx<'_> {
             Value::Path(path) => self
                 .lookup_path(path)
                 .ok_or_else(|| format!("undefined path '{path}' in test")),
-            Value::List(items) => {
+            Value::List(items) | Value::Tuple(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(self.eval_value(item)?);
                 }
                 Ok(JsonValue::Array(out))
             }
+            Value::Variant {
+                enum_name,
+                variant,
+                payload,
+            } => match payload {
+                grapheme_compiler::ast::ValueVariantPayload::Unit => {
+                    if is_unit_only_enum(self.compilation, enum_name) {
+                        Ok(JsonValue::String(variant.clone()))
+                    } else {
+                        Ok(serde_json::json!({ "$variant": variant }))
+                    }
+                }
+                grapheme_compiler::ast::ValueVariantPayload::Tuple(elems) => {
+                    let mut vals = Vec::with_capacity(elems.len());
+                    for elem in elems {
+                        vals.push(self.eval_value(elem)?);
+                    }
+                    Ok(serde_json::json!({ "$variant": variant, "$values": vals }))
+                }
+                grapheme_compiler::ast::ValueVariantPayload::Record(fields) => {
+                    let mut map = Map::new();
+                    map.insert("$variant".to_string(), JsonValue::String(variant.clone()));
+                    for (k, v) in fields {
+                        map.insert(k.clone(), self.eval_value(v)?);
+                    }
+                    Ok(JsonValue::Object(map))
+                }
+            },
             Value::Map { entries, .. } => {
                 let mut pairs = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
@@ -1146,6 +1205,20 @@ impl TestCtx<'_> {
                     } else {
                         self.eval_value(e)
                     }
+                }
+                ValueExpr::TupleIndex { tuple, index } => {
+                    let tv = self.eval_value(tuple)?;
+                    let Some(items) = tv.as_array() else {
+                        return Err(format!(
+                            "tuple index '.{index}' requires a tuple, found {tv}"
+                        ));
+                    };
+                    items.get(*index).cloned().ok_or_else(|| {
+                        format!(
+                            "tuple index '.{index}' out of bounds (len {})",
+                            items.len()
+                        )
+                    })
                 }
                 ValueExpr::MethodCall {
                     receiver,
@@ -1192,6 +1265,110 @@ enum StmtFlow {
     },
 }
 
+fn is_unit_only_enum(compilation: &CompilationArtifact, enum_name: &str) -> bool {
+    compilation
+        .hir
+        .enum_defs
+        .iter()
+        .find(|e| e.name == enum_name)
+        .is_none_or(|e| e.is_unit_only())
+}
+
+fn match_pattern_arm(
+    pattern: &MatchPattern,
+    res: &Result<JsonValue, StmtFlow>,
+    arm_env: &mut HashMap<String, JsonValue>,
+    compilation: &CompilationArtifact,
+) -> bool {
+    match (pattern, res) {
+        (MatchPattern::Wildcard, _) => true,
+        (MatchPattern::None, Ok(v)) => v.is_null(),
+        (
+            MatchPattern::Type { name, binding },
+            Err(StmtFlow::Fail {
+                error_type,
+                message,
+            }),
+        ) if error_type.as_deref() == Some(name.as_str()) => {
+            if binding != "_" {
+                arm_env.insert(binding.clone(), serde_json::json!({ "message": message }));
+            }
+            true
+        }
+        (MatchPattern::Type { binding, .. }, Ok(v)) => {
+            if binding != "_" {
+                arm_env.insert(binding.clone(), v.clone());
+            }
+            true
+        }
+        (MatchPattern::VariantUnit { variant, .. }, Ok(JsonValue::String(s))) => s == variant,
+        (MatchPattern::VariantUnit { variant, .. }, Ok(JsonValue::Object(map))) => {
+            map.get("$variant").and_then(JsonValue::as_str) == Some(variant.as_str())
+        }
+        (
+            MatchPattern::VariantTuple {
+                enum_name,
+                variant,
+                bindings,
+            },
+            res,
+        ) => {
+            if bindings.len() == 1
+                && !compilation
+                    .hir
+                    .enum_defs
+                    .iter()
+                    .any(|e| e.name == *enum_name)
+            {
+                let full = format!("{enum_name}::{variant}");
+                let fallback = MatchPattern::Type {
+                    name: full,
+                    binding: bindings[0].clone(),
+                };
+                return match_pattern_arm(&fallback, res, arm_env, compilation);
+            }
+            let Ok(JsonValue::Object(map)) = res else {
+                return false;
+            };
+            if map.get("$variant").and_then(JsonValue::as_str) != Some(variant.as_str()) {
+                return false;
+            }
+            let Some(JsonValue::Array(vals)) = map.get("$values") else {
+                return false;
+            };
+            if vals.len() != bindings.len() {
+                return false;
+            }
+            for (b, val) in bindings.iter().zip(vals.iter()) {
+                if b != "_" {
+                    arm_env.insert(b.clone(), val.clone());
+                }
+            }
+            true
+        }
+        (
+            MatchPattern::VariantRecord {
+                variant, fields, ..
+            },
+            Ok(JsonValue::Object(map)),
+        ) => {
+            if map.get("$variant").and_then(JsonValue::as_str) != Some(variant.as_str()) {
+                return false;
+            }
+            for (field_name, binding) in fields {
+                if binding != "_" {
+                    arm_env.insert(
+                        binding.clone(),
+                        map.get(field_name).cloned().unwrap_or(JsonValue::Null),
+                    );
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn eval_stmt_block(
     stmts: &[Stmt],
     env: &mut HashMap<String, JsonValue>,
@@ -1203,6 +1380,32 @@ fn eval_stmt_block(
             Stmt::Let { name, expr, .. } => match eval_sexpr(expr, env, compilation, host) {
                 Ok(v) => {
                     env.insert(name.clone(), v);
+                }
+                Err(fail) => return fail,
+            },
+            Stmt::LetTuple { names, expr, .. } => match eval_sexpr(expr, env, compilation, host) {
+                Ok(JsonValue::Array(items)) => {
+                    if items.len() != names.len() {
+                        return StmtFlow::Fail {
+                            error_type: None,
+                            message: format!(
+                                "tuple destructuring expected {} elements, found {}",
+                                names.len(),
+                                items.len()
+                            ),
+                        };
+                    }
+                    for (name, val) in names.iter().zip(items) {
+                        if name != "_" {
+                            env.insert(name.clone(), val);
+                        }
+                    }
+                }
+                Ok(other) => {
+                    return StmtFlow::Fail {
+                        error_type: None,
+                        message: format!("cannot destructure non-tuple value {other}"),
+                    };
                 }
                 Err(fail) => return fail,
             },
@@ -1299,33 +1502,15 @@ fn eval_stmt_block(
             } => {
                 let res = eval_sexpr(scrutinee, env, compilation, host);
                 for arm in arms {
-                    let matched = match (&arm.pattern, &res) {
-                        (MatchPattern::Wildcard, _) => true,
-                        (MatchPattern::None, Ok(v)) => v.is_null(),
-                        (
-                            MatchPattern::Type { name, binding },
-                            Err(StmtFlow::Fail {
-                                error_type,
-                                message,
-                            }),
-                        ) if error_type.as_deref() == Some(name.as_str()) => {
-                            env.insert(binding.clone(), serde_json::json!({ "message": message }));
-                            true
-                        }
-                        (MatchPattern::Type { binding, .. }, Ok(v)) => {
-                            env.insert(binding.clone(), v.clone());
-                            true
-                        }
-                        _ => false,
-                    };
-                    if matched {
+                    let mut arm_env = env.clone();
+                    if match_pattern_arm(&arm.pattern, &res, &mut arm_env, compilation) {
                         if let Some(b) = &arm.block {
-                            match eval_stmt_block(b, env, compilation, host) {
+                            match eval_stmt_block(b, &mut arm_env, compilation, host) {
                                 StmtFlow::Next => break,
                                 other => return other,
                             }
                         } else if let Some(e) = &arm.expr {
-                            match eval_sexpr(e, env, compilation, host) {
+                            match eval_sexpr(e, &mut arm_env, compilation, host) {
                                 Ok(_) => break,
                                 Err(fail) => return fail,
                             }
@@ -1350,41 +1535,97 @@ fn eval_sexpr(
     host: &mut dyn CapabilityHost,
 ) -> Result<JsonValue, StmtFlow> {
     match expr {
-        SExpr::Value(v) => eval_plain_value(v, env).map_err(|m| StmtFlow::Fail {
+        SExpr::Value(v) => eval_plain_value(v, env, compilation).map_err(|m| StmtFlow::Fail {
             error_type: None,
             message: m,
         }),
-        SExpr::Name(name) => Ok(env
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| JsonValue::String(name.clone()))),
-        SExpr::Field { base, field } => {
-            if let SExpr::Name(enum_name) = base.as_ref()
-                && !env.contains_key(enum_name)
-                && compilation
+        SExpr::Name(name) => {
+            if let Some(v) = env.get(name) {
+                return Ok(v.clone());
+            }
+            if let Some((enum_name, variant)) = name.split_once("::")
+                && let Some(edef) = compilation
                     .hir
                     .enum_defs
                     .iter()
-                    .any(|e| e.name == *enum_name && e.members.iter().any(|v| v == field))
+                    .find(|e| e.name == enum_name)
             {
-                return Ok(JsonValue::String(field.clone()));
+                if edef.is_unit_only() {
+                    return Ok(JsonValue::String(variant.to_string()));
+                }
+                return Ok(serde_json::json!({ "$variant": variant }));
+            }
+            Ok(JsonValue::String(name.clone()))
+        }
+        SExpr::Field { base, field } => {
+            if let SExpr::Name(enum_name) = base.as_ref()
+                && !env.contains_key(enum_name)
+                && let Some(edef) = compilation
+                    .hir
+                    .enum_defs
+                    .iter()
+                    .find(|e| e.name == *enum_name && e.members.iter().any(|v| v == field))
+            {
+                if edef.is_unit_only() {
+                    return Ok(JsonValue::String(field.clone()));
+                }
+                return Ok(serde_json::json!({ "$variant": field }));
             }
             let bv = eval_sexpr(base, env, compilation, host)?;
             Ok(bv.get(field).cloned().unwrap_or(JsonValue::Null))
         }
-        SExpr::Struct { fields, .. } | SExpr::Object(fields) => {
+        SExpr::Struct { name, fields } => {
+            let mut map = Map::new();
+            if let Some((enum_name, variant)) = name.split_once("::")
+                && compilation
+                    .hir
+                    .enum_defs
+                    .iter()
+                    .any(|e| e.name == enum_name)
+            {
+                map.insert("$variant".to_string(), JsonValue::String(variant.to_string()));
+            }
+            for (k, e) in fields {
+                map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?);
+            }
+            Ok(JsonValue::Object(map))
+        }
+        SExpr::Object(fields) => {
             let mut map = Map::new();
             for (k, e) in fields {
                 map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?);
             }
             Ok(JsonValue::Object(map))
         }
-        SExpr::List(items) => {
+        SExpr::List(items) | SExpr::Tuple(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(eval_sexpr(item, env, compilation, host)?);
             }
             Ok(JsonValue::Array(out))
+        }
+        SExpr::TupleIndex { tuple, index } => {
+            let tv = eval_sexpr(tuple, env, compilation, host)?;
+            let Some(items) = tv.as_array() else {
+                return Err(StmtFlow::Fail {
+                    error_type: None,
+                    message: format!("tuple index '.{index}' requires a tuple, found {tv}"),
+                });
+            };
+            items.get(*index).cloned().ok_or_else(|| StmtFlow::Fail {
+                error_type: None,
+                message: format!(
+                    "tuple index '.{index}' out of bounds (len {})",
+                    items.len()
+                ),
+            })
+        }
+        SExpr::VariantTuple { variant, args, .. } => {
+            let mut vals = Vec::with_capacity(args.len());
+            for arg in args {
+                vals.push(eval_sexpr(arg, env, compilation, host)?);
+            }
+            Ok(serde_json::json!({ "$variant": variant, "$values": vals }))
         }
         SExpr::Map { entries, .. } => {
             let mut pairs = Vec::with_capacity(entries.len());
@@ -1564,27 +1805,11 @@ fn eval_sexpr(
         SExpr::Match { scrutinee, arms } => {
             let res = eval_sexpr(scrutinee, env, compilation, host);
             for arm in arms {
-                let matched = match (&arm.pattern, &res) {
-                    (MatchPattern::Wildcard, _) => true,
-                    (MatchPattern::None, Ok(v)) => v.is_null(),
-                    (
-                        MatchPattern::Type { name, binding },
-                        Err(StmtFlow::Fail {
-                            error_type,
-                            message,
-                        }),
-                    ) if error_type.as_deref() == Some(name.as_str()) => {
-                        env.insert(binding.clone(), serde_json::json!({ "message": message }));
-                        true
-                    }
-                    (MatchPattern::Type { binding, .. }, Ok(v)) => {
-                        env.insert(binding.clone(), v.clone());
-                        true
-                    }
-                    _ => false,
-                };
-                if matched && let Some(e) = &arm.expr {
-                    return eval_sexpr(e, env, compilation, host);
+                let mut arm_env = env.clone();
+                if match_pattern_arm(&arm.pattern, &res, &mut arm_env, compilation)
+                    && let Some(e) = &arm.expr
+                {
+                    return eval_sexpr(e, &mut arm_env, compilation, host);
                 }
             }
             res
@@ -1592,7 +1817,11 @@ fn eval_sexpr(
     }
 }
 
-fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<JsonValue, String> {
+fn eval_plain_value(
+    val: &Value,
+    env: &HashMap<String, JsonValue>,
+    compilation: &CompilationArtifact,
+) -> Result<JsonValue, String> {
     match val {
         Value::None => Ok(JsonValue::Null),
         Value::Bool(b) => Ok(JsonValue::Bool(*b)),
@@ -1620,38 +1849,71 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
             }
             Ok(cur)
         }
-        Value::List(items) => {
+        Value::List(items) | Value::Tuple(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(eval_plain_value(item, env)?);
+                out.push(eval_plain_value(item, env, compilation)?);
             }
             Ok(JsonValue::Array(out))
         }
+        Value::Variant {
+            enum_name,
+            variant,
+            payload,
+        } => match payload {
+            grapheme_compiler::ast::ValueVariantPayload::Unit => {
+                if is_unit_only_enum(compilation, enum_name) {
+                    Ok(JsonValue::String(variant.clone()))
+                } else {
+                    Ok(serde_json::json!({ "$variant": variant }))
+                }
+            }
+            grapheme_compiler::ast::ValueVariantPayload::Tuple(elems) => {
+                let mut vals = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    vals.push(eval_plain_value(elem, env, compilation)?);
+                }
+                Ok(serde_json::json!({ "$variant": variant, "$values": vals }))
+            }
+            grapheme_compiler::ast::ValueVariantPayload::Record(fields) => {
+                let mut map = Map::new();
+                map.insert("$variant".to_string(), JsonValue::String(variant.clone()));
+                for (k, v) in fields {
+                    map.insert(k.clone(), eval_plain_value(v, env, compilation)?);
+                }
+                Ok(JsonValue::Object(map))
+            }
+        },
         Value::Map { entries, .. } => {
             let mut pairs = Vec::with_capacity(entries.len());
             for (k, v) in entries {
-                pairs.push((eval_plain_value(k, env)?, eval_plain_value(v, env)?));
+                pairs.push((
+                    eval_plain_value(k, env, compilation)?,
+                    eval_plain_value(v, env, compilation)?,
+                ));
             }
             Ok(build_test_map(pairs))
         }
         Value::Set { items, .. } => {
             let mut vals = Vec::with_capacity(items.len());
             for item in items {
-                vals.push(eval_plain_value(item, env)?);
+                vals.push(eval_plain_value(item, env, compilation)?);
             }
             Ok(build_test_set(vals))
         }
         Value::Object(fields) => {
             let mut map = Map::new();
             for (k, v) in fields {
-                map.insert(k.clone(), eval_plain_value(v, env)?);
+                map.insert(k.clone(), eval_plain_value(v, env, compilation)?);
             }
             Ok(JsonValue::Object(map))
         }
         Value::Expr(expr) => match expr.as_ref() {
-            ValueExpr::Unary(op, inner) => eval_unary_json(*op, &eval_plain_value(inner, env)?),
+            ValueExpr::Unary(op, inner) => {
+                eval_unary_json(*op, &eval_plain_value(inner, env, compilation)?)
+            }
             ValueExpr::Binary(op, l, r) => {
-                let lv = eval_plain_value(l, env)?;
+                let lv = eval_plain_value(l, env, compilation)?;
                 if *op == BinaryOp::And && lv == JsonValue::Bool(false) {
                     return Ok(JsonValue::Bool(false));
                 }
@@ -1660,19 +1922,33 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
                 }
                 if *op == BinaryOp::Coalesce {
                     return if lv.is_null() {
-                        eval_plain_value(r, env)
+                        eval_plain_value(r, env, compilation)
                     } else {
                         Ok(lv)
                     };
                 }
-                eval_binary_json(*op, &lv, &eval_plain_value(r, env)?)
+                eval_binary_json(*op, &lv, &eval_plain_value(r, env, compilation)?)
             }
             ValueExpr::If(c, t, e) => {
-                if eval_plain_value(c, env)? == JsonValue::Bool(true) {
-                    eval_plain_value(t, env)
+                if eval_plain_value(c, env, compilation)? == JsonValue::Bool(true) {
+                    eval_plain_value(t, env, compilation)
                 } else {
-                    eval_plain_value(e, env)
+                    eval_plain_value(e, env, compilation)
                 }
+            }
+            ValueExpr::TupleIndex { tuple, index } => {
+                let tv = eval_plain_value(tuple, env, compilation)?;
+                let Some(items) = tv.as_array() else {
+                    return Err(format!(
+                        "tuple index '.{index}' requires a tuple, found {tv}"
+                    ));
+                };
+                items.get(*index).cloned().ok_or_else(|| {
+                    format!(
+                        "tuple index '.{index}' out of bounds (len {})",
+                        items.len()
+                    )
+                })
             }
             ValueExpr::MethodCall {
                 receiver,
@@ -1681,7 +1957,7 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
             } => {
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
-                    arg_vals.push(eval_plain_value(a, env)?);
+                    arg_vals.push(eval_plain_value(a, env, compilation)?);
                 }
                 if let Value::Symbol(ns) = receiver.as_ref()
                     && !env.contains_key(ns)
@@ -1689,7 +1965,7 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
                 {
                     return eval_test_builtin(ns, method, &arg_vals);
                 }
-                let recv = eval_plain_value(receiver, env)?;
+                let recv = eval_plain_value(receiver, env, compilation)?;
                 eval_test_method(&recv, method, &arg_vals)
             }
         },
@@ -1724,9 +2000,9 @@ fn order_builtin_args(
     };
     names
         .iter()
-        .filter_map(|param| {
+        .filter_map(|expected| {
             args.iter()
-                .find(|(n, _)| n.as_deref() == Some(*param))
+                .find(|(n, _)| n.as_deref() == Some(*expected))
                 .map(|(_, v)| v.clone())
         })
         .collect()
@@ -1754,7 +2030,11 @@ fn test_key_sort(value: &JsonValue) -> String {
             }
         }
         JsonValue::String(s) => format!("2:{s}"),
-        other => format!("3:{other}"),
+        JsonValue::Array(items) => {
+            let parts: Vec<String> = items.iter().map(test_key_sort).collect();
+            format!("3:[{}]", parts.join(","))
+        }
+        other => format!("4:{other}"),
     }
 }
 
@@ -2258,6 +2538,12 @@ fn synth_fuzz_value(
             }
             build_test_set(items)
         }
+        TypeRef::Tuple(elems) => JsonValue::Array(
+            elems
+                .iter()
+                .map(|e| synth_fuzz_value(e, compilation, rng))
+                .collect(),
+        ),
         _ => JsonValue::Null,
     }
 }

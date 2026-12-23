@@ -174,30 +174,55 @@ pub(crate) fn verify_hir_with_lints_mode_catalogs(
         })
         .collect::<HashMap<_, _>>();
 
-    let is_enum = |name: &str| enum_members_by_name.contains_key(name);
+    let unit_enums: HashSet<String> = hir
+        .enum_defs
+        .iter()
+        .filter(|e| e.is_unit_only())
+        .map(|e| e.name.clone())
+        .collect();
+    let is_unit_enum = |name: &str| unit_enums.contains(name);
     for struct_def in &hir.struct_defs {
         for field in &struct_def.fields {
-            crate::types::validate_type_ref_keyability(&field.type_ref, &is_enum)
+            crate::types::validate_type_ref_keyability(&field.type_ref, &is_unit_enum)
                 .map_err(GraphemeError::type_error)?;
+        }
+    }
+    for enum_def in &hir.enum_defs {
+        for variant in &enum_def.variants {
+            match &variant.kind {
+                crate::ast::EnumVariantKind::Unit => {}
+                crate::ast::EnumVariantKind::Tuple(elems) => {
+                    for elem in elems {
+                        crate::types::validate_type_ref_keyability(elem, &is_unit_enum)
+                            .map_err(GraphemeError::type_error)?;
+                    }
+                }
+                crate::ast::EnumVariantKind::Record(fields) => {
+                    for field in fields {
+                        crate::types::validate_type_ref_keyability(&field.type_ref, &is_unit_enum)
+                            .map_err(GraphemeError::type_error)?;
+                    }
+                }
+            }
         }
     }
     for error_def in &hir.error_defs {
         for field in &error_def.fields {
-            crate::types::validate_type_ref_keyability(&field.type_ref, &is_enum)
+            crate::types::validate_type_ref_keyability(&field.type_ref, &is_unit_enum)
                 .map_err(GraphemeError::type_error)?;
         }
     }
     for def in &hir.executable_defs {
         for param in &def.params {
-            crate::types::validate_type_ref_keyability(&param.type_ref, &is_enum)
+            crate::types::validate_type_ref_keyability(&param.type_ref, &is_unit_enum)
                 .map_err(GraphemeError::type_error)?;
         }
         if let Some(input) = &def.input_type {
-            crate::types::validate_type_ref_keyability(input, &is_enum)
+            crate::types::validate_type_ref_keyability(input, &is_unit_enum)
                 .map_err(GraphemeError::type_error)?;
         }
         if let Some(output) = &def.output_type {
-            crate::types::validate_type_ref_keyability(output, &is_enum)
+            crate::types::validate_type_ref_keyability(output, &is_unit_enum)
                 .map_err(GraphemeError::type_error)?;
         }
     }
@@ -241,7 +266,8 @@ pub(crate) fn verify_hir_with_lints_mode_catalogs(
         .collect::<HashSet<_>>();
 
     verify_known_type_refs(hir, &known_type_names, &imported_type_namespaces)?;
-    verify_state_machines(hir, &enum_members_by_name)?;
+    verify_no_infinite_struct_cycles(&hir.struct_defs)?;
+    verify_state_machines(hir, &enum_members_by_name, &unit_enums)?;
 
     for def in &hir.executable_defs {
         if def.name.trim().is_empty() {
@@ -641,6 +667,40 @@ fn verify_known_type_refs(
         }
     }
 
+    for enum_def in &hir.enum_defs {
+        for variant in &enum_def.variants {
+            match &variant.kind {
+                crate::ast::EnumVariantKind::Unit => {}
+                crate::ast::EnumVariantKind::Tuple(elems) => {
+                    for (idx, elem) in elems.iter().enumerate() {
+                        verify_type_ref_known(
+                            elem,
+                            known_type_names,
+                            imported_type_namespaces,
+                            &format!(
+                                "enum '{}' variant '{}'.{}",
+                                enum_def.name, variant.name, idx
+                            ),
+                        )?;
+                    }
+                }
+                crate::ast::EnumVariantKind::Record(fields) => {
+                    for field in fields {
+                        verify_type_ref_known(
+                            &field.type_ref,
+                            known_type_names,
+                            imported_type_namespaces,
+                            &format!(
+                                "enum '{}' variant '{}' field '{}'",
+                                enum_def.name, variant.name, field.name
+                            ),
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
     for error_def in &hir.error_defs {
         for field in &error_def.fields {
             verify_type_ref_known(
@@ -708,18 +768,101 @@ fn verify_type_ref_known(
             verify_type_ref_known(k, known_type_names, imported_type_namespaces, context)?;
             verify_type_ref_known(v, known_type_names, imported_type_namespaces, context)?;
         }
+        TypeRef::Tuple(elems) => {
+            for elem in elems {
+                verify_type_ref_known(elem, known_type_names, imported_type_namespaces, context)?;
+            }
+        }
         TypeRef::Scalar(_) => {}
     }
 
     Ok(())
 }
 
+/// Reject direct unguarded recursive cycles in `struct` definitions (RFC-0008 §D.1).
+///
+/// Cycles through `enum`, `[T]`, `Map<K, V>`, `Set<T>`, or `T?` are allowed because
+/// those types provide indirection or an empty/base case. Direct struct fields and
+/// tuples `(A, B)` embedded in struct fields do not break cycles.
+fn verify_no_infinite_struct_cycles(
+    struct_defs: &[super::hir::HirStructDef],
+) -> Result<(), GraphemeError> {
+    fn collect_direct_struct_deps<'a>(
+        type_ref: &'a TypeRef,
+        struct_map: &HashMap<&'a str, &'a super::hir::HirStructDef>,
+        out: &mut Vec<&'a str>,
+    ) {
+        match type_ref {
+            TypeRef::Named(name) if struct_map.contains_key(name.as_str()) => {
+                out.push(name.as_str());
+            }
+            TypeRef::Tuple(elems) => {
+                for elem in elems {
+                    collect_direct_struct_deps(elem, struct_map, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dfs<'a>(
+        node: &'a str,
+        struct_map: &HashMap<&'a str, &'a super::hir::HirStructDef>,
+        state: &mut HashMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Result<(), GraphemeError> {
+        state.insert(node, 1);
+        stack.push(node);
+        if let Some(def) = struct_map.get(node) {
+            let mut deps = Vec::new();
+            for field in &def.fields {
+                if !field.optional {
+                    collect_direct_struct_deps(&field.type_ref, struct_map, &mut deps);
+                }
+            }
+            for dep in deps {
+                match state.get(dep).copied().unwrap_or(0) {
+                    1 => {
+                        let start = stack.iter().position(|&s| s == dep).unwrap_or(0);
+                        let mut cycle: Vec<&str> = stack[start..].to_vec();
+                        cycle.push(dep);
+                        return Err(GraphemeError::type_error(format!(
+                            "error[infinite_type]: struct '{}' has an infinite recursive cycle ({}); break the cycle with '?', '[T]', 'Map', 'Set', or an 'enum'",
+                            dep,
+                            cycle.join(" -> ")
+                        )));
+                    }
+                    0 => dfs(dep, struct_map, state, stack)?,
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        state.insert(node, 2);
+        Ok(())
+    }
+
+    let struct_map: HashMap<&str, &super::hir::HirStructDef> = struct_defs
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+    let mut state: HashMap<&str, u8> = HashMap::new();
+    let mut stack = Vec::new();
+    for def in struct_defs {
+        if state.get(def.name.as_str()).copied().unwrap_or(0) == 0 {
+            dfs(def.name.as_str(), &struct_map, &mut state, &mut stack)?;
+        }
+    }
+    Ok(())
+}
+
 fn verify_state_machines(
     hir: &HirProgram,
     enum_members_by_name: &HashMap<String, HashSet<String>>,
+    unit_enums: &HashSet<String>,
 ) -> Result<(), GraphemeError> {
     for sm in &hir.state_machines {
-        verify_state_machine(sm, enum_members_by_name)?;
+        verify_state_machine(sm, enum_members_by_name, unit_enums)?;
     }
 
     Ok(())
@@ -728,6 +871,7 @@ fn verify_state_machines(
 fn verify_state_machine(
     sm: &HirStateMachineDef,
     enum_members_by_name: &HashMap<String, HashSet<String>>,
+    unit_enums: &HashSet<String>,
 ) -> Result<(), GraphemeError> {
     let members = enum_members_by_name.get(&sm.enum_name).ok_or_else(|| {
         GraphemeError::type_error(format!(
@@ -735,6 +879,12 @@ fn verify_state_machine(
             sm.name, sm.enum_name
         ))
     })?;
+    if !unit_enums.contains(&sm.enum_name) {
+        return Err(GraphemeError::type_error(format!(
+            "state_machine '{}' references payload enum '{}'; state_machine requires a unit-only enum",
+            sm.name, sm.enum_name
+        )));
+    }
 
     let terminal_set = sm.terminals.iter().cloned().collect::<HashSet<_>>();
     for terminal in &sm.terminals {
@@ -1843,7 +1993,7 @@ fn type_ref_to_arg_type(
             | crate::ast::ScalarKind::None,
         )
         | TypeRef::Optional(_) => None,
-        TypeRef::List(_) | TypeRef::Set(_) => Some(ArgType::Array),
+        TypeRef::List(_) | TypeRef::Set(_) | TypeRef::Tuple(_) => Some(ArgType::Array),
         TypeRef::Map(k, _) => {
             if matches!(k.as_ref(), TypeRef::Scalar(crate::ast::ScalarKind::String)) {
                 Some(ArgType::Object)

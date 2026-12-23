@@ -30,6 +30,7 @@ enum Ty {
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
+    Tuple(Vec<Ty>),
     Unknown,
 }
 
@@ -48,6 +49,16 @@ impl fmt::Display for Ty {
             Ty::List(inner) => write!(f, "[{inner}]"),
             Ty::Map(k, v) => write!(f, "Map<{k}, {v}>"),
             Ty::Set(elem) => write!(f, "Set<{elem}>"),
+            Ty::Tuple(elems) => {
+                f.write_str("(")?;
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{elem}")?;
+                }
+                f.write_str(")")
+            }
             Ty::Unknown => f.write_str("Any"),
         }
     }
@@ -99,6 +110,7 @@ impl ExprTypeContext<'_> {
             TypeRef::List(inner) => Ty::List(Box::new(self.ty_of(inner))),
             TypeRef::Map(k, v) => Ty::Map(Box::new(self.ty_of(k)), Box::new(self.ty_of(v))),
             TypeRef::Set(elem) => Ty::Set(Box::new(self.ty_of(elem))),
+            TypeRef::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| self.ty_of(e)).collect()),
             TypeRef::Optional(inner) => Ty::optional(self.ty_of(inner)),
         }
     }
@@ -364,6 +376,46 @@ impl ExprTypeContext<'_> {
                 }
                 Ok(Ty::Set(Box::new(elem_ty)))
             }
+            "tuple.from" => {
+                let mut elem_tys = Vec::with_capacity(args.len());
+                for item in args {
+                    elem_tys.push(self.infer(item)?);
+                }
+                Ok(Ty::Tuple(elem_tys))
+            }
+            "tuple.get" => {
+                let tup = arg(0)?;
+                let idx = args.get(1).and_then(JsonValue::as_u64).map(|v| v as usize);
+                match (&tup, idx) {
+                    (Ty::Optional(_), _) => Err(format!(
+                        "error[optional_access]: cannot index optional type {tup}; narrow with 'is None' or coalesce with '??' first"
+                    )),
+                    (Ty::Tuple(elems), Some(i)) => {
+                        if let Some(elem) = elems.get(i) {
+                            Ok(elem.clone())
+                        } else {
+                            Err(format!(
+                                "error[tuple_index_out_of_bounds]: tuple index '.{i}' out of bounds for {tup} (length {})",
+                                elems.len()
+                            ))
+                        }
+                    }
+                    (Ty::Unknown, _) => Ok(Ty::Unknown),
+                    (other, _) => Err(format!(
+                        "error[type_mismatch]: tuple index requires a tuple, found {other}"
+                    )),
+                }
+            }
+            "variant.unit" | "variant.tuple" | "variant.record" => {
+                for a in args.iter().skip(2) {
+                    self.infer(a)?;
+                }
+                if let Some(enum_name) = args.first().and_then(JsonValue::as_str) {
+                    Ok(Ty::Enum(enum_name.to_string()))
+                } else {
+                    Ok(Ty::Unknown)
+                }
+            }
             "method" => {
                 let recv = arg(0)?;
                 let method = args.get(1).and_then(JsonValue::as_str).unwrap_or("");
@@ -451,6 +503,12 @@ impl ExprTypeContext<'_> {
             (Ty::List(_), Ty::List(_))
             | (Ty::Map(_, _), Ty::Map(_, _))
             | (Ty::Set(_), Ty::Set(_)) => Ok(()),
+            (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
+                for (ai, bi) in a.iter().zip(b.iter()) {
+                    self.comparable(ai, bi, op)?;
+                }
+                Ok(())
+            }
             (a, b) if a == b => Ok(()),
             _ => Err(format!("cannot apply '{op}' to {left} and {right}")),
         }
@@ -480,6 +538,13 @@ impl ExprTypeContext<'_> {
                 Box::new(self.unify_branches(*av, *bv)?),
             ),
             (Ty::Set(a), Ty::Set(b)) => Ty::Set(Box::new(self.unify_branches(*a, *b)?)),
+            (Ty::Tuple(a), Ty::Tuple(b)) if a.len() == b.len() => {
+                let mut elems = Vec::with_capacity(a.len());
+                for (ai, bi) in a.into_iter().zip(b) {
+                    elems.push(self.unify_branches(ai, bi)?);
+                }
+                Ty::Tuple(elems)
+            }
             (a, b) if a == b => a,
             (a, b) => {
                 return Err(format!(
@@ -509,6 +574,17 @@ impl ExprTypeContext<'_> {
                 self.assignable(tk, vk)? && self.assignable(tv, vv)?
             }
             (Ty::Set(te), Ty::Set(ve)) => self.assignable(te, ve)?,
+            (Ty::Tuple(te), Ty::Tuple(ve)) => {
+                if te.len() != ve.len() {
+                    return Ok(false);
+                }
+                for (t, v) in te.iter().zip(ve.iter()) {
+                    if !self.assignable(t, v)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
             (a, b) => a == b,
         })
     }

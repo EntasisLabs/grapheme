@@ -72,13 +72,14 @@ impl StoreFields {
     }
 }
 
-/// Key type for deterministic ordered [`StoreValue::Map`] and [`StoreValue::Set`] (RFC-0008 §B.2).
+/// Key type for deterministic ordered [`StoreValue::Map`] and [`StoreValue::Set`] (RFC-0008 §B.2 & §D.2).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum MapKey {
     Bool(bool),
     Int(i64),
     Char(char),
     String(Arc<str>),
+    Tuple(Vec<MapKey>),
 }
 
 impl MapKey {
@@ -91,8 +92,15 @@ impl MapKey {
                 .map_err(|_| format!("integer key {u} exceeds i64 range")),
             StoreValue::Char(c) => Ok(Self::Char(*c)),
             StoreValue::String(s) => Ok(Self::String(Arc::clone(s))),
+            StoreValue::Tuple(elems) => {
+                let mut keys = Vec::with_capacity(elems.len());
+                for elem in elems.iter() {
+                    keys.push(Self::from_store_value(elem)?);
+                }
+                Ok(Self::Tuple(keys))
+            }
             other => Err(format!(
-                "type '{}' is not keyable for Map/Set; expected String, Int, Bool, or Char",
+                "type '{}' is not keyable for Map/Set; expected String, Int, Bool, Char, or a Tuple of keyable types",
                 expr_type_name(other)
             )),
         }
@@ -104,6 +112,9 @@ impl MapKey {
             Self::Int(i) => StoreValue::Int(*i),
             Self::Char(c) => StoreValue::Char(*c),
             Self::String(s) => StoreValue::String(Arc::clone(s)),
+            Self::Tuple(elems) => {
+                StoreValue::tuple(elems.iter().map(Self::to_store_value).collect())
+            }
         }
     }
 
@@ -113,15 +124,24 @@ impl MapKey {
             Self::Int(i) => JsonValue::from(*i),
             Self::Char(c) => JsonValue::String(c.to_string()),
             Self::String(s) => JsonValue::from(s.as_ref()),
+            Self::Tuple(elems) => JsonValue::Array(elems.iter().map(Self::to_json).collect()),
         }
     }
+}
+
+/// Payload carried by a tagged [`StoreValue::Variant`] (RFC-0008 §D.1).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum VariantPayload {
+    Unit,
+    Tuple(Arc<[StoreValue]>),
+    Record(Arc<StoreRecord>),
 }
 
 /// One store or expression value.
 ///
 /// Strings, record field names and error messages are owned, so a value
-/// never depends on a string table. Strings, bytes, lists, maps, sets and records are
-/// shared: [`Clone`] bumps a refcount.
+/// never depends on a string table. Strings, bytes, lists, tuples, maps, sets,
+/// variants and records are shared: [`Clone`] bumps a refcount.
 #[derive(Debug, Clone)]
 pub(crate) enum StoreValue {
     None,
@@ -134,9 +154,15 @@ pub(crate) enum StoreValue {
     Bytes(Arc<[u8]>),
     String(Arc<str>),
     List(Arc<[StoreValue]>),
+    Tuple(Arc<[StoreValue]>),
     Map(Arc<BTreeMap<MapKey, StoreValue>>),
     Set(Arc<BTreeSet<MapKey>>),
     Record(Arc<StoreRecord>),
+    Variant {
+        enum_name: Arc<str>,
+        tag: Arc<str>,
+        payload: VariantPayload,
+    },
     /// `{"$expr_error": message}`.
     Error(Arc<str>),
 }
@@ -158,9 +184,22 @@ impl PartialEq for StoreValue {
             (Self::Bytes(a), Self::Bytes(b)) => a.as_ref() == b.as_ref(),
             (Self::String(a), Self::String(b)) => a == b,
             (Self::List(a), Self::List(b)) => a.as_ref() == b.as_ref(),
+            (Self::Tuple(a), Self::Tuple(b)) => a.as_ref() == b.as_ref(),
             (Self::Map(a), Self::Map(b)) => a.as_ref() == b.as_ref(),
             (Self::Set(a), Self::Set(b)) => a.as_ref() == b.as_ref(),
             (Self::Record(a), Self::Record(b)) => a.fields == b.fields,
+            (
+                Self::Variant {
+                    enum_name: ea,
+                    tag: ta,
+                    payload: pa,
+                },
+                Self::Variant {
+                    enum_name: eb,
+                    tag: tb,
+                    payload: pb,
+                },
+            ) => (ea.is_empty() || eb.is_empty() || ea == eb) && ta == tb && pa == pb,
             (Self::Error(a), Self::Error(b)) => a == b,
             _ => false,
         }
@@ -174,6 +213,10 @@ impl StoreValue {
 
     pub(crate) fn list(items: Vec<StoreValue>) -> Self {
         Self::List(Arc::from(items))
+    }
+
+    pub(crate) fn tuple(items: Vec<StoreValue>) -> Self {
+        Self::Tuple(Arc::from(items))
     }
 
     pub(crate) fn bytes(raw: Vec<u8>) -> Self {
@@ -194,6 +237,7 @@ impl StoreValue {
         match (self, other) {
             (Self::Bytes(a), Self::Bytes(b)) if Arc::ptr_eq(a, b) => true,
             (Self::List(a), Self::List(b)) if Arc::ptr_eq(a, b) => true,
+            (Self::Tuple(a), Self::Tuple(b)) if Arc::ptr_eq(a, b) => true,
             (Self::Map(a), Self::Map(b)) if Arc::ptr_eq(a, b) => true,
             (Self::Set(a), Self::Set(b)) if Arc::ptr_eq(a, b) => true,
             (Self::Record(a), Self::Record(b)) if Arc::ptr_eq(a, b) => true,
@@ -215,6 +259,37 @@ impl StoreValue {
                 {
                     return Self::bytes(raw);
                 }
+                if let Some(tag) = map.get("$variant").and_then(JsonValue::as_str) {
+                    if map.len() == 1 {
+                        return Self::Variant {
+                            enum_name: arc(""),
+                            tag: arc(tag),
+                            payload: VariantPayload::Unit,
+                        };
+                    }
+                    if map.len() == 2
+                        && let Some(values) = map.get("$values").and_then(JsonValue::as_array)
+                    {
+                        return Self::Variant {
+                            enum_name: arc(""),
+                            tag: arc(tag),
+                            payload: VariantPayload::Tuple(Arc::from(
+                                values.iter().map(Self::from_json).collect::<Vec<_>>(),
+                            )),
+                        };
+                    }
+                    let mut fields = Vec::with_capacity(map.len().saturating_sub(1));
+                    for (name, v) in map {
+                        if name != "$variant" {
+                            fields.push((arc(name), Self::from_json(v)));
+                        }
+                    }
+                    return Self::Variant {
+                        enum_name: arc(""),
+                        tag: arc(tag),
+                        payload: VariantPayload::Record(Arc::new(StoreRecord { fields })),
+                    };
+                }
                 let mut fields = Vec::with_capacity(map.len());
                 for (name, value) in map {
                     fields.push((arc(name), Self::from_json(value)));
@@ -234,7 +309,7 @@ impl StoreValue {
             Self::Char(ch) => JsonValue::String(ch.to_string()),
             Self::Bytes(raw) => grapheme_artifact::expr::bytes_to_json(raw),
             Self::String(id) => JsonValue::from(id.as_ref()),
-            Self::List(items) => {
+            Self::List(items) | Self::Tuple(items) => {
                 JsonValue::Array(items.iter().map(|item| item.to_json()).collect())
             }
             Self::Map(entries) => {
@@ -268,6 +343,25 @@ impl StoreValue {
                 }
                 JsonValue::Object(map)
             }
+            Self::Variant { tag, payload, .. } => {
+                let mut map = Map::new();
+                map.insert("$variant".to_string(), JsonValue::from(tag.as_ref()));
+                match payload {
+                    VariantPayload::Unit => {}
+                    VariantPayload::Tuple(elems) => {
+                        map.insert(
+                            "$values".to_string(),
+                            JsonValue::Array(elems.iter().map(Self::to_json).collect()),
+                        );
+                    }
+                    VariantPayload::Record(record) => {
+                        for (name, value) in &record.fields {
+                            map.insert(name.as_ref().to_string(), value.to_json());
+                        }
+                    }
+                }
+                JsonValue::Object(map)
+            }
             Self::Error(message) => {
                 let mut map = Map::new();
                 map.insert(
@@ -297,7 +391,7 @@ impl StoreValue {
                 PropValue::String(intern.intern(ch.encode_utf8(&mut buf)))
             }
             Self::String(text) => PropValue::String(intern.intern(text)),
-            Self::List(items) => {
+            Self::List(items) | Self::Tuple(items) => {
                 PropValue::List(items.iter().map(|item| item.to_prop(intern)).collect())
             }
             Self::Set(items) => PropValue::List(
@@ -309,7 +403,7 @@ impl StoreValue {
             Self::Error(message) => {
                 PropValue::Enum(intern.intern(EXPR_ERROR_KEY), intern.intern(message))
             }
-            Self::Record(_) | Self::Map(_) | Self::Bytes(_) => {
+            Self::Record(_) | Self::Variant { .. } | Self::Map(_) | Self::Bytes(_) => {
                 classify_value(&self.to_json(), intern)
             }
         }
@@ -408,8 +502,18 @@ impl StoreValue {
     pub(crate) fn first_error(&self) -> Option<&str> {
         match self {
             Self::Error(message) => Some(message.as_ref()),
-            Self::List(items) => items.iter().find_map(|item| item.first_error()),
+            Self::List(items) | Self::Tuple(items) => {
+                items.iter().find_map(|item| item.first_error())
+            }
             Self::Map(entries) => entries.values().find_map(|value| value.first_error()),
+            Self::Variant { payload, .. } => match payload {
+                VariantPayload::Unit => None,
+                VariantPayload::Tuple(elems) => elems.iter().find_map(|item| item.first_error()),
+                VariantPayload::Record(record) => record
+                    .fields
+                    .iter()
+                    .find_map(|(_, value)| value.first_error()),
+            },
             Self::Record(record) => {
                 if record.fields.len() == 1 {
                     let (name, value) = &record.fields[0];
@@ -528,8 +632,10 @@ pub(crate) fn view_type_name(value: &StoreValue) -> &'static str {
         StoreValue::Bytes(_) => "Bytes",
         StoreValue::String(_) => "String",
         StoreValue::List(_) => "List",
+        StoreValue::Tuple(_) => "Tuple",
         StoreValue::Map(_) => "Map",
         StoreValue::Set(_) => "Set",
+        StoreValue::Variant { .. } => "Variant",
         StoreValue::Record(_) | StoreValue::Error(_) => "Object",
     }
 }
@@ -544,8 +650,10 @@ fn expr_type_name(value: &StoreValue) -> &'static str {
         StoreValue::Bytes(_) => "Bytes",
         StoreValue::String(_) => "String",
         StoreValue::List(_) => "List",
+        StoreValue::Tuple(_) => "Tuple",
         StoreValue::Map(_) => "Map",
         StoreValue::Set(_) => "Set",
+        StoreValue::Variant { .. } => "Variant",
         StoreValue::Record(_) | StoreValue::Error(_) => "Object",
     }
 }
@@ -910,6 +1018,84 @@ pub(crate) fn evaluate(
                 }
             }
             StoreValue::set(items)
+        }
+        "tuple.from" => {
+            let mut items = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                items.push(operand!(i));
+            }
+            StoreValue::tuple(items)
+        }
+        "tuple.get" => {
+            let tup = operand!(0);
+            let idx = operand!(1);
+            match (&tup, idx.as_i64()) {
+                (StoreValue::Tuple(items) | StoreValue::List(items), Some(i)) if i >= 0 => items
+                    .get(i as usize)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        error(format!(
+                            "tuple index '.{i}' out of bounds (len {})",
+                            items.len()
+                        ))
+                    }),
+                _ => error(format!(
+                    "tuple.get expects (Tuple, Int), found ({}, {})",
+                    expr_type_name(&tup),
+                    expr_type_name(&idx)
+                )),
+            }
+        }
+        "variant.unit" => {
+            let enum_val = operand!(0);
+            let tag_val = operand!(1);
+            let (Some(enum_name), Some(tag)) = (enum_val.as_str(), tag_val.as_str()) else {
+                return error("variant.unit expects (enum_name, tag)".to_string());
+            };
+            StoreValue::Variant {
+                enum_name: arc(enum_name),
+                tag: arc(tag),
+                payload: VariantPayload::Unit,
+            }
+        }
+        "variant.tuple" => {
+            let enum_val = operand!(0);
+            let tag_val = operand!(1);
+            let (Some(enum_name), Some(tag)) = (enum_val.as_str(), tag_val.as_str()) else {
+                return error("variant.tuple expects (enum_name, tag, ...)".to_string());
+            };
+            let mut elems = Vec::with_capacity(args.len().saturating_sub(2));
+            for i in 2..args.len() {
+                elems.push(operand!(i));
+            }
+            StoreValue::Variant {
+                enum_name: arc(enum_name),
+                tag: arc(tag),
+                payload: VariantPayload::Tuple(Arc::from(elems)),
+            }
+        }
+        "variant.record" => {
+            let enum_val = operand!(0);
+            let tag_val = operand!(1);
+            let (Some(enum_name), Some(tag)) = (enum_val.as_str(), tag_val.as_str()) else {
+                return error("variant.record expects (enum_name, tag, k, v, ...)".to_string());
+            };
+            let mut fields = Vec::with_capacity(args.len().saturating_sub(2) / 2);
+            let mut i = 2;
+            while i + 1 < args.len() {
+                let k_val = operand!(i);
+                let v_val = operand!(i + 1);
+                let Some(k) = k_val.as_str() else {
+                    return error("variant.record field name must be a string".to_string());
+                };
+                fields.push((arc(k), v_val));
+                i += 2;
+            }
+            StoreValue::Variant {
+                enum_name: arc(enum_name),
+                tag: arc(tag),
+                payload: VariantPayload::Record(Arc::new(StoreRecord { fields })),
+            }
         }
         "method" => {
             let receiver = operand!(0);
@@ -1480,6 +1666,15 @@ fn cmp_order(left: &StoreValue, right: &StoreValue) -> Option<Ordering> {
     match (left, right) {
         (StoreValue::String(a), StoreValue::String(b)) => Some(a.as_ref().cmp(b.as_ref())),
         (StoreValue::Char(a), StoreValue::Char(b)) => Some(a.cmp(b)),
+        (StoreValue::Tuple(a), StoreValue::Tuple(b)) => {
+            for (ai, bi) in a.iter().zip(b.iter()) {
+                match cmp_order(ai, bi)? {
+                    Ordering::Equal => continue,
+                    non_eq => return Some(non_eq),
+                }
+            }
+            Some(a.len().cmp(&b.len()))
+        }
         _ => None,
     }
 }

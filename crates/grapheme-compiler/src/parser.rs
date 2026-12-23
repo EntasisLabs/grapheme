@@ -1244,7 +1244,61 @@ fn parse_enum_def(pair: Pair<Rule>) -> Result<EnumDef, GraphemeError> {
         .ok_or_else(|| GraphemeError::parse_error("enum missing name".to_string()))?
         .as_str()
         .to_string();
-    let members = inner.map(|p| p.as_str().to_string()).collect::<Vec<_>>();
+
+    let mut members = Vec::new();
+    let mut variants = Vec::new();
+    for p in inner {
+        if p.as_rule() != Rule::enum_variant {
+            continue;
+        }
+        let mut vi = p.into_inner();
+        let variant_name = vi
+            .next()
+            .ok_or_else(|| GraphemeError::parse_error(format!("enum '{name}' variant missing name")))?
+            .as_str()
+            .to_string();
+        let kind = match vi.next() {
+            None => EnumVariantKind::Unit,
+            Some(payload) => match payload.as_rule() {
+                Rule::enum_variant_tuple => {
+                    let tys = payload
+                        .into_inner()
+                        .filter(|c| c.as_rule() == Rule::type_ref)
+                        .map(parse_type_ref)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    EnumVariantKind::Tuple(tys)
+                }
+                Rule::enum_variant_record => {
+                    let mut fields = Vec::new();
+                    for f in payload.into_inner() {
+                        if f.as_rule() != Rule::struct_field_def {
+                            continue;
+                        }
+                        let raw = f.as_str();
+                        let mut fi = f.into_inner();
+                        let field_name = fi.next().unwrap().as_str().to_string();
+                        let field_ty = parse_type_ref(fi.next().unwrap())?;
+                        let optional = raw
+                            .split(':')
+                            .next()
+                            .is_some_and(|lhs| lhs.trim().ends_with('?'));
+                        fields.push(StructFieldDef {
+                            name: field_name,
+                            type_ref: field_ty,
+                            optional,
+                        });
+                    }
+                    EnumVariantKind::Record(fields)
+                }
+                other => return Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+            },
+        };
+        members.push(variant_name.clone());
+        variants.push(EnumVariantDef {
+            name: variant_name,
+            kind,
+        });
+    }
 
     if members.is_empty() {
         return Err(GraphemeError::parse_error(format!(
@@ -1253,7 +1307,11 @@ fn parse_enum_def(pair: Pair<Rule>) -> Result<EnumDef, GraphemeError> {
         )));
     }
 
-    Ok(EnumDef { name, members })
+    Ok(EnumDef {
+        name,
+        members,
+        variants,
+    })
 }
 
 fn parse_tag_def(pair: Pair<Rule>) -> Result<TagDef, GraphemeError> {
@@ -1568,6 +1626,14 @@ fn parse_type_ref(pair: Pair<Rule>) -> Result<TypeRef, GraphemeError> {
         Rule::list_type => {
             let inner_type = parse_type_ref(base_pair.into_inner().next().unwrap())?;
             TypeRef::List(Box::new(inner_type))
+        }
+        Rule::tuple_type => {
+            let elems = base_pair
+                .into_inner()
+                .filter(|p| p.as_rule() == Rule::type_ref)
+                .map(parse_type_ref)
+                .collect::<Result<Vec<_>, _>>()?;
+            TypeRef::Tuple(elems)
         }
         Rule::qualified_ident => TypeRef::Named(base_pair.as_str().to_string()),
         r => return Err(GraphemeError::UnexpectedRule(format!("{r:?}"))),
@@ -2793,21 +2859,34 @@ fn parse_value_expr(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
             let mut inner = pair.into_inner();
             let mut value = parse_value_atom(inner.next().unwrap())?;
             for call in inner {
-                if call.as_rule() == Rule::value_method_call {
-                    let mut ci = call.into_inner();
-                    let method = ci.next().unwrap().as_str().to_string();
-                    let args = match ci.next() {
-                        Some(arg_pair) => arg_pair
-                            .into_inner()
-                            .map(parse_value)
-                            .collect::<Result<Vec<_>, _>>()?,
-                        None => Vec::new(),
-                    };
-                    value = Value::Expr(Box::new(ValueExpr::MethodCall {
-                        receiver: Box::new(value),
-                        method,
-                        args,
-                    }));
+                match call.as_rule() {
+                    Rule::value_method_call => {
+                        let mut ci = call.into_inner();
+                        let method = ci.next().unwrap().as_str().to_string();
+                        let args = match ci.next() {
+                            Some(arg_pair) => arg_pair
+                                .into_inner()
+                                .map(parse_value)
+                                .collect::<Result<Vec<_>, _>>()?,
+                            None => Vec::new(),
+                        };
+                        value = Value::Expr(Box::new(ValueExpr::MethodCall {
+                            receiver: Box::new(value),
+                            method,
+                            args,
+                        }));
+                    }
+                    Rule::value_tuple_index => {
+                        let raw_idx = call.as_str().trim_start_matches('.');
+                        let index = raw_idx.parse::<usize>().map_err(|_| {
+                            GraphemeError::parse_error(format!("invalid tuple index '.{raw_idx}'"))
+                        })?;
+                        value = Value::Expr(Box::new(ValueExpr::TupleIndex {
+                            tuple: Box::new(value),
+                            index,
+                        }));
+                    }
+                    _ => {}
                 }
             }
             Ok(value)
@@ -2827,6 +2906,52 @@ fn parse_path(pair: Pair<Rule>) -> String {
 fn parse_value_atom(inner: Pair<Rule>) -> Result<Value, GraphemeError> {
     match inner.as_rule() {
         Rule::paren_value => parse_value_expr(inner),
+        Rule::tuple_value => {
+            let elems = inner
+                .into_inner()
+                .map(parse_value)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::Tuple(elems))
+        }
+        Rule::variant_tuple_value => {
+            let mut it = inner.into_inner();
+            let path = it.next().unwrap().as_str();
+            let (enum_name, variant) = path.split_once("::").unwrap();
+            let args = it.map(parse_value).collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::Variant {
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                payload: ValueVariantPayload::Tuple(args),
+            })
+        }
+        Rule::variant_record_value => {
+            let mut it = inner.into_inner();
+            let path = it.next().unwrap().as_str();
+            let (enum_name, variant) = path.split_once("::").unwrap();
+            let mut fields = Vec::new();
+            for field in it {
+                if field.as_rule() == Rule::object_field {
+                    let mut fi = field.into_inner();
+                    let k = fi.next().unwrap().as_str().to_string();
+                    let v = parse_value(fi.next().unwrap())?;
+                    fields.push((k, v));
+                }
+            }
+            Ok(Value::Variant {
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                payload: ValueVariantPayload::Record(fields),
+            })
+        }
+        Rule::variant_path => {
+            let path = inner.as_str();
+            let (enum_name, variant) = path.split_once("::").unwrap();
+            Ok(Value::Variant {
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                payload: ValueVariantPayload::Unit,
+            })
+        }
         Rule::int_lit => Ok(Value::Int(inner.as_str().parse().unwrap())),
         Rule::float_lit => Ok(Value::Float(inner.as_str().parse().unwrap())),
         Rule::bool_lit => Ok(Value::Bool(inner.as_str() == "true")),
@@ -3021,6 +3146,7 @@ fn parse_stmt(pair: Pair<Rule>) -> Result<Stmt, GraphemeError> {
         .ok_or_else(|| GraphemeError::parse_error("empty statement".to_string()))?;
     let span = source_pos(&inner);
     match inner.as_rule() {
+        Rule::let_tuple_stmt => parse_let_tuple_stmt(inner, span),
         Rule::let_stmt => parse_let_stmt(inner, span),
         Rule::fail_stmt => parse_fail_stmt(inner, span),
         Rule::if_stmt => parse_if_stmt(inner, span),
@@ -3033,6 +3159,26 @@ fn parse_stmt(pair: Pair<Rule>) -> Result<Stmt, GraphemeError> {
         }),
         other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
     }
+}
+
+fn parse_let_tuple_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut names = Vec::new();
+    let mut ty = None;
+    let mut expr = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident => names.push(child.as_str().to_string()),
+            Rule::type_ref => ty = Some(parse_type_ref(child)?),
+            Rule::stmt_expr => expr = Some(parse_stmt_expr(child)?),
+            _ => {}
+        }
+    }
+    Ok(Stmt::LetTuple {
+        names,
+        ty,
+        expr: expr.ok_or_else(|| GraphemeError::parse_error("let tuple is missing an expression"))?,
+        span,
+    })
 }
 
 fn parse_let_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
@@ -3188,7 +3334,49 @@ fn parse_match_pattern(pair: Pair<Rule>) -> Result<MatchPattern, GraphemeError> 
     let mut binding = None;
     for child in pair.into_inner() {
         match child.as_rule() {
+            Rule::match_wildcard => return Ok(MatchPattern::Wildcard),
             Rule::none_lit => return Ok(MatchPattern::None),
+            Rule::match_variant_unit => {
+                let path = child.into_inner().next().unwrap().as_str();
+                let (enum_name, variant) = path.split_once("::").unwrap();
+                return Ok(MatchPattern::VariantUnit {
+                    enum_name: enum_name.to_string(),
+                    variant: variant.to_string(),
+                });
+            }
+            Rule::match_variant_tuple => {
+                let mut it = child.into_inner();
+                let path = it.next().unwrap().as_str();
+                let (enum_name, variant) = path.split_once("::").unwrap();
+                let bindings = it.map(|p| p.as_str().to_string()).collect();
+                return Ok(MatchPattern::VariantTuple {
+                    enum_name: enum_name.to_string(),
+                    variant: variant.to_string(),
+                    bindings,
+                });
+            }
+            Rule::match_variant_record => {
+                let mut it = child.into_inner();
+                let path = it.next().unwrap().as_str();
+                let (enum_name, variant) = path.split_once("::").unwrap();
+                let mut fields = Vec::new();
+                for f in it {
+                    if f.as_rule() == Rule::match_record_field {
+                        let mut fi = f.into_inner();
+                        let field_name = fi.next().unwrap().as_str().to_string();
+                        let bind_name = fi
+                            .next()
+                            .map(|p| p.as_str().to_string())
+                            .unwrap_or_else(|| field_name.clone());
+                        fields.push((field_name, bind_name));
+                    }
+                }
+                return Ok(MatchPattern::VariantRecord {
+                    enum_name: enum_name.to_string(),
+                    variant: variant.to_string(),
+                    fields,
+                });
+            }
             Rule::type_ref => ty = Some(named_type(parse_type_ref(child)?, "match")?),
             Rule::ident => binding = Some(child.as_str().to_string()),
             _ => {}
@@ -3198,7 +3386,7 @@ fn parse_match_pattern(pair: Pair<Rule>) -> Result<MatchPattern, GraphemeError> 
         (None, None) => Ok(MatchPattern::Wildcard),
         (Some(name), Some(binding)) => Ok(MatchPattern::Type { name, binding }),
         _ => Err(GraphemeError::parse_error(
-            "match pattern must be '_', 'None', or Type(name)".to_string(),
+            "match pattern must be '_', 'None', Enum::Variant(...), or Type(name)".to_string(),
         )),
     }
 }
@@ -3393,6 +3581,16 @@ fn apply_stmt_postfix<'a>(
             Rule::stmt_question => {
                 expr = SExpr::Question(Box::new(expr));
             }
+            Rule::stmt_postfix_index => {
+                let raw_idx = op.as_str().trim_start_matches('.');
+                let index = raw_idx.parse::<usize>().map_err(|_| {
+                    GraphemeError::parse_error(format!("invalid tuple index '.{raw_idx}'"))
+                })?;
+                expr = SExpr::TupleIndex {
+                    tuple: Box::new(expr),
+                    index,
+                };
+            }
             Rule::stmt_postfix_field => {
                 let field = op.into_inner().next().unwrap().as_str().to_string();
                 expr = SExpr::Field {
@@ -3472,6 +3670,13 @@ fn parse_stmt_atom(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
             let name = pair.as_str().trim_start_matches('$').to_string();
             Ok(SExpr::Value(Value::Variable(name)))
         }
+        Rule::stmt_tuple_lit => {
+            let elems = pair
+                .into_inner()
+                .map(parse_stmt_expr)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(SExpr::Tuple(elems))
+        }
         Rule::stmt_paren => parse_stmt_expr_rule(pair),
         Rule::stmt_list_lit => {
             let items = pair
@@ -3527,12 +3732,19 @@ fn parse_stmt_atom(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
 
 fn parse_stmt_path(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
     let mut name = None;
-    let mut args = None;
+    let mut call_args = None;
     let mut fields = None;
     for child in pair.into_inner() {
         match child.as_rule() {
             Rule::ident | Rule::qualified_ident => name = Some(child.as_str().to_string()),
-            Rule::stmt_args => args = Some(parse_stmt_fields(child)?),
+            Rule::stmt_call_args => call_args = Some(parse_stmt_call_args(child)?),
+            Rule::stmt_args => {
+                let named = parse_stmt_fields(child)?
+                    .into_iter()
+                    .map(|(k, v)| (Some(k), v))
+                    .collect();
+                call_args = Some(named);
+            }
             Rule::stmt_brace => fields = Some(parse_stmt_fields(child)?),
             _ => {}
         }
@@ -3540,18 +3752,43 @@ fn parse_stmt_path(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
     let Some(name) = name else {
         return Err(GraphemeError::parse_error("expression is missing a name"));
     };
-    if args.is_some() && fields.is_some() {
+    if call_args.is_some() && fields.is_some() {
         return Err(GraphemeError::parse_error(
             "a call cannot also be a struct literal".to_string(),
         ));
     }
-    match (args, fields) {
+    match (call_args, fields) {
         (None, None) => Ok(SExpr::Name(name)),
-        (Some(args), None) => Ok(SExpr::Call {
-            module: None,
-            name,
-            args,
-        }),
+        (Some(args), None) => {
+            let has_positional = args.iter().any(|(n, _)| n.is_none());
+            if has_positional {
+                let Some((enum_name, variant)) = name.split_once("::") else {
+                    return Err(GraphemeError::parse_error(format!(
+                        "call to '{name}' requires named arguments (key: value); positional arguments are only supported for Enum::Variant(...) constructors and methods"
+                    )));
+                };
+                if args.iter().any(|(n, _)| n.is_some()) {
+                    return Err(GraphemeError::parse_error(format!(
+                        "variant constructor '{name}(...)' cannot mix named and positional arguments"
+                    )));
+                }
+                Ok(SExpr::VariantTuple {
+                    enum_name: enum_name.to_string(),
+                    variant: variant.to_string(),
+                    args: args.into_iter().map(|(_, e)| e).collect(),
+                })
+            } else {
+                let named = args
+                    .into_iter()
+                    .map(|(n, e)| (n.unwrap(), e))
+                    .collect();
+                Ok(SExpr::Call {
+                    module: None,
+                    name,
+                    args: named,
+                })
+            }
+        }
         (None, Some(fields)) => Ok(SExpr::Struct { name, fields }),
         _ => unreachable!(),
     }
@@ -4095,25 +4332,91 @@ fn parse_test_expr(pair: Pair<Rule>) -> Result<TestExpr, GraphemeError> {
             let mut inner = pair.into_inner();
             let mut acc = parse_test_expr(inner.next().unwrap())?;
             for call in inner {
-                if call.as_rule() == Rule::test_method_call {
-                    let mut ci = call.into_inner();
-                    let method = ci.next().unwrap().as_str().to_string();
-                    let args = match ci.next() {
-                        Some(args_pair) => args_pair
-                            .into_inner()
-                            .filter(|p| p.as_rule() == Rule::test_expr)
-                            .map(parse_test_expr)
-                            .collect::<Result<Vec<_>, _>>()?,
-                        None => Vec::new(),
-                    };
-                    acc = TestExpr::MethodCall {
-                        receiver: Box::new(acc),
-                        method,
-                        args,
-                    };
+                match call.as_rule() {
+                    Rule::test_method_call => {
+                        let mut ci = call.into_inner();
+                        let method = ci.next().unwrap().as_str().to_string();
+                        let args = match ci.next() {
+                            Some(args_pair) => args_pair
+                                .into_inner()
+                                .filter(|p| p.as_rule() == Rule::test_expr)
+                                .map(parse_test_expr)
+                                .collect::<Result<Vec<_>, _>>()?,
+                            None => Vec::new(),
+                        };
+                        acc = TestExpr::MethodCall {
+                            receiver: Box::new(acc),
+                            method,
+                            args,
+                        };
+                    }
+                    Rule::test_tuple_index => {
+                        let raw_idx = call.as_str().trim_start_matches('.');
+                        let index = raw_idx.parse::<usize>().map_err(|_| {
+                            GraphemeError::parse_error(format!("invalid tuple index '.{raw_idx}'"))
+                        })?;
+                        acc = TestExpr::TupleIndex {
+                            tuple: Box::new(acc),
+                            index,
+                        };
+                    }
+                    _ => {}
                 }
             }
             Ok(acc)
+        }
+        Rule::test_tuple_lit => {
+            let mut out = Vec::new();
+            for child in pair.into_inner() {
+                if child.as_rule() == Rule::test_expr {
+                    out.push(parse_test_expr(child)?);
+                }
+            }
+            Ok(TestExpr::Tuple(out))
+        }
+        Rule::test_variant_tuple => {
+            let mut it = pair.into_inner();
+            let path = it.next().unwrap().as_str();
+            let (enum_name, variant) = path.split_once("::").unwrap();
+            let mut args = Vec::new();
+            for child in it {
+                if child.as_rule() == Rule::test_expr {
+                    args.push(parse_test_expr(child)?);
+                }
+            }
+            Ok(TestExpr::VariantTuple {
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                args,
+            })
+        }
+        Rule::test_variant_record => {
+            let mut it = pair.into_inner();
+            let path = it.next().unwrap().as_str();
+            let (enum_name, variant) = path.split_once("::").unwrap();
+            let mut fields = Vec::new();
+            for child in it {
+                if child.as_rule() == Rule::test_object_field {
+                    let mut fi = child.into_inner();
+                    let k = fi.next().unwrap().as_str().to_string();
+                    let v = parse_test_expr(fi.next().unwrap())?;
+                    fields.push((k, v));
+                }
+            }
+            Ok(TestExpr::VariantRecord {
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                fields,
+            })
+        }
+        Rule::variant_path => {
+            let path = pair.as_str();
+            let (enum_name, variant) = path.split_once("::").unwrap();
+            Ok(TestExpr::Value(Value::Variant {
+                enum_name: enum_name.to_string(),
+                variant: variant.to_string(),
+                payload: ValueVariantPayload::Unit,
+            }))
         }
         Rule::test_paren => parse_test_expr(pair.into_inner().next().unwrap()),
         Rule::test_list => {

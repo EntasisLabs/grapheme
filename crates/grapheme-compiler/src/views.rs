@@ -1278,6 +1278,55 @@ impl Ctx<'_> {
                     .map(|entry| self.lower_value_raw(key, entry, items))
                     .collect::<Result<_, _>>()?,
             ),
+            Value::Tuple(entries) => {
+                let mut args = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    args.push(self.lower_value_raw(key, entry, items)?);
+                }
+                serde_json::json!({ "$expr": { "op": "tuple.from", "args": args } })
+            }
+            Value::Variant {
+                enum_name,
+                variant,
+                payload,
+            } => match payload {
+                crate::ast::ValueVariantPayload::Unit => {
+                    if self
+                        .enums
+                        .iter()
+                        .any(|e| e.name == *enum_name && e.is_unit_only())
+                    {
+                        JsonValue::from(variant.clone())
+                    } else {
+                        serde_json::json!({
+                            "$expr": { "op": "variant.unit", "args": [enum_name, variant] }
+                        })
+                    }
+                }
+                crate::ast::ValueVariantPayload::Tuple(elems) => {
+                    let mut args = Vec::with_capacity(elems.len() + 2);
+                    args.push(JsonValue::from(enum_name.clone()));
+                    args.push(JsonValue::from(variant.clone()));
+                    for elem in elems {
+                        args.push(self.lower_value_raw(key, elem, items)?);
+                    }
+                    serde_json::json!({
+                        "$expr": { "op": "variant.tuple", "args": args }
+                    })
+                }
+                crate::ast::ValueVariantPayload::Record(fields) => {
+                    let mut args = Vec::with_capacity(fields.len() * 2 + 2);
+                    args.push(JsonValue::from(enum_name.clone()));
+                    args.push(JsonValue::from(variant.clone()));
+                    for (k, v) in fields {
+                        args.push(JsonValue::from(k.clone()));
+                        args.push(self.lower_value_raw(key, v, items)?);
+                    }
+                    serde_json::json!({
+                        "$expr": { "op": "variant.record", "args": args }
+                    })
+                }
+            },
             Value::Map { entries, .. } => {
                 let mut args = Vec::with_capacity(entries.len() * 2);
                 for (k, v) in entries {
@@ -1643,6 +1692,17 @@ impl Ctx<'_> {
                     element.unwrap_or(TypeRef::Scalar(ScalarKind::Any)),
                 ))))
             }
+            Value::Tuple(entries) => {
+                let mut elem_tys = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    elem_tys.push(
+                        self.value_type(entry, items)?
+                            .unwrap_or(TypeRef::Scalar(ScalarKind::Any)),
+                    );
+                }
+                Ok(Some(TypeRef::Tuple(elem_tys)))
+            }
+            Value::Variant { enum_name, .. } => Ok(Some(TypeRef::Named(enum_name.clone()))),
             Value::Map { .. } | Value::Set { .. } | Value::Object(_) | Value::Expr(_) | Value::Length(_) => Ok(None),
         }
     }
@@ -1947,6 +2007,9 @@ impl Ctx<'_> {
                 "if",
                 vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
             ),
+            ValueExpr::TupleIndex { tuple, index } => {
+                ("tuple.get", vec![operand(tuple)?, JsonValue::from(*index)])
+            }
             ValueExpr::MethodCall {
                 receiver,
                 method,
@@ -1984,18 +2047,24 @@ impl Ctx<'_> {
             TypeRef::List(inner) | TypeRef::Optional(inner) => {
                 self.require_known_type(inner, what)
             }
+            TypeRef::Tuple(elems) => {
+                for elem in elems {
+                    self.require_known_type(elem, what)?;
+                }
+                Ok(())
+            }
             TypeRef::Map(k, v) => {
                 self.require_known_type(k, what)?;
                 self.require_known_type(v, what)?;
                 crate::types::validate_type_ref_keyability(ty, &|name| {
-                    self.enums.iter().any(|e| e.name == name)
+                    self.enums.iter().any(|e| e.name == name && e.is_unit_only())
                 })
                 .map_err(|msg| self.decl(msg))
             }
             TypeRef::Set(elem) => {
                 self.require_known_type(elem, what)?;
                 crate::types::validate_type_ref_keyability(ty, &|name| {
-                    self.enums.iter().any(|e| e.name == name)
+                    self.enums.iter().any(|e| e.name == name && e.is_unit_only())
                 })
                 .map_err(|msg| self.decl(msg))
             }
@@ -2313,6 +2382,41 @@ fn closed_value(
                 .map(|entry| closed_value(entry, consts, themes))
                 .collect::<Result<_, _>>()?,
         )),
+        Value::Tuple(entries) => {
+            let mut args = Vec::with_capacity(entries.len());
+            for entry in entries {
+                args.push(closed_value(entry, consts, themes)?);
+            }
+            Ok(serde_json::json!({ "$expr": { "op": "tuple.from", "args": args } }))
+        }
+        Value::Variant {
+            enum_name,
+            variant,
+            payload,
+        } => match payload {
+            crate::ast::ValueVariantPayload::Unit => Ok(serde_json::json!({
+                "$expr": { "op": "variant.unit", "args": [enum_name, variant] }
+            })),
+            crate::ast::ValueVariantPayload::Tuple(elems) => {
+                let mut args = Vec::with_capacity(elems.len() + 2);
+                args.push(JsonValue::from(enum_name.clone()));
+                args.push(JsonValue::from(variant.clone()));
+                for elem in elems {
+                    args.push(closed_value(elem, consts, themes)?);
+                }
+                Ok(serde_json::json!({ "$expr": { "op": "variant.tuple", "args": args } }))
+            }
+            crate::ast::ValueVariantPayload::Record(fields) => {
+                let mut args = Vec::with_capacity(fields.len() * 2 + 2);
+                args.push(JsonValue::from(enum_name.clone()));
+                args.push(JsonValue::from(variant.clone()));
+                for (k, v) in fields {
+                    args.push(JsonValue::from(k.clone()));
+                    args.push(closed_value(v, consts, themes)?);
+                }
+                Ok(serde_json::json!({ "$expr": { "op": "variant.record", "args": args } }))
+            }
+        },
         Value::Map { entries, .. } => {
             let mut args = Vec::with_capacity(entries.len() * 2);
             for (k, v) in entries {
@@ -2403,6 +2507,9 @@ fn closed_value(
                     "if",
                     vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
                 ),
+                ValueExpr::TupleIndex { tuple, index } => {
+                    ("tuple.get", vec![operand(tuple)?, JsonValue::from(*index)])
+                }
                 ValueExpr::MethodCall {
                     receiver,
                     method,
@@ -2465,6 +2572,8 @@ fn describe_value(value: &Value) -> String {
         Value::Symbol(name) => format!("'{name}'"),
         Value::Path(path) => format!("'{path}'"),
         Value::List(_) => "List".to_string(),
+        Value::Tuple(_) => "Tuple".to_string(),
+        Value::Variant { enum_name, .. } => enum_name.clone(),
         Value::Map { .. } => "Map".to_string(),
         Value::Set { .. } => "Set".to_string(),
         Value::Object(_) => "an object".to_string(),

@@ -22,6 +22,12 @@ pub enum Value {
     /// `Name.key` or `item.field` — a bare path with at least one dot. `$` is not part of it.
     Path(String),
     List(Vec<Value>),
+    Tuple(Vec<Value>),
+    Variant {
+        enum_name: String,
+        variant: String,
+        payload: ValueVariantPayload,
+    },
     Map {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_ty: Option<Box<TypeRef>>,
@@ -39,6 +45,14 @@ pub enum Value {
     /// A style length: `16px`, `4vw`, `60ch`, `1rem`, `1em`, `clamp` / `min` / `max`,
     /// or `+` / `-` of those. Only valid inside `style`.
     Length(LengthExpr),
+}
+
+/// Payload inside a [`Value::Variant`] expression (`Expr::IntLit(42)`, `Expr::Binary { ... }`, `Expr::Empty`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ValueVariantPayload {
+    Unit,
+    Tuple(Vec<Value>),
+    Record(Vec<(String, Value)>),
 }
 
 /// A length written in `style`. Plain px (`16` or `16px`) is [`LengthUnit::Px`].
@@ -96,6 +110,10 @@ pub enum ValueExpr {
         receiver: Box<Value>,
         method: String,
         args: Vec<Value>,
+    },
+    TupleIndex {
+        tuple: Box<Value>,
+        index: usize,
     },
 }
 
@@ -186,6 +204,7 @@ pub struct Directive {
 pub enum TypeRef {
     Named(String),
     List(Box<TypeRef>),
+    Tuple(Vec<TypeRef>),
     Map(Box<TypeRef>, Box<TypeRef>),
     Set(Box<TypeRef>),
     Optional(Box<TypeRef>),
@@ -224,7 +243,7 @@ pub struct SchemaDef {
     pub types: Vec<TypeDef>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructFieldDef {
     pub name: String,
     pub type_ref: TypeRef,
@@ -424,10 +443,36 @@ pub struct ViewEvent {
     pub span: Option<SourcePos>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnumVariantKind {
+    Unit,
+    Tuple(Vec<TypeRef>),
+    Record(Vec<StructFieldDef>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumVariantDef {
+    pub name: String,
+    pub kind: EnumVariantKind,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnumDef {
     pub name: String,
     pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<EnumVariantDef>,
+}
+
+impl EnumDef {
+    /// True if this enum has only unit variants (backward-compatible string wire format).
+    pub fn is_unit_only(&self) -> bool {
+        self.variants.is_empty()
+            || self
+                .variants
+                .iter()
+                .all(|v| matches!(v.kind, EnumVariantKind::Unit))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -662,6 +707,16 @@ pub enum SExpr {
     Unary(UnaryOp, Box<SExpr>),
     Binary(BinaryOp, Box<SExpr>, Box<SExpr>),
     List(Vec<SExpr>),
+    Tuple(Vec<SExpr>),
+    TupleIndex {
+        tuple: Box<SExpr>,
+        index: usize,
+    },
+    VariantTuple {
+        enum_name: String,
+        variant: String,
+        args: Vec<SExpr>,
+    },
     Map {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_ty: Option<TypeRef>,
@@ -699,6 +754,24 @@ pub enum MatchPattern {
         name: String,
         binding: String,
     },
+    /// Enum unit variant: `Expr::Empty` or `BinOp::Add`.
+    VariantUnit {
+        enum_name: String,
+        variant: String,
+    },
+    /// Enum tuple variant: `Expr::IntLit(n)` or `Expr::Pair(a, _)`.
+    VariantTuple {
+        enum_name: String,
+        variant: String,
+        bindings: Vec<String>,
+    },
+    /// Enum record variant: `Expr::Binary { op, left: l, right }`.
+    VariantRecord {
+        enum_name: String,
+        variant: String,
+        /// `(field_name, binding_name)` pairs.
+        fields: Vec<(String, String)>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -719,6 +792,13 @@ pub enum Cond {
 pub enum Stmt {
     Let {
         name: String,
+        ty: Option<TypeRef>,
+        expr: SExpr,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    LetTuple {
+        names: Vec<String>,
         ty: Option<TypeRef>,
         expr: SExpr,
         #[serde(skip, default = "unknown_span")]
@@ -816,6 +896,21 @@ pub enum TestExpr {
         fields: Vec<(String, TestExpr)>,
     },
     List(Vec<TestExpr>),
+    Tuple(Vec<TestExpr>),
+    TupleIndex {
+        tuple: Box<TestExpr>,
+        index: usize,
+    },
+    VariantTuple {
+        enum_name: String,
+        variant: String,
+        args: Vec<TestExpr>,
+    },
+    VariantRecord {
+        enum_name: String,
+        variant: String,
+        fields: Vec<(String, TestExpr)>,
+    },
     Map(Vec<(TestExpr, TestExpr)>),
     Set(Vec<TestExpr>),
     MethodCall {

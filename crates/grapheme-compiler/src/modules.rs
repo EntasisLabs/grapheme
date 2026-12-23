@@ -1004,6 +1004,22 @@ fn rewrite_module_definitions(
             Definition::Enum(e) => {
                 let mut e = e.clone();
                 e.name = mangle(&e.name);
+                for variant in &mut e.variants {
+                    match &mut variant.kind {
+                        crate::ast::EnumVariantKind::Unit => {}
+                        crate::ast::EnumVariantKind::Tuple(elems) => {
+                            for elem in elems {
+                                *elem = rewrite_type_ref(elem.clone(), scope, module_id)?;
+                            }
+                        }
+                        crate::ast::EnumVariantKind::Record(fields) => {
+                            for field in fields {
+                                field.type_ref =
+                                    rewrite_type_ref(field.type_ref.clone(), scope, module_id)?;
+                            }
+                        }
+                    }
+                }
                 out.push(Definition::Enum(e));
             }
             Definition::StateMachine(sm) => {
@@ -1386,6 +1402,12 @@ fn rewrite_type_ref(
             Box::new(rewrite_type_ref(*v, scope, module_id)?),
         ),
         TypeRef::Set(elem) => TypeRef::Set(Box::new(rewrite_type_ref(*elem, scope, module_id)?)),
+        TypeRef::Tuple(elems) => TypeRef::Tuple(
+            elems
+                .into_iter()
+                .map(|e| rewrite_type_ref(e, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
         TypeRef::Optional(inner) => {
             TypeRef::Optional(Box::new(rewrite_type_ref(*inner, scope, module_id)?))
         }
@@ -1624,6 +1646,28 @@ fn rewrite_stmts(
                 shadowed.insert(name.clone());
                 out.push(Stmt::Let {
                     name,
+                    ty,
+                    expr,
+                    span,
+                });
+            }
+            Stmt::LetTuple {
+                names,
+                ty,
+                expr,
+                span,
+            } => {
+                let ty = ty
+                    .map(|t| rewrite_type_ref(t, scope, module_id))
+                    .transpose()?;
+                let expr = rewrite_sexpr(expr, scope, &shadowed, module_id)?;
+                for n in &names {
+                    if n != "_" {
+                        shadowed.insert(n.clone());
+                    }
+                }
+                out.push(Stmt::LetTuple {
+                    names,
                     ty,
                     expr,
                     span,
@@ -1922,6 +1966,40 @@ fn rewrite_test_expr(
                 .map(|e| rewrite_test_expr(e, scope, module_id))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
+        TestExpr::Tuple(items) => Ok(TestExpr::Tuple(
+            items
+                .into_iter()
+                .map(|e| rewrite_test_expr(e, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        TestExpr::TupleIndex { tuple, index } => Ok(TestExpr::TupleIndex {
+            tuple: Box::new(rewrite_test_expr(*tuple, scope, module_id)?),
+            index,
+        }),
+        TestExpr::VariantTuple {
+            enum_name,
+            variant,
+            args,
+        } => Ok(TestExpr::VariantTuple {
+            enum_name: scope.resolve_name_if_present(&enum_name, module_id)?,
+            variant,
+            args: args
+                .into_iter()
+                .map(|e| rewrite_test_expr(e, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
+        TestExpr::VariantRecord {
+            enum_name,
+            variant,
+            fields,
+        } => Ok(TestExpr::VariantRecord {
+            enum_name: scope.resolve_name_if_present(&enum_name, module_id)?,
+            variant,
+            fields: fields
+                .into_iter()
+                .map(|(k, v)| Ok((k, rewrite_test_expr(v, scope, module_id)?)))
+                .collect::<Result<Vec<_>, GraphemeError>>()?,
+        }),
         TestExpr::Map(entries) => Ok(TestExpr::Map(
             entries
                 .into_iter()
@@ -2067,8 +2145,48 @@ fn rewrite_match_arm(
         MatchPattern::None => MatchPattern::None,
         MatchPattern::Type { name, binding } => {
             let name = scope.resolve_name_if_present(&name, module_id)?;
-            inner_shadowed.insert(binding.clone());
+            if binding != "_" {
+                inner_shadowed.insert(binding.clone());
+            }
             MatchPattern::Type { name, binding }
+        }
+        MatchPattern::VariantUnit { enum_name, variant } => {
+            let enum_name = scope.resolve_name_if_present(&enum_name, module_id)?;
+            MatchPattern::VariantUnit { enum_name, variant }
+        }
+        MatchPattern::VariantTuple {
+            enum_name,
+            variant,
+            bindings,
+        } => {
+            let enum_name = scope.resolve_name_if_present(&enum_name, module_id)?;
+            for b in &bindings {
+                if b != "_" {
+                    inner_shadowed.insert(b.clone());
+                }
+            }
+            MatchPattern::VariantTuple {
+                enum_name,
+                variant,
+                bindings,
+            }
+        }
+        MatchPattern::VariantRecord {
+            enum_name,
+            variant,
+            fields,
+        } => {
+            let enum_name = scope.resolve_name_if_present(&enum_name, module_id)?;
+            for (_, b) in &fields {
+                if b != "_" {
+                    inner_shadowed.insert(b.clone());
+                }
+            }
+            MatchPattern::VariantRecord {
+                enum_name,
+                variant,
+                fields,
+            }
         }
     };
     let expr = arm
@@ -2097,6 +2215,9 @@ fn rewrite_sexpr(
         SExpr::Name(name) => {
             if shadowed.contains(&name) {
                 SExpr::Name(name)
+            } else if let Some((enum_name, variant)) = name.split_once("::") {
+                let resolved = scope.resolve_name_if_present(enum_name, module_id)?;
+                SExpr::Name(format!("{resolved}::{variant}"))
             } else if let Some(entry) = scope.resolve_symbol(&name, module_id)?
                 && matches!(entry.kind, SymbolKind::Const | SymbolKind::Theme)
             {
@@ -2146,7 +2267,12 @@ fn rewrite_sexpr(
             SExpr::Call { module, name, args }
         }
         SExpr::Struct { name, fields } => {
-            let name = scope.resolve_name_if_present(&name, module_id)?;
+            let name = if let Some((enum_name, variant)) = name.split_once("::") {
+                let resolved = scope.resolve_name_if_present(enum_name, module_id)?;
+                format!("{resolved}::{variant}")
+            } else {
+                scope.resolve_name_if_present(&name, module_id)?
+            };
             let fields = fields
                 .into_iter()
                 .map(|(k, e)| Ok((k, rewrite_sexpr(e, scope, shadowed, module_id)?)))
@@ -2187,6 +2313,28 @@ fn rewrite_sexpr(
                 .map(|e| rewrite_sexpr(e, scope, shadowed, module_id))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
+        SExpr::Tuple(items) => SExpr::Tuple(
+            items
+                .into_iter()
+                .map(|e| rewrite_sexpr(e, scope, shadowed, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        SExpr::TupleIndex { tuple, index } => SExpr::TupleIndex {
+            tuple: Box::new(rewrite_sexpr(*tuple, scope, shadowed, module_id)?),
+            index,
+        },
+        SExpr::VariantTuple {
+            enum_name,
+            variant,
+            args,
+        } => SExpr::VariantTuple {
+            enum_name: scope.resolve_name_if_present(&enum_name, module_id)?,
+            variant,
+            args: args
+                .into_iter()
+                .map(|e| rewrite_sexpr(e, scope, shadowed, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
         SExpr::Map {
             key_ty,
             val_ty,
@@ -2301,6 +2449,36 @@ fn rewrite_value(
                 .map(|v| rewrite_value(v, scope, shadowed, module_id))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
+        Value::Tuple(items) => Value::Tuple(
+            items
+                .into_iter()
+                .map(|v| rewrite_value(v, scope, shadowed, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Value::Variant {
+            enum_name,
+            variant,
+            payload,
+        } => Value::Variant {
+            enum_name: scope.resolve_name_if_present(&enum_name, module_id)?,
+            variant,
+            payload: match payload {
+                crate::ast::ValueVariantPayload::Unit => crate::ast::ValueVariantPayload::Unit,
+                crate::ast::ValueVariantPayload::Tuple(elems) => {
+                    crate::ast::ValueVariantPayload::Tuple(
+                        elems
+                            .into_iter()
+                            .map(|v| rewrite_value(v, scope, shadowed, module_id))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    )
+                }
+                crate::ast::ValueVariantPayload::Record(fields) => {
+                    crate::ast::ValueVariantPayload::Record(rewrite_named_values(
+                        fields, scope, shadowed, module_id,
+                    )?)
+                }
+            },
+        },
         Value::Map {
             key_ty,
             val_ty,
@@ -2349,6 +2527,10 @@ fn rewrite_value(
                     rewrite_value(t, scope, shadowed, module_id)?,
                     rewrite_value(e, scope, shadowed, module_id)?,
                 ),
+                ValueExpr::TupleIndex { tuple, index } => ValueExpr::TupleIndex {
+                    tuple: Box::new(rewrite_value(*tuple, scope, shadowed, module_id)?),
+                    index,
+                },
                 ValueExpr::MethodCall {
                     receiver,
                     method,

@@ -12,7 +12,7 @@ use crate::ast::{Definition, Program, StoreDef, StoreFieldKind, TypeRef};
 use crate::error::{GraphemeError, SpanGuard};
 use crate::hir::{
     HirEnumDef, HirExecutable, HirExecutableKind, HirStateMachineDef, HirStep, HirStore,
-    HirStoreField, HirStructDef, HirStructField, value_to_json,
+    HirStoreField, HirStructDef, HirStructField,
 };
 use crate::parser::{BARE_FIELD_PREFIX, STORE_APPLY_OP, TRANSITION_OP};
 
@@ -126,6 +126,12 @@ fn lower_store(
         )));
     }
 
+    let unit_enums: HashSet<String> = enum_defs
+        .iter()
+        .filter(|e| e.is_unit_only())
+        .map(|e| e.name.clone())
+        .collect();
+
     let mut seen = HashSet::new();
     let mut fields = Vec::new();
     for field in &store.fields {
@@ -136,7 +142,7 @@ fn lower_store(
                 store.name, field.name
             )));
         }
-        let value = value_to_json(&field.value);
+        let value = crate::hir::value_to_json_with_unit_enums(&field.value, &unit_enums);
         if field.kind != StoreFieldKind::Derive && reads_values(&value) {
             return Err(type_error(format!(
                 "state '{}': default of field '{}' may not read fields or variables",
@@ -144,7 +150,7 @@ fn lower_store(
             )));
         }
         crate::types::validate_type_ref_keyability(&field.type_ref, &|name| {
-            enum_defs.iter().any(|e| e.name == name)
+            unit_enums.contains(name)
         })
         .map_err(type_error)?;
         if field.kind != StoreFieldKind::Derive
