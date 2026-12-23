@@ -707,6 +707,7 @@ fn collect_exports(definitions: &[Definition], prefix: &str) -> HashMap<String, 
             Definition::Fragment(d) => add(&d.name, SymbolKind::Fragment),
             Definition::Struct(d) => add(&d.name, SymbolKind::Type),
             Definition::Enum(d) => add(&d.name, SymbolKind::Type),
+            Definition::Contract(d) => add(&d.name, SymbolKind::Type),
             Definition::Error(d) => add(&d.name, SymbolKind::Type),
             Definition::StateMachine(d) => add(&d.name, SymbolKind::Type),
             Definition::Store(d) => add(&d.name, SymbolKind::Store),
@@ -719,6 +720,7 @@ fn collect_exports(definitions: &[Definition], prefix: &str) -> HashMap<String, 
             Definition::Glyph(_)
             | Definition::Test(_)
             | Definition::Proof(_)
+            | Definition::Sign(_)
             | Definition::Using(_)
             | Definition::Schema(_)
             | Definition::ModuleProposal(_) => {}
@@ -1021,6 +1023,62 @@ fn rewrite_module_definitions(
                     }
                 }
                 out.push(Definition::Enum(e));
+            }
+            Definition::Contract(c) => {
+                let mut c = c.clone();
+                c.name = mangle(&c.name);
+                for sc in &mut c.super_contracts {
+                    sc.name = scope.resolve_name_if_present(&sc.name, module_id)?;
+                    for a in &mut sc.args {
+                        *a = rewrite_type_ref(a.clone(), scope, module_id)?;
+                    }
+                }
+                for m in &mut c.methods {
+                    for v in &mut m.variables {
+                        v.type_ref = rewrite_type_ref(v.type_ref.clone(), scope, module_id)?;
+                    }
+                    if let Some(sig) = &mut m.signature {
+                        sig.input = rewrite_type_ref(sig.input.clone(), scope, module_id)?;
+                        if let Some(out_ty) = &mut sig.output {
+                            *out_ty = rewrite_type_ref(out_ty.clone(), scope, module_id)?;
+                        }
+                    }
+                    for t in &mut m.throws {
+                        *t = rewrite_type_ref(t.clone(), scope, module_id)?;
+                    }
+                    if let Some(body) = &mut m.body {
+                        *body = rewrite_stmts(body.clone(), scope, &HashSet::new(), module_id)?;
+                    }
+                }
+                out.push(Definition::Contract(c));
+            }
+            Definition::Sign(s) => {
+                let mut s = s.clone();
+                s.target = rewrite_type_ref(s.target.clone(), scope, module_id)?;
+                for cr in &mut s.contracts {
+                    cr.name = scope.resolve_name_if_present(&cr.name, module_id)?;
+                    for a in &mut cr.args {
+                        *a = rewrite_type_ref(a.clone(), scope, module_id)?;
+                    }
+                }
+                for m in &mut s.methods {
+                    for v in &mut m.variables {
+                        v.type_ref = rewrite_type_ref(v.type_ref.clone(), scope, module_id)?;
+                    }
+                    if let Some(sig) = &mut m.signature {
+                        sig.input = rewrite_type_ref(sig.input.clone(), scope, module_id)?;
+                        if let Some(out_ty) = &mut sig.output {
+                            *out_ty = rewrite_type_ref(out_ty.clone(), scope, module_id)?;
+                        }
+                    }
+                    for t in &mut m.throws {
+                        *t = rewrite_type_ref(t.clone(), scope, module_id)?;
+                    }
+                    if let Some(body) = &mut m.body {
+                        *body = rewrite_stmts(body.clone(), scope, &HashSet::new(), module_id)?;
+                    }
+                }
+                out.push(Definition::Sign(s));
             }
             Definition::StateMachine(sm) => {
                 let mut sm: StateMachineDef = sm.clone();

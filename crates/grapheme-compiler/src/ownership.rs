@@ -580,10 +580,16 @@ impl<'a> OwnershipChecker<'a> {
         for arm in arms {
             self.flow = before.clone();
             self.depth = arm_depth;
+            let bindings_carry_borrow = !matches!(
+                arm.pattern,
+                MatchPattern::VariantUnit { .. }
+                    | MatchPattern::VariantTuple { .. }
+                    | MatchPattern::VariantRecord { .. }
+            );
             for b in pattern_bindings(&arm.pattern) {
                 self.flow.states.insert(b.clone(), BindingState::Owned);
                 self.flow.depths.insert(b.clone(), arm_depth);
-                if !scrut_edges.is_empty() {
+                if bindings_carry_borrow && !scrut_edges.is_empty() {
                     self.flow.edges.insert(b, scrut_edges.to_vec());
                 }
             }

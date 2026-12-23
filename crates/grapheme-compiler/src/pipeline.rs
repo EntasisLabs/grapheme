@@ -60,8 +60,10 @@ pub fn compile_program(
 ) -> Result<CompilationArtifact, GraphemeError> {
     let mut ast = modules::link_program(ast, &options)?;
     let mut hir = hir::lower_from_ast_with_catalog(&ast, &options.element_catalog)?;
-    let had_generics = crate::generics::check_and_monomorphize(&mut ast, &mut hir)?;
-    if had_generics && hir.executable_defs.is_empty() {
+    let mut contracts = crate::contracts::lower_and_validate(&mut ast, &mut hir)?;
+    let had_generics =
+        crate::generics::check_and_monomorphize(&mut ast, &mut hir, &mut contracts)?;
+    if (had_generics || contracts.active) && hir.executable_defs.is_empty() {
         return Ok(CompilationArtifact {
             ast,
             hir,
@@ -89,10 +91,13 @@ pub fn compile_program(
     let mir = mir_lower::lower_from_hir(&hir);
     verifier::verify_mir(&mir, &options.capability_policy)?;
 
-    Ok(CompilationArtifact {
+    let artifact = CompilationArtifact {
         ast,
         hir,
         mir,
         lint_warnings,
-    })
+    };
+    crate::contracts::verify_contract_proofs(&artifact, &contracts)?;
+
+    Ok(artifact)
 }

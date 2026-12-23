@@ -61,17 +61,49 @@ fn mangle_type_atom(ty: &TypeRef) -> String {
     }
 }
 
-/// Returns true if a declared bound list satisfies `required` (`Key => Ord => Eq`).
-fn bounds_satisfy(declared: &[TypeBound], required: TypeBound) -> bool {
-    match required {
-        TypeBound::Eq => declared
-            .iter()
-            .any(|b| matches!(b, TypeBound::Eq | TypeBound::Ord | TypeBound::Key)),
-        TypeBound::Ord => declared
-            .iter()
-            .any(|b| matches!(b, TypeBound::Ord | TypeBound::Key)),
-        TypeBound::Key => declared.contains(&TypeBound::Key),
+fn bind_method_args(
+    method_name: &str,
+    params: &[crate::hir::HirParam],
+    args: &[(Option<String>, SExpr)],
+    out: &mut Vec<(String, SExpr)>,
+) -> Result<(), GraphemeError> {
+    if args.len() > params.len() {
+        return Err(GraphemeError::type_error(format!(
+            "error[wrong_arity]: method '{method_name}' expects at most {} argument(s), found {}",
+            params.len(),
+            args.len()
+        )));
     }
+    let any_named = args.iter().any(|(n, _)| n.is_some());
+    let any_pos = args.iter().any(|(n, _)| n.is_none());
+    if any_named && any_pos {
+        return Err(GraphemeError::type_error(format!(
+            "error[invalid_call]: method '{method_name}' cannot mix positional and named arguments"
+        )));
+    }
+    if any_named {
+        for (name_opt, expr) in args {
+            let pname = name_opt.as_ref().unwrap();
+            if !params.iter().any(|p| p.name == *pname) {
+                return Err(GraphemeError::type_error(format!(
+                    "error[unknown_arg]: method '{method_name}' has no parameter named '{pname}'"
+                )));
+            }
+            out.push((pname.clone(), expr.clone()));
+        }
+    } else {
+        let required_count = params.iter().filter(|p| p.required).count();
+        if args.len() < required_count {
+            return Err(GraphemeError::type_error(format!(
+                "error[wrong_arity]: method '{method_name}' expects at least {required_count} argument(s), found {}",
+                args.len()
+            )));
+        }
+        for (param, (_, expr)) in params.iter().zip(args.iter()) {
+            out.push((param.name.clone(), expr.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// Substitute type parameters in a [`TypeRef`].
@@ -194,21 +226,22 @@ fn unify_type_ref(
 pub fn check_and_monomorphize(
     ast: &mut Program,
     hir: &mut HirProgram,
+    contracts: &mut crate::contracts::ContractRegistry,
 ) -> Result<bool, GraphemeError> {
     let has_generics = hir.struct_defs.iter().any(|s| !s.type_params.is_empty())
         || hir.enum_defs.iter().any(|e| !e.type_params.is_empty())
         || hir.executable_defs.iter().any(|f| !f.type_params.is_empty());
 
-    if !has_generics {
+    if !has_generics && !contracts.active {
         // Still reject bogus generic type arguments applied to non-generic types/calls!
         reject_stray_generic_uses(ast, hir)?;
         return Ok(false);
     }
 
-    let mut mono = Monomorphizer::new(hir)?;
+    let mut mono = Monomorphizer::new(hir, contracts)?;
     mono.validate_generic_definitions()?;
     mono.run(ast, hir)?;
-    Ok(true)
+    Ok(has_generics)
 }
 
 fn reject_stray_generic_uses(ast: &Program, hir: &HirProgram) -> Result<(), GraphemeError> {
@@ -479,7 +512,10 @@ fn reject_generic_in_test_stmts(stmts: &[TestStmt]) -> Result<(), GraphemeError>
 
 // ── Monomorphizer ─────────────────────────────────────────────
 
-struct Monomorphizer {
+struct Monomorphizer<'a> {
+    contracts: &'a mut crate::contracts::ContractRegistry,
+    pending_proofs: Vec<Definition>,
+
     generic_structs: BTreeMap<String, HirStructDef>,
     generic_enums: BTreeMap<String, HirEnumDef>,
     generic_execs: BTreeMap<String, HirExecutable>,
@@ -499,8 +535,11 @@ struct Monomorphizer {
     total_specializations: usize,
 }
 
-impl Monomorphizer {
-    fn new(hir: &HirProgram) -> Result<Self, GraphemeError> {
+impl<'a> Monomorphizer<'a> {
+    fn new(
+        hir: &HirProgram,
+        contracts: &'a mut crate::contracts::ContractRegistry,
+    ) -> Result<Self, GraphemeError> {
         let mut generic_structs = BTreeMap::new();
         let mut concrete_structs = BTreeMap::new();
         let mut ref_structs = HashSet::new();
@@ -537,6 +576,8 @@ impl Monomorphizer {
         }
 
         Ok(Self {
+            contracts,
+            pending_proofs: Vec::new(),
             generic_structs,
             generic_enums,
             generic_execs,
@@ -552,14 +593,33 @@ impl Monomorphizer {
 
     // ── Phase 1: Definition-site generic validation ───────────
 
+    fn validate_type_param_bounds(&self, params: &[TypeParam], ctx: &str) -> Result<(), GraphemeError> {
+        for tp in params {
+            for b in &tp.bounds {
+                if !self.contracts.is_known_bound(b) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unknown_type_bound]: in {ctx}, unknown type bound '{}' on type parameter '{}'; use built-in Eq, Ord, Key or a declared contract",
+                        b.as_str(),
+                        tp.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_generic_definitions(&self) -> Result<(), GraphemeError> {
         for s in self.generic_structs.values() {
+            let ctx = format!("struct '{}'", s.name);
+            self.validate_type_param_bounds(&s.type_params, &ctx)?;
             let scope = type_param_scope(&s.type_params);
             for f in &s.fields {
-                self.validate_type_ref_in_scope(&f.type_ref, &scope, &format!("struct '{}'", s.name))?;
+                self.validate_type_ref_in_scope(&f.type_ref, &scope, &ctx)?;
             }
         }
         for e in self.generic_enums.values() {
+            let ectx = format!("enum '{}'", e.name);
+            self.validate_type_param_bounds(&e.type_params, &ectx)?;
             let scope = type_param_scope(&e.type_params);
             for v in &e.variants {
                 let ctx = format!("enum '{}::{}'", e.name, v.name);
@@ -579,8 +639,9 @@ impl Monomorphizer {
             }
         }
         for f in self.generic_execs.values() {
-            let scope = type_param_scope(&f.type_params);
             let ctx = format!("operation '{}'", f.name);
+            self.validate_type_param_bounds(&f.type_params, &ctx)?;
+            let scope = type_param_scope(&f.type_params);
             for p in &f.params {
                 self.validate_type_ref_in_scope(&p.type_ref, &scope, &ctx)?;
             }
@@ -603,14 +664,14 @@ impl Monomorphizer {
     ) -> Result<(), GraphemeError> {
         match ty {
             TypeRef::Map(k, v) => {
-                self.require_type_satisfies_in_scope(k, TypeBound::Key, scope, ctx, "Map key")?;
+                self.require_type_satisfies_in_scope(k, &TypeBound::Key, scope, ctx, "Map key")?;
                 self.validate_type_ref_in_scope(k, scope, ctx)?;
                 self.validate_type_ref_in_scope(v, scope, ctx)
             }
             TypeRef::Set(elem) => {
                 self.require_type_satisfies_in_scope(
                     elem,
-                    TypeBound::Key,
+                    &TypeBound::Key,
                     scope,
                     ctx,
                     "Set element",
@@ -644,7 +705,7 @@ impl Monomorphizer {
                             tp.name
                         )));
                     }
-                    for &bound in &tp.bounds {
+                    for bound in &tp.bounds {
                         self.require_type_satisfies_in_scope(
                             arg,
                             bound,
@@ -680,7 +741,7 @@ impl Monomorphizer {
     fn require_type_satisfies_in_scope(
         &self,
         ty: &TypeRef,
-        bound: TypeBound,
+        bound: &TypeBound,
         scope: &HashMap<String, Vec<TypeBound>>,
         ctx: &str,
         reason: &str,
@@ -688,7 +749,7 @@ impl Monomorphizer {
         if let TypeRef::Named(name) = ty
             && let Some(declared) = scope.get(name)
         {
-            if !bounds_satisfy(declared, bound) {
+            if !self.contracts.bounds_imply(declared, bound) {
                 return Err(GraphemeError::type_error(format!(
                     "error[missing_type_bound]: in {ctx}, type parameter '{name}' must declare bound '{}' to be used as {reason}",
                     bound.as_str()
@@ -858,7 +919,7 @@ impl Monomorphizer {
                             let bare = unwrap_ref_and_opt(operand);
                             if let TypeRef::Named(tp) = bare
                                 && let Some(declared) = scope.get(tp)
-                                && !bounds_satisfy(declared, TypeBound::Eq)
+                                && !self.contracts.bounds_imply(declared, &TypeBound::Eq)
                             {
                                 return Err(GraphemeError::type_error(format!(
                                     "error[missing_type_bound]: in {ctx}, operator '{}' requires type parameter '{tp}' to satisfy bound 'Eq'",
@@ -873,7 +934,7 @@ impl Monomorphizer {
                             let bare = unwrap_ref_and_opt(operand);
                             if let TypeRef::Named(tp) = bare
                                 && let Some(declared) = scope.get(tp)
-                                && !bounds_satisfy(declared, TypeBound::Ord)
+                                && !self.contracts.bounds_imply(declared, &TypeBound::Ord)
                             {
                                 return Err(GraphemeError::type_error(format!(
                                     "error[missing_type_bound]: in {ctx}, operator '{}' requires type parameter '{tp}' to satisfy bound 'Ord'",
@@ -929,7 +990,13 @@ impl Monomorphizer {
                 entries,
             } => {
                 if let Some(kt) = key_ty {
-                    self.require_type_satisfies_in_scope(kt, TypeBound::Key, scope, &ctx, "Map key")?;
+                    self.require_type_satisfies_in_scope(
+                        kt,
+                        &TypeBound::Key,
+                        scope,
+                        &ctx,
+                        "Map key",
+                    )?;
                     self.validate_type_ref_in_scope(kt, scope, &ctx)?;
                 }
                 if let Some(vt) = val_ty {
@@ -940,7 +1007,13 @@ impl Monomorphizer {
                 for (k, v) in entries {
                     let kt = self.check_sexpr_bounds(k, env, scope, fn_name)?;
                     let vt = self.check_sexpr_bounds(v, env, scope, fn_name)?;
-                    self.require_type_satisfies_in_scope(&kt, TypeBound::Key, scope, &ctx, "Map key")?;
+                    self.require_type_satisfies_in_scope(
+                        &kt,
+                        &TypeBound::Key,
+                        scope,
+                        &ctx,
+                        "Map key",
+                    )?;
                     if matches!(kt_inferred, TypeRef::Scalar(ScalarKind::Any)) {
                         kt_inferred = kt;
                     }
@@ -954,7 +1027,7 @@ impl Monomorphizer {
                 if let Some(et) = elem_ty {
                     self.require_type_satisfies_in_scope(
                         et,
-                        TypeBound::Key,
+                        &TypeBound::Key,
                         scope,
                         &ctx,
                         "Set element",
@@ -966,7 +1039,7 @@ impl Monomorphizer {
                     let t = self.check_sexpr_bounds(item, env, scope, fn_name)?;
                     self.require_type_satisfies_in_scope(
                         &t,
-                        TypeBound::Key,
+                        &TypeBound::Key,
                         scope,
                         &ctx,
                         "Set element",
@@ -987,6 +1060,42 @@ impl Monomorphizer {
                 for (_, a) in args {
                     arg_tys.push(self.check_sexpr_bounds(a, env, scope, fn_name)?);
                 }
+                let bare = crate::contracts::unwrap_ref(&rty);
+                if let TypeRef::Named(tp) = bare
+                    && let Some(declared) = scope.get(tp)
+                {
+                    if method == "to_owned" {
+                        return Ok(bare.clone());
+                    }
+                    if let Some(sig) = self
+                        .contracts
+                        .resolve_method_on_type_param(tp, declared, method)?
+                    {
+                        if sig.receiver == crate::contracts::ReceiverMode::Mut
+                            && matches!(rty, TypeRef::Ref(_))
+                        {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[immutable_receiver]: in {ctx}, cannot call mutating method '{method}' on read-only borrow '{}'",
+                                type_ref_label(&rty)
+                            )));
+                        }
+                        if args.len() != sig.params.len() {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[wrong_arity]: in {ctx}, method '{method}' on '{tp}' expects {} argument(s), found {}",
+                                sig.params.len(),
+                                args.len()
+                            )));
+                        }
+                        return Ok(sig.output.unwrap_or(TypeRef::Scalar(ScalarKind::Any)));
+                    }
+                    // Also check if a free generic receiver op matches this method name.
+                    if let Some(fop) = self.contracts.free_receiver_ops.get(method) {
+                        return Ok(fop.output.clone());
+                    }
+                    return Err(GraphemeError::type_error(format!(
+                        "error[missing_type_bound]: in {ctx}, type parameter '{tp}' has no contract bound providing method '{method}'"
+                    )));
+                }
                 Ok(infer_method_return_type(&rty, method, &arg_tys))
             }
             SExpr::Call {
@@ -1006,12 +1115,11 @@ impl Monomorphizer {
                 if module.is_none()
                     && let Some(callee) = self.generic_execs.get(name)
                 {
-                    let subst = self.resolve_callee_subst_in_scope(
-                        callee, type_args, &arg_tys, None,
-                    )?;
+                    let subst =
+                        self.resolve_callee_subst_in_scope(callee, type_args, &arg_tys, None)?;
                     for tp in &callee.type_params {
                         if let Some(arg_ty) = subst.get(&tp.name) {
-                            for &b in &tp.bounds {
+                            for b in &tp.bounds {
                                 self.require_type_satisfies_in_scope(
                                     arg_ty,
                                     b,
@@ -1212,10 +1320,22 @@ impl Monomorphizer {
             self.concrete_execs.insert(exec_name, exec);
         }
 
-        // 5. Commit fully monomorphized concrete definitions back into `hir` (no generic templates left).
+        // 5. Verify structural `@sign(Eq | Ord | Key)` derive assertions on concrete structs/enums.
+        let derive_checks = self.contracts.structural_derive_checks.clone();
+        for (type_name, bound) in &derive_checks {
+            self.check_concrete_bound(
+                &TypeRef::Named(type_name.clone()),
+                bound,
+                &format!("@sign({}) on '{type_name}'", bound.as_str()),
+                &format!("@sign({})", bound.as_str()),
+            )?;
+        }
+
+        // 6. Commit fully monomorphized concrete definitions and synthesized contract proofs.
         hir.struct_defs = self.concrete_structs.values().cloned().collect();
         hir.enum_defs = self.concrete_enums.values().cloned().collect();
         hir.executable_defs = self.concrete_execs.values().cloned().collect();
+        ast.definitions.append(&mut self.pending_proofs);
 
         Ok(())
     }
@@ -1515,7 +1635,7 @@ impl Monomorphizer {
                     tp.name
                 )));
             }
-            for &bound in &tp.bounds {
+            for bound in &tp.bounds {
                 self.check_concrete_bound(
                     arg,
                     bound,
@@ -1530,7 +1650,7 @@ impl Monomorphizer {
     fn check_concrete_bound(
         &self,
         ty: &TypeRef,
-        bound: TypeBound,
+        bound: &TypeBound,
         ctx: &str,
         param_desc: &str,
     ) -> Result<(), GraphemeError> {
@@ -1539,6 +1659,10 @@ impl Monomorphizer {
             TypeBound::Key => self.is_concrete_key(ty),
             TypeBound::Ord => self.is_concrete_ord(ty),
             TypeBound::Eq => self.is_concrete_eq(ty, &mut visited),
+            TypeBound::Contract { name, args } => {
+                self.contracts
+                    .type_satisfies_contract(ty, name, args, &self.origin_map)
+            }
         };
         if !ok {
             return Err(GraphemeError::type_error(format!(
@@ -1810,6 +1934,12 @@ impl Monomorphizer {
         expected: Option<&TypeRef>,
         depth: usize,
     ) -> Result<TypeRef, GraphemeError> {
+        if matches!(expr, SExpr::MethodCall { .. }) {
+            return self.monomorphize_method_call(expr, env, expected, depth);
+        }
+        if matches!(expr, SExpr::VariantTuple { .. }) {
+            return self.monomorphize_variant_tuple(expr, env, expected, depth);
+        }
         match expr {
             SExpr::Value(v) => Ok(infer_plain_value_type(v)),
             SExpr::Name(name) => {
@@ -1970,6 +2100,39 @@ impl Monomorphizer {
                 let mut mono_explicit_args = Vec::with_capacity(type_args.len());
                 for ta in type_args.iter() {
                     mono_explicit_args.push(self.monomorphize_type_ref(ta, depth)?);
+                }
+
+                // Associated / disambiguated call with named args (`Parser::New(source: "hi")`, `Display::Format(self: ref p)`).
+                if module.is_none()
+                    && let Some((lhs, method)) = name
+                        .split_once("::")
+                        .map(|(a, b)| (a.to_string(), b.to_string()))
+                {
+                    let mut first_arg_ty = None;
+                    for (idx, (_, arg_expr)) in args.iter_mut().enumerate() {
+                        let at = self.monomorphize_sexpr(arg_expr, env, None, depth)?;
+                        if idx == 0 {
+                            first_arg_ty = Some(at);
+                        }
+                    }
+                    if !mono_explicit_args.is_empty() && self.generic_structs.contains_key(&lhs) {
+                        let _ = self.instantiate_type(&lhs, &mono_explicit_args, depth + 1)?;
+                    }
+                    let (resolved_opt, new_names) = self.contracts.resolve_associated_call(
+                        &lhs,
+                        &mono_explicit_args,
+                        &method,
+                        first_arg_ty.as_ref(),
+                        &self.origin_map,
+                        &mut self.concrete_execs,
+                        &mut self.pending_proofs,
+                    )?;
+                    self.enqueue_new_contract_execs(new_names, depth)?;
+                    if let Some(target) = resolved_opt {
+                        *name = target.callee_name;
+                        type_args.clear();
+                        return self.monomorphize_type_ref(&target.output, depth);
+                    }
                 }
 
                 if module.is_none()
@@ -2212,6 +2375,265 @@ impl Monomorphizer {
                 Ok(TypeRef::Scalar(ScalarKind::Any))
             }
         }
+    }
+
+    fn enqueue_new_contract_execs(
+        &mut self,
+        new_names: Vec<String>,
+        depth: usize,
+    ) -> Result<(), GraphemeError> {
+        for n in new_names {
+            if let Some(mut f) = self.concrete_execs.get(&n).cloned() {
+                self.monomorphize_exec_signature(&mut f, depth + 1)?;
+                self.concrete_execs.insert(n.clone(), f);
+                self.exec_queue.push_back((n, depth + 1));
+            }
+        }
+        Ok(())
+    }
+
+    fn monomorphize_method_call(
+        &mut self,
+        expr: &mut SExpr,
+        env: &HashMap<String, TypeRef>,
+        expected: Option<&TypeRef>,
+        depth: usize,
+    ) -> Result<TypeRef, GraphemeError> {
+        let (rty, arg_tys, method_name, recv_clone, args_clone) = {
+            let SExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } = expr
+            else {
+                unreachable!()
+            };
+            let rty = self.monomorphize_sexpr(receiver, env, None, depth)?;
+            let mut arg_tys = Vec::with_capacity(args.len());
+            for (_, a) in args.iter_mut() {
+                arg_tys.push(self.monomorphize_sexpr(a, env, None, depth)?);
+            }
+            if is_builtin_method(&rty, method) {
+                return Ok(infer_method_return_type(&rty, method, &arg_tys));
+            }
+            (
+                rty,
+                arg_tys,
+                method.clone(),
+                receiver.as_ref().clone(),
+                args.clone(),
+            )
+        };
+
+        // Built-in scalar Display/Debug/Clone convenience when calling `.Format()`/`.Inspect()`/`.Clone()` on primitives.
+        if matches!(
+            crate::contracts::unwrap_ref(&rty),
+            TypeRef::Scalar(
+                ScalarKind::String
+                    | ScalarKind::Int
+                    | ScalarKind::Float
+                    | ScalarKind::Bool
+                    | ScalarKind::Char
+            )
+        ) && args_clone.is_empty()
+        {
+            if matches!(method_name.as_str(), "Format" | "Inspect") {
+                if matches!(
+                    crate::contracts::unwrap_ref(&rty),
+                    TypeRef::Scalar(ScalarKind::String)
+                ) {
+                    *expr = recv_clone;
+                } else {
+                    *expr = SExpr::MethodCall {
+                        receiver: Box::new(recv_clone),
+                        method: "to_string".to_string(),
+                        args: Vec::new(),
+                    };
+                }
+                return Ok(TypeRef::Scalar(ScalarKind::String));
+            }
+            if method_name == "Clone" {
+                *expr = recv_clone;
+                return Ok(crate::contracts::unwrap_ref(&rty).clone());
+            }
+        }
+
+        let (resolved_opt, new_names) = self.contracts.resolve_concrete_method(
+            &rty,
+            &method_name,
+            &self.origin_map,
+            &mut self.concrete_execs,
+            &mut self.pending_proofs,
+        )?;
+        self.enqueue_new_contract_execs(new_names, depth)?;
+
+        if let Some(target) = resolved_opt {
+            let recv_arg = match target.receiver {
+                crate::contracts::ReceiverMode::None => {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[invalid_method_call]: '{method_name}' is an associated function with no receiver; call it via Type::{method_name}(...)"
+                    )));
+                }
+                crate::contracts::ReceiverMode::Mut => {
+                    if matches!(rty, TypeRef::Ref(_)) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[immutable_receiver]: cannot call mutating method '{method_name}' on read-only borrow '{}'",
+                            type_ref_label(&rty)
+                        )));
+                    }
+                    SExpr::MutArg(Box::new(recv_clone))
+                }
+                crate::contracts::ReceiverMode::Ref => {
+                    if matches!(rty, TypeRef::Ref(_)) {
+                        recv_clone
+                    } else {
+                        SExpr::Ref(Box::new(recv_clone))
+                    }
+                }
+                crate::contracts::ReceiverMode::Owned => recv_clone,
+            };
+
+            let extra_params = if target.params.first().is_some_and(|p| p.name == "self") {
+                &target.params[1..]
+            } else {
+                &target.params[..]
+            };
+            let mut named_args = Vec::with_capacity(args_clone.len() + 1);
+            named_args.push(("self".to_string(), recv_arg));
+            bind_method_args(&method_name, extra_params, &args_clone, &mut named_args)?;
+
+            *expr = SExpr::Call {
+                module: None,
+                name: target.callee_name,
+                type_args: Vec::new(),
+                args: named_args,
+            };
+            if target.is_generic_free_op {
+                return self.monomorphize_sexpr(expr, env, expected, depth + 1);
+            }
+            return self.monomorphize_type_ref(&target.output, depth);
+        }
+
+        Ok(infer_method_return_type(&rty, &method_name, &arg_tys))
+    }
+
+    fn monomorphize_variant_tuple(
+        &mut self,
+        expr: &mut SExpr,
+        env: &HashMap<String, TypeRef>,
+        expected: Option<&TypeRef>,
+        depth: usize,
+    ) -> Result<TypeRef, GraphemeError> {
+        let (lhs, method, mono_explicit, arg_tys, args_clone) = {
+            let SExpr::VariantTuple {
+                enum_name,
+                type_args,
+                variant,
+                args,
+            } = expr
+            else {
+                unreachable!()
+            };
+            let mut mono_explicit = Vec::with_capacity(type_args.len());
+            for ta in type_args.iter() {
+                mono_explicit.push(self.monomorphize_type_ref(ta, depth)?);
+            }
+            if self.generic_enums.contains_key(enum_name.as_str()) {
+                let mut arg_tys = Vec::with_capacity(args.len());
+                for a in args.iter_mut() {
+                    arg_tys.push(self.monomorphize_sexpr(a, env, None, depth)?);
+                }
+                let concrete_args = if !mono_explicit.is_empty() {
+                    mono_explicit
+                } else {
+                    self.infer_generic_enum_args(enum_name, variant, &arg_tys, &[], expected)?
+                };
+                let mangled = self.instantiate_type(enum_name, &concrete_args, depth + 1)?;
+                *enum_name = mangled.clone();
+                type_args.clear();
+                return Ok(TypeRef::Named(mangled));
+            }
+            if self.concrete_enums.contains_key(enum_name.as_str()) {
+                if !mono_explicit.is_empty() {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[wrong_type_arity]: enum '{enum_name}' is not generic and takes 0 type arguments"
+                    )));
+                }
+                for a in args.iter_mut() {
+                    self.monomorphize_sexpr(a, env, None, depth)?;
+                }
+                return Ok(TypeRef::Named(enum_name.clone()));
+            }
+            let mut arg_tys = Vec::with_capacity(args.len());
+            for a in args.iter_mut() {
+                arg_tys.push(self.monomorphize_sexpr(a, env, None, depth)?);
+            }
+            (
+                enum_name.clone(),
+                variant.clone(),
+                mono_explicit,
+                arg_tys,
+                args.clone(),
+            )
+        };
+
+        if !mono_explicit.is_empty() && self.generic_structs.contains_key(&lhs) {
+            let _ = self.instantiate_type(&lhs, &mono_explicit, depth + 1)?;
+        }
+        let (resolved_opt, new_names) = self.contracts.resolve_associated_call(
+            &lhs,
+            &mono_explicit,
+            &method,
+            arg_tys.first(),
+            &self.origin_map,
+            &mut self.concrete_execs,
+            &mut self.pending_proofs,
+        )?;
+        self.enqueue_new_contract_execs(new_names, depth)?;
+
+        if let Some(target) = resolved_opt {
+            if args_clone.len() != target.params.len() {
+                return Err(GraphemeError::type_error(format!(
+                    "error[wrong_arity]: '{lhs}::{method}' expects {} argument(s), found {}",
+                    target.params.len(),
+                    args_clone.len()
+                )));
+            }
+            let mut named_args = Vec::with_capacity(args_clone.len());
+            for (idx, (param, arg_expr)) in target.params.iter().zip(args_clone.iter()).enumerate()
+            {
+                let mut a = arg_expr.clone();
+                if idx == 0 && param.name == "self" {
+                    match target.receiver {
+                        crate::contracts::ReceiverMode::Ref
+                            if !matches!(arg_tys.first(), Some(TypeRef::Ref(_)))
+                                && !matches!(a, SExpr::Ref(_)) =>
+                        {
+                            a = SExpr::Ref(Box::new(a));
+                        }
+                        crate::contracts::ReceiverMode::Mut if !matches!(a, SExpr::MutArg(_)) => {
+                            a = SExpr::MutArg(Box::new(a));
+                        }
+                        _ => {}
+                    }
+                }
+                named_args.push((param.name.clone(), a));
+            }
+            *expr = SExpr::Call {
+                module: None,
+                name: target.callee_name,
+                type_args: Vec::new(),
+                args: named_args,
+            };
+            return self.monomorphize_type_ref(&target.output, depth);
+        }
+
+        if !mono_explicit.is_empty() {
+            return Err(GraphemeError::type_error(format!(
+                "error[wrong_type_arity]: '{lhs}' is not generic and takes 0 type arguments"
+            )));
+        }
+        Ok(TypeRef::Named(lhs))
     }
 
     // ── Test Block Monomorphization ───────────────────────────
@@ -2879,6 +3301,47 @@ fn infer_plain_value_type(v: &Value) -> TypeRef {
     }
 }
 
+fn is_builtin_method(recv: &TypeRef, method: &str) -> bool {
+    if method == "to_owned" {
+        return true;
+    }
+    match unwrap_ref_and_opt(recv) {
+        TypeRef::List(_) => matches!(
+            method,
+            "len" | "is_empty" | "contains" | "get" | "first" | "last" | "push" | "set" | "slice"
+                | "concat" | "reverse"
+        ),
+        TypeRef::Map(_, _) => matches!(
+            method,
+            "len" | "is_empty" | "has" | "contains_key" | "get" | "set" | "remove" | "keys"
+                | "values" | "entries"
+        ),
+        TypeRef::Set(_) => matches!(
+            method,
+            "len" | "is_empty" | "has" | "contains" | "insert" | "remove" | "union"
+                | "intersection" | "difference" | "to_list"
+        ),
+        TypeRef::Scalar(ScalarKind::String) => matches!(
+            method,
+            "len" | "len_bytes" | "byte_at" | "char_at" | "char_at_byte" | "next_char_offset"
+                | "slice_bytes" | "slice_ref" | "to_bytes" | "to_string" | "is_empty"
+        ),
+        TypeRef::Scalar(ScalarKind::Bytes) => matches!(
+            method,
+            "len" | "is_empty" | "to_utf8" | "get" | "slice" | "concat"
+        ),
+        TypeRef::Scalar(ScalarKind::Char) => matches!(
+            method,
+            "to_int" | "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace"
+                | "to_string"
+        ),
+        TypeRef::Scalar(ScalarKind::Int | ScalarKind::Float | ScalarKind::Bool) => {
+            method == "to_string"
+        }
+        _ => false,
+    }
+}
+
 fn infer_method_return_type(recv: &TypeRef, method: &str, _args: &[TypeRef]) -> TypeRef {
     if method == "to_owned" {
         return match recv {
@@ -2901,7 +3364,9 @@ fn infer_method_return_type(recv: &TypeRef, method: &str, _args: &[TypeRef]) -> 
             "set" | "remove" => TypeRef::Map(k.clone(), v.clone()),
             "keys" => TypeRef::List(k.clone()),
             "values" => TypeRef::List(v.clone()),
-            "entries" => TypeRef::List(Box::new(TypeRef::Tuple(vec![(**k).clone(), (**v).clone()]))),
+            "entries" => {
+                TypeRef::List(Box::new(TypeRef::Tuple(vec![(**k).clone(), (**v).clone()])))
+            }
             _ => TypeRef::Scalar(ScalarKind::Any),
         },
         TypeRef::Set(elem) => match method {
@@ -2915,11 +3380,31 @@ fn infer_method_return_type(recv: &TypeRef, method: &str, _args: &[TypeRef]) -> 
         },
         TypeRef::Scalar(ScalarKind::String) => match method {
             "len" | "len_bytes" => TypeRef::Scalar(ScalarKind::Int),
+            "is_empty" => TypeRef::Scalar(ScalarKind::Bool),
+            "to_string" => TypeRef::Scalar(ScalarKind::String),
+            "to_bytes" => TypeRef::Scalar(ScalarKind::Bytes),
             "slice_ref" => TypeRef::Optional(Box::new(TypeRef::Ref(Box::new(TypeRef::Scalar(
                 ScalarKind::String,
             ))))),
-            "char_at_byte" => TypeRef::Optional(Box::new(TypeRef::Scalar(ScalarKind::Char))),
-            "next_char_offset" => TypeRef::Optional(Box::new(TypeRef::Scalar(ScalarKind::Int))),
+            "slice_bytes" => TypeRef::Optional(Box::new(TypeRef::Scalar(ScalarKind::String))),
+            "char_at" | "char_at_byte" => {
+                TypeRef::Optional(Box::new(TypeRef::Scalar(ScalarKind::Char)))
+            }
+            "byte_at" | "next_char_offset" => {
+                TypeRef::Optional(Box::new(TypeRef::Scalar(ScalarKind::Int)))
+            }
+            _ => TypeRef::Scalar(ScalarKind::Any),
+        },
+        TypeRef::Scalar(ScalarKind::Char) => match method {
+            "to_int" => TypeRef::Scalar(ScalarKind::Int),
+            "to_string" => TypeRef::Scalar(ScalarKind::String),
+            "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace" => {
+                TypeRef::Scalar(ScalarKind::Bool)
+            }
+            _ => TypeRef::Scalar(ScalarKind::Any),
+        },
+        TypeRef::Scalar(ScalarKind::Int | ScalarKind::Float | ScalarKind::Bool) => match method {
+            "to_string" => TypeRef::Scalar(ScalarKind::String),
             _ => TypeRef::Scalar(ScalarKind::Any),
         },
         _ => TypeRef::Scalar(ScalarKind::Any),
@@ -2927,7 +3412,7 @@ fn infer_method_return_type(recv: &TypeRef, method: &str, _args: &[TypeRef]) -> 
 }
 
 /// Recursively substitute type parameters across all `TypeRef`s inside a statement list.
-fn subst_stmts(stmts: &mut [Stmt], subst: &HashMap<String, TypeRef>) {
+pub(crate) fn subst_stmts(stmts: &mut [Stmt], subst: &HashMap<String, TypeRef>) {
     for stmt in stmts {
         match stmt {
             Stmt::Let { ty, expr, .. } | Stmt::LetTuple { ty, expr, .. } => {

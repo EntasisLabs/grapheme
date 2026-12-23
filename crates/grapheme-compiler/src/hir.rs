@@ -158,6 +158,9 @@ pub struct HirExecutable {
     pub type_params: Vec<crate::ast::TypeParam>,
     pub params: Vec<HirParam>,
     pub input_type: Option<TypeRef>,
+    /// True when `input_type` was declared `on mut T` (RFC-0011).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_mut: bool,
     pub output_type: Option<TypeRef>,
     /// RFC-0009 `on param | ...` provenance anchors for returned references / `ref struct`s.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -255,6 +258,8 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Error(_)
             | Definition::Test(_)
             | Definition::Proof(_)
+            | Definition::Contract(_)
+            | Definition::Sign(_)
             | Definition::ModuleProposal(_) => None,
         })
         .collect::<HashSet<_>>();
@@ -330,6 +335,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 type_params: Vec::new(),
                 params: Vec::new(),
                 input_type: None,
+                input_mut: false,
                 output_type: None,
                 return_on: Vec::new(),
                 loop_directive_count: 0,
@@ -365,6 +371,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     type_params: q.type_params.clone(),
                     params: lower_params(&q.variables, &unit_enums),
                     input_type: q.signature.as_ref().map(|sig| sig.input.clone()),
+                    input_mut: q.signature.as_ref().is_some_and(|sig| sig.input_mut),
                     output_type: q.signature.as_ref().and_then(|sig| sig.output.clone()),
                     return_on: q
                         .signature
@@ -406,6 +413,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     type_params: m.type_params.clone(),
                     params: lower_params(&m.variables, &unit_enums),
                     input_type: m.signature.as_ref().map(|sig| sig.input.clone()),
+                    input_mut: m.signature.as_ref().is_some_and(|sig| sig.input_mut),
                     output_type: m.signature.as_ref().and_then(|sig| sig.output.clone()),
                     return_on: m
                         .signature
@@ -447,6 +455,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     type_params: t.type_params.clone(),
                     params: lower_params(&t.variables, &unit_enums),
                     input_type: t.signature.as_ref().map(|sig| sig.input.clone()),
+                    input_mut: t.signature.as_ref().is_some_and(|sig| sig.input_mut),
                     output_type: t.signature.as_ref().and_then(|sig| sig.output.clone()),
                     return_on: t
                         .signature
@@ -488,6 +497,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     type_params: s.type_params.clone(),
                     params: lower_params(&s.variables, &unit_enums),
                     input_type: s.signature.as_ref().map(|sig| sig.input.clone()),
+                    input_mut: s.signature.as_ref().is_some_and(|sig| sig.input_mut),
                     output_type: s.signature.as_ref().and_then(|sig| sig.output.clone()),
                     return_on: s
                         .signature
@@ -529,6 +539,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                     type_params: f.type_params.clone(),
                     params: lower_params(&f.variables, &unit_enums),
                     input_type: f.signature.as_ref().map(|sig| sig.input.clone()),
+                    input_mut: f.signature.as_ref().is_some_and(|sig| sig.input_mut),
                     output_type: f.signature.as_ref().and_then(|sig| sig.output.clone()),
                     return_on: f
                         .signature
@@ -577,6 +588,8 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Error(_)
             | Definition::Test(_)
             | Definition::Proof(_)
+            | Definition::Contract(_)
+            | Definition::Sign(_)
             | Definition::ModuleProposal(_) => {}
         }
     }
