@@ -2637,6 +2637,8 @@ pub(crate) fn is_builtin_type(value: &str) -> bool {
             | "Float"
             | "Int"
             | "Bool"
+            | "Char"
+            | "Bytes"
             | "None"
             | "Map"
             | "Set"

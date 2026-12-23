@@ -18,6 +18,8 @@ pub enum Type {
     Float,
     Bool,
     String,
+    Char,
+    Bytes,
     /// Unit/singleton absence type (`None`).
     None,
     /// Diverging / uninhabited type (e.g., `return` / `fail` branch).
@@ -59,6 +61,8 @@ impl Type {
                 ScalarKind::Int => Type::Int,
                 ScalarKind::Float => Type::Float,
                 ScalarKind::Bool => Type::Bool,
+                ScalarKind::Char => Type::Char,
+                ScalarKind::Bytes => Type::Bytes,
                 ScalarKind::None => Type::None,
                 ScalarKind::Any => Type::Any,
                 ScalarKind::Json => Type::Json,
@@ -83,6 +87,7 @@ impl Type {
             JsonValue::Number(_) => Type::Int,
             JsonValue::String(_) => Type::String,
             JsonValue::Array(_) => Type::List(Box::new(Type::Any)),
+            JsonValue::Object(map) if map.len() == 1 && map.contains_key("$bytes") => Type::Bytes,
             JsonValue::Object(_) => Type::Any,
         }
     }
@@ -126,6 +131,8 @@ impl fmt::Display for Type {
             Type::Float => f.write_str("Float"),
             Type::Bool => f.write_str("Bool"),
             Type::String => f.write_str("String"),
+            Type::Char => f.write_str("Char"),
+            Type::Bytes => f.write_str("Bytes"),
             Type::None => f.write_str("None"),
             Type::Never => f.write_str("nothing"),
             Type::Any => f.write_str("Any"),
@@ -147,10 +154,10 @@ pub fn type_ref_label(type_ref: &TypeRef) -> String {
 /// True if `ty` has deterministic structural equality and total ordering,
 /// allowing it to be used as a `Map<K, V>` key or `Set<T>` element (RFC-0008 §B.2).
 ///
-/// Slice 2 keyable types: `String`, `Int`, `Bool`, and declared unit `enum`s.
+/// Keyable types: `String`, `Int`, `Bool`, `Char`, and declared unit `enum`s.
 pub fn is_keyable(ty: &Type, is_enum: impl Fn(&str) -> bool) -> bool {
     match ty {
-        Type::String | Type::Int | Type::Bool => true,
+        Type::String | Type::Int | Type::Bool | Type::Char => true,
         Type::Named(name) => is_enum(name),
         _ => false,
     }

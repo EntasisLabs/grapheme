@@ -16,6 +16,7 @@ pub enum Value {
     #[serde(alias = "Null")]
     None,
     String(String),
+    Char(char),
     Variable(String), // $name or $name.field
     Symbol(String),   // unquoted symbol target
     /// `Name.key` or `item.field` — a bare path with at least one dot. `$` is not part of it.
@@ -197,6 +198,8 @@ pub enum ScalarKind {
     Int,
     Float,
     Bool,
+    Char,
+    Bytes,
     None,
     Any,
     Json,

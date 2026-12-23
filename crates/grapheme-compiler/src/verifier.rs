@@ -1829,11 +1829,14 @@ fn type_ref_to_arg_type(
     struct_fields_by_name: &HashMap<String, HashSet<String>>,
 ) -> Option<ArgType> {
     match ty {
-        TypeRef::Scalar(crate::ast::ScalarKind::String) => Some(ArgType::String),
+        TypeRef::Scalar(crate::ast::ScalarKind::String | crate::ast::ScalarKind::Char) => {
+            Some(ArgType::String)
+        }
         TypeRef::Scalar(crate::ast::ScalarKind::Int | crate::ast::ScalarKind::Float) => {
             Some(ArgType::Number)
         }
         TypeRef::Scalar(crate::ast::ScalarKind::Bool) => Some(ArgType::Boolean),
+        TypeRef::Scalar(crate::ast::ScalarKind::Bytes) => Some(ArgType::Object),
         TypeRef::Scalar(
             crate::ast::ScalarKind::Any
             | crate::ast::ScalarKind::Json

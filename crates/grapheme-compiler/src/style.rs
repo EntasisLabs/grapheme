@@ -1072,6 +1072,7 @@ fn value_kind(value: &Value) -> &'static str {
         Value::Bool(_) => "Bool",
         Value::None => "None",
         Value::String(_) => "a string",
+        Value::Char(_) => "a character",
         Value::List(_) => "a list",
         Value::Map { .. } => "a map",
         Value::Set { .. } => "a set",

@@ -835,6 +835,13 @@ impl FnCheck<'_> {
         args: &[(String, SExpr)],
     ) -> Result<Ty, GraphemeError> {
         match module {
+            Some(ns @ ("char" | "bytes" | "str")) => {
+                let wrapped: Vec<(Option<String>, SExpr)> = args
+                    .iter()
+                    .map(|(k, v)| (Some(k.clone()), v.clone()))
+                    .collect();
+                self.eval_builtin_namespace(ns, name, &wrapped)
+            }
             Some("core") => {
                 for (_, arg) in args {
                     self.eval(arg, Use::Value)?;
@@ -1123,6 +1130,14 @@ impl FnCheck<'_> {
         method: &str,
         args: &[(Option<String>, SExpr)],
     ) -> Result<Ty, GraphemeError> {
+        // Pure builtin namespaces (`char.*`, `bytes.*`, `str.*`) when not shadowed by a local/param/field.
+        if let SExpr::Name(mod_name) = receiver
+            && self.lookup_raw(mod_name).is_none()
+            && matches!(mod_name.as_str(), "char" | "bytes" | "str")
+        {
+            return self.eval_builtin_namespace(mod_name, method, args);
+        }
+
         // Backward compatibility: `module.op(arg: val)` when `module` is not a local/param/field.
         if let SExpr::Name(mod_name) = receiver
             && self.lookup_raw(mod_name).is_none()
@@ -1342,6 +1357,161 @@ impl FnCheck<'_> {
                     recv.render()
                 ))),
             },
+            Type::Char => match method {
+                "to_int" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Bool))
+                }
+                "to_string" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::String))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            Type::Bytes => match method {
+                "len" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "is_empty" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Bool))
+                }
+                "to_utf8" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::optional(Type::String)))
+                }
+                "get" => {
+                    check_arity(1)?;
+                    let it = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&it.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Bytes.get expects Int index, found {}",
+                            it.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Int)))
+                }
+                "slice" => {
+                    check_arity(2)?;
+                    let st = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&st.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Bytes.slice expects Int start, found {}",
+                            st.render()
+                        )));
+                    }
+                    let et = self.eval(arg_exprs[1], Use::Value)?;
+                    if !is_assignable(&et.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Bytes.slice expects Int end, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Bytes))
+                }
+                "concat" => {
+                    check_arity(1)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Bytes) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Bytes.concat expects Bytes, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Bytes))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            Type::String => match method {
+                "len_bytes" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "byte_at" => {
+                    check_arity(1)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.byte_at expects Int offset, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Int)))
+                }
+                "char_at_byte" => {
+                    check_arity(1)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.char_at_byte expects Int offset, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Char)))
+                }
+                "next_char_offset" => {
+                    check_arity(1)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.next_char_offset expects Int offset, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Int)))
+                }
+                "slice_bytes" => {
+                    check_arity(2)?;
+                    let st = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&st.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.slice_bytes expects Int start, found {}",
+                            st.render()
+                        )));
+                    }
+                    let et = self.eval(arg_exprs[1], Use::Value)?;
+                    if !is_assignable(&et.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.slice_bytes expects Int end, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::String)))
+                }
+                "starts_with_at" => {
+                    check_arity(2)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.starts_with_at expects Int offset, found {}",
+                            ot.render()
+                        )));
+                    }
+                    let pt = self.eval(arg_exprs[1], Use::Value)?;
+                    if !is_assignable(&pt.success, &Type::String) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.starts_with_at expects String prefix, found {}",
+                            pt.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Bool))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
             Type::Any | Type::Json => {
                 for expr in arg_exprs {
                     self.eval(expr, Use::Value)?;
@@ -1353,6 +1523,111 @@ impl FnCheck<'_> {
                 recv.render()
             ))),
         }
+    }
+
+    fn eval_builtin_namespace(
+        &mut self,
+        ns: &str,
+        method: &str,
+        args: &[(Option<String>, SExpr)],
+    ) -> Result<Ty, GraphemeError> {
+        let param_spec: (&[(&str, Type)], Type) = match (ns, method) {
+            ("char", "to_int") => (&[("c", Type::Char)], Type::Int),
+            ("char", "from_int") => (&[("n", Type::Int)], Type::optional(Type::Char)),
+            (
+                "char",
+                "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace",
+            ) => (&[("c", Type::Char)], Type::Bool),
+            ("char", "to_string") => (&[("c", Type::Char)], Type::String),
+            ("bytes", "empty") => (&[], Type::Bytes),
+            ("bytes", "from_utf8") => (&[("s", Type::String)], Type::Bytes),
+            ("bytes", "to_utf8") => (&[("b", Type::Bytes)], Type::optional(Type::String)),
+            ("bytes", "from_list") => (
+                &[("xs", Type::List(Box::new(Type::Int)))],
+                Type::optional(Type::Bytes),
+            ),
+            ("bytes", "len") => (&[("b", Type::Bytes)], Type::Int),
+            ("bytes", "is_empty") => (&[("b", Type::Bytes)], Type::Bool),
+            ("bytes", "get") => (&[("b", Type::Bytes), ("index", Type::Int)], Type::optional(Type::Int)),
+            ("bytes", "slice") => (
+                &[("b", Type::Bytes), ("start", Type::Int), ("end", Type::Int)],
+                Type::Bytes,
+            ),
+            ("bytes", "concat") => (&[("a", Type::Bytes), ("b", Type::Bytes)], Type::Bytes),
+            ("str", "len_bytes") => (&[("s", Type::String)], Type::Int),
+            ("str", "byte_at") => (
+                &[("s", Type::String), ("offset", Type::Int)],
+                Type::optional(Type::Int),
+            ),
+            ("str", "char_at_byte") => (
+                &[("s", Type::String), ("offset", Type::Int)],
+                Type::optional(Type::Char),
+            ),
+            ("str", "next_char_offset") => (
+                &[("s", Type::String), ("offset", Type::Int)],
+                Type::optional(Type::Int),
+            ),
+            ("str", "slice_bytes") => (
+                &[("s", Type::String), ("start", Type::Int), ("end", Type::Int)],
+                Type::optional(Type::String),
+            ),
+            ("str", "starts_with_at") => (
+                &[("s", Type::String), ("offset", Type::Int), ("prefix", Type::String)],
+                Type::Bool,
+            ),
+            _ => {
+                return Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: '{ns}' has no operation '{method}'"
+                )));
+            }
+        };
+
+        let (expected_params, ret_ty) = param_spec;
+        if args.len() != expected_params.len() {
+            return Err(GraphemeError::type_error(format!(
+                "error[wrong_arity]: '{ns}.{method}' expects {} argument(s), found {}",
+                expected_params.len(),
+                args.len()
+            )));
+        }
+
+        let all_named = !args.is_empty() && args.iter().all(|(name, _)| name.is_some());
+        if all_named {
+            let mut seen = HashSet::new();
+            for (name_opt, expr) in args {
+                let arg_name = name_opt.as_deref().unwrap();
+                if !seen.insert(arg_name.to_string()) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[duplicate_arg]: '{ns}.{method}' parameter '{arg_name}' passed more than once"
+                    )));
+                }
+                let Some((_, expected_ty)) = expected_params.iter().find(|(p, _)| *p == arg_name)
+                else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unknown_arg]: '{ns}.{method}' has no parameter '{arg_name}'"
+                    )));
+                };
+                let got = self.eval_expected(expr, Use::Value, Some(expected_ty))?;
+                if !is_assignable(&got.success, expected_ty) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: '{ns}.{method}' parameter '{arg_name}' expects {expected_ty}, found {}",
+                        got.render()
+                    )));
+                }
+            }
+        } else {
+            for ((param_name, expected_ty), (_, expr)) in expected_params.iter().zip(args.iter()) {
+                let got = self.eval_expected(expr, Use::Value, Some(expected_ty))?;
+                if !is_assignable(&got.success, expected_ty) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: '{ns}.{method}' parameter '{param_name}' expects {expected_ty}, found {}",
+                        got.render()
+                    )));
+                }
+            }
+        }
+
+        Ok(Ty::plain(ret_ty))
     }
 
     fn field_type(&self, ty: &Ty, field: &str) -> Result<Ty, GraphemeError> {
@@ -1406,6 +1681,7 @@ impl FnCheck<'_> {
             Value::Float(_) => Ok(Ty::plain(Type::Float)),
             Value::Bool(_) => Ok(Ty::plain(Type::Bool)),
             Value::String(_) => Ok(Ty::plain(Type::String)),
+            Value::Char(_) => Ok(Ty::plain(Type::Char)),
             Value::None => Ok(Ty::plain(Type::None)),
             Value::Variable(path) => self.tag(path),
             Value::Symbol(name) => self.lookup(name, None),

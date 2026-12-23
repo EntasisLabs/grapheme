@@ -1540,6 +1540,8 @@ fn parse_type_ref(pair: Pair<Rule>) -> Result<TypeRef, GraphemeError> {
                 "Int" => ScalarKind::Int,
                 "Float" => ScalarKind::Float,
                 "Bool" => ScalarKind::Bool,
+                "Char" => ScalarKind::Char,
+                "Bytes" => ScalarKind::Bytes,
                 "None" => ScalarKind::None,
                 "Any" => ScalarKind::Any,
                 "Json" => ScalarKind::Json,
@@ -1908,6 +1910,7 @@ fn infer_param_type(name: &str, default: Option<&Value>) -> Result<TypeRef, Grap
         Value::Int(_) => ScalarKind::Int,
         Value::Float(_) => ScalarKind::Float,
         Value::String(_) => ScalarKind::String,
+        Value::Char(_) => ScalarKind::Char,
         Value::Bool(_) => ScalarKind::Bool,
         Value::None => ScalarKind::None,
         _ => {
@@ -2832,6 +2835,7 @@ fn parse_value_atom(inner: Pair<Rule>) -> Result<Value, GraphemeError> {
             "error[removed_null]: 'null' was removed in favor of 'None'".to_string(),
         )),
         Rule::string_lit => Ok(Value::String(parse_string_lit(inner))),
+        Rule::char_lit => Ok(Value::Char(parse_char_lit(inner)?)),
         Rule::variable => {
             // variable includes full token, e.g. "$name" or "$current.value".
             let name = inner.as_str().trim_start_matches('$').to_string();
@@ -3452,6 +3456,7 @@ fn parse_stmt_call_args(pair: Pair<Rule>) -> Result<Vec<(Option<String>, SExpr)>
 fn parse_stmt_atom(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
     match pair.as_rule() {
         Rule::string_lit => Ok(SExpr::Value(Value::String(parse_string_lit(pair)))),
+        Rule::char_lit => Ok(SExpr::Value(Value::Char(parse_char_lit(pair)?))),
         Rule::int_lit => Ok(SExpr::Value(Value::Int(pair.as_str().parse().map_err(
             |_| GraphemeError::parse_error(format!("invalid integer '{}'", pair.as_str())),
         )?))),
@@ -4400,6 +4405,71 @@ fn binary_op_from_str(op: &str) -> Result<BinaryOp, GraphemeError> {
 
 fn parse_string_lit(pair: Pair<Rule>) -> String {
     decode_string_literal(pair.as_str())
+}
+
+fn parse_char_lit(pair: Pair<Rule>) -> Result<char, GraphemeError> {
+    decode_char_literal(pair.as_str()).map_err(GraphemeError::parse_error)
+}
+
+fn decode_char_literal(raw: &str) -> Result<char, String> {
+    let interior = raw
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .ok_or_else(|| format!("malformed character literal {raw}"))?;
+    if interior.is_empty() {
+        return Err("empty character literal ''".to_string());
+    }
+    let mut chars = interior.chars();
+    let ch = match chars.next() {
+        Some('\\') => match chars.next() {
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some('0') => '\0',
+            Some('\\') => '\\',
+            Some('\'') => '\'',
+            Some('"') => '"',
+            Some('u') => {
+                if chars.next() != Some('{') {
+                    return Err(format!("invalid unicode escape in character literal {raw}"));
+                }
+                let mut hex = String::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        closed = true;
+                        break;
+                    }
+                    hex.push(c);
+                }
+                if !closed || hex.is_empty() || hex.len() > 6 {
+                    return Err(format!("invalid unicode escape in character literal {raw}"));
+                }
+                let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                    format!("invalid hex code point '\\u{{{hex}}}' in character literal")
+                })?;
+                char::from_u32(code).ok_or_else(|| {
+                    format!(
+                        "invalid Unicode scalar value U+{code:04X} in character literal {raw}"
+                    )
+                })?
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unknown escape sequence '\\{other}' in character literal {raw}"
+                ));
+            }
+            None => return Err(format!("incomplete escape in character literal {raw}")),
+        },
+        Some(c) => c,
+        None => return Err("empty character literal ''".to_string()),
+    };
+    if chars.next().is_some() {
+        return Err(format!(
+            "character literal {raw} must contain exactly one Unicode scalar value"
+        ));
+    }
+    Ok(ch)
 }
 
 /// Decode one `"..."` literal.

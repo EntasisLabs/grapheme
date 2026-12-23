@@ -1064,6 +1064,9 @@ pub(crate) fn value_to_json(value: &Value) -> JsonValue {
         Value::Bool(v) => JsonValue::from(*v),
         Value::None => JsonValue::Null,
         Value::String(v) => JsonValue::from(v.clone()),
+        Value::Char(c) => {
+            serde_json::json!({ "$expr": { "op": "char.lit", "args": [c.to_string()] } })
+        }
         Value::Variable(name) => {
             let mut object = Map::new();
             object.insert("$var".to_string(), JsonValue::from(name.clone()));
@@ -1137,6 +1140,14 @@ fn expr_to_json(expr: &crate::ast::ValueExpr) -> JsonValue {
             method,
             args,
         } => {
+            if let Value::Symbol(ns) = receiver.as_ref()
+                && matches!(ns.as_str(), "char" | "bytes" | "str")
+            {
+                let lowered: Vec<JsonValue> = args.iter().map(operand).collect();
+                return serde_json::json!({
+                    "$expr": { "op": format!("{ns}.{method}"), "args": lowered }
+                });
+            }
             let mut lowered = Vec::with_capacity(args.len() + 2);
             lowered.push(operand(receiver));
             lowered.push(JsonValue::from(method.clone()));

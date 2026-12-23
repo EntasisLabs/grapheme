@@ -18,6 +18,8 @@ enum Ty {
     Int,
     Float,
     Str,
+    Char,
+    Bytes,
     /// String literals or bare symbols: a `String`, or members of an enum.
     Lit(Vec<String>),
     Bool,
@@ -37,6 +39,8 @@ impl fmt::Display for Ty {
             Ty::Int => f.write_str("Int"),
             Ty::Float => f.write_str("Float"),
             Ty::Str | Ty::Lit(_) => f.write_str("String"),
+            Ty::Char => f.write_str("Char"),
+            Ty::Bytes => f.write_str("Bytes"),
             Ty::Bool => f.write_str("Bool"),
             Ty::None => f.write_str("None"),
             Ty::Optional(inner) => write!(f, "{inner}?"),
@@ -82,6 +86,8 @@ impl ExprTypeContext<'_> {
                 ScalarKind::Int => Ty::Int,
                 ScalarKind::Float => Ty::Float,
                 ScalarKind::Bool => Ty::Bool,
+                ScalarKind::Char => Ty::Char,
+                ScalarKind::Bytes => Ty::Bytes,
                 ScalarKind::None => Ty::None,
                 ScalarKind::Any | ScalarKind::Json => Ty::Unknown,
             },
@@ -105,7 +111,9 @@ impl ExprTypeContext<'_> {
                 .and_then(|fields| fields.get(field))
                 .map(|type_ref| self.ty_of(type_ref))
                 .unwrap_or(Ty::Unknown),
-            Ty::List(_) | Ty::Map(_, _) | Ty::Set(_) | Ty::Str if field == "count" && last => {
+            Ty::List(_) | Ty::Map(_, _) | Ty::Set(_) | Ty::Str | Ty::Bytes
+                if field == "count" && last =>
+            {
                 Ty::Int
             }
             _ => Ty::Unknown,
@@ -232,7 +240,8 @@ impl ExprTypeContext<'_> {
                 let ordered = left == Ty::Unknown
                     || right == Ty::Unknown
                     || (left.is_numeric() && right.is_numeric())
-                    || (left.is_stringy() && right.is_stringy());
+                    || (left.is_stringy() && right.is_stringy())
+                    || (left == Ty::Char && right == Ty::Char);
                 if ordered {
                     Ok(Ty::Bool)
                 } else {
@@ -248,6 +257,79 @@ impl ExprTypeContext<'_> {
                     (a, b) if op == "+" && a.is_stringy() && b.is_stringy() => Ok(Ty::Str),
                     _ => Err(format!("cannot apply '{op}' to {left} and {right}")),
                 }
+            }
+            "char.lit" => Ok(Ty::Char),
+            "char.to_int" => {
+                let _ = arg(0)?;
+                Ok(Ty::Int)
+            }
+            "char.from_int" => {
+                let _ = arg(0)?;
+                Ok(Ty::optional(Ty::Char))
+            }
+            "char.is_ascii_digit"
+            | "char.is_ascii_alpha"
+            | "char.is_ascii_alnum"
+            | "char.is_whitespace" => {
+                let _ = arg(0)?;
+                Ok(Ty::Bool)
+            }
+            "char.to_string" => {
+                let _ = arg(0)?;
+                Ok(Ty::Str)
+            }
+            "bytes.empty" | "bytes.from_utf8" | "bytes.slice" | "bytes.concat" => {
+                for a in args {
+                    self.infer(a)?;
+                }
+                Ok(Ty::Bytes)
+            }
+            "bytes.to_utf8" => {
+                let _ = arg(0)?;
+                Ok(Ty::optional(Ty::Str))
+            }
+            "bytes.from_list" => {
+                let _ = arg(0)?;
+                Ok(Ty::optional(Ty::Bytes))
+            }
+            "bytes.len" => {
+                let _ = arg(0)?;
+                Ok(Ty::Int)
+            }
+            "bytes.is_empty" => {
+                let _ = arg(0)?;
+                Ok(Ty::Bool)
+            }
+            "bytes.get" => {
+                let _ = arg(0)?;
+                let _ = arg(1)?;
+                Ok(Ty::optional(Ty::Int))
+            }
+            "str.len_bytes" => {
+                let _ = arg(0)?;
+                Ok(Ty::Int)
+            }
+            "str.byte_at" | "str.next_char_offset" => {
+                let _ = arg(0)?;
+                let _ = arg(1)?;
+                Ok(Ty::optional(Ty::Int))
+            }
+            "str.char_at_byte" => {
+                let _ = arg(0)?;
+                let _ = arg(1)?;
+                Ok(Ty::optional(Ty::Char))
+            }
+            "str.slice_bytes" => {
+                let _ = arg(0)?;
+                let _ = arg(1)?;
+                let _ = arg(2)?;
+                Ok(Ty::optional(Ty::Str))
+            }
+            "str.starts_with_at" => {
+                let _ = arg(0)?;
+                let _ = arg(1)?;
+                let _ = arg(2)?;
+                Ok(Ty::Bool)
             }
             "map.from" => {
                 let mut key_ty = Ty::Unknown;
@@ -306,6 +388,24 @@ impl ExprTypeContext<'_> {
                     (Ty::List(e), "push" | "set") => Ok(Ty::List(e.clone())),
                     (Ty::List(_), "len") => Ok(Ty::Int),
                     (Ty::List(_), "is_empty") => Ok(Ty::Bool),
+                    (Ty::Char, "to_int") => Ok(Ty::Int),
+                    (
+                        Ty::Char,
+                        "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace",
+                    ) => Ok(Ty::Bool),
+                    (Ty::Char, "to_string") => Ok(Ty::Str),
+                    (Ty::Bytes, "len") => Ok(Ty::Int),
+                    (Ty::Bytes, "is_empty") => Ok(Ty::Bool),
+                    (Ty::Bytes, "get") => Ok(Ty::optional(Ty::Int)),
+                    (Ty::Bytes, "slice" | "concat") => Ok(Ty::Bytes),
+                    (Ty::Bytes, "to_utf8") => Ok(Ty::optional(Ty::Str)),
+                    (t, "len_bytes") if t.is_stringy() => Ok(Ty::Int),
+                    (t, "byte_at" | "next_char_offset") if t.is_stringy() => {
+                        Ok(Ty::optional(Ty::Int))
+                    }
+                    (t, "char_at_byte") if t.is_stringy() => Ok(Ty::optional(Ty::Char)),
+                    (t, "slice_bytes") if t.is_stringy() => Ok(Ty::optional(Ty::Str)),
+                    (t, "starts_with_at") if t.is_stringy() => Ok(Ty::Bool),
                     _ => Ok(Ty::Unknown),
                 }
             }

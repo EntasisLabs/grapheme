@@ -5,10 +5,10 @@
 
 use serde_json::{Value as JsonValue, json};
 
-/// Base64-encodes UTF-8 text (standard alphabet by default; supports
+/// Base64-encodes UTF-8 text or `Bytes` (standard alphabet by default; supports
 /// `url_safe: true` and `no_pad: true`).
 pub fn base64(args: &JsonValue) -> JsonValue {
-    let text = arg_text(args, &["text", "value"]);
+    let input = arg_bytes(args, &["bytes", "text", "value"]);
     let url_safe = args
         .get("url_safe")
         .and_then(|v| v.as_bool())
@@ -17,7 +17,7 @@ pub fn base64(args: &JsonValue) -> JsonValue {
         .get("no_pad")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    json!({ "text": base64_encode_bytes(text.as_bytes(), url_safe, no_pad) })
+    json!({ "text": base64_encode_bytes(&input, url_safe, no_pad) })
 }
 
 /// Decodes standard or URL-safe Base64 (padded or unpadded) into UTF-8 text
@@ -33,10 +33,10 @@ pub fn base64_decode(args: &JsonValue) -> JsonValue {
     }
 }
 
-/// Hex-encodes UTF-8 text as lowercase hexadecimal.
+/// Hex-encodes UTF-8 text or `Bytes` as lowercase hexadecimal.
 pub fn hex(args: &JsonValue) -> JsonValue {
-    let text = arg_text(args, &["text", "value"]);
-    json!({ "text": hex_encode_bytes(text.as_bytes()) })
+    let input = arg_bytes(args, &["bytes", "text", "value"]);
+    json!({ "text": hex_encode_bytes(&input) })
 }
 
 /// Decodes a hexadecimal string into UTF-8 text and a byte array.
@@ -51,10 +51,10 @@ pub fn hex_decode(args: &JsonValue) -> JsonValue {
     }
 }
 
-/// Computes the SHA-256 digest of UTF-8 text (`{ hex, base64 }`).
+/// Computes the SHA-256 digest of UTF-8 text or `Bytes` (`{ hex, base64 }`).
 pub fn sha256(args: &JsonValue) -> JsonValue {
-    let text = arg_text(args, &["text", "value"]);
-    let digest = sha256_bytes(text.as_bytes());
+    let input = arg_bytes(args, &["bytes", "text", "value"]);
+    let digest = sha256_bytes(&input);
     json!({
         "hex": hex_encode_bytes(&digest),
         "base64": base64_encode_bytes(&digest, false, false),
@@ -66,8 +66,8 @@ pub fn hmac_sha256(args: &JsonValue) -> JsonValue {
     let Some(key) = args.get("key").and_then(|v| v.as_str()) else {
         return json!({ "error": "encode.hmac_sha256 requires a 'key' string" });
     };
-    let text = arg_text(args, &["text", "value"]);
-    let mac = hmac_sha256_bytes(key.as_bytes(), text.as_bytes());
+    let input = arg_bytes(args, &["bytes", "text", "value"]);
+    let mac = hmac_sha256_bytes(key.as_bytes(), &input);
     json!({
         "hex": hex_encode_bytes(&mac),
         "base64": base64_encode_bytes(&mac, false, false),
@@ -318,6 +318,49 @@ fn arg_text(args: &JsonValue, keys: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+fn json_to_bytes_envelope(val: &JsonValue) -> Option<Vec<u8>> {
+    let obj = val.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let b64 = obj.get("$bytes")?.as_str()?;
+    base64_decode_bytes(b64).ok()
+}
+
+fn arg_bytes(args: &JsonValue, keys: &[&str]) -> Vec<u8> {
+    for key in keys {
+        if let Some(val) = args.get(*key) {
+            if let Some(raw) = json_to_bytes_envelope(val) {
+                return raw;
+            }
+            if let Some(s) = val.as_str() {
+                return s.as_bytes().to_vec();
+            }
+        }
+    }
+    if let Some(piped) = args.get("__input") {
+        if let Some(raw) = json_to_bytes_envelope(piped) {
+            return raw;
+        }
+        if let Some(s) = piped.as_str() {
+            return s.as_bytes().to_vec();
+        }
+        if let Some(obj) = piped.as_object() {
+            for key in ["bytes", "text", "value", "body"] {
+                if let Some(val) = obj.get(key) {
+                    if let Some(raw) = json_to_bytes_envelope(val) {
+                        return raw;
+                    }
+                    if let Some(s) = val.as_str() {
+                        return s.as_bytes().to_vec();
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]

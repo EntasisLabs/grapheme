@@ -77,6 +77,7 @@ impl StoreFields {
 pub(crate) enum MapKey {
     Bool(bool),
     Int(i64),
+    Char(char),
     String(Arc<str>),
 }
 
@@ -88,9 +89,10 @@ impl MapKey {
             StoreValue::UInt(u) => i64::try_from(*u)
                 .map(Self::Int)
                 .map_err(|_| format!("integer key {u} exceeds i64 range")),
+            StoreValue::Char(c) => Ok(Self::Char(*c)),
             StoreValue::String(s) => Ok(Self::String(Arc::clone(s))),
             other => Err(format!(
-                "type '{}' is not keyable for Map/Set; expected String, Int, or Bool",
+                "type '{}' is not keyable for Map/Set; expected String, Int, Bool, or Char",
                 expr_type_name(other)
             )),
         }
@@ -100,6 +102,7 @@ impl MapKey {
         match self {
             Self::Bool(b) => StoreValue::Bool(*b),
             Self::Int(i) => StoreValue::Int(*i),
+            Self::Char(c) => StoreValue::Char(*c),
             Self::String(s) => StoreValue::String(Arc::clone(s)),
         }
     }
@@ -108,6 +111,7 @@ impl MapKey {
         match self {
             Self::Bool(b) => JsonValue::Bool(*b),
             Self::Int(i) => JsonValue::from(*i),
+            Self::Char(c) => JsonValue::String(c.to_string()),
             Self::String(s) => JsonValue::from(s.as_ref()),
         }
     }
@@ -116,7 +120,7 @@ impl MapKey {
 /// One store or expression value.
 ///
 /// Strings, record field names and error messages are owned, so a value
-/// never depends on a string table. Strings, lists, maps, sets and records are
+/// never depends on a string table. Strings, bytes, lists, maps, sets and records are
 /// shared: [`Clone`] bumps a refcount.
 #[derive(Debug, Clone)]
 pub(crate) enum StoreValue {
@@ -126,6 +130,8 @@ pub(crate) enum StoreValue {
     /// JSON integer that does not fit in `i64`.
     UInt(u64),
     Float(f64),
+    Char(char),
+    Bytes(Arc<[u8]>),
     String(Arc<str>),
     List(Arc<[StoreValue]>),
     Map(Arc<BTreeMap<MapKey, StoreValue>>),
@@ -148,6 +154,8 @@ impl PartialEq for StoreValue {
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::UInt(a), Self::UInt(b)) => a == b,
             (Self::Float(a), Self::Float(b)) => a == b,
+            (Self::Char(a), Self::Char(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => a.as_ref() == b.as_ref(),
             (Self::String(a), Self::String(b)) => a == b,
             (Self::List(a), Self::List(b)) => a.as_ref() == b.as_ref(),
             (Self::Map(a), Self::Map(b)) => a.as_ref() == b.as_ref(),
@@ -168,6 +176,10 @@ impl StoreValue {
         Self::List(Arc::from(items))
     }
 
+    pub(crate) fn bytes(raw: Vec<u8>) -> Self {
+        Self::Bytes(Arc::from(raw))
+    }
+
     pub(crate) fn map(entries: BTreeMap<MapKey, StoreValue>) -> Self {
         Self::Map(Arc::new(entries))
     }
@@ -180,6 +192,7 @@ impl StoreValue {
     /// collection compares in constant time.
     pub(crate) fn json_eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Bytes(a), Self::Bytes(b)) if Arc::ptr_eq(a, b) => true,
             (Self::List(a), Self::List(b)) if Arc::ptr_eq(a, b) => true,
             (Self::Map(a), Self::Map(b)) if Arc::ptr_eq(a, b) => true,
             (Self::Set(a), Self::Set(b)) if Arc::ptr_eq(a, b) => true,
@@ -196,6 +209,12 @@ impl StoreValue {
             JsonValue::String(text) => Self::String(arc(text)),
             JsonValue::Array(items) => Self::list(items.iter().map(Self::from_json).collect()),
             JsonValue::Object(map) => {
+                if map.len() == 1
+                    && let Some(b64) = map.get("$bytes").and_then(JsonValue::as_str)
+                    && let Ok(raw) = grapheme_artifact::expr::decode_bytes_base64(b64)
+                {
+                    return Self::bytes(raw);
+                }
                 let mut fields = Vec::with_capacity(map.len());
                 for (name, value) in map {
                     fields.push((arc(name), Self::from_json(value)));
@@ -212,6 +231,8 @@ impl StoreValue {
             Self::Int(value) => JsonValue::from(*value),
             Self::UInt(value) => JsonValue::from(*value),
             Self::Float(value) => JsonValue::from(*value),
+            Self::Char(ch) => JsonValue::String(ch.to_string()),
+            Self::Bytes(raw) => grapheme_artifact::expr::bytes_to_json(raw),
             Self::String(id) => JsonValue::from(id.as_ref()),
             Self::List(items) => {
                 JsonValue::Array(items.iter().map(|item| item.to_json()).collect())
@@ -271,6 +292,10 @@ impl StoreValue {
                 Err(_) => PropValue::Float(*value as f64),
             },
             Self::Float(value) => PropValue::Float(*value),
+            Self::Char(ch) => {
+                let mut buf = [0u8; 4];
+                PropValue::String(intern.intern(ch.encode_utf8(&mut buf)))
+            }
             Self::String(text) => PropValue::String(intern.intern(text)),
             Self::List(items) => {
                 PropValue::List(items.iter().map(|item| item.to_prop(intern)).collect())
@@ -284,7 +309,9 @@ impl StoreValue {
             Self::Error(message) => {
                 PropValue::Enum(intern.intern(EXPR_ERROR_KEY), intern.intern(message))
             }
-            Self::Record(_) | Self::Map(_) => classify_value(&self.to_json(), intern),
+            Self::Record(_) | Self::Map(_) | Self::Bytes(_) => {
+                classify_value(&self.to_json(), intern)
+            }
         }
     }
 
@@ -298,6 +325,29 @@ impl StoreValue {
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(id) => Some(id.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_char(&self) -> Option<char> {
+        match self {
+            Self::Char(c) => Some(*c),
+            Self::String(s) => {
+                let mut chars = s.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() {
+                    None
+                } else {
+                    Some(ch)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(raw) => Some(raw.as_ref()),
             _ => None,
         }
     }
@@ -327,6 +377,7 @@ impl StoreValue {
     pub(crate) fn display(&self) -> String {
         match self {
             Self::String(id) => id.as_ref().to_string(),
+            Self::Char(ch) => ch.to_string(),
             other => other.to_json().to_string(),
         }
     }
@@ -427,6 +478,7 @@ impl StoreValue {
             Self::List(items) => Some(int_len(items.len())),
             Self::Map(entries) => Some(int_len(entries.len())),
             Self::Set(items) => Some(int_len(items.len())),
+            Self::Bytes(raw) => Some(int_len(raw.len())),
             Self::String(id) => Some(int_len(id.as_ref().chars().count())),
             _ => None,
         }
@@ -472,6 +524,8 @@ pub(crate) fn view_type_name(value: &StoreValue) -> &'static str {
         StoreValue::None => "None",
         StoreValue::Bool(_) => "Bool",
         StoreValue::Int(_) | StoreValue::UInt(_) | StoreValue::Float(_) => "Number",
+        StoreValue::Char(_) => "Char",
+        StoreValue::Bytes(_) => "Bytes",
         StoreValue::String(_) => "String",
         StoreValue::List(_) => "List",
         StoreValue::Map(_) => "Map",
@@ -486,6 +540,8 @@ fn expr_type_name(value: &StoreValue) -> &'static str {
         StoreValue::Bool(_) => "Bool",
         StoreValue::Float(_) => "Float",
         StoreValue::Int(_) | StoreValue::UInt(_) => "Int",
+        StoreValue::Char(_) => "Char",
+        StoreValue::Bytes(_) => "Bytes",
         StoreValue::String(_) => "String",
         StoreValue::List(_) => "List",
         StoreValue::Map(_) => "Map",
@@ -515,6 +571,11 @@ pub(crate) fn eval_view(
                 }
                 if let Some(symbol) = map.get("$symbol").and_then(JsonValue::as_str) {
                     return StoreValue::String(arc(symbol));
+                }
+                if let Some(b64) = map.get("$bytes").and_then(JsonValue::as_str)
+                    && let Ok(raw) = grapheme_artifact::expr::decode_bytes_base64(b64)
+                {
+                    return StoreValue::bytes(raw);
                 }
             }
             if let Some((op, args)) = expr_parts(map) {
@@ -862,6 +923,13 @@ pub(crate) fn evaluate(
             }
             eval_store_method(receiver, method, &method_args)
         }
+        op if grapheme_artifact::expr::is_slice3_builtin_op(op) => {
+            let mut vals = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                vals.push(operand!(i));
+            }
+            eval_store_builtin(op, &vals)
+        }
         _ => {
             let left = operand!(0);
             let right = operand!(1);
@@ -870,8 +938,253 @@ pub(crate) fn evaluate(
     }
 }
 
+fn eval_store_builtin(op: &str, args: &[StoreValue]) -> StoreValue {
+    match op {
+        "char.lit" => match args.first().and_then(StoreValue::as_char) {
+            Some(c) => StoreValue::Char(c),
+            None => error("char.lit expects a 1-character string".to_string()),
+        },
+        "char.to_int" => match args.first().and_then(StoreValue::as_char) {
+            Some(c) => StoreValue::Int(c as u32 as i64),
+            None => error("char.to_int expects Char".to_string()),
+        },
+        "char.from_int" => match args.first().and_then(StoreValue::as_i64) {
+            Some(n) if n >= 0 => u32::try_from(n)
+                .ok()
+                .and_then(char::from_u32)
+                .map(StoreValue::Char)
+                .unwrap_or(StoreValue::None),
+            Some(_) => StoreValue::None,
+            None => error("char.from_int expects Int".to_string()),
+        },
+        "char.is_ascii_digit" => match args.first().and_then(StoreValue::as_char) {
+            Some(c) => StoreValue::Bool(c.is_ascii_digit()),
+            None => error("char.is_ascii_digit expects Char".to_string()),
+        },
+        "char.is_ascii_alpha" => match args.first().and_then(StoreValue::as_char) {
+            Some(c) => StoreValue::Bool(c.is_ascii_alphabetic()),
+            None => error("char.is_ascii_alpha expects Char".to_string()),
+        },
+        "char.is_ascii_alnum" => match args.first().and_then(StoreValue::as_char) {
+            Some(c) => StoreValue::Bool(c.is_ascii_alphanumeric()),
+            None => error("char.is_ascii_alnum expects Char".to_string()),
+        },
+        "char.is_whitespace" => match args.first().and_then(StoreValue::as_char) {
+            Some(c) => StoreValue::Bool(c.is_whitespace()),
+            None => error("char.is_whitespace expects Char".to_string()),
+        },
+        "char.to_string" => match args.first().and_then(StoreValue::as_char) {
+            Some(c) => {
+                let mut buf = [0u8; 4];
+                StoreValue::String(arc(c.encode_utf8(&mut buf)))
+            }
+            None => error("char.to_string expects Char".to_string()),
+        },
+        "bytes.empty" => StoreValue::bytes(Vec::new()),
+        "bytes.from_utf8" => match args.first().and_then(StoreValue::as_str) {
+            Some(s) => StoreValue::bytes(s.as_bytes().to_vec()),
+            None => error("bytes.from_utf8 expects String".to_string()),
+        },
+        "bytes.to_utf8" => match args.first().and_then(StoreValue::as_bytes) {
+            Some(raw) => match std::str::from_utf8(raw) {
+                Ok(s) => StoreValue::String(arc(s)),
+                Err(_) => StoreValue::None,
+            },
+            None => error("bytes.to_utf8 expects Bytes".to_string()),
+        },
+        "bytes.from_list" => match args.first().and_then(StoreValue::as_list) {
+            Some(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(n) = item.as_i64() else {
+                        return StoreValue::None;
+                    };
+                    if !(0..=255).contains(&n) {
+                        return StoreValue::None;
+                    }
+                    out.push(n as u8);
+                }
+                StoreValue::bytes(out)
+            }
+            None => error("bytes.from_list expects [Int]".to_string()),
+        },
+        "bytes.len" => match args.first().and_then(StoreValue::as_bytes) {
+            Some(raw) => int_len(raw.len()),
+            None => error("bytes.len expects Bytes".to_string()),
+        },
+        "bytes.is_empty" => match args.first().and_then(StoreValue::as_bytes) {
+            Some(raw) => StoreValue::Bool(raw.is_empty()),
+            None => error("bytes.is_empty expects Bytes".to_string()),
+        },
+        "bytes.get" => match (
+            args.first().and_then(StoreValue::as_bytes),
+            args.get(1).and_then(StoreValue::as_i64),
+        ) {
+            (Some(raw), Some(idx)) if idx >= 0 => raw
+                .get(idx as usize)
+                .map(|b| StoreValue::Int(*b as i64))
+                .unwrap_or(StoreValue::None),
+            (Some(_), Some(_)) => StoreValue::None,
+            _ => error("bytes.get expects (Bytes, Int)".to_string()),
+        },
+        "bytes.slice" => match (
+            args.first().and_then(StoreValue::as_bytes),
+            args.get(1).and_then(StoreValue::as_i64),
+            args.get(2).and_then(StoreValue::as_i64),
+        ) {
+            (Some(raw), Some(start), Some(end)) => {
+                let len = raw.len() as i64;
+                let s = start.clamp(0, len) as usize;
+                let e = end.clamp(0, len) as usize;
+                if s >= e {
+                    StoreValue::bytes(Vec::new())
+                } else {
+                    StoreValue::bytes(raw[s..e].to_vec())
+                }
+            }
+            _ => error("bytes.slice expects (Bytes, Int, Int)".to_string()),
+        },
+        "bytes.concat" => match (
+            args.first().and_then(StoreValue::as_bytes),
+            args.get(1).and_then(StoreValue::as_bytes),
+        ) {
+            (Some(a), Some(b)) => {
+                let mut out = Vec::with_capacity(a.len() + b.len());
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
+                StoreValue::bytes(out)
+            }
+            _ => error("bytes.concat expects (Bytes, Bytes)".to_string()),
+        },
+        "str.len_bytes" => match args.first().and_then(StoreValue::as_str) {
+            Some(s) => int_len(s.len()),
+            None => error("str.len_bytes expects String".to_string()),
+        },
+        "str.byte_at" => match (
+            args.first().and_then(StoreValue::as_str),
+            args.get(1).and_then(StoreValue::as_i64),
+        ) {
+            (Some(s), Some(offset)) if offset >= 0 => s
+                .as_bytes()
+                .get(offset as usize)
+                .map(|b| StoreValue::Int(*b as i64))
+                .unwrap_or(StoreValue::None),
+            (Some(_), Some(_)) => StoreValue::None,
+            _ => error("str.byte_at expects (String, Int)".to_string()),
+        },
+        "str.char_at_byte" => match (
+            args.first().and_then(StoreValue::as_str),
+            args.get(1).and_then(StoreValue::as_i64),
+        ) {
+            (Some(s), Some(offset)) if offset >= 0 => {
+                let off = offset as usize;
+                if off < s.len() && s.is_char_boundary(off) {
+                    s[off..]
+                        .chars()
+                        .next()
+                        .map(StoreValue::Char)
+                        .unwrap_or(StoreValue::None)
+                } else {
+                    StoreValue::None
+                }
+            }
+            (Some(_), Some(_)) => StoreValue::None,
+            _ => error("str.char_at_byte expects (String, Int)".to_string()),
+        },
+        "str.next_char_offset" => match (
+            args.first().and_then(StoreValue::as_str),
+            args.get(1).and_then(StoreValue::as_i64),
+        ) {
+            (Some(s), Some(offset)) if offset >= 0 => {
+                let off = offset as usize;
+                if off < s.len() && s.is_char_boundary(off) {
+                    s[off..]
+                        .chars()
+                        .next()
+                        .map(|c| int_len(off + c.len_utf8()))
+                        .unwrap_or(StoreValue::None)
+                } else {
+                    StoreValue::None
+                }
+            }
+            (Some(_), Some(_)) => StoreValue::None,
+            _ => error("str.next_char_offset expects (String, Int)".to_string()),
+        },
+        "str.slice_bytes" => match (
+            args.first().and_then(StoreValue::as_str),
+            args.get(1).and_then(StoreValue::as_i64),
+            args.get(2).and_then(StoreValue::as_i64),
+        ) {
+            (Some(s), Some(start), Some(end)) if start >= 0 && end >= start => {
+                let (st, en) = (start as usize, end as usize);
+                if en <= s.len() && s.is_char_boundary(st) && s.is_char_boundary(en) {
+                    StoreValue::String(arc(&s[st..en]))
+                } else {
+                    StoreValue::None
+                }
+            }
+            (Some(_), Some(_), Some(_)) => StoreValue::None,
+            _ => error("str.slice_bytes expects (String, Int, Int)".to_string()),
+        },
+        "str.starts_with_at" => match (
+            args.first().and_then(StoreValue::as_str),
+            args.get(1).and_then(StoreValue::as_i64),
+            args.get(2).and_then(StoreValue::as_str),
+        ) {
+            (Some(s), Some(offset), Some(prefix)) if offset >= 0 => StoreValue::Bool(
+                s.as_bytes()
+                    .get(offset as usize..)
+                    .is_some_and(|tail| tail.starts_with(prefix.as_bytes())),
+            ),
+            (Some(_), Some(_), Some(_)) => StoreValue::Bool(false),
+            _ => error("str.starts_with_at expects (String, Int, String)".to_string()),
+        },
+        _ => error(format!("unknown builtin op '{op}'")),
+    }
+}
+
 fn eval_store_method(receiver: StoreValue, method: &str, args: &[StoreValue]) -> StoreValue {
     match receiver {
+        StoreValue::Char(_) => {
+            let mut full = Vec::with_capacity(args.len() + 1);
+            full.push(receiver);
+            full.extend(args.iter().cloned());
+            eval_store_builtin(&format!("char.{method}"), &full)
+        }
+        StoreValue::Bytes(_) => {
+            let mut full = Vec::with_capacity(args.len() + 1);
+            full.push(receiver);
+            full.extend(args.iter().cloned());
+            eval_store_builtin(&format!("bytes.{method}"), &full)
+        }
+        StoreValue::String(_) => {
+            let mut full = Vec::with_capacity(args.len() + 1);
+            full.push(receiver);
+            full.extend(args.iter().cloned());
+            if matches!(
+                method,
+                "len_bytes"
+                    | "byte_at"
+                    | "char_at_byte"
+                    | "next_char_offset"
+                    | "slice_bytes"
+                    | "starts_with_at"
+            ) {
+                return eval_store_builtin(&format!("str.{method}"), &full);
+            }
+            if matches!(
+                method,
+                "to_int"
+                    | "is_ascii_digit"
+                    | "is_ascii_alpha"
+                    | "is_ascii_alnum"
+                    | "is_whitespace"
+                    | "to_string"
+            ) {
+                return eval_store_builtin(&format!("char.{method}"), &full);
+            }
+            error(format!("String has no method '{method}'"))
+        }
         StoreValue::Map(mut entries) => match method {
             "get" => match args.first().map(MapKey::from_store_value) {
                 Some(Ok(key)) => entries.get(&key).cloned().unwrap_or(StoreValue::None),
@@ -1166,6 +1479,7 @@ fn cmp_order(left: &StoreValue, right: &StoreValue) -> Option<Ordering> {
     }
     match (left, right) {
         (StoreValue::String(a), StoreValue::String(b)) => Some(a.as_ref().cmp(b.as_ref())),
+        (StoreValue::Char(a), StoreValue::Char(b)) => Some(a.cmp(b)),
         _ => None,
     }
 }

@@ -15,6 +15,9 @@ ident = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 
 string_lit = @{ "\"" ~ (("\\" ~ ANY) | (!("\"" | "\\") ~ ANY))* ~ "\"" }
 
+char_escape = _{ "\\" ~ ("u{" ~ ASCII_HEX_DIGIT{1, 6} ~ "}" | ANY) }
+char_lit = @{ "'" ~ (char_escape | (!("'" | "\\" | "\n" | "\r") ~ ANY))* ~ "'" }
+
 int_lit = @{ "-"? ~ ASCII_DIGIT+ }
 
 float_lit = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
@@ -70,6 +73,7 @@ unary_op     = { "!" ~ !"=" | "-" }
 
 primary_value = _{
     string_lit
+  | char_lit
   | float_lit
   | int_lit
   | bool_lit
@@ -121,7 +125,7 @@ directive = { "@" ~ ident ~ (arg_list | object_value)? }
 
 // ── Type System ───────────────────────────────────────────────
 
-scalar_type = @{ ("String" | "Int" | "Float" | "Bool" | "None" | "Any" | "Json") ~ !(ASCII_ALPHANUMERIC | "_") }
+scalar_type = @{ ("String" | "Int" | "Float" | "Bool" | "Char" | "Bytes" | "None" | "Any" | "Json") ~ !(ASCII_ALPHANUMERIC | "_") }
 
 map_type = { kw_map ~ "<" ~ type_ref ~ "," ~ type_ref ~ ">" }
 
@@ -254,7 +258,7 @@ view_def = {
 
 // Top-level `const NAME = literal` (adopted 2026-12-17). Scalar literals only.
 kw_const = @{ "const" ~ !(ASCII_ALPHANUMERIC | "_") }
-const_literal = { string_lit | float_lit | int_lit | bool_lit | none_lit | removed_null_lit }
+const_literal = { string_lit | char_lit | float_lit | int_lit | bool_lit | none_lit | removed_null_lit }
 const_def = { kw_const ~ ident ~ "=" ~ const_literal }
 
 // `theme Name { key: literal … dark { key: literal … } }`.
@@ -507,6 +511,7 @@ stmt_postfix = { stmt_postfix_atom ~ stmt_postfix_op* }
 
 stmt_postfix_atom = _{
     string_lit
+  | char_lit
   | float_lit
   | int_lit
   | bool_lit
@@ -761,6 +766,7 @@ test_primary = _{
   | test_fails_expr
   | test_throws_expr
   | string_lit
+  | char_lit
   | float_lit
   | int_lit
   | bool_lit

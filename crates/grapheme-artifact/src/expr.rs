@@ -200,11 +200,362 @@ pub fn evaluate(
             }
             eval_json_method(&receiver, method, &method_args)
         }
+        op if is_slice3_builtin_op(op) => {
+            let mut vals = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                vals.push(operand!(i));
+            }
+            eval_builtin_op(op, &vals)
+                .unwrap_or_else(|| error(format!("unknown builtin op '{op}'")))
+        }
         _ => {
             let left = operand!(0);
             let right = operand!(1);
             binary(op, &left, &right)
         }
+    }
+}
+
+pub fn is_slice3_builtin_op(op: &str) -> bool {
+    op.starts_with("char.") || op.starts_with("bytes.") || op.starts_with("str.")
+}
+
+pub fn encode_bytes_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+pub fn decode_bytes_base64(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stripped = cleaned
+        .strip_suffix(b"==")
+        .or_else(|| cleaned.strip_suffix(b"="))
+        .unwrap_or(&cleaned);
+    if stripped.len() % 4 == 1 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((stripped.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in stripped {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            other => return Err(format!("invalid base64 character '{}'", other as char)),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub fn bytes_to_json(bytes: &[u8]) -> JsonValue {
+    let mut map = Map::new();
+    map.insert("$bytes".to_string(), JsonValue::String(encode_bytes_base64(bytes)));
+    JsonValue::Object(map)
+}
+
+pub fn json_to_bytes(val: &JsonValue) -> Option<Vec<u8>> {
+    let obj = val.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let b64 = obj.get("$bytes")?.as_str()?;
+    decode_bytes_base64(b64).ok()
+}
+
+fn json_as_char(val: &JsonValue) -> Option<char> {
+    let s = val.as_str()?;
+    let mut chars = s.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        None
+    } else {
+        Some(ch)
+    }
+}
+
+pub fn eval_builtin_op(op: &str, args: &[JsonValue]) -> Option<JsonValue> {
+    match op {
+        "char.lit" => {
+            let s = args.first().and_then(JsonValue::as_str)?;
+            Some(JsonValue::String(s.to_string()))
+        }
+        "char.to_int" => {
+            let Some(c) = args.first().and_then(json_as_char) else {
+                return Some(error("char.to_int expects a Char".to_string()));
+            };
+            Some(JsonValue::from(c as u32))
+        }
+        "char.from_int" => {
+            let Some(n) = args.first().and_then(JsonValue::as_i64) else {
+                return Some(error("char.from_int expects an Int".to_string()));
+            };
+            if n < 0 {
+                return Some(JsonValue::Null);
+            }
+            let Ok(code) = u32::try_from(n) else {
+                return Some(JsonValue::Null);
+            };
+            Some(match char::from_u32(code) {
+                Some(c) => JsonValue::String(c.to_string()),
+                None => JsonValue::Null,
+            })
+        }
+        "char.is_ascii_digit" => {
+            let Some(c) = args.first().and_then(json_as_char) else {
+                return Some(error("char.is_ascii_digit expects a Char".to_string()));
+            };
+            Some(JsonValue::Bool(c.is_ascii_digit()))
+        }
+        "char.is_ascii_alpha" => {
+            let Some(c) = args.first().and_then(json_as_char) else {
+                return Some(error("char.is_ascii_alpha expects a Char".to_string()));
+            };
+            Some(JsonValue::Bool(c.is_ascii_alphabetic()))
+        }
+        "char.is_ascii_alnum" => {
+            let Some(c) = args.first().and_then(json_as_char) else {
+                return Some(error("char.is_ascii_alnum expects a Char".to_string()));
+            };
+            Some(JsonValue::Bool(c.is_ascii_alphanumeric()))
+        }
+        "char.is_whitespace" => {
+            let Some(c) = args.first().and_then(json_as_char) else {
+                return Some(error("char.is_whitespace expects a Char".to_string()));
+            };
+            Some(JsonValue::Bool(c.is_whitespace()))
+        }
+        "char.to_string" => {
+            let Some(c) = args.first().and_then(json_as_char) else {
+                return Some(error("char.to_string expects a Char".to_string()));
+            };
+            Some(JsonValue::String(c.to_string()))
+        }
+        "bytes.empty" => Some(bytes_to_json(&[])),
+        "bytes.from_utf8" => {
+            let Some(s) = args.first().and_then(JsonValue::as_str) else {
+                return Some(error("bytes.from_utf8 expects a String".to_string()));
+            };
+            Some(bytes_to_json(s.as_bytes()))
+        }
+        "bytes.to_utf8" => {
+            let Some(b) = args.first().and_then(json_to_bytes) else {
+                return Some(error("bytes.to_utf8 expects Bytes".to_string()));
+            };
+            Some(match String::from_utf8(b) {
+                Ok(s) => JsonValue::String(s),
+                Err(_) => JsonValue::Null,
+            })
+        }
+        "bytes.from_list" => {
+            let Some(items) = args.first().and_then(JsonValue::as_array) else {
+                return Some(error("bytes.from_list expects [Int]".to_string()));
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(n) = item.as_i64() else {
+                    return Some(JsonValue::Null);
+                };
+                if !(0..=255).contains(&n) {
+                    return Some(JsonValue::Null);
+                }
+                out.push(n as u8);
+            }
+            Some(bytes_to_json(&out))
+        }
+        "bytes.len" => {
+            let Some(b) = args.first().and_then(json_to_bytes) else {
+                return Some(error("bytes.len expects Bytes".to_string()));
+            };
+            Some(JsonValue::from(b.len()))
+        }
+        "bytes.is_empty" => {
+            let Some(b) = args.first().and_then(json_to_bytes) else {
+                return Some(error("bytes.is_empty expects Bytes".to_string()));
+            };
+            Some(JsonValue::Bool(b.is_empty()))
+        }
+        "bytes.get" => {
+            let Some(b) = args.first().and_then(json_to_bytes) else {
+                return Some(error("bytes.get expects Bytes".to_string()));
+            };
+            let Some(idx) = args.get(1).and_then(JsonValue::as_i64) else {
+                return Some(error("bytes.get expects Int index".to_string()));
+            };
+            if idx < 0 {
+                return Some(JsonValue::Null);
+            }
+            Some(
+                b.get(idx as usize)
+                    .map(|byte| JsonValue::from(*byte))
+                    .unwrap_or(JsonValue::Null),
+            )
+        }
+        "bytes.slice" => {
+            let Some(b) = args.first().and_then(json_to_bytes) else {
+                return Some(error("bytes.slice expects Bytes".to_string()));
+            };
+            let Some(start) = args.get(1).and_then(JsonValue::as_i64) else {
+                return Some(error("bytes.slice expects Int start".to_string()));
+            };
+            let Some(end) = args.get(2).and_then(JsonValue::as_i64) else {
+                return Some(error("bytes.slice expects Int end".to_string()));
+            };
+            let len = b.len();
+            let s = start.max(0).min(len as i64) as usize;
+            let e = end.max(0).min(len as i64) as usize;
+            if s >= e {
+                Some(bytes_to_json(&[]))
+            } else {
+                Some(bytes_to_json(&b[s..e]))
+            }
+        }
+        "bytes.concat" => {
+            let Some(mut a) = args.first().and_then(json_to_bytes) else {
+                return Some(error("bytes.concat expects Bytes".to_string()));
+            };
+            let Some(b) = args.get(1).and_then(json_to_bytes) else {
+                return Some(error("bytes.concat expects Bytes".to_string()));
+            };
+            a.extend_from_slice(&b);
+            Some(bytes_to_json(&a))
+        }
+        "str.len_bytes" => {
+            let Some(s) = args.first().and_then(JsonValue::as_str) else {
+                return Some(error("str.len_bytes expects String".to_string()));
+            };
+            Some(JsonValue::from(s.len()))
+        }
+        "str.byte_at" => {
+            let Some(s) = args.first().and_then(JsonValue::as_str) else {
+                return Some(error("str.byte_at expects String".to_string()));
+            };
+            let Some(offset) = args.get(1).and_then(JsonValue::as_i64) else {
+                return Some(error("str.byte_at expects Int offset".to_string()));
+            };
+            if offset < 0 {
+                return Some(JsonValue::Null);
+            }
+            Some(
+                s.as_bytes()
+                    .get(offset as usize)
+                    .map(|byte| JsonValue::from(*byte))
+                    .unwrap_or(JsonValue::Null),
+            )
+        }
+        "str.char_at_byte" => {
+            let Some(s) = args.first().and_then(JsonValue::as_str) else {
+                return Some(error("str.char_at_byte expects String".to_string()));
+            };
+            let Some(offset) = args.get(1).and_then(JsonValue::as_i64) else {
+                return Some(error("str.char_at_byte expects Int offset".to_string()));
+            };
+            if offset < 0 {
+                return Some(JsonValue::Null);
+            }
+            let off = offset as usize;
+            if off >= s.len() || !s.is_char_boundary(off) {
+                return Some(JsonValue::Null);
+            }
+            Some(match s[off..].chars().next() {
+                Some(c) => JsonValue::String(c.to_string()),
+                None => JsonValue::Null,
+            })
+        }
+        "str.next_char_offset" => {
+            let Some(s) = args.first().and_then(JsonValue::as_str) else {
+                return Some(error("str.next_char_offset expects String".to_string()));
+            };
+            let Some(offset) = args.get(1).and_then(JsonValue::as_i64) else {
+                return Some(error("str.next_char_offset expects Int offset".to_string()));
+            };
+            if offset < 0 {
+                return Some(JsonValue::Null);
+            }
+            let off = offset as usize;
+            if off >= s.len() || !s.is_char_boundary(off) {
+                return Some(JsonValue::Null);
+            }
+            Some(match s[off..].chars().next() {
+                Some(c) => JsonValue::from(off + c.len_utf8()),
+                None => JsonValue::Null,
+            })
+        }
+        "str.slice_bytes" => {
+            let Some(s) = args.first().and_then(JsonValue::as_str) else {
+                return Some(error("str.slice_bytes expects String".to_string()));
+            };
+            let Some(start) = args.get(1).and_then(JsonValue::as_i64) else {
+                return Some(error("str.slice_bytes expects Int start".to_string()));
+            };
+            let Some(end) = args.get(2).and_then(JsonValue::as_i64) else {
+                return Some(error("str.slice_bytes expects Int end".to_string()));
+            };
+            if start < 0 || end < start {
+                return Some(JsonValue::Null);
+            }
+            let (st, en) = (start as usize, end as usize);
+            if en > s.len() || !s.is_char_boundary(st) || !s.is_char_boundary(en) {
+                return Some(JsonValue::Null);
+            }
+            Some(JsonValue::String(s[st..en].to_string()))
+        }
+        "str.starts_with_at" => {
+            let Some(s) = args.first().and_then(JsonValue::as_str) else {
+                return Some(error("str.starts_with_at expects String".to_string()));
+            };
+            let Some(offset) = args.get(1).and_then(JsonValue::as_i64) else {
+                return Some(error("str.starts_with_at expects Int offset".to_string()));
+            };
+            let Some(prefix) = args.get(2).and_then(JsonValue::as_str) else {
+                return Some(error("str.starts_with_at expects String prefix".to_string()));
+            };
+            if offset < 0 {
+                return Some(JsonValue::Bool(false));
+            }
+            let off = offset as usize;
+            Some(JsonValue::Bool(
+                s.as_bytes()
+                    .get(off..)
+                    .is_some_and(|tail| tail.starts_with(prefix.as_bytes())),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -224,6 +575,44 @@ fn json_key_sort(value: &JsonValue) -> String {
 }
 
 pub fn eval_json_method(receiver: &JsonValue, method: &str, args: &[JsonValue]) -> JsonValue {
+    if json_to_bytes(receiver).is_some() {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push(receiver.clone());
+        full.extend(args.iter().cloned());
+        if let Some(out) = eval_builtin_op(&format!("bytes.{method}"), &full) {
+            return out;
+        }
+        return error(format!("Bytes has no method '{method}'"));
+    }
+    if receiver.is_string() {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push(receiver.clone());
+        full.extend(args.iter().cloned());
+        if matches!(
+            method,
+            "len_bytes"
+                | "byte_at"
+                | "char_at_byte"
+                | "next_char_offset"
+                | "slice_bytes"
+                | "starts_with_at"
+        ) && let Some(out) = eval_builtin_op(&format!("str.{method}"), &full)
+        {
+            return out;
+        }
+        if matches!(
+            method,
+            "to_int"
+                | "is_ascii_digit"
+                | "is_ascii_alpha"
+                | "is_ascii_alnum"
+                | "is_whitespace"
+                | "to_string"
+        ) && let Some(out) = eval_builtin_op(&format!("char.{method}"), &full)
+        {
+            return out;
+        }
+    }
     match receiver {
         JsonValue::Object(map) => match method {
             "get" => match args.first().and_then(JsonValue::as_str) {

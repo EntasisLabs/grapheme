@@ -998,11 +998,17 @@ impl TestCtx<'_> {
                 method,
                 args,
             } => {
-                let recv = self.eval_expr(receiver)?;
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
                     arg_vals.push(self.eval_expr(a)?);
                 }
+                if let TestExpr::Value(Value::Symbol(ns)) = receiver.as_ref()
+                    && self.lookup_name(ns).is_none()
+                    && matches!(ns.as_str(), "char" | "bytes" | "str")
+                {
+                    return eval_test_builtin(ns, method, &arg_vals);
+                }
+                let recv = self.eval_expr(receiver)?;
                 eval_test_method(&recv, method, &arg_vals)
             }
             TestExpr::Unary { op, expr } => {
@@ -1086,6 +1092,7 @@ impl TestCtx<'_> {
             Value::Int(i) => Ok(JsonValue::from(*i)),
             Value::Float(f) => Ok(JsonValue::from(*f)),
             Value::String(s) => Ok(JsonValue::String(s.clone())),
+            Value::Char(c) => Ok(JsonValue::String(c.to_string())),
             Value::Variable(name) => self
                 .lookup_path(name)
                 .ok_or_else(|| format!("undefined variable '${name}' in test")),
@@ -1145,11 +1152,17 @@ impl TestCtx<'_> {
                     method,
                     args,
                 } => {
-                    let recv = self.eval_value(receiver)?;
                     let mut arg_vals = Vec::with_capacity(args.len());
                     for a in args {
                         arg_vals.push(self.eval_value(a)?);
                     }
+                    if let Value::Symbol(ns) = receiver.as_ref()
+                        && self.lookup_name(ns).is_none()
+                        && matches!(ns.as_str(), "char" | "bytes" | "str")
+                    {
+                        return eval_test_builtin(ns, method, &arg_vals);
+                    }
+                    let recv = self.eval_value(receiver)?;
                     eval_test_method(&recv, method, &arg_vals)
                 }
             },
@@ -1397,6 +1410,20 @@ fn eval_sexpr(
         } => {
             if let SExpr::Name(mod_name) = receiver.as_ref()
                 && !env.contains_key(mod_name)
+                && matches!(mod_name.as_str(), "char" | "bytes" | "str")
+            {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for (name_opt, e) in args {
+                    evaluated.push((name_opt.clone(), eval_sexpr(e, env, compilation, host)?));
+                }
+                let ordered = order_builtin_args(mod_name, method, &evaluated);
+                return eval_test_builtin(mod_name, method, &ordered).map_err(|m| StmtFlow::Fail {
+                    error_type: None,
+                    message: m,
+                });
+            }
+            if let SExpr::Name(mod_name) = receiver.as_ref()
+                && !env.contains_key(mod_name)
                 && args.iter().all(|(n, _)| n.is_some())
             {
                 let mut arg_map = Map::new();
@@ -1473,6 +1500,19 @@ fn eval_sexpr(
         }
         SExpr::Question(inner) => eval_sexpr(inner, env, compilation, host),
         SExpr::Call { module, name, args } => {
+            if let Some(m) = module
+                && matches!(m.as_str(), "char" | "bytes" | "str")
+            {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for (k, e) in args {
+                    evaluated.push((Some(k.clone()), eval_sexpr(e, env, compilation, host)?));
+                }
+                let ordered = order_builtin_args(m, name, &evaluated);
+                return eval_test_builtin(m, name, &ordered).map_err(|msg| StmtFlow::Fail {
+                    error_type: None,
+                    message: msg,
+                });
+            }
             let mut arg_map = Map::new();
             for (k, e) in args {
                 arg_map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?);
@@ -1559,6 +1599,7 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
         Value::Int(i) => Ok(JsonValue::from(*i)),
         Value::Float(f) => Ok(JsonValue::from(*f)),
         Value::String(s) => Ok(JsonValue::String(s.clone())),
+        Value::Char(c) => Ok(JsonValue::String(c.to_string())),
         Value::Variable(v) => env
             .get(v)
             .cloned()
@@ -1638,16 +1679,68 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
                 method,
                 args,
             } => {
-                let recv = eval_plain_value(receiver, env)?;
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for a in args {
                     arg_vals.push(eval_plain_value(a, env)?);
                 }
+                if let Value::Symbol(ns) = receiver.as_ref()
+                    && !env.contains_key(ns)
+                    && matches!(ns.as_str(), "char" | "bytes" | "str")
+                {
+                    return eval_test_builtin(ns, method, &arg_vals);
+                }
+                let recv = eval_plain_value(receiver, env)?;
                 eval_test_method(&recv, method, &arg_vals)
             }
         },
         Value::Length(_) => Err("style length cannot be evaluated at runtime".to_string()),
     }
+}
+
+fn order_builtin_args(
+    ns: &str,
+    method: &str,
+    args: &[(Option<String>, JsonValue)],
+) -> Vec<JsonValue> {
+    let all_named = !args.is_empty() && args.iter().all(|(n, _)| n.is_some());
+    if !all_named {
+        return args.iter().map(|(_, v)| v.clone()).collect();
+    }
+    let names: &[&str] = match (ns, method) {
+        ("char", "from_int") => &["n"],
+        ("char", _) => &["c"],
+        ("bytes", "empty") => &[],
+        ("bytes", "from_utf8") => &["s"],
+        ("bytes", "from_list") => &["xs"],
+        ("bytes", "get") => &["b", "index"],
+        ("bytes", "slice") => &["b", "start", "end"],
+        ("bytes", "concat") => &["a", "b"],
+        ("bytes", _) => &["b"],
+        ("str", "len_bytes") => &["s"],
+        ("str", "byte_at" | "char_at_byte" | "next_char_offset") => &["s", "offset"],
+        ("str", "slice_bytes") => &["s", "start", "end"],
+        ("str", "starts_with_at") => &["s", "offset", "prefix"],
+        _ => return args.iter().map(|(_, v)| v.clone()).collect(),
+    };
+    names
+        .iter()
+        .filter_map(|param| {
+            args.iter()
+                .find(|(n, _)| n.as_deref() == Some(*param))
+                .map(|(_, v)| v.clone())
+        })
+        .collect()
+}
+
+fn eval_test_builtin(ns: &str, method: &str, args: &[JsonValue]) -> Result<JsonValue, String> {
+    let op = format!("{ns}.{method}");
+    let Some(out) = grapheme_artifact::expr::eval_builtin_op(&op, args) else {
+        return Err(format!("unknown builtin '{op}'"));
+    };
+    if let Some(err) = grapheme_artifact::expr::first_error(&out) {
+        return Err(err.to_string());
+    }
+    Ok(out)
 }
 
 fn test_key_sort(value: &JsonValue) -> String {
@@ -1887,15 +1980,26 @@ fn eval_binary_json(op: BinaryOp, l: &JsonValue, r: &JsonValue) -> Result<JsonVa
             _ => Err(format!("`%` expects numbers, got {l} and {r}")),
         },
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            match (l.as_f64(), r.as_f64()) {
-                (Some(a), Some(b)) => Ok(JsonValue::Bool(match op {
+            if let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) {
+                Ok(JsonValue::Bool(match op {
                     BinaryOp::Lt => a < b,
                     BinaryOp::Le => a <= b,
                     BinaryOp::Gt => a > b,
                     BinaryOp::Ge => a >= b,
                     _ => unreachable!(),
-                })),
-                _ => Err(format!("comparison expects numbers, got {l} and {r}")),
+                }))
+            } else if let (Some(a), Some(b)) = (l.as_str(), r.as_str()) {
+                Ok(JsonValue::Bool(match op {
+                    BinaryOp::Lt => a < b,
+                    BinaryOp::Le => a <= b,
+                    BinaryOp::Gt => a > b,
+                    BinaryOp::Ge => a >= b,
+                    _ => unreachable!(),
+                }))
+            } else {
+                Err(format!(
+                    "comparison expects numbers or strings/chars, got {l} and {r}"
+                ))
             }
         }
     }
@@ -2107,6 +2211,14 @@ fn synth_fuzz_value(
         TypeRef::Scalar(ScalarKind::String) => {
             let choices = ["", "a", "item", "test-1", "alpha"];
             JsonValue::String(choices[rng.gen_usize(choices.len())].to_string())
+        }
+        TypeRef::Scalar(ScalarKind::Char) => {
+            let choices = ['a', 'z', '0', '9', ' ', '\n'];
+            JsonValue::String(choices[rng.gen_usize(choices.len())].to_string())
+        }
+        TypeRef::Scalar(ScalarKind::Bytes) => {
+            let choices: [&[u8]; 3] = [b"", b"hi", &[0u8, 1, 255]];
+            grapheme_artifact::expr::bytes_to_json(choices[rng.gen_usize(choices.len())])
         }
         TypeRef::Named(name) => {
             if let Some(enum_def) = compilation.ast.definitions.iter().find_map(|d| match d {

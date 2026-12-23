@@ -1266,9 +1266,12 @@ impl Ctx<'_> {
         items: &[Bind],
     ) -> Result<JsonValue, GraphemeError> {
         let mut json = match value {
-            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None | Value::String(_) => {
-                value_to_json(value)
-            }
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::None
+            | Value::String(_)
+            | Value::Char(_) => value_to_json(value),
             Value::List(entries) => JsonValue::Array(
                 entries
                     .iter()
@@ -1620,6 +1623,7 @@ impl Ctx<'_> {
             Value::Float(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Float))),
             Value::Bool(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Bool))),
             Value::String(_) => Ok(Some(TypeRef::Scalar(ScalarKind::String))),
+            Value::Char(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Char))),
             Value::None => Ok(Some(TypeRef::Scalar(ScalarKind::None))),
             Value::Symbol(name) => self.bare_type(name, items),
             Value::Path(path) => self.path_type(path, items),
@@ -1948,6 +1952,20 @@ impl Ctx<'_> {
                 method,
                 args,
             } => {
+                if let Value::Symbol(ns) = receiver.as_ref()
+                    && matches!(ns.as_str(), "char" | "bytes" | "str")
+                    && self.bare_type(ns, items)?.is_none()
+                    && !item_in_scope(items, ns)
+                    && self.view.params.iter().all(|param| param.name != *ns)
+                {
+                    let mut lowered = Vec::with_capacity(args.len());
+                    for arg in args {
+                        lowered.push(operand(arg)?);
+                    }
+                    return Ok(serde_json::json!({
+                        "$expr": { "op": format!("{ns}.{method}"), "args": lowered }
+                    }));
+                }
                 let mut lowered = Vec::with_capacity(args.len() + 2);
                 lowered.push(operand(receiver)?);
                 lowered.push(JsonValue::from(method.clone()));
@@ -2095,6 +2113,7 @@ fn literal_type(value: &Value) -> Option<TypeRef> {
         Value::Int(_) => Some(TypeRef::Scalar(ScalarKind::Int)),
         Value::Float(_) => Some(TypeRef::Scalar(ScalarKind::Float)),
         Value::String(_) => Some(TypeRef::Scalar(ScalarKind::String)),
+        Value::Char(_) => Some(TypeRef::Scalar(ScalarKind::Char)),
         Value::Bool(_) => Some(TypeRef::Scalar(ScalarKind::Bool)),
         Value::None => Some(TypeRef::Scalar(ScalarKind::None)),
         _ => None,
@@ -2106,6 +2125,7 @@ fn literal_type_name(value: &Value) -> Option<&'static str> {
         Value::Int(_) => Some("Int"),
         Value::Float(_) => Some("Float"),
         Value::String(_) => Some("String"),
+        Value::Char(_) => Some("Char"),
         Value::Bool(_) => Some("Bool"),
         Value::None => Some("None"),
         _ => None,
@@ -2281,9 +2301,12 @@ fn closed_value(
     themes: &[ThemeDef],
 ) -> Result<JsonValue, GraphemeError> {
     match value {
-        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None | Value::String(_) => {
-            Ok(value_to_json(value))
-        }
+        Value::Int(_)
+        | Value::Float(_)
+        | Value::Bool(_)
+        | Value::None
+        | Value::String(_)
+        | Value::Char(_) => Ok(value_to_json(value)),
         Value::List(entries) => Ok(JsonValue::Array(
             entries
                 .iter()
@@ -2437,6 +2460,7 @@ fn describe_value(value: &Value) -> String {
         Value::Bool(_) => "Bool".to_string(),
         Value::None => "None".to_string(),
         Value::String(_) => "String".to_string(),
+        Value::Char(_) => "Char".to_string(),
         Value::Variable(path) => format!("a field '${path}'"),
         Value::Symbol(name) => format!("'{name}'"),
         Value::Path(path) => format!("'{path}'"),
