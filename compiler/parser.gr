@@ -645,7 +645,7 @@ on Parser {
                             has_named = true
                         }
                     }
-                    if has_named {
+                    if has_named || call_args.len() == 0 {
                         return Expr::Call {
                             callee: id_tok.lexeme + "::" + var_tok.lexeme,
                             type_args: type_args,

@@ -1,0 +1,2018 @@
+// Self-Hosted Grapheme Compiler (RFC-0013 / Stage 1.5 & Stage 2) — Native C99 Codegen Backend
+
+import { Span } from "./span.gr"
+import {
+    TypeExpr, Param, NamedArg, FieldInit, MapEntry, Expr, MatchPattern,
+    MatchArm, ForBinding, ForIterable, IfCond, Stmt, ReceiverMode, FnDef,
+    StructDef, EnumDef, SignDef, OnBlockDef, ConstDef, TopDecl, Program
+} from "./ast.gr"
+import { Parse } from "./parser.gr"
+import {
+    Diagnostic, Ty, FieldSym, StructSym, EnumVariantSym, VariantPayloadSym,
+    FnSym, ProgramSymbols, EmptySymbols, LowerTypeExpr, StripRef, TyBaseName,
+    SubstituteTy, LookupBuiltinMethod
+} from "./types.gr"
+import { BuildTargetTy, BuildSubstMap, LowerFnSig, CheckModules } from "./check.gr"
+import { CheckOwnershipModules } from "./ownership.gr"
+import { LowerModulesToMir } from "./mir.gr"
+
+// ── Codegen Output & State ────────────────────────────────────
+
+struct CodegenOutput {
+    c_source: String
+    function_count: Int
+    parse_errors: [Diagnostic]
+    type_errors: [Diagnostic]
+    ownership_errors: [Diagnostic]
+}
+
+struct Codegen {
+    symbols: ProgramSymbols
+    chunks: [String]
+    next_tmp: Int
+    var_types: [Map<String, Ty>]
+    declared_scopes: [Set<String>]
+    ptr_vars: Set<String>
+    self_ty: Ty?
+}
+
+// ── String & Literal Helpers ──────────────────────────────────
+
+query JoinChunks(chunks: [String]) -> String {
+    if chunks.len() == 0 {
+        return ""
+    }
+    let mut cur = chunks
+    let bound = chunks.len() + 2
+    @max(bound)
+    while cur.len() > 1 {
+        let mut next: [String] = []
+        let mut i = 0
+        let n = cur.len()
+        @max(n + 1)
+        while i < n {
+            let a = cur.get(i) ?? ""
+            if i + 1 < n {
+                let b = cur.get(i + 1) ?? ""
+                next = next.push(a + b)
+            } else {
+                next = next.push(a)
+            }
+            i += 2
+        }
+        cur = next
+    }
+    return cur.get(0) ?? ""
+}
+
+query StripUnderscores(s: String) -> String {
+    let mut out = ""
+    let mut i = 0
+    let n = s.len()
+    @max(n + 1)
+    while i < n {
+        let ch = s.char_at(i)
+        if ch is None {
+            break
+        }
+        if ch != '_' {
+            out = out + ch.to_string()
+        }
+        i += 1
+    }
+    return out
+}
+
+query EscapeCStringFromRaw(raw: String) -> String {
+    // Raw StringLit from lexer already has surrounding quotes `"..."` and Grapheme escapes.
+    // Re-emit as a strictly valid C99 string literal.
+    let n = raw.len()
+    let mut start = 0
+    let mut end = n
+    if n >= 2 {
+        let c0 = raw.char_at(0)
+        let cn = raw.char_at(n - 1)
+        if c0 is None {
+            // keep
+        } else if c0 == '"' {
+            if cn is None {
+                // keep
+            } else if cn == '"' {
+                start = 1
+                end = n - 1
+            }
+        }
+    }
+    let mut out = "\""
+    let mut i = start
+    @max(n + 2)
+    while i < end {
+        let ch = raw.char_at(i)
+        if ch is None {
+            break
+        }
+        if ch == '\\' && i + 1 < end {
+            let esc = raw.char_at(i + 1)
+            if esc is None {
+                out = out + "\\\\"
+                i += 1
+            } else {
+                match esc {
+                    'n' => { out = out + "\\n" },
+                    'r' => { out = out + "\\r" },
+                    't' => { out = out + "\\t" },
+                    '0' => { out = out + "\\0" },
+                    '\\' => { out = out + "\\\\" },
+                    '"' => { out = out + "\\\"" },
+                    '\'' => { out = out + "'" },
+                    _ => { out = out + "\\\\" + esc.to_string() }
+                }
+                i += 2
+            }
+        } else if ch == '"' {
+            out = out + "\\\""
+            i += 1
+        } else if ch == '?' {
+            out = out + "\\?"
+            i += 1
+        } else if ch == '\n' {
+            out = out + "\\n"
+            i += 1
+        } else if ch == '\r' {
+            out = out + "\\r"
+            i += 1
+        } else if ch == '\t' {
+            out = out + "\\t"
+            i += 1
+        } else {
+            out = out + ch.to_string()
+            i += 1
+        }
+    }
+    return out + "\""
+}
+
+query EscapeCPlainString(s: String) -> String {
+    let mut out = "\""
+    let mut i = 0
+    let n = s.len()
+    @max(n + 1)
+    while i < n {
+        let ch = s.char_at(i)
+        if ch is None {
+            break
+        }
+        match ch {
+            '"' => { out = out + "\\\"" },
+            '\\' => { out = out + "\\\\" },
+            '?' => { out = out + "\\?" },
+            '\n' => { out = out + "\\n" },
+            '\r' => { out = out + "\\r" },
+            '\t' => { out = out + "\\t" },
+            _ => { out = out + ch.to_string() }
+        }
+        i += 1
+    }
+    return out + "\""
+}
+
+query EscapeCCharLit(raw: String) -> String {
+    // Raw CharLit from lexer has surrounding single quotes `'...'`.
+    // Convert to a C99 unsigned char/codepoint literal expression for `gr_char(...)`.
+    let n = raw.len()
+    let mut start = 0
+    let mut end = n
+    if n >= 2 {
+        start = 1
+        end = n - 1
+    }
+    if start >= end {
+        return "0U"
+    }
+    let ch = raw.char_at(start)
+    if ch is None {
+        return "0U"
+    }
+    if ch == '\\' && start + 1 < end {
+        let esc = raw.char_at(start + 1)
+        if esc is None {
+            return "(uint32_t)'\\\\'"
+        }
+        match esc {
+            'n' => { return "10U" },
+            'r' => { return "13U" },
+            't' => { return "9U" },
+            '0' => { return "0U" },
+            '\\' => { return "92U" },
+            '\'' => { return "39U" },
+            '"' => { return "34U" },
+            _ => { return "(uint32_t)(unsigned char)'" + esc.to_string() + "'" }
+        }
+    }
+    if ch == '\'' {
+        return "39U"
+    }
+    if ch == '\\' {
+        return "92U"
+    }
+    return "(uint32_t)(unsigned char)'" + ch.to_string() + "'"
+}
+
+query MangleCallee(callee: String) -> String {
+    // Convert `Type::Method` -> `gr_m_Type__Method`, free `Foo` -> `gr_fn_Foo`
+    let n = callee.len()
+    let mut i = 0
+    @max(n + 1)
+    while i + 1 < n {
+        let c0 = callee.char_at(i)
+        let c1 = callee.char_at(i + 1)
+        if c0 is None {
+            break
+        }
+        if c1 is None {
+            break
+        }
+        if c0 == ':' && c1 == ':' {
+            let lhs = callee.slice_chars(0, i)
+            let rhs = callee.slice_chars(i + 2, n)
+            return "gr_m_" + lhs + "__" + rhs
+        }
+        i += 1
+    }
+    return "gr_fn_" + callee
+}
+
+query StrAfterPrefix(s: String, prefix_len: Int) -> String {
+    return s.slice_chars(prefix_len, s.len())
+}
+
+// ── Codegen Implementation ────────────────────────────────────
+
+on Codegen {
+    query New(symbols: ProgramSymbols) -> Codegen {
+        return Codegen {
+            symbols: symbols,
+            chunks: [],
+            next_tmp: 0,
+            var_types: [],
+            declared_scopes: [],
+            ptr_vars: Set [],
+            self_ty: None
+        }
+    }
+
+    query Emit(s: String) on mut Self {
+        self.chunks = self.chunks.push(s)
+    }
+
+    query EmitLine(s: String) on mut Self {
+        self.chunks = self.chunks.push(s + "\n")
+    }
+
+    query FreshTmp() on mut Self -> String {
+        let id = self.next_tmp
+        self.next_tmp += 1
+        return "_t" + id.to_string()
+    }
+
+    query PushScope() on mut Self {
+        let empty_t: Map<String, Ty> = Map {}
+        let empty_d: Set<String> = Set []
+        self.var_types = self.var_types.push(empty_t)
+        self.declared_scopes = self.declared_scopes.push(empty_d)
+    }
+
+    query PopScope() on mut Self {
+        if self.var_types.len() == 0 {
+            return
+        }
+        let limit = self.var_types.len() - 1
+        let mut next_t: [Map<String, Ty>] = []
+        let mut next_d: [Set<String>] = []
+        let mut i = 0
+        @max(limit + 1)
+        while i < limit {
+            let mt = self.var_types.get(i) ?? Map<String, Ty> {}
+            let md = self.declared_scopes.get(i) ?? Set<String> []
+            next_t = next_t.push(mt)
+            next_d = next_d.push(md)
+            i += 1
+        }
+        self.var_types = next_t
+        self.declared_scopes = next_d
+    }
+
+    query SetVarType(name: String, ty: Ty) on mut Self {
+        if name == "_" || self.var_types.len() == 0 {
+            return
+        }
+        let idx = self.var_types.len() - 1
+        let top = self.var_types.get(idx) ?? Map<String, Ty> {}
+        self.var_types = self.var_types.set(idx, top.set(name, ty))
+    }
+
+    query IsDeclaredInCurrentScope(name: String) on ref Self -> Bool {
+        if self.declared_scopes.len() == 0 {
+            return false
+        }
+        let idx = self.declared_scopes.len() - 1
+        let top = self.declared_scopes.get(idx) ?? Set<String> []
+        return top.has(name)
+    }
+
+    query MarkDeclared(name: String) on mut Self {
+        if name == "_" || self.declared_scopes.len() == 0 {
+            return
+        }
+        let idx = self.declared_scopes.len() - 1
+        let top = self.declared_scopes.get(idx) ?? Set<String> []
+        self.declared_scopes = self.declared_scopes.set(idx, top.insert(name))
+    }
+
+    query LookupVarType(name: String) on ref Self -> Ty? {
+        let mut i = self.var_types.len() - 1
+        let bound = self.var_types.len() + 1
+        @max(bound)
+        while i >= 0 {
+            let sc = self.var_types.get(i)
+            if sc is None {
+                break
+            }
+            let found = sc.get(name)
+            if found is None {
+                i -= 1
+            } else {
+                return found
+            }
+        }
+        return None
+    }
+
+    query ResolveFieldType(base_ty: Ty, field: String) on ref Self -> Ty {
+        let stripped = StripRef(ty: base_ty)
+        let bname_opt = TyBaseName(ty: stripped)
+        if bname_opt is None {
+            return Ty::Unknown
+        }
+        let s_opt = self.symbols.structs.get(bname_opt)
+        if s_opt is None {
+            return Ty::Unknown
+        }
+        let mut subst: Map<String, Ty> = Map {}
+        match stripped {
+            Ty::Generic { name, args } => {
+                subst = BuildSubstMap(param_names: s_opt.type_params, arg_tys: args)
+            },
+            _ => {}
+        }
+        for sf in s_opt.fields {
+            if sf.name == field {
+                return SubstituteTy(ty: sf.ty, subst: subst)
+            }
+        }
+        return Ty::Unknown
+    }
+
+    query InferExprType(expr: Expr) on ref Self -> Ty {
+        match expr {
+            Expr::IntLit(_) => { return Ty::Int },
+            Expr::FloatLit(_) => { return Ty::Float },
+            Expr::StringLit(_) => { return Ty::String },
+            Expr::CharLit(_) => { return Ty::Char },
+            Expr::BoolLit(_) => { return Ty::Bool },
+            Expr::NoneLit => { return Ty::NoneTy },
+            Expr::Ident(name) => {
+                let vopt = self.LookupVarType(name: name)
+                if vopt is None {
+                    let copt = self.symbols.consts.get(name)
+                    if copt is None {
+                        return Ty::Unknown
+                    }
+                    return copt
+                }
+                return vopt
+            },
+            Expr::Move(inner) => {
+                return self.InferExprType(expr: inner)
+            },
+            Expr::MutArg(inner) => {
+                return self.InferExprType(expr: inner)
+            },
+            Expr::Ref(inner) => {
+                return Ty::Ref(StripRef(ty: self.InferExprType(expr: inner)))
+            },
+            Expr::Field { base, field } => {
+                let bt = self.InferExprType(expr: base)
+                return self.ResolveFieldType(base_ty: bt, field: field)
+            },
+            Expr::TupleIndex { base, index } => {
+                let bt = StripRef(ty: self.InferExprType(expr: base))
+                match bt {
+                    Ty::Tuple(elems) => {
+                        let idx = ParseIntSimple(s: index)
+                        return elems.get(idx) ?? Ty::Unknown
+                    },
+                    _ => { return Ty::Unknown }
+                }
+            },
+            Expr::Question(inner) => {
+                let it = StripRef(ty: self.InferExprType(expr: inner))
+                match it {
+                    Ty::Optional(inner_t) => { return inner_t },
+                    _ => { return it }
+                }
+            },
+            Expr::Unary { op, expr: inner } => {
+                if op == "!" {
+                    return Ty::Bool
+                }
+                return self.InferExprType(expr: inner)
+            },
+            Expr::Binary { op, left, right } => {
+                if op == "??" {
+                    let lt = StripRef(ty: self.InferExprType(expr: left))
+                    match lt {
+                        Ty::Optional(inner) => { return inner },
+                        _ => { return self.InferExprType(expr: right) }
+                    }
+                }
+                if op == "&&" || op == "||" || op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+                    return Ty::Bool
+                }
+                return self.InferExprType(expr: left)
+            },
+            Expr::Call { callee, type_args, args } => {
+                let msig = self.symbols.methods.get(callee)
+                if msig is None {
+                    let fsig = self.symbols.fns.get(callee)
+                    if fsig is None {
+                        return Ty::Unknown
+                    }
+                    return fsig.return_ty
+                }
+                return msig.return_ty
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                let rty = self.InferExprType(expr: receiver)
+                let builtin = LookupBuiltinMethod(recv_ty: rty, method: method)
+                if builtin is None {
+                    let bname = TyBaseName(ty: rty)
+                    if bname is None {
+                        return Ty::Unknown
+                    }
+                    let msig = self.symbols.methods.get(bname + "::" + method)
+                    if msig is None {
+                        return Ty::Unknown
+                    }
+                    return msig.return_ty
+                }
+                return builtin
+            },
+            Expr::StructLit { name, type_args, fields } => {
+                if type_args.len() > 0 {
+                    let mut lowered: [Ty] = []
+                    for ta in type_args {
+                        lowered = lowered.push(LowerTypeExpr(te: ta))
+                    }
+                    return Ty::Generic { name: name, args: lowered }
+                }
+                return Ty::Named(name)
+            },
+            Expr::VariantUnit { enum_name, variant } => {
+                return Ty::Named(enum_name)
+            },
+            Expr::VariantTuple { enum_name, type_args, variant, args } => {
+                return Ty::Named(enum_name)
+            },
+            Expr::VariantRecord { enum_name, type_args, variant, fields } => {
+                return Ty::Named(enum_name)
+            },
+            Expr::ListLit(items) => {
+                if items.len() == 0 {
+                    return Ty::List(Ty::Unknown)
+                }
+                let first = items.get(0)
+                if first is None {
+                    return Ty::List(Ty::Unknown)
+                }
+                return Ty::List(self.InferExprType(expr: first))
+            },
+            Expr::TupleLit(items) => {
+                let mut ts: [Ty] = []
+                for it in items {
+                    ts = ts.push(self.InferExprType(expr: it))
+                }
+                return Ty::Tuple(ts)
+            },
+            Expr::MapLit(entries) => {
+                if entries.len() == 0 {
+                    return Ty::Map { key: Ty::Unknown, val: Ty::Unknown }
+                }
+                let first = entries.get(0)
+                if first is None {
+                    return Ty::Map { key: Ty::Unknown, val: Ty::Unknown }
+                }
+                return Ty::Map {
+                    key: self.InferExprType(expr: first.key),
+                    val: self.InferExprType(expr: first.value)
+                }
+            },
+            Expr::SetLit(items) => {
+                if items.len() == 0 {
+                    return Ty::Set(Ty::Unknown)
+                }
+                let first = items.get(0)
+                if first is None {
+                    return Ty::Set(Ty::Unknown)
+                }
+                return Ty::Set(self.InferExprType(expr: first))
+            },
+            Expr::IfExpr { cond, then_expr, else_expr } => {
+                return self.InferExprType(expr: then_expr)
+            },
+            Expr::MatchExpr { scrutinee, arms } => {
+                let first = arms.get(0)
+                if first is None {
+                    return Ty::Unknown
+                }
+                let ae = first.expr
+                if ae is None {
+                    return Ty::Unknown
+                }
+                return self.InferExprType(expr: ae)
+            },
+            _ => { return Ty::Unknown }
+        }
+    }
+
+    query VarReadExpr(name: String) on ref Self -> String {
+        if self.ptr_vars.has(name) {
+            return "(*v_" + name + ")"
+        }
+        let vopt = self.LookupVarType(name: name)
+        if vopt is None {
+            if self.symbols.consts.has(name) {
+                return "gr_const_" + name + "()"
+            }
+        }
+        return "v_" + name
+    }
+
+    query VarPtrExpr(name: String) on ref Self -> String {
+        if self.ptr_vars.has(name) {
+            return "v_" + name
+        }
+        return "(&v_" + name + ")"
+    }
+
+    // ── Program Emission (Forward Decls + Definitions + Main) ─
+
+    query EmitFnPrototype(c_name: String, f: FnDef) on mut Self -> String {
+        let mut sig = "static GrVal " + c_name + "("
+        let mut count = 0
+        if f.receiver_mode != ReceiverMode::NoReceiver {
+            if f.receiver_mode == ReceiverMode::MutSelf {
+                sig = sig + "GrVal *v_self"
+            } else {
+                sig = sig + "GrVal v_self"
+            }
+            count += 1
+        }
+        for p in f.params {
+            if count > 0 {
+                sig = sig + ", "
+            }
+            if p.is_mut {
+                sig = sig + "GrVal *v_" + p.name
+            } else {
+                sig = sig + "GrVal v_" + p.name
+            }
+            count += 1
+        }
+        if count == 0 {
+            sig = sig + "void"
+        }
+        return sig + ")"
+    }
+
+    query EmitAllForwardDecls(programs: [Program]) on mut Self {
+        for prog in programs {
+            for d in prog.decls {
+                match d {
+                    TopDecl::ConstDecl(c) => {
+                        self.EmitLine(s: "static GrVal gr_const_" + c.name + "(void);")
+                    },
+                    TopDecl::FnDecl(f) => {
+                        if f.has_body {
+                            let proto = self.EmitFnPrototype(c_name: "gr_fn_" + f.name, f: f)
+                            self.EmitLine(s: proto + ";")
+                        }
+                    },
+                    TopDecl::SignDecl(s) => {
+                        for m in s.methods {
+                            if m.has_body {
+                                let proto = self.EmitFnPrototype(c_name: "gr_m_" + s.target_name + "__" + m.name, f: m)
+                                self.EmitLine(s: proto + ";")
+                            }
+                        }
+                    },
+                    TopDecl::OnBlockDecl(o) => {
+                        for m in o.methods {
+                            if m.has_body {
+                                let proto = self.EmitFnPrototype(c_name: "gr_m_" + o.target_name + "__" + m.name, f: m)
+                                self.EmitLine(s: proto + ";")
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        self.EmitLine(s: "")
+    }
+
+    query EmitAllDefinitions(programs: [Program]) on mut Self -> Int {
+        let mut fn_count = 0
+        for prog in programs {
+            for d in prog.decls {
+                match d {
+                    TopDecl::ConstDecl(c) => {
+                        self.EmitConstDef(c: c)
+                    },
+                    TopDecl::FnDecl(f) => {
+                        if f.has_body {
+                            self.EmitFnDef(c_name: "gr_fn_" + f.name, f: f, owner_ty: None)
+                            fn_count += 1
+                        }
+                    },
+                    TopDecl::SignDecl(s) => {
+                        let target_ty = BuildTargetTy(name: s.target_name, type_args: s.target_args)
+                        for m in s.methods {
+                            if m.has_body {
+                                self.EmitFnDef(c_name: "gr_m_" + s.target_name + "__" + m.name, f: m, owner_ty: target_ty)
+                                fn_count += 1
+                            }
+                        }
+                    },
+                    TopDecl::OnBlockDecl(o) => {
+                        let target_ty = BuildTargetTy(name: o.target_name, type_args: o.target_args)
+                        for m in o.methods {
+                            if m.has_body {
+                                self.EmitFnDef(c_name: "gr_m_" + o.target_name + "__" + m.name, f: m, owner_ty: target_ty)
+                                fn_count += 1
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        return fn_count
+    }
+
+    query EmitConstDef(c: ConstDef) on mut Self {
+        self.var_types = []
+        self.declared_scopes = []
+        self.ptr_vars = Set []
+        self.self_ty = None
+        self.PushScope()
+        self.EmitLine(s: "static GrVal gr_const_" + c.name + "(void) {")
+        let val = self.EmitExpr(expr: c.value)
+        self.EmitLine(s: "    return " + val + ";")
+        self.EmitLine(s: "}")
+        self.EmitLine(s: "")
+        self.PopScope()
+    }
+
+    query EmitFnDef(c_name: String, f: FnDef, owner_ty: Ty?) on mut Self {
+        let sig = LowerFnSig(f: f, owner_ty: owner_ty)
+        self.var_types = []
+        self.declared_scopes = []
+        self.ptr_vars = Set []
+        self.self_ty = owner_ty
+        self.PushScope()
+
+        let proto = self.EmitFnPrototype(c_name: c_name, f: f)
+        self.EmitLine(s: proto + " {")
+
+        if f.receiver_mode != ReceiverMode::NoReceiver {
+            let mut st = Ty::Any
+            let rto = sig.receiver_ty
+            if rto is None {
+                if owner_ty is None {
+                    st = Ty::Any
+                } else {
+                    st = owner_ty
+                }
+            } else {
+                st = StripRef(ty: rto)
+            }
+            self.SetVarType(name: "self", ty: st)
+            self.MarkDeclared(name: "self")
+            if f.receiver_mode == ReceiverMode::MutSelf {
+                self.ptr_vars = self.ptr_vars.insert("self")
+            }
+            self.EmitLine(s: "    (void)v_self;")
+        }
+
+        for p in sig.params {
+            self.SetVarType(name: p.name, ty: p.ty)
+            self.MarkDeclared(name: p.name)
+            if p.is_mut {
+                self.ptr_vars = self.ptr_vars.insert(p.name)
+            }
+            self.EmitLine(s: "    (void)v_" + p.name + ";")
+        }
+
+        self.EmitStmts(stmts: f.body)
+        self.EmitLine(s: "    return gr_void();")
+        self.EmitLine(s: "}")
+        self.EmitLine(s: "")
+        self.PopScope()
+    }
+
+    // ── Statement Emission ────────────────────────────────────
+
+    query EmitStmts(stmts: [Stmt]) on mut Self {
+        for st in stmts {
+            self.EmitStmt(stmt: st)
+        }
+    }
+
+    query EmitStmt(stmt: Stmt) on mut Self {
+        match stmt {
+            Stmt::Let { name, is_mut, ty, value, span } => {
+                let mut bind_ty = self.InferExprType(expr: value)
+                if ty is None {
+                    // inferred
+                } else {
+                    bind_ty = LowerTypeExpr(te: ty)
+                }
+                let rhs = self.EmitExpr(expr: value)
+                if name == "_" {
+                    self.EmitLine(s: "    (void)(" + rhs + ");")
+                } else {
+                    self.SetVarType(name: name, ty: bind_ty)
+                    if self.IsDeclaredInCurrentScope(name: name) {
+                        self.EmitLine(s: "    v_" + name + " = " + rhs + ";")
+                    } else {
+                        self.MarkDeclared(name: name)
+                        self.EmitLine(s: "    GrVal v_" + name + " = " + rhs + "; (void)v_" + name + ";")
+                    }
+                }
+            },
+            Stmt::LetTuple { names, ty, value, span } => {
+                let rhs_ty = StripRef(ty: self.InferExprType(expr: value))
+                let rhs = self.EmitExpr(expr: value)
+                let tmp = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + tmp + " = " + rhs + ";")
+                let mut i = 0
+                let n = names.len()
+                @max(n + 1)
+                while i < n {
+                    let bname = names.get(i) ?? "_"
+                    if bname != "_" {
+                        let mut et = Ty::Unknown
+                        match rhs_ty {
+                            Ty::Tuple(elems) => { et = elems.get(i) ?? Ty::Unknown },
+                            _ => {}
+                        }
+                        self.SetVarType(name: bname, ty: et)
+                        if self.IsDeclaredInCurrentScope(name: bname) {
+                            self.EmitLine(s: "    v_" + bname + " = gr_tuple_get(" + tmp + ", " + i.to_string() + ");")
+                        } else {
+                            self.MarkDeclared(name: bname)
+                            self.EmitLine(s: "    GrVal v_" + bname + " = gr_tuple_get(" + tmp + ", " + i.to_string() + "); (void)v_" + bname + ";")
+                        }
+                    }
+                    i += 1
+                }
+            },
+            Stmt::Assign { target, fields, op, value, span } => {
+                self.EmitAssign(target: target, fields: fields, op: op, value: value)
+            },
+            Stmt::While { cond, max, body, span } => {
+                let mut max_var = ""
+                let mut cnt_var = ""
+                if max is None {
+                    // unbounded while
+                } else {
+                    let mval = self.EmitExpr(expr: max)
+                    max_var = self.FreshTmp()
+                    cnt_var = self.FreshTmp()
+                    self.EmitLine(s: "    int64_t " + max_var + " = (" + mval + ").as.i;")
+                    self.EmitLine(s: "    int64_t " + cnt_var + " = 0;")
+                }
+                self.EmitLine(s: "    for (;;) {")
+                self.PushScope()
+                let cval = self.EmitExpr(expr: cond)
+                self.EmitLine(s: "        if (!gr_truthy(" + cval + ")) break;")
+                if max_var != "" {
+                    self.EmitLine(s: "        if (" + cnt_var + " >= " + max_var + ") gr_trap_max_loop(" + max_var + ");")
+                    self.EmitLine(s: "        " + cnt_var + "++;")
+                }
+                self.EmitStmts(stmts: body)
+                self.PopScope()
+                self.EmitLine(s: "    }")
+            },
+            Stmt::Loop { max, body, span } => {
+                let mut max_var = ""
+                let mut cnt_var = ""
+                if max is None {
+                    // unbounded loop
+                } else {
+                    let mval = self.EmitExpr(expr: max)
+                    max_var = self.FreshTmp()
+                    cnt_var = self.FreshTmp()
+                    self.EmitLine(s: "    int64_t " + max_var + " = (" + mval + ").as.i;")
+                    self.EmitLine(s: "    int64_t " + cnt_var + " = 0;")
+                }
+                self.EmitLine(s: "    for (;;) {")
+                self.PushScope()
+                if max_var != "" {
+                    self.EmitLine(s: "        if (" + cnt_var + " >= " + max_var + ") gr_trap_max_loop(" + max_var + ");")
+                    self.EmitLine(s: "        " + cnt_var + "++;")
+                }
+                self.EmitStmts(stmts: body)
+                self.PopScope()
+                self.EmitLine(s: "    }")
+            },
+            Stmt::For { binding, iterable, body, span } => {
+                self.EmitForStmt(binding: binding, iterable: iterable, body: body)
+            },
+            Stmt::Break(_) => {
+                self.EmitLine(s: "    break;")
+            },
+            Stmt::Continue(_) => {
+                self.EmitLine(s: "    continue;")
+            },
+            Stmt::If { cond, then_body, else_body, has_else, span } => {
+                self.EmitIfStmt(cond: cond, then_body: then_body, else_body: else_body, has_else: has_else)
+            },
+            Stmt::Match { scrutinee, arms, span } => {
+                self.EmitMatchStmt(scrutinee: scrutinee, arms: arms, out_tmp: None)
+            },
+            Stmt::Return { value, span } => {
+                if value is None {
+                    self.EmitLine(s: "    return gr_void();")
+                } else {
+                    let r = self.EmitExpr(expr: value)
+                    self.EmitLine(s: "    return " + r + ";")
+                }
+            },
+            Stmt::Fail { name, fields, span } => {
+                for f in fields {
+                    let _v = self.EmitExpr(expr: f.value)
+                }
+                self.EmitLine(s: "    gr_panic(" + EscapeCPlainString(s: "fail " + name) + ");")
+            },
+            Stmt::Assert { cond, message, span } => {
+                let cval = self.EmitExpr(expr: cond)
+                let mut msg = "\"assertion failed\""
+                if message is None {
+                    msg = "\"assertion failed\""
+                } else {
+                    msg = EscapeCStringFromRaw(raw: message)
+                }
+                self.EmitLine(s: "    gr_assert_cond(" + cval + ", " + msg + ");")
+            },
+            Stmt::ExprStmt { expr, span } => {
+                let v = self.EmitExpr(expr: expr)
+                self.EmitLine(s: "    (void)(" + v + ");")
+            }
+        }
+    }
+
+    query EmitAssign(target: String, fields: [String], op: String, value: Expr) on mut Self {
+        let base_read = self.VarReadExpr(name: target)
+        let base_ptr = self.VarPtrExpr(name: target)
+
+        // Fast path for O(1) unique COW mutation: `self.xs = self.xs.push(item)` or `xs = xs.push(item)`
+        if op == "=" && fields.len() == 0 {
+            let rhs = self.EmitUniqueSelfMutExpr(target: target, field: None, value: value)
+            if self.ptr_vars.has(target) {
+                self.EmitLine(s: "    *v_" + target + " = " + rhs + ";")
+            } else {
+                self.EmitLine(s: "    v_" + target + " = " + rhs + ";")
+            }
+            return
+        }
+
+        if fields.len() == 0 {
+            let rhs = self.EmitExpr(expr: value)
+            let combined = EmitCompoundOp(op: op, lhs: base_read, rhs: rhs)
+            if self.ptr_vars.has(target) {
+                self.EmitLine(s: "    *v_" + target + " = " + combined + ";")
+            } else {
+                self.EmitLine(s: "    v_" + target + " = " + combined + ";")
+            }
+            return
+        }
+
+        if op == "=" && fields.len() == 1 {
+            let f0 = fields.get(0) ?? ""
+            let is_unique = IsUniqueSelfMut(target: target, field: f0, value: value)
+            if is_unique {
+                let rhs = self.EmitUniqueSelfMutExpr(target: target, field: f0, value: value)
+                self.EmitLine(s: "    *" + base_ptr + " = gr_field_set_owned(*" + base_ptr + ", " + EscapeCPlainString(s: f0) + ", " + rhs + ");")
+            } else {
+                let rhs = self.EmitExpr(expr: value)
+                self.EmitLine(s: "    *" + base_ptr + " = gr_field_set(*" + base_ptr + ", " + EscapeCPlainString(s: f0) + ", " + rhs + ");")
+            }
+            return
+        }
+
+        // General nested field assignment (arbitrary depth `a.b.c = val` or compound `a.b += val`)
+        let rhs = self.EmitExpr(expr: value)
+        let n = fields.len()
+        let read_limit = if op == "=" then (n - 1) else n
+        let mut chain_tmps: [String] = []
+        let mut cur_expr = "*" + base_ptr
+        let mut i = 0
+        @max(n + 1)
+        while i < read_limit {
+            let fname = fields.get(i) ?? ""
+            let t = self.FreshTmp()
+            self.EmitLine(s: "    GrVal " + t + " = gr_field_get(" + cur_expr + ", " + EscapeCPlainString(s: fname) + ");")
+            chain_tmps = chain_tmps.push(t)
+            cur_expr = t
+            i += 1
+        }
+        let mut new_val = rhs
+        if op != "=" {
+            let last_tmp = chain_tmps.get(n - 1) ?? ""
+            new_val = EmitCompoundOp(op: op, lhs: last_tmp, rhs: rhs)
+        }
+        let mut j = n - 1
+        @max(n + 1)
+        while j >= 0 {
+            let fname = fields.get(j) ?? ""
+            let parent_expr = if j == 0 then ("*" + base_ptr) else (chain_tmps.get(j - 1) ?? "")
+            let updated = self.FreshTmp()
+            self.EmitLine(s: "    GrVal " + updated + " = gr_field_set(" + parent_expr + ", " + EscapeCPlainString(s: fname) + ", " + new_val + ");")
+            new_val = updated
+            j -= 1
+        }
+        self.EmitLine(s: "    *" + base_ptr + " = " + new_val + ";")
+    }
+
+    query EmitUniqueSelfMutExpr(target: String, field: String?, value: Expr) on mut Self -> String {
+        // Detects `x = x.push(a)` / `x = x.set(k, v)` / `x = x.insert(a)` / `x = x.remove(k)`
+        // and `self.f = self.f.push(a)` so we take unique ownership (`rc == 1`) without extra retain!
+        match value {
+            Expr::MethodCall { receiver, method, args } => {
+                if method == "push" || method == "set" || method == "insert" || method == "remove" {
+                    let mut matches_target = false
+                    if field is None {
+                        match receiver {
+                            Expr::Ident(rn) => {
+                                if rn == target {
+                                    matches_target = true
+                                }
+                            },
+                            _ => {}
+                        }
+                    } else {
+                        match receiver {
+                            Expr::Field { base, field: rf } => {
+                                match base {
+                                    Expr::Ident(rn) => {
+                                        if rn == target && rf == field {
+                                            matches_target = true
+                                        }
+                                    },
+                                    _ => {}
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                    if matches_target {
+                        let mut eval_args: [String] = []
+                        for a in args {
+                            let av = self.EmitExpr(expr: a.value)
+                            let at = self.FreshTmp()
+                            self.EmitLine(s: "    GrVal " + at + " = " + av + ";")
+                            eval_args = eval_args.push(at)
+                        }
+                        let recv_tmp = self.FreshTmp()
+                        if field is None {
+                            self.EmitLine(s: "    GrVal " + recv_tmp + " = " + self.VarReadExpr(name: target) + ";")
+                        } else {
+                            let bp = self.VarPtrExpr(name: target)
+                            self.EmitLine(s: "    GrVal " + recv_tmp + " = gr_field_take(" + bp + ", " + EscapeCPlainString(s: field) + ");")
+                        }
+                        let res = self.FreshTmp()
+                        if eval_args.len() == 1 {
+                            let a0 = eval_args.get(0) ?? "gr_none()"
+                            self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method1(" + recv_tmp + ", " + EscapeCPlainString(s: method) + ", " + a0 + ");")
+                        } else if eval_args.len() == 2 {
+                            let a0 = eval_args.get(0) ?? "gr_none()"
+                            let a1 = eval_args.get(1) ?? "gr_none()"
+                            self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method2(" + recv_tmp + ", " + EscapeCPlainString(s: method) + ", " + a0 + ", " + a1 + ");")
+                        } else {
+                            self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method0(" + recv_tmp + ", " + EscapeCPlainString(s: method) + ");")
+                        }
+                        return res
+                    }
+                }
+            },
+            _ => {}
+        }
+        return self.EmitExpr(expr: value)
+    }
+
+    query EmitForStmt(binding: ForBinding, iterable: ForIterable, body: [Stmt]) on mut Self {
+        match iterable {
+            ForIterable::Range { start, end, inclusive } => {
+                let sv = self.EmitExpr(expr: start)
+                let ev = self.EmitExpr(expr: end)
+                let st_tmp = self.FreshTmp()
+                let en_tmp = self.FreshTmp()
+                let idx_tmp = self.FreshTmp()
+                let cmp = if inclusive then "<=" else "<"
+                self.EmitLine(s: "    int64_t " + st_tmp + " = (" + sv + ").as.i;")
+                self.EmitLine(s: "    int64_t " + en_tmp + " = (" + ev + ").as.i;")
+                self.EmitLine(s: "    for (int64_t " + idx_tmp + " = " + st_tmp + "; " + idx_tmp + " " + cmp + " " + en_tmp + "; " + idx_tmp + "++) {")
+                self.PushScope()
+                self.EmitForBinding(binding: binding, elem_expr: "gr_int(" + idx_tmp + ")", elem_ty: Ty::Int, idx_expr: "gr_int(" + idx_tmp + " - " + st_tmp + ")")
+                self.EmitStmts(stmts: body)
+                self.PopScope()
+                self.EmitLine(s: "    }")
+            },
+            ForIterable::Collection(col) => {
+                let col_ty = StripRef(ty: self.InferExprType(expr: col))
+                let mut elem_ty = Ty::Unknown
+                match col_ty {
+                    Ty::List(e) => { elem_ty = e },
+                    Ty::Set(e) => { elem_ty = e },
+                    Ty::Map { key, val } => { elem_ty = Ty::Tuple([key, val]) },
+                    Ty::String => { elem_ty = Ty::Char },
+                    Ty::Bytes => { elem_ty = Ty::Int },
+                    _ => {}
+                }
+                let cv = self.EmitExpr(expr: col)
+                let list_tmp = self.FreshTmp()
+                let len_tmp = self.FreshTmp()
+                let idx_tmp = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + list_tmp + " = gr_iter_to_list(" + cv + ");")
+                self.EmitLine(s: "    int64_t " + len_tmp + " = gr_list_len(" + list_tmp + ").as.i;")
+                self.EmitLine(s: "    for (int64_t " + idx_tmp + " = 0; " + idx_tmp + " < " + len_tmp + "; " + idx_tmp + "++) {")
+                self.PushScope()
+                let elem_tmp = self.FreshTmp()
+                self.EmitLine(s: "        GrVal " + elem_tmp + " = gr_list_get(" + list_tmp + ", gr_int(" + idx_tmp + "));")
+                self.EmitForBinding(binding: binding, elem_expr: elem_tmp, elem_ty: elem_ty, idx_expr: "gr_int(" + idx_tmp + ")")
+                self.EmitStmts(stmts: body)
+                self.PopScope()
+                self.EmitLine(s: "    }")
+            }
+        }
+    }
+
+    query EmitForBinding(binding: ForBinding, elem_expr: String, elem_ty: Ty, idx_expr: String) on mut Self {
+        match binding {
+            ForBinding::Single(n) => {
+                if n != "_" {
+                    self.SetVarType(name: n, ty: elem_ty)
+                    self.MarkDeclared(name: n)
+                    self.EmitLine(s: "        GrVal v_" + n + " = " + elem_expr + "; (void)v_" + n + ";")
+                }
+            },
+            ForBinding::RefBind(n) => {
+                if n != "_" {
+                    self.SetVarType(name: n, ty: Ty::Ref(elem_ty))
+                    self.MarkDeclared(name: n)
+                    self.EmitLine(s: "        GrVal v_" + n + " = " + elem_expr + "; (void)v_" + n + ";")
+                }
+            },
+            ForBinding::Indexed { item, index } => {
+                if item != "_" {
+                    self.SetVarType(name: item, ty: elem_ty)
+                    self.MarkDeclared(name: item)
+                    self.EmitLine(s: "        GrVal v_" + item + " = " + elem_expr + "; (void)v_" + item + ";")
+                }
+                if index != "_" {
+                    self.SetVarType(name: index, ty: Ty::Int)
+                    self.MarkDeclared(name: index)
+                    self.EmitLine(s: "        GrVal v_" + index + " = " + idx_expr + "; (void)v_" + index + ";")
+                }
+            },
+            ForBinding::TupleBind(names) => {
+                let mut i = 0
+                let n = names.len()
+                @max(n + 1)
+                while i < n {
+                    let bname = names.get(i) ?? "_"
+                    if bname != "_" {
+                        let mut et = Ty::Unknown
+                        match elem_ty {
+                            Ty::Tuple(elems) => { et = elems.get(i) ?? Ty::Unknown },
+                            _ => {}
+                        }
+                        self.SetVarType(name: bname, ty: et)
+                        self.MarkDeclared(name: bname)
+                        self.EmitLine(s: "        GrVal v_" + bname + " = gr_tuple_get(" + elem_expr + ", " + i.to_string() + "); (void)v_" + bname + ";")
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+
+    query EmitIfStmt(cond: IfCond, then_body: [Stmt], else_body: [Stmt], has_else: Bool) on mut Self {
+        let mut narrow_none_var: String? = None
+        let mut cond_c = "false"
+        let mut then_bind_name: String? = None
+        let mut then_bind_ty = Ty::Unknown
+        let mut then_bind_expr = "gr_none()"
+        match cond {
+            IfCond::BoolCond(e) => {
+                let cv = self.EmitExpr(expr: e)
+                cond_c = "gr_truthy(" + cv + ")"
+            },
+            IfCond::IsNone(e) => {
+                let ev = self.EmitExpr(expr: e)
+                cond_c = "gr_is_none(" + ev + ")"
+                match e {
+                    Expr::Ident(vname) => { narrow_none_var = vname },
+                    _ => {}
+                }
+            },
+            IfCond::IsType { expr: e, ty_name, binding } => {
+                let ev = self.EmitExpr(expr: e)
+                let tmp = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + tmp + " = " + ev + ";")
+                cond_c = "(!gr_is_none(" + tmp + "))"
+                then_bind_name = binding
+                then_bind_ty = Ty::Named(ty_name)
+                then_bind_expr = tmp
+            }
+        }
+
+        self.EmitLine(s: "    if (" + cond_c + ") {")
+        self.PushScope()
+        if then_bind_name is None {
+            // none
+        } else if then_bind_name != "_" {
+            self.SetVarType(name: then_bind_name, ty: then_bind_ty)
+            self.MarkDeclared(name: then_bind_name)
+            self.EmitLine(s: "        GrVal v_" + then_bind_name + " = " + then_bind_expr + "; (void)v_" + then_bind_name + ";")
+        }
+        self.EmitStmts(stmts: then_body)
+        self.PopScope()
+
+        if has_else {
+            self.EmitLine(s: "    } else {")
+            self.PushScope()
+            if narrow_none_var is None {
+                // none
+            } else {
+                let orig = self.LookupVarType(name: narrow_none_var)
+                if orig is None {
+                    // none
+                } else {
+                    match orig {
+                        Ty::Optional(inner) => { self.SetVarType(name: narrow_none_var, ty: inner) },
+                        _ => {}
+                    }
+                }
+            }
+            self.EmitStmts(stmts: else_body)
+            self.PopScope()
+            self.EmitLine(s: "    }")
+        } else {
+            self.EmitLine(s: "    }")
+            // Flow-sensitive narrowing in remaining statements when `if x is None { return/break/continue }`
+            if narrow_none_var is None {
+                // none
+            } else if StmtsDiverge(stmts: then_body) {
+                let orig = self.LookupVarType(name: narrow_none_var)
+                if orig is None {
+                    // none
+                } else {
+                    match orig {
+                        Ty::Optional(inner) => { self.SetVarType(name: narrow_none_var, ty: inner) },
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    query EmitMatchStmt(scrutinee: Expr, arms: [MatchArm], out_tmp: String?) on mut Self {
+        let scrut_ty = StripRef(ty: self.InferExprType(expr: scrutinee))
+        let sv = self.EmitExpr(expr: scrutinee)
+        let scrut_tmp = self.FreshTmp()
+        self.EmitLine(s: "    GrVal " + scrut_tmp + " = " + sv + ";")
+
+        let mut ai = 0
+        for arm in arms {
+            let cond = EmitPatternCond(pat: arm.pattern, scrut_tmp: scrut_tmp)
+            if ai == 0 {
+                self.EmitLine(s: "    if (" + cond + ") {")
+            } else {
+                self.EmitLine(s: "    } else if (" + cond + ") {")
+            }
+            self.PushScope()
+            self.EmitPatternBindings(pat: arm.pattern, scrut_tmp: scrut_tmp, scrut_ty: scrut_ty)
+            if arm.is_block {
+                self.EmitStmts(stmts: arm.block)
+            } else {
+                let ae = arm.expr
+                if ae is None {
+                    // empty
+                } else {
+                    let av = self.EmitExpr(expr: ae)
+                    if out_tmp is None {
+                        self.EmitLine(s: "        (void)(" + av + ");")
+                    } else {
+                        self.EmitLine(s: "        " + out_tmp + " = " + av + ";")
+                    }
+                }
+            }
+            self.PopScope()
+            ai += 1
+        }
+        if ai > 0 {
+            self.EmitLine(s: "    }")
+        }
+    }
+
+    query EmitPatternBindings(pat: MatchPattern, scrut_tmp: String, scrut_ty: Ty) on mut Self {
+        match pat {
+            MatchPattern::VariantTuple { enum_name, variant, bindings } => {
+                let esym_opt = self.symbols.enums.get(enum_name)
+                let mut field_tys: [Ty] = []
+                if esym_opt is None {
+                    field_tys = []
+                } else {
+                    let mut subst: Map<String, Ty> = Map {}
+                    match scrut_ty {
+                        Ty::Generic { name, args } => {
+                            subst = BuildSubstMap(param_names: esym_opt.type_params, arg_tys: args)
+                        },
+                        _ => {}
+                    }
+                    for v in esym_opt.variants {
+                        if v.name == variant {
+                            match v.payload {
+                                VariantPayloadSym::Tuple(ts) => {
+                                    for t in ts {
+                                        field_tys = field_tys.push(SubstituteTy(ty: t, subst: subst))
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let mut i = 0
+                let n = bindings.len()
+                @max(n + 1)
+                while i < n {
+                    let b = bindings.get(i) ?? "_"
+                    if b != "_" {
+                        let fty = field_tys.get(i) ?? Ty::Unknown
+                        self.SetVarType(name: b, ty: fty)
+                        self.MarkDeclared(name: b)
+                        self.EmitLine(s: "        GrVal v_" + b + " = gr_tuple_get(" + scrut_tmp + ", " + i.to_string() + "); (void)v_" + b + ";")
+                    }
+                    i += 1
+                }
+            },
+            MatchPattern::VariantRecord { enum_name, variant, fields } => {
+                let esym_opt = self.symbols.enums.get(enum_name)
+                let mut rec_fields: [FieldSym] = []
+                let mut subst: Map<String, Ty> = Map {}
+                if esym_opt is None {
+                    rec_fields = []
+                } else {
+                    match scrut_ty {
+                        Ty::Generic { name, args } => {
+                            subst = BuildSubstMap(param_names: esym_opt.type_params, arg_tys: args)
+                        },
+                        _ => {}
+                    }
+                    for v in esym_opt.variants {
+                        if v.name == variant {
+                            match v.payload {
+                                VariantPayloadSym::Record(fs) => { rec_fields = fs },
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                for rf in fields {
+                    if rf.binding != "_" {
+                        let mut fty = Ty::Unknown
+                        for df in rec_fields {
+                            if df.name == rf.field {
+                                fty = SubstituteTy(ty: df.ty, subst: subst)
+                            }
+                        }
+                        self.SetVarType(name: rf.binding, ty: fty)
+                        self.MarkDeclared(name: rf.binding)
+                        self.EmitLine(s: "        GrVal v_" + rf.binding + " = gr_field_get(" + scrut_tmp + ", " + EscapeCPlainString(s: rf.field) + "); (void)v_" + rf.binding + ";")
+                    }
+                }
+            },
+            MatchPattern::TypeBind { ty_name, binding } => {
+                if binding != "_" {
+                    self.SetVarType(name: binding, ty: Ty::Named(ty_name))
+                    self.MarkDeclared(name: binding)
+                    self.EmitLine(s: "        GrVal v_" + binding + " = " + scrut_tmp + "; (void)v_" + binding + ";")
+                }
+            },
+            _ => {}
+        }
+    }
+
+    // ── Expression Emission ───────────────────────────────────
+
+    query EmitExpr(expr: Expr) on mut Self -> String {
+        match expr {
+            Expr::IntLit(raw) => {
+                return "gr_int(" + StripUnderscores(s: raw) + "LL)"
+            },
+            Expr::FloatLit(raw) => {
+                return "gr_float(" + StripUnderscores(s: raw) + ")"
+            },
+            Expr::StringLit(raw) => {
+                return "gr_str_new(" + EscapeCStringFromRaw(raw: raw) + ")"
+            },
+            Expr::CharLit(raw) => {
+                return "gr_char(" + EscapeCCharLit(raw: raw) + ")"
+            },
+            Expr::BoolLit(b) => {
+                if b {
+                    return "gr_bool(true)"
+                }
+                return "gr_bool(false)"
+            },
+            Expr::NoneLit | Expr::ErrorExpr => {
+                return "gr_none()"
+            },
+            Expr::Ident(name) => {
+                return "gr_retain(" + self.VarReadExpr(name: name) + ")"
+            },
+            Expr::DollarVar(name) => {
+                return "gr_none()"
+            },
+            Expr::Move(inner) => {
+                return self.EmitExpr(expr: inner)
+            },
+            Expr::Ref(inner) => {
+                return self.EmitExpr(expr: inner)
+            },
+            Expr::MutArg(inner) => {
+                return self.EmitExpr(expr: inner)
+            },
+            Expr::Unary { op, expr: inner } => {
+                let iv = self.EmitExpr(expr: inner)
+                if op == "!" {
+                    return "gr_not(" + iv + ")"
+                }
+                return "gr_neg(" + iv + ")"
+            },
+            Expr::Binary { op, left, right } => {
+                if op == "&&" {
+                    let res = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + res + " = gr_bool(false);")
+                    let lv = self.EmitExpr(expr: left)
+                    self.EmitLine(s: "    if (gr_truthy(" + lv + ")) {")
+                    let rv = self.EmitExpr(expr: right)
+                    self.EmitLine(s: "        " + res + " = " + rv + ";")
+                    self.EmitLine(s: "    }")
+                    return res
+                }
+                if op == "||" {
+                    let res = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + res + " = gr_bool(true);")
+                    let lv = self.EmitExpr(expr: left)
+                    self.EmitLine(s: "    if (!gr_truthy(" + lv + ")) {")
+                    let rv = self.EmitExpr(expr: right)
+                    self.EmitLine(s: "        " + res + " = " + rv + ";")
+                    self.EmitLine(s: "    }")
+                    return res
+                }
+                if op == "??" {
+                    let lv = self.EmitExpr(expr: left)
+                    let res = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + res + " = " + lv + ";")
+                    self.EmitLine(s: "    if (gr_is_none(" + res + ")) {")
+                    let rv = self.EmitExpr(expr: right)
+                    self.EmitLine(s: "        " + res + " = " + rv + ";")
+                    self.EmitLine(s: "    }")
+                    return res
+                }
+                let lv = self.EmitExpr(expr: left)
+                let lt = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + lt + " = " + lv + ";")
+                let rv = self.EmitExpr(expr: right)
+                let rt = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + rt + " = " + rv + ";")
+                let fn_op = BinaryOpToCFn(op: op)
+                return fn_op + "(" + lt + ", " + rt + ")"
+            },
+            Expr::Field { base, field } => {
+                let bv = self.EmitExpr(expr: base)
+                return "gr_field_get(" + bv + ", " + EscapeCPlainString(s: field) + ")"
+            },
+            Expr::TupleIndex { base, index } => {
+                let bv = self.EmitExpr(expr: base)
+                return "gr_tuple_get(" + bv + ", " + index + ")"
+            },
+            Expr::Question(inner) => {
+                let iv = self.EmitExpr(expr: inner)
+                let tmp = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + tmp + " = " + iv + ";")
+                self.EmitLine(s: "    if (gr_is_none(" + tmp + ")) return gr_none();")
+                return tmp
+            },
+            Expr::Call { callee, type_args, args } => {
+                return self.EmitCallExpr(callee: callee, call_args: args)
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                return self.EmitMethodCallExpr(receiver: receiver, method: method, call_args: args)
+            },
+            Expr::StructLit { name, type_args, fields } => {
+                return self.EmitStructOrRecordLit(tag: None, fields: fields)
+            },
+            Expr::VariantUnit { enum_name, variant } => {
+                return "gr_variant_unit(" + EscapeCPlainString(s: enum_name + "::" + variant) + ")"
+            },
+            Expr::VariantTuple { enum_name, type_args, variant, args } => {
+                let tag = EscapeCPlainString(s: enum_name + "::" + variant)
+                if args.len() == 0 {
+                    return "gr_variant_tuple(" + tag + ", 0, NULL)"
+                }
+                let arr = self.FreshTmp()
+                let mut items: [String] = []
+                for a in args {
+                    let av = self.EmitExpr(expr: a)
+                    let at = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + at + " = " + av + ";")
+                    items = items.push(at)
+                }
+                self.EmitLine(s: "    GrVal " + arr + "[" + items.len().to_string() + "] = {" + JoinComma(items: items) + "};")
+                let res = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + res + " = gr_variant_tuple(" + tag + ", " + items.len().to_string() + ", " + arr + ");")
+                return res
+            },
+            Expr::VariantRecord { enum_name, type_args, variant, fields } => {
+                return self.EmitStructOrRecordLit(tag: enum_name + "::" + variant, fields: fields)
+            },
+            Expr::ListLit(items) => {
+                if items.len() == 0 {
+                    return "gr_list_new(0, NULL)"
+                }
+                let arr = self.FreshTmp()
+                let mut vals: [String] = []
+                for it in items {
+                    let iv = self.EmitExpr(expr: it)
+                    let itmp = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + itmp + " = " + iv + ";")
+                    vals = vals.push(itmp)
+                }
+                self.EmitLine(s: "    GrVal " + arr + "[" + vals.len().to_string() + "] = {" + JoinComma(items: vals) + "};")
+                let res = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + res + " = gr_list_new(" + vals.len().to_string() + ", " + arr + ");")
+                return res
+            },
+            Expr::TupleLit(items) => {
+                if items.len() == 0 {
+                    return "gr_tuple_new(0, NULL)"
+                }
+                let arr = self.FreshTmp()
+                let mut vals: [String] = []
+                for it in items {
+                    let iv = self.EmitExpr(expr: it)
+                    let itmp = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + itmp + " = " + iv + ";")
+                    vals = vals.push(itmp)
+                }
+                self.EmitLine(s: "    GrVal " + arr + "[" + vals.len().to_string() + "] = {" + JoinComma(items: vals) + "};")
+                let res = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + res + " = gr_tuple_new(" + vals.len().to_string() + ", " + arr + ");")
+                return res
+            },
+            Expr::SetLit(items) => {
+                if items.len() == 0 {
+                    return "gr_set_new(0, NULL)"
+                }
+                let arr = self.FreshTmp()
+                let mut vals: [String] = []
+                for it in items {
+                    let iv = self.EmitExpr(expr: it)
+                    let itmp = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + itmp + " = " + iv + ";")
+                    vals = vals.push(itmp)
+                }
+                self.EmitLine(s: "    GrVal " + arr + "[" + vals.len().to_string() + "] = {" + JoinComma(items: vals) + "};")
+                let res = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + res + " = gr_set_new(" + vals.len().to_string() + ", " + arr + ");")
+                return res
+            },
+            Expr::MapLit(entries) => {
+                if entries.len() == 0 {
+                    return "gr_map_new(0, NULL, NULL)"
+                }
+                let karr = self.FreshTmp()
+                let varr = self.FreshTmp()
+                let mut ks: [String] = []
+                let mut vs: [String] = []
+                for e in entries {
+                    let kv = self.EmitExpr(expr: e.key)
+                    let kt = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + kt + " = " + kv + ";")
+                    let vv = self.EmitExpr(expr: e.value)
+                    let vt = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + vt + " = " + vv + ";")
+                    ks = ks.push(kt)
+                    vs = vs.push(vt)
+                }
+                self.EmitLine(s: "    GrVal " + karr + "[" + ks.len().to_string() + "] = {" + JoinComma(items: ks) + "};")
+                self.EmitLine(s: "    GrVal " + varr + "[" + vs.len().to_string() + "] = {" + JoinComma(items: vs) + "};")
+                let res = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + res + " = gr_map_new(" + ks.len().to_string() + ", " + karr + ", " + varr + ");")
+                return res
+            },
+            Expr::IfExpr { cond, then_expr, else_expr } => {
+                let cv = self.EmitExpr(expr: cond)
+                let res = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + res + " = gr_none();")
+                self.EmitLine(s: "    if (gr_truthy(" + cv + ")) {")
+                let tv = self.EmitExpr(expr: then_expr)
+                self.EmitLine(s: "        " + res + " = " + tv + ";")
+                self.EmitLine(s: "    } else {")
+                let ev = self.EmitExpr(expr: else_expr)
+                self.EmitLine(s: "        " + res + " = " + ev + ";")
+                self.EmitLine(s: "    }")
+                return res
+            },
+            Expr::MatchExpr { scrutinee, arms } => {
+                let res = self.FreshTmp()
+                self.EmitLine(s: "    GrVal " + res + " = gr_none();")
+                self.EmitMatchStmt(scrutinee: scrutinee, arms: arms, out_tmp: res)
+                return res
+            }
+        }
+    }
+
+    query EmitStructOrRecordLit(tag: String?, fields: [FieldInit]) on mut Self -> String {
+        if fields.len() == 0 {
+            if tag is None {
+                return "gr_struct_new(0, NULL, NULL)"
+            }
+            return "gr_variant_record(" + EscapeCPlainString(s: tag) + ", 0, NULL, NULL)"
+        }
+        let narr = self.FreshTmp()
+        let varr = self.FreshTmp()
+        let mut names: [String] = []
+        let mut vals: [String] = []
+        for f in fields {
+            let fv = self.EmitExpr(expr: f.value)
+            let ft = self.FreshTmp()
+            self.EmitLine(s: "    GrVal " + ft + " = " + fv + ";")
+            names = names.push(EscapeCPlainString(s: f.name))
+            vals = vals.push(ft)
+        }
+        self.EmitLine(s: "    const char *" + narr + "[" + names.len().to_string() + "] = {" + JoinComma(items: names) + "};")
+        self.EmitLine(s: "    GrVal " + varr + "[" + vals.len().to_string() + "] = {" + JoinComma(items: vals) + "};")
+        let res = self.FreshTmp()
+        if tag is None {
+            self.EmitLine(s: "    GrVal " + res + " = gr_struct_new(" + vals.len().to_string() + ", " + narr + ", " + varr + ");")
+        } else {
+            self.EmitLine(s: "    GrVal " + res + " = gr_variant_record(" + EscapeCPlainString(s: tag) + ", " + vals.len().to_string() + ", " + narr + ", " + varr + ");")
+        }
+        return res
+    }
+
+    query EmitOrderedCallArgs(sig: FnSym, call_args: [NamedArg]) on mut Self -> [String] {
+        // Two-phase: evaluate all non-MutArg expressions into temps in source order first,
+        // then align arguments to `sig.params` declaration order (handling named args!).
+        let mut by_name: Map<String, String> = Map {}
+        let mut positional: [String] = []
+        for a in call_args {
+            let mut arg_c = ""
+            match a.value {
+                Expr::MutArg(inner) => {
+                    match inner {
+                        Expr::Ident(vname) => {
+                            arg_c = self.VarPtrExpr(name: vname)
+                        },
+                        _ => {
+                            let ev = self.EmitExpr(expr: inner)
+                            let t = self.FreshTmp()
+                            self.EmitLine(s: "    GrVal " + t + " = " + ev + ";")
+                            arg_c = "(&" + t + ")"
+                        }
+                    }
+                },
+                _ => {
+                    let ev = self.EmitExpr(expr: a.value)
+                    let t = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + t + " = gr_retain(" + ev + ");")
+                    arg_c = t
+                }
+            }
+            let an = a.name
+            if an is None {
+                positional = positional.push(arg_c)
+            } else {
+                by_name = by_name.set(an, arg_c)
+            }
+        }
+        let mut ordered: [String] = []
+        let mut pi = 0
+        for p in sig.params {
+            let found = by_name.get(p.name)
+            if found is None {
+                let pos_val = positional.get(pi) ?? "gr_none()"
+                ordered = ordered.push(pos_val)
+                pi += 1
+            } else {
+                ordered = ordered.push(found)
+            }
+        }
+        return ordered
+    }
+
+    query EmitCallExpr(callee: String, call_args: [NamedArg]) on mut Self -> String {
+        let c_fn = MangleCallee(callee: callee)
+        let msig = self.symbols.methods.get(callee)
+        let mut c_args: [String] = []
+        if msig is None {
+            let fsig = self.symbols.fns.get(callee)
+            if fsig is None {
+                for a in call_args {
+                    let ev = self.EmitExpr(expr: a.value)
+                    let t = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + t + " = " + ev + ";")
+                    c_args = c_args.push(t)
+                }
+            } else {
+                c_args = self.EmitOrderedCallArgs(sig: fsig, call_args: call_args)
+            }
+        } else {
+            c_args = self.EmitOrderedCallArgs(sig: msig, call_args: call_args)
+        }
+        let res = self.FreshTmp()
+        self.EmitLine(s: "    GrVal " + res + " = " + c_fn + "(" + JoinComma(items: c_args) + ");")
+        return res
+    }
+
+    query EmitMethodCallExpr(receiver: Expr, method: String, call_args: [NamedArg]) on mut Self -> String {
+        let rty = self.InferExprType(expr: receiver)
+        let bname_opt = TyBaseName(ty: rty)
+        if bname_opt is None {
+            return self.EmitBuiltinMethodCall(receiver: receiver, method: method, call_args: call_args)
+        }
+        let key = bname_opt + "::" + method
+        let msig_opt = self.symbols.methods.get(key)
+        if msig_opt is None {
+            return self.EmitBuiltinMethodCall(receiver: receiver, method: method, call_args: call_args)
+        }
+        // User method on `bname_opt`! Two-phase: evaluate args BEFORE borrowing receiver!
+        let c_args = self.EmitOrderedCallArgs(sig: msig_opt, call_args: call_args)
+        let c_fn = "gr_m_" + bname_opt + "__" + method
+        let res = self.FreshTmp()
+
+        if msig_opt.receiver_mode == ReceiverMode::MutSelf {
+            let mut all_args: [String] = []
+            match receiver {
+                Expr::Ident(rname) => {
+                    all_args = all_args.push(self.VarPtrExpr(name: rname))
+                    for a in c_args {
+                        all_args = all_args.push(a)
+                    }
+                    self.EmitLine(s: "    GrVal " + res + " = " + c_fn + "(" + JoinComma(items: all_args) + ");")
+                },
+                _ => {
+                    let rv = self.EmitExpr(expr: receiver)
+                    let rtmp = self.FreshTmp()
+                    self.EmitLine(s: "    GrVal " + rtmp + " = " + rv + ";")
+                    all_args = all_args.push("(&" + rtmp + ")")
+                    for a in c_args {
+                        all_args = all_args.push(a)
+                    }
+                    self.EmitLine(s: "    GrVal " + res + " = " + c_fn + "(" + JoinComma(items: all_args) + ");")
+                }
+            }
+            return res
+        }
+
+        let rv = self.EmitExpr(expr: receiver)
+        let rtmp = self.FreshTmp()
+        self.EmitLine(s: "    GrVal " + rtmp + " = gr_retain(" + rv + ");")
+        let mut all_args: [String] = [rtmp]
+        for a in c_args {
+            all_args = all_args.push(a)
+        }
+        self.EmitLine(s: "    GrVal " + res + " = " + c_fn + "(" + JoinComma(items: all_args) + ");")
+        return res
+    }
+
+    query EmitBuiltinMethodCall(receiver: Expr, method: String, call_args: [NamedArg]) on mut Self -> String {
+        let rv = self.EmitExpr(expr: receiver)
+        let rtmp = self.FreshTmp()
+        self.EmitLine(s: "    GrVal " + rtmp + " = " + rv + ";")
+        let mut eval_args: [String] = []
+        for a in call_args {
+            let av = self.EmitExpr(expr: a.value)
+            let at = self.FreshTmp()
+            self.EmitLine(s: "    GrVal " + at + " = " + av + ";")
+            eval_args = eval_args.push(at)
+        }
+        let res = self.FreshTmp()
+        let mstr = EscapeCPlainString(s: method)
+        if eval_args.len() == 0 {
+            self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method0(" + rtmp + ", " + mstr + ");")
+        } else if eval_args.len() == 1 {
+            let a0 = eval_args.get(0) ?? "gr_none()"
+            self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method1(" + rtmp + ", " + mstr + ", " + a0 + ");")
+        } else {
+            let a0 = eval_args.get(0) ?? "gr_none()"
+            let a1 = eval_args.get(1) ?? "gr_none()"
+            self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method2(" + rtmp + ", " + mstr + ", " + a0 + ", " + a1 + ");")
+        }
+        return res
+    }
+
+    // ── Entrypoint Harness Emission ───────────────────────────
+
+    query EmitMainHarness(main_mode: String) on mut Self {
+        if main_mode == "none" || main_mode == "" {
+            return
+        }
+        if main_mode == "compiler_cli" {
+            self.EmitLine(s: "int main(int argc, char **argv) {")
+            self.EmitLine(s: "    if (argc < 4) {")
+            self.EmitLine(s: "        fprintf(stderr, \"usage: %s <emit-c|emit-mir> <out-file> <input1.gr> [input2.gr ...]\\n\", argv[0]);")
+            self.EmitLine(s: "        return 1;")
+            self.EmitLine(s: "    }")
+            self.EmitLine(s: "    const char *mode = argv[1];")
+            self.EmitLine(s: "    const char *out_path = argv[2];")
+            self.EmitLine(s: "    GrVal sources = gr_list_new(0, NULL);")
+            self.EmitLine(s: "    for (int i = 3; i < argc; i++) {")
+            self.EmitLine(s: "        sources = gr_list_push(sources, gr_read_file(argv[i]));")
+            self.EmitLine(s: "    }")
+            self.EmitLine(s: "    if (strcmp(mode, \"emit-c\") == 0) {")
+            self.EmitLine(s: "        GrVal out = gr_fn_CompileModulesToC(sources, gr_str_new(\"compiler_cli\"));")
+            self.EmitLine(s: "        int64_t pe = gr_list_len(gr_field_get(out, \"parse_errors\")).as.i;")
+            self.EmitLine(s: "        int64_t te = gr_list_len(gr_field_get(out, \"type_errors\")).as.i;")
+            self.EmitLine(s: "        int64_t oe = gr_list_len(gr_field_get(out, \"ownership_errors\")).as.i;")
+            self.EmitLine(s: "        if (pe > 0 || te > 0 || oe > 0) {")
+            self.EmitLine(s: "            fprintf(stderr, \"compile failed: parse=%lld type=%lld own=%lld\\n\", (long long)pe, (long long)te, (long long)oe);")
+            self.EmitLine(s: "            return 1;")
+            self.EmitLine(s: "        }")
+            self.EmitLine(s: "        if (!gr_write_file(out_path, gr_field_get(out, \"c_source\"))) {")
+            self.EmitLine(s: "            fprintf(stderr, \"failed to write %s\\n\", out_path);")
+            self.EmitLine(s: "            return 1;")
+            self.EmitLine(s: "        }")
+            self.EmitLine(s: "        return 0;")
+            self.EmitLine(s: "    }")
+            self.EmitLine(s: "    if (strcmp(mode, \"emit-mir\") == 0) {")
+            self.EmitLine(s: "        GrVal out = gr_fn_CompileModulesToMirJson(sources);")
+            self.EmitLine(s: "        int64_t pe = gr_list_len(gr_field_get(out, \"parse_errors\")).as.i;")
+            self.EmitLine(s: "        int64_t te = gr_list_len(gr_field_get(out, \"type_errors\")).as.i;")
+            self.EmitLine(s: "        int64_t oe = gr_list_len(gr_field_get(out, \"ownership_errors\")).as.i;")
+            self.EmitLine(s: "        if (pe > 0 || te > 0 || oe > 0) {")
+            self.EmitLine(s: "            fprintf(stderr, \"mir compile failed: parse=%lld type=%lld own=%lld\\n\", (long long)pe, (long long)te, (long long)oe);")
+            self.EmitLine(s: "            return 1;")
+            self.EmitLine(s: "        }")
+            self.EmitLine(s: "        if (!gr_write_file(out_path, gr_field_get(out, \"mir_json\"))) {")
+            self.EmitLine(s: "            fprintf(stderr, \"failed to write %s\\n\", out_path);")
+            self.EmitLine(s: "            return 1;")
+            self.EmitLine(s: "        }")
+            self.EmitLine(s: "        return 0;")
+            self.EmitLine(s: "    }")
+            self.EmitLine(s: "    fprintf(stderr, \"unknown mode: %s\\n\", mode);")
+            self.EmitLine(s: "    return 1;")
+            self.EmitLine(s: "}")
+            return
+        }
+        // `run:<FnName>` standalone executable harness
+        if main_mode.len() > 4 && main_mode.slice_chars(0, 4) == "run:" {
+            let entry = StrAfterPrefix(s: main_mode, prefix_len: 4)
+            self.EmitLine(s: "int main(void) {")
+            self.EmitLine(s: "    GrVal res = gr_fn_" + entry + "();")
+            self.EmitLine(s: "    gr_print_val(res);")
+            self.EmitLine(s: "    return 0;")
+            self.EmitLine(s: "}")
+        }
+    }
+}
+
+// ── Pure Codegen Helpers ──────────────────────────────────────
+
+query IsUniqueSelfMut(target: String, field: String, value: Expr) -> Bool {
+    match value {
+        Expr::MethodCall { receiver, method, args } => {
+            if method == "push" || method == "set" || method == "insert" || method == "remove" {
+                match receiver {
+                    Expr::Field { base, field: rf } => {
+                        match base {
+                            Expr::Ident(rn) => {
+                                return rn == target && rf == field
+                            },
+                            _ => { return false }
+                        }
+                    },
+                    _ => { return false }
+                }
+            }
+            return false
+        },
+        _ => { return false }
+    }
+}
+
+query JoinComma(items: [String]) -> String {
+    let mut out = ""
+    let mut i = 0
+    for it in items {
+        if i > 0 {
+            out = out + ", "
+        }
+        out = out + it
+        i += 1
+    }
+    return out
+}
+
+query BinaryOpToCFn(op: String) -> String {
+    match op {
+        "+" => { return "gr_add" },
+        "-" => { return "gr_sub" },
+        "*" => { return "gr_mul" },
+        "/" => { return "gr_div" },
+        "%" => { return "gr_rem" },
+        "==" => { return "gr_eq" },
+        "!=" => { return "gr_ne" },
+        "<" => { return "gr_lt" },
+        "<=" => { return "gr_le" },
+        ">" => { return "gr_gt" },
+        ">=" => { return "gr_ge" },
+        _ => { return "gr_eq" }
+    }
+}
+
+query EmitCompoundOp(op: String, lhs: String, rhs: String) -> String {
+    match op {
+        "+=" => { return "gr_add(" + lhs + ", " + rhs + ")" },
+        "-=" => { return "gr_sub(" + lhs + ", " + rhs + ")" },
+        "*=" => { return "gr_mul(" + lhs + ", " + rhs + ")" },
+        "/=" => { return "gr_div(" + lhs + ", " + rhs + ")" },
+        _ => { return rhs }
+    }
+}
+
+query EmitPatternCond(pat: MatchPattern, scrut_tmp: String) -> String {
+    match pat {
+        MatchPattern::Wildcard => { return "true" },
+        MatchPattern::NonePat => { return "gr_is_none(" + scrut_tmp + ")" },
+        MatchPattern::LitChar(raw) => { return "gr_val_eq(" + scrut_tmp + ", gr_char(" + EscapeCCharLit(raw: raw) + "))" },
+        MatchPattern::LitString(raw) => { return "gr_val_eq(" + scrut_tmp + ", gr_str_new(" + EscapeCStringFromRaw(raw: raw) + "))" },
+        MatchPattern::LitInt(raw) => { return "gr_val_eq(" + scrut_tmp + ", gr_int(" + StripUnderscores(s: raw) + "LL))" },
+        MatchPattern::LitBool(b) => {
+            if b {
+                return "gr_val_eq(" + scrut_tmp + ", gr_bool(true))"
+            }
+            return "gr_val_eq(" + scrut_tmp + ", gr_bool(false))"
+        },
+        MatchPattern::VariantUnit { enum_name, variant } => {
+            return "gr_is_variant(" + scrut_tmp + ", " + EscapeCPlainString(s: enum_name + "::" + variant) + ")"
+        },
+        MatchPattern::VariantTuple { enum_name, variant, bindings } => {
+            return "gr_is_variant(" + scrut_tmp + ", " + EscapeCPlainString(s: enum_name + "::" + variant) + ")"
+        },
+        MatchPattern::VariantRecord { enum_name, variant, fields } => {
+            return "gr_is_variant(" + scrut_tmp + ", " + EscapeCPlainString(s: enum_name + "::" + variant) + ")"
+        },
+        MatchPattern::TypeBind { ty_name, binding } => {
+            return "(!gr_is_none(" + scrut_tmp + "))"
+        },
+        MatchPattern::Or(pats) => {
+            let mut out = "("
+            let mut i = 0
+            for sub in pats {
+                if i > 0 {
+                    out = out + " || "
+                }
+                out = out + EmitPatternCond(pat: sub, scrut_tmp: scrut_tmp)
+                i += 1
+            }
+            return out + ")"
+        }
+    }
+}
+
+query StmtsDiverge(stmts: [Stmt]) -> Bool {
+    for st in stmts {
+        match st {
+            Stmt::Return { value, span } => { return true },
+            Stmt::Fail { name, fields, span } => { return true },
+            Stmt::Break(_) => { return true },
+            Stmt::Continue(_) => { return true },
+            _ => {}
+        }
+    }
+    return false
+}
+
+query ParseIntSimple(s: String) -> Int {
+    let mut acc = 0
+    let mut i = 0
+    let n = s.len()
+    @max(n + 1)
+    while i < n {
+        let ch = s.char_at(i)
+        if ch is None {
+            break
+        }
+        let d = match ch {
+            '0' => 0,
+            '1' => 1,
+            '2' => 2,
+            '3' => 3,
+            '4' => 4,
+            '5' => 5,
+            '6' => 6,
+            '7' => 7,
+            '8' => 8,
+            '9' => 9,
+            _ => 0
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    return acc
+}
+
+// ── Public Entrypoints ────────────────────────────────────────
+
+query EmitCForModules(programs: [Program], symbols: ProgramSymbols, main_mode: String) -> CodegenOutput {
+    let mut cg = Codegen::New(symbols: symbols)
+    cg.EmitLine(s: "/* Generated by the Self-Hosted Grapheme Compiler (RFC-0013) */")
+    cg.EmitLine(s: "#include \"grapheme_rt.h\"")
+    cg.EmitLine(s: "#include <stdio.h>")
+    cg.EmitLine(s: "#include <string.h>")
+    cg.EmitLine(s: "")
+    cg.EmitAllForwardDecls(programs: programs)
+    let fn_count = cg.EmitAllDefinitions(programs: programs)
+    cg.EmitMainHarness(main_mode: main_mode)
+    let c_src = JoinChunks(chunks: cg.chunks)
+    return CodegenOutput {
+        c_source: c_src,
+        function_count: fn_count,
+        parse_errors: [],
+        type_errors: [],
+        ownership_errors: []
+    }
+}
+
+query CompileModulesToC(sources: [String], main_mode: String) -> CodegenOutput {
+    let mut programs: [Program] = []
+    let mut parse_errors: [Diagnostic] = []
+    for src in sources {
+        let parsed = Parse(source: move src)
+        for pe in parsed.errors {
+            parse_errors = parse_errors.push(Diagnostic {
+                code: "parse_error",
+                message: pe.message,
+                span: pe.span
+            })
+        }
+        programs = programs.push(parsed.program)
+    }
+
+    let checked = CheckModules(programs: programs)
+    let own = CheckOwnershipModules(programs: programs, symbols: checked.symbols)
+    let _mir = LowerModulesToMir(programs: programs, symbols: checked.symbols)
+    let emitted = EmitCForModules(programs: programs, symbols: checked.symbols, main_mode: main_mode)
+
+    return CodegenOutput {
+        c_source: emitted.c_source,
+        function_count: emitted.function_count,
+        parse_errors: parse_errors,
+        type_errors: checked.diagnostics,
+        ownership_errors: own.diagnostics
+    }
+}
+
+query CompileSourceToC(source: String, main_mode: String) -> CodegenOutput {
+    return CompileModulesToC(sources: [source], main_mode: main_mode)
+}
+
+test SelfHostedCodegenSmoke {
+    let out = run CompileSourceToC(
+        source: "query Main() -> Int { let mut acc = 0\n for i in 1..=5 { acc += i }\n return acc }",
+        main_mode: "run:Main"
+    )
+    assert out.parse_errors.len() == 0
+    assert out.type_errors.len() == 0
+    assert out.ownership_errors.len() == 0
+    assert out.function_count == 1
+    assert out.c_source != ""
+}
