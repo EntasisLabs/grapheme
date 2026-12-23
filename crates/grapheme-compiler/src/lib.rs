@@ -7,6 +7,7 @@ pub mod ast;
 mod capability_catalog;
 mod catalog;
 pub mod compiler_api;
+pub mod contracts;
 mod edges;
 pub mod error;
 mod expr_types;

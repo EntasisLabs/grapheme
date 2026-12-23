@@ -2251,6 +2251,20 @@ fn eval_cow_method(
                     .slice_ref(*start as usize, *end as usize)
                     .unwrap_or(CowValue::None));
             }
+            "char_at" => {
+                let idx = match args.first() {
+                    Some(CowValue::Int(i)) if *i >= 0 => *i as usize,
+                    _ => return Ok(CowValue::None),
+                };
+                return Ok(s
+                    .chars()
+                    .nth(idx)
+                    .map(CowValue::Char)
+                    .unwrap_or(CowValue::None));
+            }
+            "len" => return Ok(CowValue::Int(s.chars().count() as i64)),
+            "is_empty" => return Ok(CowValue::Bool(s.is_empty())),
+            "to_string" => return Ok(CowValue::String(CowString::new(s.to_string()))),
             "slice_bytes" => {
                 let (Some(CowValue::Int(start)), Some(CowValue::Int(end))) =
                     (args.first(), args.get(1))
@@ -2278,6 +2292,14 @@ fn eval_cow_method(
             "is_ascii_alnum" => return Ok(CowValue::Bool(c.is_ascii_alphanumeric())),
             "is_whitespace" => return Ok(CowValue::Bool(c.is_whitespace())),
             "to_string" => return Ok(CowValue::String(CowString::new(c.to_string()))),
+            _ => {}
+        }
+    }
+    if method == "to_string" {
+        match recv {
+            CowValue::Int(i) => return Ok(CowValue::String(CowString::new(i.to_string()))),
+            CowValue::Float(f) => return Ok(CowValue::String(CowString::new(f.to_string()))),
+            CowValue::Bool(b) => return Ok(CowValue::String(CowString::new(b.to_string()))),
             _ => {}
         }
     }

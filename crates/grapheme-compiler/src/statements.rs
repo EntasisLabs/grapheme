@@ -825,9 +825,19 @@ impl FnCheck<'_> {
         let mut seen_variants = BTreeSet::new();
         let mut seen_none = false;
         let mut wildcard = false;
-        let scrutinee_enum: Option<&str> = match &ty.success {
+        let scrutinee_base = match &ty.success {
+            Type::Ref(inner) => inner.as_ref(),
+            other => other,
+        };
+        let scrutinee_enum: Option<&str> = match scrutinee_base {
             Type::Named(name) if self.cx.enum_variants.contains_key(name) => Some(name.as_str()),
             Type::Optional(inner) => match inner.as_ref() {
+                Type::Ref(r) => match r.as_ref() {
+                    Type::Named(name) if self.cx.enum_variants.contains_key(name) => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                },
                 Type::Named(name) if self.cx.enum_variants.contains_key(name) => {
                     Some(name.as_str())
                 }
@@ -2238,6 +2248,29 @@ impl FnCheck<'_> {
                     }
                     Ok(Ty::plain(Type::optional(Type::Int)))
                 }
+                "char_at" => {
+                    check_arity(1)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.char_at expects Int index, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Char)))
+                }
+                "len" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "is_empty" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Bool))
+                }
+                "to_string" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::String))
+                }
                 "char_at_byte" => {
                     check_arity(1)?;
                     let ot = self.eval(arg_exprs[0], Use::Value)?;
@@ -2313,6 +2346,16 @@ impl FnCheck<'_> {
                         )));
                     }
                     Ok(Ty::plain(Type::Bool))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            Type::Int | Type::Float | Type::Bool => match method {
+                "to_string" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::String))
                 }
                 _ => Err(GraphemeError::type_error(format!(
                     "error[unknown_method]: type '{}' has no method '{method}'",

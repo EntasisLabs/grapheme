@@ -27,6 +27,7 @@ impl ParseState {
             variables: vec![],
             signature: Some(ExecutableSignature {
                 input: TypeRef::Scalar(ScalarKind::Any),
+                input_mut: false,
                 output: Some(TypeRef::Scalar(ScalarKind::Any)),
                 return_on: vec![],
             }),
@@ -165,6 +166,11 @@ fn parse_program(pair: Pair<Rule>, state: &mut ParseState) -> Result<Program, Gr
                     }
                     Rule::test_def => definitions.push(Definition::Test(parse_test_def(def)?)),
                     Rule::proof_def => definitions.push(Definition::Proof(parse_proof_def(def)?)),
+                    Rule::contract_def => {
+                        definitions.push(Definition::Contract(parse_contract_def(def)?))
+                    }
+                    Rule::sign_def => definitions.push(Definition::Sign(parse_sign_def(def)?)),
+                    Rule::on_def => definitions.push(Definition::Sign(parse_on_def(def)?)),
                     Rule::struct_def => {
                         definitions.push(Definition::Struct(parse_struct_def(def)?))
                     }
@@ -520,6 +526,10 @@ fn parse_schema(pair: Pair<Rule>) -> Result<SchemaDef, GraphemeError> {
 
 fn parse_struct_def(pair: Pair<Rule>) -> Result<StructDef, GraphemeError> {
     let mut inner = pair.into_inner().peekable();
+    let mut sign_attrs = Vec::new();
+    while inner.peek().is_some_and(|p| p.as_rule() == Rule::sign_attr) {
+        sign_attrs.extend(parse_sign_attr(inner.next().unwrap())?);
+    }
     let is_ref = if inner.peek().is_some_and(|p| p.as_rule() == Rule::kw_ref) {
         inner.next();
         true
@@ -554,6 +564,7 @@ fn parse_struct_def(pair: Pair<Rule>) -> Result<StructDef, GraphemeError> {
     Ok(StructDef {
         name,
         type_params,
+        sign_attrs,
         fields,
         is_ref,
     })
@@ -1257,6 +1268,10 @@ fn parse_store_def(pair: Pair<Rule>) -> Result<StoreDef, GraphemeError> {
 
 fn parse_enum_def(pair: Pair<Rule>) -> Result<EnumDef, GraphemeError> {
     let mut inner = pair.into_inner().peekable();
+    let mut sign_attrs = Vec::new();
+    while inner.peek().is_some_and(|p| p.as_rule() == Rule::sign_attr) {
+        sign_attrs.extend(parse_sign_attr(inner.next().unwrap())?);
+    }
     let name = inner
         .next()
         .ok_or_else(|| GraphemeError::parse_error("enum missing name".to_string()))?
@@ -1333,6 +1348,7 @@ fn parse_enum_def(pair: Pair<Rule>) -> Result<EnumDef, GraphemeError> {
     Ok(EnumDef {
         name,
         type_params,
+        sign_attrs,
         members,
         variants,
     })
@@ -1633,12 +1649,17 @@ fn parse_type_params(pair: Pair<Rule>) -> Result<Vec<TypeParam>, GraphemeError> 
                 if b.as_rule() != Rule::type_bound {
                     continue;
                 }
-                let raw = b.as_str();
-                let bound = TypeBound::from_name(raw).ok_or_else(|| {
-                    GraphemeError::type_error(format!(
-                        "error[unknown_type_bound]: unknown type bound '{raw}' on type parameter '{name}'; supported built-in bounds are Eq, Ord, Key"
-                    ))
-                })?;
+                let mut bi = b.into_inner();
+                let bname = bi
+                    .next()
+                    .ok_or_else(|| GraphemeError::parse_error("type bound missing name"))?
+                    .as_str()
+                    .to_string();
+                let bargs = match bi.next() {
+                    Some(ta) if ta.as_rule() == Rule::type_args => parse_type_args(ta)?,
+                    _ => Vec::new(),
+                };
+                let bound = TypeBound::from_contract_or_builtin(bname, bargs);
                 if !bounds.contains(&bound) {
                     bounds.push(bound);
                 }
@@ -2006,14 +2027,19 @@ fn parse_executable_signature(
     pair: Pair<Rule>,
 ) -> Result<(ExecutableSignature, Vec<TypeRef>), GraphemeError> {
     let mut input = None;
+    let mut input_mut = false;
     let mut output = None;
     let mut return_on = Vec::new();
     let mut throws = Vec::new();
     for child in pair.into_inner() {
         match child.as_rule() {
             Rule::sig_input => {
-                if let Some(ty) = child.into_inner().find(|p| p.as_rule() == Rule::type_ref) {
-                    input = Some(parse_type_ref(ty)?);
+                for in_child in child.into_inner() {
+                    match in_child.as_rule() {
+                        Rule::kw_mut => input_mut = true,
+                        Rule::type_ref => input = Some(parse_type_ref(in_child)?),
+                        _ => {}
+                    }
                 }
             }
             Rule::throws_clause => throws = parse_throws_clause(child)?,
@@ -2036,9 +2062,15 @@ fn parse_executable_signature(
         }
     }
     let input = input.unwrap_or(TypeRef::Scalar(ScalarKind::Any));
+    if input_mut && matches!(input, TypeRef::Ref(_)) {
+        return Err(GraphemeError::type_error(
+            "error[invalid_signature]: cannot combine 'mut' and 'ref' on receiver; use 'on mut Self' or 'on ref Self'".to_string(),
+        ));
+    }
     Ok((
         ExecutableSignature {
             input,
+            input_mut,
             output,
             return_on,
         },
@@ -3333,6 +3365,7 @@ fn parse_let_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeErr
 fn parse_assign_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
     let mut target = None;
     let mut fields = Vec::new();
+    let mut op = None;
     let mut expr = None;
     for child in pair.into_inner() {
         match child.as_rule() {
@@ -3341,15 +3374,38 @@ fn parse_assign_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, Grapheme
                 target = parts.next().map(|p| p.as_str().to_string());
                 fields = parts.map(|p| p.as_str().to_string()).collect();
             }
+            Rule::assign_op => {
+                op = match child.as_str() {
+                    "+=" => Some(BinaryOp::Add),
+                    "-=" => Some(BinaryOp::Sub),
+                    "*=" => Some(BinaryOp::Mul),
+                    "/=" => Some(BinaryOp::Div),
+                    _ => None,
+                };
+            }
             Rule::stmt_expr => expr = Some(parse_stmt_expr(child)?),
             _ => {}
         }
     }
+    let target = target.ok_or_else(|| GraphemeError::parse_error("assignment is missing a target"))?;
+    let rhs = expr
+        .ok_or_else(|| GraphemeError::parse_error("assignment is missing a value expression"))?;
+    let final_expr = if let Some(bin_op) = op {
+        let mut lhs = SExpr::Name(target.clone());
+        for f in &fields {
+            lhs = SExpr::Field {
+                base: Box::new(lhs),
+                field: f.clone(),
+            };
+        }
+        SExpr::Binary(bin_op, Box::new(lhs), Box::new(rhs))
+    } else {
+        rhs
+    };
     Ok(Stmt::Assign {
-        target: target.ok_or_else(|| GraphemeError::parse_error("assignment is missing a target"))?,
+        target,
         fields,
-        expr: expr
-            .ok_or_else(|| GraphemeError::parse_error("assignment is missing a value expression"))?,
+        expr: final_expr,
         span,
     })
 }
@@ -3969,17 +4025,28 @@ fn parse_stmt_path(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
                     variant,
                 }),
                 (Some(args), None) => {
-                    if args.iter().any(|(n, _)| n.is_some()) {
+                    let any_named = args.iter().any(|(n, _)| n.is_some());
+                    let any_pos = args.iter().any(|(n, _)| n.is_none());
+                    if any_named && any_pos {
                         return Err(GraphemeError::parse_error(format!(
-                            "variant constructor '{enum_name}::{variant}(...)' requires positional arguments"
+                            "call '{enum_name}::{variant}(...)' cannot mix named and positional arguments"
                         )));
                     }
-                    Ok(SExpr::VariantTuple {
-                        enum_name,
-                        type_args,
-                        variant,
-                        args: args.into_iter().map(|(_, e)| e).collect(),
-                    })
+                    if any_named {
+                        Ok(SExpr::Call {
+                            module: None,
+                            name: format!("{enum_name}::{variant}"),
+                            type_args,
+                            args: args.into_iter().map(|(n, e)| (n.unwrap(), e)).collect(),
+                        })
+                    } else {
+                        Ok(SExpr::VariantTuple {
+                            enum_name,
+                            type_args,
+                            variant,
+                            args: args.into_iter().map(|(_, e)| e).collect(),
+                        })
+                    }
                 }
                 (None, Some(fields)) => Ok(SExpr::Struct {
                     name: format!("{enum_name}::{variant}"),
@@ -4897,6 +4964,276 @@ fn parse_proof_clause(pair: Pair<Rule>) -> Result<ProofClause, GraphemeError> {
         Rule::proof_all_transitions_valid_clause => Ok(ProofClause::AllTransitionsValid { span }),
         other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
     }
+}
+
+fn parse_sign_attr(pair: Pair<Rule>) -> Result<Vec<SignAttr>, GraphemeError> {
+    let mut attrs = Vec::new();
+    for item in pair.into_inner() {
+        if item.as_rule() != Rule::sign_attr_item {
+            continue;
+        }
+        let mut inner = item.into_inner();
+        let contract = inner
+            .next()
+            .ok_or_else(|| GraphemeError::parse_error("@sign item missing contract name"))?
+            .as_str()
+            .to_string();
+        let mut config = Vec::new();
+        if let Some(obj) = inner.next()
+            && obj.as_rule() == Rule::object_value
+        {
+            for field in obj.into_inner() {
+                if field.as_rule() == Rule::object_field {
+                    let mut fi = field.into_inner();
+                    let k = fi.next().unwrap().as_str().to_string();
+                    let v = parse_value(fi.next().unwrap())?;
+                    config.push((k, v));
+                }
+            }
+        }
+        attrs.push(SignAttr { contract, config });
+    }
+    Ok(attrs)
+}
+
+fn parse_contract_ref(pair: Pair<Rule>) -> Result<ContractRef, GraphemeError> {
+    let mut inner = pair.into_inner();
+    let name = inner
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("contract reference missing name"))?
+        .as_str()
+        .to_string();
+    let args = match inner.next() {
+        Some(ta) if ta.as_rule() == Rule::type_args => parse_type_args(ta)?,
+        _ => Vec::new(),
+    };
+    Ok(ContractRef { name, args })
+}
+
+fn parse_contract_method_def(pair: Pair<Rule>) -> Result<ContractMethodDef, GraphemeError> {
+    let mut kind = OpKind::Query;
+    let mut name = None;
+    let mut type_params = Vec::new();
+    let mut variables = Vec::new();
+    let mut signature = None;
+    let mut throws = Vec::new();
+    let mut directives = Vec::new();
+    let mut body = None;
+
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::contract_method_kind => {
+                kind = if child.as_str() == "mutation" {
+                    OpKind::Mutation
+                } else {
+                    OpKind::Query
+                };
+            }
+            Rule::ident => name = Some(child.as_str().to_string()),
+            Rule::type_params => type_params = parse_type_params(child)?,
+            Rule::variable_defs => {
+                variables = child
+                    .into_inner()
+                    .filter(|p| p.as_rule() == Rule::op_param)
+                    .map(parse_op_param)
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+            Rule::executable_signature => {
+                let (sig, sig_throws) = parse_executable_signature(child)?;
+                signature = Some(sig);
+                throws.extend(sig_throws);
+            }
+            Rule::throws_clause => throws.extend(parse_throws_clause(child)?),
+            Rule::directive => directives.push(parse_directive(child)?),
+            Rule::contract_method_body => {
+                let mut stmts = Vec::new();
+                for inner in child.into_inner() {
+                    if inner.as_rule() == Rule::stmt_list {
+                        stmts = parse_stmt_list(inner)?;
+                    }
+                }
+                body = Some(stmts);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ContractMethodDef {
+        kind,
+        name: name.ok_or_else(|| GraphemeError::parse_error("contract method missing name"))?,
+        type_params,
+        variables,
+        signature,
+        throws,
+        directives,
+        body,
+    })
+}
+
+fn parse_contract_proof_clause(pair: Pair<Rule>) -> Result<ContractProofClause, GraphemeError> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("empty contract proof clause"))?;
+    let span = source_pos(&inner);
+    match inner.as_rule() {
+        Rule::contract_proof_pure => {
+            let target_method = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::contract_proof_target)
+                .map(|p| p.as_str().to_string());
+            Ok(ContractProofClause {
+                target_method,
+                clause: ProofClause::Pure { span },
+            })
+        }
+        Rule::contract_proof_never_throws => {
+            let target_method = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::contract_proof_target)
+                .map(|p| p.as_str().to_string());
+            Ok(ContractProofClause {
+                target_method,
+                clause: ProofClause::NeverThrows { span },
+            })
+        }
+        Rule::contract_proof_terminates => {
+            let target_method = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::contract_proof_target)
+                .map(|p| p.as_str().to_string());
+            Ok(ContractProofClause {
+                target_method,
+                clause: ProofClause::Terminates { span },
+            })
+        }
+        Rule::contract_proof_forbids => {
+            let mut caps = Vec::new();
+            let mut target_method = None;
+            for child in inner.into_inner() {
+                match child.as_rule() {
+                    Rule::cap_ref => caps.push(parse_cap_ref(child)?),
+                    Rule::ident => target_method = Some(child.as_str().to_string()),
+                    _ => {}
+                }
+            }
+            Ok(ContractProofClause {
+                target_method,
+                clause: ProofClause::Forbids { caps, span },
+            })
+        }
+        Rule::contract_proof_allows_only => {
+            let mut caps = Vec::new();
+            let mut target_method = None;
+            for child in inner.into_inner() {
+                match child.as_rule() {
+                    Rule::cap_ref => caps.push(parse_cap_ref(child)?),
+                    Rule::ident => target_method = Some(child.as_str().to_string()),
+                    _ => {}
+                }
+            }
+            Ok(ContractProofClause {
+                target_method,
+                clause: ProofClause::AllowsOnly { caps, span },
+            })
+        }
+        Rule::proof_clause => Ok(ContractProofClause {
+            target_method: None,
+            clause: parse_proof_clause(inner)?,
+        }),
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_contract_def(pair: Pair<Rule>) -> Result<ContractDef, GraphemeError> {
+    let mut name = None;
+    let mut type_params = Vec::new();
+    let mut super_contracts = Vec::new();
+    let mut methods = Vec::new();
+    let mut proof_clauses = Vec::new();
+
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::ident => name = Some(child.as_str().to_string()),
+            Rule::type_params => type_params = parse_type_params(child)?,
+            Rule::contract_super_list => {
+                for sc in child.into_inner() {
+                    if sc.as_rule() == Rule::contract_ref {
+                        super_contracts.push(parse_contract_ref(sc)?);
+                    }
+                }
+            }
+            Rule::contract_method_def => methods.push(parse_contract_method_def(child)?),
+            Rule::contract_proof_block => {
+                for pc in child.into_inner() {
+                    if pc.as_rule() == Rule::contract_proof_clause {
+                        proof_clauses.push(parse_contract_proof_clause(pc)?);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ContractDef {
+        name: name.ok_or_else(|| GraphemeError::parse_error("contract missing name"))?,
+        type_params,
+        super_contracts,
+        methods,
+        proof_clauses,
+    })
+}
+
+fn parse_sign_def(pair: Pair<Rule>) -> Result<SignDef, GraphemeError> {
+    let mut type_params = Vec::new();
+    let mut contract = None;
+    let mut target = None;
+    let mut methods = Vec::new();
+
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::type_params => type_params = parse_type_params(child)?,
+            Rule::contract_ref => contract = Some(parse_contract_ref(child)?),
+            Rule::type_ref => target = Some(parse_type_ref(child)?),
+            Rule::contract_method_def => methods.push(parse_contract_method_def(child)?),
+            _ => {}
+        }
+    }
+
+    let contract =
+        contract.ok_or_else(|| GraphemeError::parse_error("sign block missing contract"))?;
+    let target = target.ok_or_else(|| GraphemeError::parse_error("sign block missing target"))?;
+    Ok(SignDef {
+        type_params,
+        contracts: vec![contract],
+        target,
+        methods,
+    })
+}
+
+fn parse_on_def(pair: Pair<Rule>) -> Result<SignDef, GraphemeError> {
+    let mut type_params = Vec::new();
+    let mut target = None;
+    let mut contracts = Vec::new();
+    let mut methods = Vec::new();
+
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::type_params => type_params = parse_type_params(child)?,
+            Rule::type_ref => target = Some(parse_type_ref(child)?),
+            Rule::contract_ref => contracts.push(parse_contract_ref(child)?),
+            Rule::contract_method_def => methods.push(parse_contract_method_def(child)?),
+            _ => {}
+        }
+    }
+
+    let target = target.ok_or_else(|| GraphemeError::parse_error("on block missing target"))?;
+    Ok(SignDef {
+        type_params,
+        contracts,
+        target,
+        methods,
+    })
 }
 
 fn parse_proof_expr(pair: Pair<Rule>) -> Result<ProofExpr, GraphemeError> {

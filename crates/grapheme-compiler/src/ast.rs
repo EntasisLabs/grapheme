@@ -200,8 +200,8 @@ pub struct Directive {
 
 // ── Type System ───────────────────────────────────────────────
 
-/// Built-in structural type bounds for RFC-0010 Generics v1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// Built-in structural type bounds (RFC-0010) and user contract bounds (RFC-0011).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TypeBound {
     /// Structural equality (`==`, `!=`).
     Eq,
@@ -209,6 +209,12 @@ pub enum TypeBound {
     Ord,
     /// Deterministic map key / set element keyability (implies `Eq` and `Ord`).
     Key,
+    /// User-defined or standard behavioral contract bound (`Cursor`, `Display`, `Into<String>`).
+    Contract {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<TypeRef>,
+    },
 }
 
 impl TypeBound {
@@ -221,16 +227,26 @@ impl TypeBound {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn from_contract_or_builtin(name: String, args: Vec<TypeRef>) -> Self {
+        if args.is_empty()
+            && let Some(builtin) = Self::from_name(&name)
+        {
+            return builtin;
+        }
+        Self::Contract { name, args }
+    }
+
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Eq => "Eq",
             Self::Ord => "Ord",
             Self::Key => "Key",
+            Self::Contract { name, .. } => name.as_str(),
         }
     }
 }
 
-/// Generic type parameter declaration: `T` or `T: Eq + Ord` (RFC-0010).
+/// Generic type parameter declaration: `T` or `T: Eq + Ord + Cursor` (RFC-0010 / RFC-0011).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TypeParam {
     pub name: String,
@@ -238,7 +254,7 @@ pub struct TypeParam {
     pub bounds: Vec<TypeBound>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TypeRef {
     Named(String),
     /// Parameterized user generic type application: `Spanned<Expr>`, `Result<Int, String>` (RFC-0010).
@@ -255,7 +271,7 @@ pub enum TypeRef {
     Scalar(ScalarKind),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScalarKind {
     String,
     Int,
@@ -294,11 +310,21 @@ pub struct StructFieldDef {
     pub optional: bool,
 }
 
+/// Compile-time contract derivation entry in `@sign(Debug, Display { field: "pos" })` (RFC-0011).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SignAttr {
+    pub contract: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config: Vec<(String, Value)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructDef {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_params: Vec<TypeParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_attrs: Vec<SignAttr>,
     pub fields: Vec<StructFieldDef>,
     /// True for `ref struct Name { ... }` (RFC-0009 scoped zero-copy view).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -510,6 +536,8 @@ pub struct EnumDef {
     pub name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub type_params: Vec<TypeParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sign_attrs: Vec<SignAttr>,
     pub members: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<EnumVariantDef>,
@@ -543,6 +571,9 @@ pub struct StateMachineDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutableSignature {
     pub input: TypeRef,
+    /// True when the receiver was written `on mut Type` (RFC-0011).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_mut: bool,
     pub output: Option<TypeRef>,
     /// RFC-0009 `on param | ...` provenance anchors for returned references / `ref struct`s.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1348,6 +1379,71 @@ pub struct SubscriptionDef {
     pub statements: Vec<Stmt>,
 }
 
+// ── Contracts & Signs (RFC-0011) ─────────────────────────────
+
+/// Reference to a contract with optional type arguments (`Display`, `Into<String>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ContractRef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<TypeRef>,
+}
+
+/// A proof obligation inside `contract C { proof { ... } }`.
+/// When `target_method` is `None`, the clause applies to all methods of the contract.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractProofClause {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_method: Option<String>,
+    pub clause: ProofClause,
+}
+
+/// Method declaration inside a `contract`, `sign`, or `on` block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractMethodDef {
+    pub kind: OpKind,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<VariableDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<ExecutableSignature>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<TypeRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directives: Vec<Directive>,
+    /// `None` for required contract signatures; `Some(stmts)` for default bodies or implementations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Vec<Stmt>>,
+}
+
+/// `contract Name<Params>: Super1 + Super2 { methods... proof { ... }? }`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContractDef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub super_contracts: Vec<ContractRef>,
+    pub methods: Vec<ContractMethodDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proof_clauses: Vec<ContractProofClause>,
+}
+
+/// `sign<Params> Contract for Target { ... }`, `on<Params> Target { ... }`,
+/// or `on<Params> Target sign C1, C2 { ... }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignDef {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
+    /// Empty for inherent `on Target { ... }` blocks; 1 for `sign C for T`; 1+ for `on T sign C1, C2`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contracts: Vec<ContractRef>,
+    pub target: TypeRef,
+    pub methods: Vec<ContractMethodDef>,
+}
+
 // ── Program Root ──────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1361,6 +1457,8 @@ pub enum Definition {
     Subscription(SubscriptionDef),
     Test(TestDef),
     Proof(ProofDef),
+    Contract(ContractDef),
+    Sign(SignDef),
     Struct(StructDef),
     Error(ErrorDef),
     Enum(EnumDef),
