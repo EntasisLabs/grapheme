@@ -669,7 +669,7 @@ impl<'a> OwnershipChecker<'a> {
 
     fn eval_expr(&mut self, expr: &SExpr) -> Result<Vec<BorrowEdge>, GraphemeError> {
         match expr {
-            SExpr::Value(_) => Ok(Vec::new()),
+            SExpr::Value(_) | SExpr::VariantUnit { .. } => Ok(Vec::new()),
             SExpr::Name(name) => {
                 if self.flow.states.contains_key(name) {
                     self.require_owned(name, "use")?;
@@ -766,7 +766,9 @@ impl<'a> OwnershipChecker<'a> {
                 // Directly evaluated only inside eval_call; fallback evaluates inner.
                 self.eval_expr(inner)
             }
-            SExpr::Call { module, name, args } => {
+            SExpr::Call {
+                module, name, args, ..
+            } => {
                 self.eval_call(module.as_deref(), name, args)
             }
             SExpr::Struct { fields, .. } => {
@@ -1147,7 +1149,7 @@ fn collect_stmt_refs(stmt: &Stmt, out: &mut HashSet<String>) {
 
 fn collect_expr_refs(expr: &SExpr, out: &mut HashSet<String>) {
     match expr {
-        SExpr::Value(_) => {}
+        SExpr::Value(_) | SExpr::VariantUnit { .. } => {}
         SExpr::Name(name) => {
             out.insert(name.clone());
         }

@@ -40,6 +40,11 @@ pub enum Type {
     Ref(Box<Type>),
     /// Named user or built-in type (struct, enum, error, store).
     Named(String),
+    /// Parameterized user generic type application: `Spanned<Expr>`, `Result<Int, String>` (RFC-0010).
+    Generic {
+        name: String,
+        args: Vec<Type>,
+    },
 }
 
 impl Type {
@@ -72,6 +77,10 @@ impl Type {
                 ScalarKind::Json => Type::Json,
             },
             TypeRef::Named(name) => Type::Named(name.clone()),
+            TypeRef::Generic { name, args } => Type::Generic {
+                name: name.clone(),
+                args: args.iter().map(Type::from_type_ref).collect(),
+            },
             TypeRef::List(inner) => Type::List(Box::new(Type::from_type_ref(inner))),
             TypeRef::Map(k, v) => Type::Map(
                 Box::new(Type::from_type_ref(k)),
@@ -81,6 +90,32 @@ impl Type {
             TypeRef::Tuple(elems) => Type::Tuple(elems.iter().map(Type::from_type_ref).collect()),
             TypeRef::Optional(inner) => Type::optional(Type::from_type_ref(inner)),
             TypeRef::Ref(inner) => Type::Ref(Box::new(Type::from_type_ref(inner))),
+        }
+    }
+
+    /// Convert a resolved [`Type`] back into an AST [`TypeRef`] (used during monomorphization).
+    pub fn to_type_ref(&self) -> TypeRef {
+        match self {
+            Type::Int => TypeRef::Scalar(ScalarKind::Int),
+            Type::Float => TypeRef::Scalar(ScalarKind::Float),
+            Type::Bool => TypeRef::Scalar(ScalarKind::Bool),
+            Type::String => TypeRef::Scalar(ScalarKind::String),
+            Type::Char => TypeRef::Scalar(ScalarKind::Char),
+            Type::Bytes => TypeRef::Scalar(ScalarKind::Bytes),
+            Type::None | Type::Never => TypeRef::Scalar(ScalarKind::None),
+            Type::Any => TypeRef::Scalar(ScalarKind::Any),
+            Type::Json => TypeRef::Scalar(ScalarKind::Json),
+            Type::Optional(inner) => TypeRef::Optional(Box::new(inner.to_type_ref())),
+            Type::List(inner) => TypeRef::List(Box::new(inner.to_type_ref())),
+            Type::Map(k, v) => TypeRef::Map(Box::new(k.to_type_ref()), Box::new(v.to_type_ref())),
+            Type::Set(elem) => TypeRef::Set(Box::new(elem.to_type_ref())),
+            Type::Tuple(elems) => TypeRef::Tuple(elems.iter().map(Type::to_type_ref).collect()),
+            Type::Ref(inner) => TypeRef::Ref(Box::new(inner.to_type_ref())),
+            Type::Named(name) => TypeRef::Named(name.clone()),
+            Type::Generic { name, args } => TypeRef::Generic {
+                name: name.clone(),
+                args: args.iter().map(Type::to_type_ref).collect(),
+            },
         }
     }
 
@@ -142,6 +177,9 @@ impl Type {
         match self {
             Type::Ref(_) => true,
             Type::Named(name) => is_ref_struct(name),
+            Type::Generic { name, args } => {
+                is_ref_struct(name) || args.iter().any(|a| a.contains_ref(is_ref_struct))
+            }
             Type::Optional(inner) | Type::List(inner) | Type::Set(inner) => {
                 inner.contains_ref(is_ref_struct)
             }
@@ -181,6 +219,16 @@ impl fmt::Display for Type {
             }
             Type::Ref(inner) => write!(f, "ref {inner}"),
             Type::Named(name) => f.write_str(name),
+            Type::Generic { name, args } => {
+                write!(f, "{name}<")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(">")
+            }
         }
     }
 }
@@ -237,6 +285,12 @@ pub fn validate_keyability(ty: &Type, is_unit_enum: &impl Fn(&str) -> bool) -> R
             }
             Ok(())
         }
+        Type::Generic { args, .. } => {
+            for arg in args {
+                validate_keyability(arg, is_unit_enum)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -275,6 +329,11 @@ pub fn is_assignable(got: &Type, expected: &Type) -> bool {
         (Type::Tuple(g), Type::Tuple(e)) => {
             g.len() == e.len() && g.iter().zip(e.iter()).all(|(gi, ei)| is_assignable(gi, ei))
         }
+        (Type::Generic { name: gn, args: ga }, Type::Generic { name: en, args: ea }) => {
+            gn == en
+                && ga.len() == ea.len()
+                && ga.iter().zip(ea.iter()).all(|(gi, ei)| is_assignable(gi, ei))
+        }
         (left, right) => left == right,
     }
 }
@@ -307,6 +366,18 @@ pub fn merge_branch_types(left: &Type, right: &Type) -> Type {
                 .map(|(ai, bi)| merge_branch_types(ai, bi))
                 .collect(),
         ),
+        (Type::Generic { name: an, args: aa }, Type::Generic { name: bn, args: ba })
+            if an == bn && aa.len() == ba.len() =>
+        {
+            Type::Generic {
+                name: an.clone(),
+                args: aa
+                    .iter()
+                    .zip(ba.iter())
+                    .map(|(ai, bi)| merge_branch_types(ai, bi))
+                    .collect(),
+            }
+        }
         (a, b) if a == b => a.clone(),
         _ => Type::Any,
     }

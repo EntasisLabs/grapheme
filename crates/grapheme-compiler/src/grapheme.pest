@@ -153,14 +153,21 @@ kw_move  = @{ "move" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_ref   = @{ "ref" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_while = @{ "while" ~ !(ASCII_ALPHANUMERIC | "_") }
 
-type_ref = { kw_ref? ~ (scalar_type | map_type | set_type | list_type | tuple_type | qualified_ident) ~ (type_opt | type_removed_bang)* }
+type_bound = { ident }
+type_bound_list = { type_bound ~ ("+" ~ type_bound)* }
+type_param = { ident ~ (":" ~ type_bound_list)? }
+type_params = { "<" ~ type_param ~ ("," ~ type_param)* ~ ","? ~ ">" }
+type_args = { "<" ~ type_ref ~ ("," ~ type_ref)* ~ ","? ~ ">" }
+generic_named_type = { qualified_ident ~ type_args }
+
+type_ref = { kw_ref? ~ (scalar_type | map_type | set_type | list_type | tuple_type | generic_named_type | qualified_ident) ~ (type_opt | type_removed_bang)* }
 
 field_def = { ident ~ ":" ~ type_ref ~ directive* }
 
 struct_field_def = { ident ~ "?"? ~ ":" ~ type_ref }
 
 struct_def = {
-    kw_ref? ~ "struct" ~ ident ~ "{"
+    kw_ref? ~ "struct" ~ ident ~ type_params? ~ "{"
     ~ struct_field_def ~ (","? ~ struct_field_def)* ~ ","?
     ~ "}"
 }
@@ -170,7 +177,7 @@ enum_variant_record = { "{" ~ struct_field_def ~ (","? ~ struct_field_def)* ~ ",
 enum_variant        = { ident ~ (enum_variant_tuple | enum_variant_record)? }
 
 enum_def = {
-    "enum" ~ ident ~ "{" ~ enum_variant ~ ("," ~ enum_variant)* ~ ","? ~ "}"
+    "enum" ~ ident ~ type_params? ~ "{" ~ enum_variant ~ ("," ~ enum_variant)* ~ ","? ~ "}"
 }
 
 state_terminal_def = { "terminal" ~ ident }
@@ -575,7 +582,10 @@ stmt_field_list = { (stmt_named ~ ("," ~ stmt_named)*)? ~ ","? }
 stmt_named = { ident ~ ":" ~ stmt_expr }
 
 // Head of a name/call/struct/variant literal; trailing `.field`, `.0`, `.method(...)`, and `?` are parsed by `stmt_postfix`.
-stmt_path = { qualified_ident ~ (stmt_call_args | stmt_brace)? }
+// `<T, ...>` in expression position is only accepted when followed by `::Variant`, `(...)`, or `{...}` so `<` comparisons stay unambiguous.
+stmt_generic_variant = { qualified_ident ~ type_args ~ "::" ~ ident ~ (stmt_call_args | stmt_brace)? }
+stmt_generic_app     = { qualified_ident ~ type_args ~ (stmt_call_args | stmt_brace) }
+stmt_path            = { stmt_generic_variant | stmt_generic_app | qualified_ident ~ (stmt_call_args | stmt_brace)? }
 
 stmt_args = { "(" ~ stmt_field_list ~ ")" }
 
@@ -604,9 +614,10 @@ stmt_block = { "{" ~ (stmt ~ ";"?)* ~ "}" }
 
 match_wildcard       = @{ "_" ~ !(ASCII_ALPHANUMERIC | "_") }
 match_record_field   = { ident ~ (":" ~ ident)? }
-match_variant_tuple  = { variant_path ~ "(" ~ ident ~ ("," ~ ident)* ~ ","? ~ ")" }
-match_variant_record = { variant_path ~ "{" ~ (match_record_field ~ ("," ~ match_record_field)* ~ ","?)? ~ "}" }
-match_variant_unit   = { variant_path }
+match_variant_path   = { ident ~ type_args? ~ "::" ~ ident }
+match_variant_tuple  = { match_variant_path ~ "(" ~ ident ~ ("," ~ ident)* ~ ","? ~ ")" }
+match_variant_record = { match_variant_path ~ "{" ~ (match_record_field ~ ("," ~ match_record_field)* ~ ","?)? ~ "}" }
+match_variant_unit   = { match_variant_path }
 
 match_pattern = {
     match_wildcard
@@ -699,13 +710,13 @@ expr_body = { value }
 // can look like legacy `field_call` steps with selection sets. A body that
 // starts that way is the statement form.
 query_def = {
-    "query" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
+    "query" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
     ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
     ~ "}"
 }
 
 mutation_def = {
-    "mutation" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
+    "mutation" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
     ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
@@ -713,21 +724,21 @@ mutation_def = {
 // Store-bound effect workflow (RFC-0007 Part F). Same shape as mutation; bodies
 // may call capabilities. Declared `on Store` (enforced in lowering).
 task_def = {
-    "task" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
+    "task" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
     ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
 // Iterators: reusable named executable pipelines (like functions)
 iterator_def = {
-    "iterator" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
+    "iterator" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
     ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
 // Node alias: semantic equivalent of iterator
 node_def = {
-    "node" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
+    "node" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
     ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
@@ -741,7 +752,7 @@ fragment_def = {
 
 // Subscription: event-driven / reactive loop
 subscription_def = {
-    "subscription" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
+    "subscription" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
     ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
@@ -801,12 +812,12 @@ test_stmt_kw = _{ kw_mock | kw_deny | kw_given | kw_let | kw_run | kw_assert | k
 test_named_arg = { ident ~ ":" ~ test_expr }
 test_arg_list = { "(" ~ (test_named_arg ~ ("," ~ test_named_arg)* ~ ","?)? ~ ")" }
 test_run_target = { !test_stmt_kw ~ qualified_ident }
-test_run_call = { kw_run ~ test_run_target? ~ test_arg_list? }
+test_run_call = { kw_run ~ (test_run_target ~ type_args?)? ~ test_arg_list? }
 test_called_expr = { kw_called ~ "(" ~ cap_ref ~ ")" }
 test_refused_expr = { kw_refused ~ "(" ~ qualified_ident ~ test_arg_list? ~ ")" }
 test_fails_expr = { kw_fails ~ test_run_call }
 test_throws_expr = { kw_throws ~ (!kw_run ~ qualified_ident)? ~ test_run_call }
-test_struct_lit = { qualified_ident ~ test_object }
+test_struct_lit = { qualified_ident ~ type_args? ~ test_object }
 
 test_expr = { test_if_expr | test_coalesce_expr }
 test_if_expr = { kw_if ~ test_expr ~ kw_then ~ test_expr ~ kw_else ~ test_expr }
@@ -821,8 +832,9 @@ test_method_args = { "(" ~ (test_expr ~ ("," ~ test_expr)* ~ ","?)? ~ ")" }
 test_method_call = { "." ~ ident ~ test_method_args }
 test_tuple_index = @{ "." ~ ASCII_DIGIT+ }
 test_postfix = { test_primary ~ (test_method_call | test_tuple_index)* }
-test_variant_tuple = { variant_path ~ "(" ~ (test_expr ~ ("," ~ test_expr)* ~ ","?)? ~ ")" }
-test_variant_record = { variant_path ~ "{" ~ (test_object_field ~ ("," ~ test_object_field)* ~ ","?)? ~ "}" }
+test_variant_path = { ident ~ type_args? ~ "::" ~ ident }
+test_variant_tuple = { test_variant_path ~ "(" ~ (test_expr ~ ("," ~ test_expr)* ~ ","?)? ~ ")" }
+test_variant_record = { test_variant_path ~ "{" ~ (test_object_field ~ ("," ~ test_object_field)* ~ ","?)? ~ "}" }
 test_tuple_lit = { "(" ~ test_expr ~ "," ~ test_expr ~ ("," ~ test_expr)* ~ ","? ~ ")" }
 test_primary = _{
     test_called_expr

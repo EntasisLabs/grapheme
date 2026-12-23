@@ -39,6 +39,7 @@ pub(crate) fn bind_stores(
     for store in &stores {
         struct_defs.push(HirStructDef {
             name: store.name.clone(),
+            type_params: Vec::new(),
             fields: store
                 .fields
                 .iter()

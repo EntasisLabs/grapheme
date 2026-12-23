@@ -106,7 +106,7 @@ impl ExprTypeContext<'_> {
             TypeRef::Named(name) if self.struct_field_types.contains_key(name) => {
                 Ty::Struct(name.clone())
             }
-            TypeRef::Named(..) => Ty::Unknown,
+            TypeRef::Named(..) | TypeRef::Generic { .. } => Ty::Unknown,
             TypeRef::List(inner) => Ty::List(Box::new(self.ty_of(inner))),
             TypeRef::Map(k, v) => Ty::Map(Box::new(self.ty_of(k)), Box::new(self.ty_of(v))),
             TypeRef::Set(elem) => Ty::Set(Box::new(self.ty_of(elem))),

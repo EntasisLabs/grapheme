@@ -1117,6 +1117,7 @@ impl<'a> StmtCfgBuilder<'a> {
                 module: None,
                 name,
                 args,
+                ..
             } => {
                 let anchor_slots = self.lower_call_args_and_anchors(name, args);
                 if !anchor_slots.is_empty() {
@@ -1241,7 +1242,7 @@ impl<'a> StmtCfgBuilder<'a> {
             return;
         }
         match expr {
-            SExpr::Value(_) | SExpr::Name(_) => {}
+            SExpr::Value(_) | SExpr::Name(_) | SExpr::VariantUnit { .. } => {}
             SExpr::Question(inner) => {
                 // Lower inner expression, then branch to an explicit Unwind cleanup block on error!
                 self.lower_expr_effects(inner);
@@ -1310,7 +1311,9 @@ impl<'a> StmtCfgBuilder<'a> {
                     self.lower_expr_effects(inner);
                 }
             }
-            SExpr::Call { module, name, args } => {
+            SExpr::Call {
+                module, name, args, ..
+            } => {
                 if module.is_none() {
                     let _ = self.lower_call_args_and_anchors(name, args);
                 } else {

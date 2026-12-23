@@ -776,6 +776,17 @@ fn verify_type_ref_known(
                 verify_type_ref_known(elem, known_type_names, imported_type_namespaces, context)?;
             }
         }
+        TypeRef::Generic { name, args } => {
+            if !known_type_names.contains(name) {
+                return Err(GraphemeError::type_error(format!(
+                    "{} references unknown generic type '{}'",
+                    context, name
+                )));
+            }
+            for arg in args {
+                verify_type_ref_known(arg, known_type_names, imported_type_namespaces, context)?;
+            }
+        }
         TypeRef::Scalar(_) => {}
     }
 
@@ -2005,6 +2016,7 @@ fn type_ref_to_arg_type(
                 Some(ArgType::Array)
             }
         }
+        TypeRef::Generic { .. } => Some(ArgType::Object),
         TypeRef::Named(name) => {
             if name.contains("::") || struct_fields_by_name.contains_key(name) {
                 Some(ArgType::Object)

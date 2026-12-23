@@ -943,6 +943,7 @@ impl TestCtx<'_> {
             TestExpr::Refused { action, args } => {
                 let call = TestRunCall {
                     target: Some(action.clone()),
+                    type_args: Vec::new(),
                     args: args.clone(),
                 };
                 match self.exec_run_call(&call)? {
@@ -1721,7 +1722,7 @@ fn eval_sexpr(
                 _ => Ok(CowValue::None),
             }
         }
-        SExpr::Struct { name, fields } => {
+        SExpr::Struct { name, fields, .. } => {
             let mut map = BTreeMap::new();
             if let Some((enum_name, variant)) = name.split_once("::")
                 && compilation
@@ -1783,6 +1784,25 @@ fn eval_sexpr(
                     slice.len()
                 ),
             })
+        }
+        SExpr::VariantUnit {
+            enum_name, variant, ..
+        } => {
+            if let Some(edef) = compilation
+                .hir
+                .enum_defs
+                .iter()
+                .find(|e| e.name == *enum_name)
+                && edef.is_unit_only()
+            {
+                return Ok(CowValue::String(CowString::new(variant.clone())));
+            }
+            let mut map = BTreeMap::new();
+            map.insert(
+                "$variant".to_string(),
+                CowValue::String(CowString::new(variant.clone())),
+            );
+            Ok(CowValue::Record(CowRecord::new(map)))
         }
         SExpr::VariantTuple { variant, args, .. } => {
             let mut vals = Vec::with_capacity(args.len());
@@ -1918,7 +1938,9 @@ fn eval_sexpr(
             }
         }
         SExpr::Question(inner) => eval_sexpr(inner, env, compilation, host),
-        SExpr::Call { module, name, args } => {
+        SExpr::Call {
+            module, name, args, ..
+        } => {
             if let Some(m) = module
                 && matches!(m.as_str(), "char" | "bytes" | "str")
             {
@@ -2807,29 +2829,42 @@ fn eval_binary_json(op: BinaryOp, l: &JsonValue, r: &JsonValue) -> Result<JsonVa
             _ => Err(format!("`%` expects numbers, got {l} and {r}")),
         },
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            if let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) {
-                Ok(JsonValue::Bool(match op {
-                    BinaryOp::Lt => a < b,
-                    BinaryOp::Le => a <= b,
-                    BinaryOp::Gt => a > b,
-                    BinaryOp::Ge => a >= b,
-                    _ => unreachable!(),
-                }))
-            } else if let (Some(a), Some(b)) = (l.as_str(), r.as_str()) {
-                Ok(JsonValue::Bool(match op {
-                    BinaryOp::Lt => a < b,
-                    BinaryOp::Le => a <= b,
-                    BinaryOp::Gt => a > b,
-                    BinaryOp::Ge => a >= b,
-                    _ => unreachable!(),
-                }))
-            } else {
-                Err(format!(
-                    "comparison expects numbers or strings/chars, got {l} and {r}"
-                ))
-            }
+            let ord = compare_ordered_json(l, r)?;
+            Ok(JsonValue::Bool(match op {
+                BinaryOp::Lt => ord.is_lt(),
+                BinaryOp::Le => ord.is_le(),
+                BinaryOp::Gt => ord.is_gt(),
+                BinaryOp::Ge => ord.is_ge(),
+                _ => unreachable!(),
+            }))
         }
     }
+}
+
+fn compare_ordered_json(l: &JsonValue, r: &JsonValue) -> Result<std::cmp::Ordering, String> {
+    if let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) {
+        return a
+            .partial_cmp(&b)
+            .ok_or_else(|| format!("cannot order NaN values: {l} and {r}"));
+    }
+    if let (Some(a), Some(b)) = (l.as_str(), r.as_str()) {
+        return Ok(a.cmp(b));
+    }
+    if let (Some(a), Some(b)) = (l.as_bool(), r.as_bool()) {
+        return Ok(a.cmp(&b));
+    }
+    if let (Some(a), Some(b)) = (l.as_array(), r.as_array()) {
+        for (x, y) in a.iter().zip(b.iter()) {
+            let c = compare_ordered_json(x, y)?;
+            if !c.is_eq() {
+                return Ok(c);
+            }
+        }
+        return Ok(a.len().cmp(&b.len()));
+    }
+    Err(format!(
+        "comparison expects ordered values (Int, Float, String, Char, Bool, or tuples), got {l} and {r}"
+    ))
 }
 
 fn json_eq(a: &JsonValue, b: &JsonValue) -> bool {

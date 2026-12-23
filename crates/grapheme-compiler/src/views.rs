@@ -2047,6 +2047,12 @@ impl Ctx<'_> {
             TypeRef::List(inner) | TypeRef::Optional(inner) | TypeRef::Ref(inner) => {
                 self.require_known_type(inner, what)
             }
+            TypeRef::Generic { args, .. } => {
+                for arg in args {
+                    self.require_known_type(arg, what)?;
+                }
+                Ok(())
+            }
             TypeRef::Tuple(elems) => {
                 for elem in elems {
                     self.require_known_type(elem, what)?;
