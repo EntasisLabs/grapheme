@@ -1,6 +1,6 @@
 # RFC-0013: Self-Hosted Grapheme Compiler (Bootstrap Roadmap & Milestone 1 Lexer)
 
-- **Status:** Active (Milestone 1 merged; Milestone 2 merged; Milestone 3 in progress)
+- **Status:** Completed (Stage 0 -> Stage 1 -> Stage 2 -> Stage 3 fixed-point self-compilation verified)
 - **Depends on:** RFC-0008 (Core Data Types & `None`/`Optional`), RFC-0009 (Ownership, Borrowing & CFG MIR), RFC-0010 (Parametric Generics v1), RFC-0011 (Contracts, `sign`, `on` Blocks & Proofs), RFC-0012 (Loops, `@max(n)`, `break`/`continue` & Match Ergonomics)
 
 ## 1. Motivation
@@ -13,7 +13,7 @@ With RFC-0008 through RFC-0012 merged on `main`, Grapheme has every core languag
 - Behavioral `contract`s, `sign`/`on` blocks, `@sign(...)` derives, and contract `proof`s
 - Bounded `for` loops, `loop`/`while` with `@max(n)`, `break`/`continue`, scalar literal + OR `match` patterns, `String.slice_chars`, and `proof { terminates }`
 
-Rather than building a speculative backend before dogfooding the language on real compiler code, we start writing the self-hosted compiler frontend **now** under `compiler/`, differential-testing every milestone against the Stage 0 Rust compiler (`crates/grapheme-compiler`). Every language, stdlib, or module-linking rough edge exposed by dogfooding gets fixed cleanly at the source.
+Rather than building a speculative backend before dogfooding the language on real compiler code, we wrote the entire self-hosted compiler under `compiler/` + `runtime/`, differential-testing every milestone against the Stage 0 Rust compiler (`crates/grapheme-compiler`) and finishing with a byte-for-byte 3-stage fixed-point bootstrap.
 
 ## 2. Bootstrap Stages
 
@@ -22,9 +22,9 @@ Rather than building a speculative backend before dogfooding the language on rea
 | **Stage 0** | Existing Rust compiler (`crates/grapheme-compiler`) + SDK statement evaluator (`crates/grapheme-sdk`) | Compiles, verifies (`mir_verify` + `proofs`), and executes multi-file `.gr` compiler modules |
 | **Stage 1 / M1 (merged — PR #107)** | Self-hosted **Lexer** in Grapheme (`compiler/span.gr`, `compiler/token.gr`, `compiler/lexer.gr`) | Tokenizes 100% of Grapheme lexical syntax; self-tokenizes `compiler/*.gr` with 0 errors and exact byte/char span round-trip fidelity; passes `proof { pure; forbids net, fs; terminates }` |
 | **Stage 1 / M2 (merged — PR #108)** | Self-hosted **AST & Parser** in Grapheme (`compiler/ast.gr`, `compiler/parser.gr`) | Recursive-descent + Pratt expression parser with full recursive structural AST equivalence (8,857 verified AST nodes) against Stage 0 Rust |
-| **Stage 1 / M3 (this PR)** | Self-hosted **Type Checker, Ownership Checker & CFG MIR Lowering** (`compiler/types.gr`, `compiler/check.gr`, `compiler/ownership.gr`, `compiler/mir.gr`) | Compiles all 9 `compiler/*.gr` modules end-to-end into `grapheme-artifact` CFG MIR JSON directly accepted by `mir_verify::verify_function` |
-| **Stage 1.5 (Backend)** | Executable Statement-Body CFG MIR Backend (Cranelift native or WASM codegen + COW runtime ABI) | Compiles verified CFG MIR + `LayoutEngine` directly to executable binary/WASM (`stage1` compiler binary) |
-| **Stage 2 (Bootstrap)** | Fixed-Point Self-Compilation | `stage1` compiles `compiler/*.gr` -> `stage2`; `stage2` compiles `compiler/*.gr` -> `stage3`; `stage2 == stage3` |
+| **Stage 1 / M3 (merged — PR #109)** | Self-hosted **Type Checker, Ownership Checker & CFG MIR Lowering** (`compiler/types.gr`, `compiler/check.gr`, `compiler/ownership.gr`, `compiler/mir.gr`) | Compiles all `compiler/*.gr` modules end-to-end into `grapheme-artifact` CFG MIR JSON directly accepted by `mir_verify::verify_function` |
+| **Stage 1.5 (this PR)** | Self-hosted **Native C99 Codegen Backend & COW Runtime** (`compiler/codegen.gr`, `runtime/grapheme_rt.h`, `runtime/grapheme_rt.c`) | Compiles Grapheme programs (including all 10 `compiler/*.gr` modules) into warning-free `-std=c99 -O2 -Wall -Wextra -Werror` native ELF binaries with physical COW Lists/Maps/Sets/Structs/Strings |
+| **Stage 2 (this PR)** | **Fixed-Point Self-Compilation** (`crates/grapheme-sdk/tests/self_hosted_bootstrap.rs`, `scripts/bootstrap-self-hosted.sh`) | `stage1` compiles all 10 `compiler/*.gr` modules -> `stage2`; `stage2` compiles all 10 `compiler/*.gr` modules -> `stage3`; **`stage1.c == stage2.c == stage3.c`** byte-for-byte identical, and native `stage2 emit-mir` passes `mir_verify::verify_function` on every function |
 
 ## 3. Milestone 1 Design: `compiler/` Lexer Architecture
 
