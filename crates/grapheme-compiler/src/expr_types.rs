@@ -112,6 +112,7 @@ impl ExprTypeContext<'_> {
             TypeRef::Set(elem) => Ty::Set(Box::new(self.ty_of(elem))),
             TypeRef::Tuple(elems) => Ty::Tuple(elems.iter().map(|e| self.ty_of(e)).collect()),
             TypeRef::Optional(inner) => Ty::optional(self.ty_of(inner)),
+            TypeRef::Ref(inner) => self.ty_of(inner),
         }
     }
 

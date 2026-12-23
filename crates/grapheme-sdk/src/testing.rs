@@ -1409,6 +1409,52 @@ fn eval_stmt_block(
                 }
                 Err(fail) => return fail,
             },
+            Stmt::Assign {
+                target,
+                fields,
+                expr,
+                ..
+            } => match eval_sexpr(expr, env, compilation, host) {
+                Ok(v) => {
+                    if let Err(msg) = assign_env_place(env, target, fields, v) {
+                        return StmtFlow::Fail {
+                            error_type: None,
+                            message: msg,
+                        };
+                    }
+                }
+                Err(fail) => return fail,
+            },
+            Stmt::While { cond, body, .. } => {
+                const MAX_WHILE_ITERS: usize = 1_000_000;
+                let mut iters = 0usize;
+                loop {
+                    match eval_sexpr(cond, env, compilation, host) {
+                        Ok(JsonValue::Bool(true)) => {}
+                        Ok(JsonValue::Bool(false)) => break,
+                        Ok(other) => {
+                            return StmtFlow::Fail {
+                                error_type: None,
+                                message: format!("while condition evaluated to non-Bool {other}"),
+                            };
+                        }
+                        Err(fail) => return fail,
+                    }
+                    iters += 1;
+                    if iters > MAX_WHILE_ITERS {
+                        return StmtFlow::Fail {
+                            error_type: None,
+                            message: format!(
+                                "while loop exceeded iteration limit ({MAX_WHILE_ITERS})"
+                            ),
+                        };
+                    }
+                    match eval_stmt_block(body, env, compilation, host) {
+                        StmtFlow::Next => {}
+                        other => return other,
+                    }
+                }
+            }
             Stmt::Assert { cond, message, .. } => match eval_sexpr(cond, env, compilation, host) {
                 Ok(JsonValue::Bool(true)) => {}
                 Ok(other) => {
@@ -1504,16 +1550,25 @@ fn eval_stmt_block(
                 for arm in arms {
                     let mut arm_env = env.clone();
                     if match_pattern_arm(&arm.pattern, &res, &mut arm_env, compilation) {
-                        if let Some(b) = &arm.block {
-                            match eval_stmt_block(b, &mut arm_env, compilation, host) {
-                                StmtFlow::Next => break,
-                                other => return other,
-                            }
+                        let flow = if let Some(b) = &arm.block {
+                            eval_stmt_block(b, &mut arm_env, compilation, host)
                         } else if let Some(e) = &arm.expr {
                             match eval_sexpr(e, &mut arm_env, compilation, host) {
-                                Ok(_) => break,
-                                Err(fail) => return fail,
+                                Ok(_) => StmtFlow::Next,
+                                Err(fail) => fail,
                             }
+                        } else {
+                            StmtFlow::Next
+                        };
+                        // Write back mutations to existing outer bindings.
+                        for (k, v) in env.iter_mut() {
+                            if let Some(updated) = arm_env.get(k) {
+                                *v = updated.clone();
+                            }
+                        }
+                        match flow {
+                            StmtFlow::Next => break,
+                            other => return other,
                         }
                     }
                 }
@@ -1780,6 +1835,15 @@ fn eval_sexpr(
                 .iter()
                 .find(|e| e.name == *name)
             {
+                let mut mut_writebacks: Vec<(String, String, Vec<String>)> = Vec::new();
+                for (arg_name, arg_expr) in args {
+                    if callee.params.iter().any(|p| &p.name == arg_name && p.is_mut)
+                        && let SExpr::MutArg(place_expr) = arg_expr
+                        && let Some((root, fields)) = extract_sexpr_place(place_expr)
+                    {
+                        mut_writebacks.push((arg_name.clone(), root, fields));
+                    }
+                }
                 let mut inner_env = HashMap::new();
                 for param in &callee.params {
                     if let Some(v) = arg_map
@@ -1790,7 +1854,13 @@ fn eval_sexpr(
                         inner_env.insert(param.name.clone(), v);
                     }
                 }
-                match eval_stmt_block(&callee.statements, &mut inner_env, compilation, host) {
+                let flow = eval_stmt_block(&callee.statements, &mut inner_env, compilation, host);
+                for (param_name, root, fields) in mut_writebacks {
+                    if let Some(updated) = inner_env.remove(&param_name) {
+                        let _ = assign_env_place(env, &root, &fields, updated);
+                    }
+                }
+                match flow {
                     StmtFlow::Return(v) => Ok(v),
                     StmtFlow::Next => Ok(JsonValue::Null),
                     fail @ StmtFlow::Fail { .. } => Err(fail),
@@ -1802,6 +1872,17 @@ fn eval_sexpr(
                 })
             }
         }
+        SExpr::Move(inner) => {
+            if let SExpr::Name(name) = inner.as_ref() {
+                env.remove(name).ok_or_else(|| StmtFlow::Fail {
+                    error_type: None,
+                    message: format!("use of moved or undefined binding '{name}'"),
+                })
+            } else {
+                eval_sexpr(inner, env, compilation, host)
+            }
+        }
+        SExpr::Ref(inner) | SExpr::MutArg(inner) => eval_sexpr(inner, env, compilation, host),
         SExpr::Match { scrutinee, arms } => {
             let res = eval_sexpr(scrutinee, env, compilation, host);
             for arm in arms {
@@ -1815,6 +1896,46 @@ fn eval_sexpr(
             res
         }
     }
+}
+
+fn extract_sexpr_place(expr: &SExpr) -> Option<(String, Vec<String>)> {
+    match expr {
+        SExpr::Name(name) => Some((name.clone(), Vec::new())),
+        SExpr::Field { base, field } => {
+            let (root, mut fields) = extract_sexpr_place(base)?;
+            fields.push(field.clone());
+            Some((root, fields))
+        }
+        _ => None,
+    }
+}
+
+fn assign_env_place(
+    env: &mut HashMap<String, JsonValue>,
+    target: &str,
+    fields: &[String],
+    val: JsonValue,
+) -> Result<(), String> {
+    if fields.is_empty() {
+        env.insert(target.to_string(), val);
+        return Ok(());
+    }
+    let Some(root_val) = env.get_mut(target) else {
+        return Err(format!("cannot assign field on undefined binding '{target}'"));
+    };
+    let mut cur = root_val;
+    for field in &fields[..fields.len() - 1] {
+        cur = cur
+            .as_object_mut()
+            .and_then(|map| map.get_mut(field))
+            .ok_or_else(|| format!("cannot traverse field '{field}' on '{target}'"))?;
+    }
+    let last = fields.last().unwrap();
+    let Some(map) = cur.as_object_mut() else {
+        return Err(format!("cannot assign field '{last}' on non-struct value"));
+    };
+    map.insert(last.clone(), val);
+    Ok(())
 }
 
 fn eval_plain_value(
@@ -2182,7 +2303,15 @@ fn eval_test_method(
         }
     }
 
-    let out = grapheme_artifact::expr::eval_json_method(receiver, method, args);
+    if method == "to_owned" {
+        return Ok(receiver.clone());
+    }
+    let effective_method = if method == "slice_ref" {
+        "slice_bytes"
+    } else {
+        method
+    };
+    let out = grapheme_artifact::expr::eval_json_method(receiver, effective_method, args);
     if let Some(err) = grapheme_artifact::expr::first_error(&out) {
         return Err(err.to_string());
     }

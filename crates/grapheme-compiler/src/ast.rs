@@ -208,6 +208,7 @@ pub enum TypeRef {
     Map(Box<TypeRef>, Box<TypeRef>),
     Set(Box<TypeRef>),
     Optional(Box<TypeRef>),
+    Ref(Box<TypeRef>),
     Scalar(ScalarKind),
 }
 
@@ -254,6 +255,9 @@ pub struct StructFieldDef {
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<StructFieldDef>,
+    /// True for `ref struct Name { ... }` (RFC-0009 scoped zero-copy view).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_ref: bool,
 }
 
 /// How a store field is written and retained (RFC-0007 A.1).
@@ -493,6 +497,9 @@ pub struct StateMachineDef {
 pub struct ExecutableSignature {
     pub input: TypeRef,
     pub output: Option<TypeRef>,
+    /// RFC-0009 `on param | ...` provenance anchors for returned references / `ref struct`s.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_on: Vec<String>,
 }
 
 // ── Module System ─────────────────────────────────────────────
@@ -664,6 +671,9 @@ pub struct VariableDef {
     /// Written without `$`. Pipeline ops reject this; statement bodies require it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bare: bool,
+    /// True for `mut name: T` exclusive mutable borrow parameter (RFC-0009).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_mut: bool,
 }
 
 /// Record-shaped error type. `message: String` is added when the source omits it.
@@ -735,6 +745,12 @@ pub enum SExpr {
         args: Vec<(Option<String>, SExpr)>,
     },
     Object(Vec<(String, SExpr)>),
+    /// Explicit ownership transfer: `move expr` (RFC-0009).
+    Move(Box<SExpr>),
+    /// Scoped zero-copy read borrow: `ref expr` (RFC-0009).
+    Ref(Box<SExpr>),
+    /// Explicit call-site exclusive mutable borrow argument: `mut place` (RFC-0009).
+    MutArg(Box<SExpr>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -794,6 +810,8 @@ pub enum Stmt {
         name: String,
         ty: Option<TypeRef>,
         expr: SExpr,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mutable: bool,
         #[serde(skip, default = "unknown_span")]
         span: SourcePos,
     },
@@ -801,6 +819,20 @@ pub enum Stmt {
         names: Vec<String>,
         ty: Option<TypeRef>,
         expr: SExpr,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    Assign {
+        target: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fields: Vec<String>,
+        expr: SExpr,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    While {
+        cond: SExpr,
+        body: Vec<Stmt>,
         #[serde(skip, default = "unknown_span")]
         span: SourcePos,
     },

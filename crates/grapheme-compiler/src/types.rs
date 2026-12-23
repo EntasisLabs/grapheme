@@ -36,6 +36,8 @@ pub enum Type {
     Set(Box<Type>),
     /// Fixed-length heterogeneous tuple `(A, B, ...)`.
     Tuple(Vec<Type>),
+    /// Scoped zero-copy read borrow `ref T` (RFC-0009).
+    Ref(Box<Type>),
     /// Named user or built-in type (struct, enum, error, store).
     Named(String),
 }
@@ -78,6 +80,7 @@ impl Type {
             TypeRef::Set(elem) => Type::Set(Box::new(Type::from_type_ref(elem))),
             TypeRef::Tuple(elems) => Type::Tuple(elems.iter().map(Type::from_type_ref).collect()),
             TypeRef::Optional(inner) => Type::optional(Type::from_type_ref(inner)),
+            TypeRef::Ref(inner) => Type::Ref(Box::new(Type::from_type_ref(inner))),
         }
     }
 
@@ -103,6 +106,14 @@ impl Type {
         }
     }
 
+    /// Returns the inner borrowed type if `self` is `Ref(T)`.
+    pub fn unwrap_ref(&self) -> Option<&Type> {
+        match self {
+            Type::Ref(inner) => Some(inner),
+            _ => None,
+        }
+    }
+
     /// True if `self` is `Optional(_)`, `None`, `Any`, or `Json`.
     pub fn accepts_none(&self) -> bool {
         matches!(self, Type::Optional(_) | Type::None | Type::Any | Type::Json)
@@ -123,6 +134,20 @@ impl Type {
             Type::Optional(inner) => (**inner).clone(),
             Type::None => Type::Never,
             other => other.clone(),
+        }
+    }
+
+    /// True if this type directly contains a `ref` borrow or references a `ref struct`.
+    pub fn contains_ref(&self, is_ref_struct: &impl Fn(&str) -> bool) -> bool {
+        match self {
+            Type::Ref(_) => true,
+            Type::Named(name) => is_ref_struct(name),
+            Type::Optional(inner) | Type::List(inner) | Type::Set(inner) => {
+                inner.contains_ref(is_ref_struct)
+            }
+            Type::Map(k, v) => k.contains_ref(is_ref_struct) || v.contains_ref(is_ref_struct),
+            Type::Tuple(elems) => elems.iter().any(|e| e.contains_ref(is_ref_struct)),
+            _ => false,
         }
     }
 }
@@ -154,12 +179,13 @@ impl fmt::Display for Type {
                 }
                 f.write_str(")")
             }
+            Type::Ref(inner) => write!(f, "ref {inner}"),
             Type::Named(name) => f.write_str(name),
         }
     }
 }
 
-/// Format an AST [`TypeRef`] using canonical Grapheme type notation (`T?`, `[T]`, `Map<K, V>`, `Set<T>`, `(A, B)`, `None`, ...).
+/// Format an AST [`TypeRef`] using canonical Grapheme type notation (`T?`, `[T]`, `Map<K, V>`, `Set<T>`, `(A, B)`, `ref T`, `None`, ...).
 pub fn type_ref_label(type_ref: &TypeRef) -> String {
     Type::from_type_ref(type_ref).to_string()
 }
@@ -202,7 +228,9 @@ pub fn validate_keyability(ty: &Type, is_unit_enum: &impl Fn(&str) -> bool) -> R
             }
             validate_keyability(elem, is_unit_enum)
         }
-        Type::List(inner) | Type::Optional(inner) => validate_keyability(inner, is_unit_enum),
+        Type::List(inner) | Type::Optional(inner) | Type::Ref(inner) => {
+            validate_keyability(inner, is_unit_enum)
+        }
         Type::Tuple(elems) => {
             for elem in elems {
                 validate_keyability(elem, is_unit_enum)?;
@@ -226,6 +254,8 @@ pub fn validate_type_ref_keyability(
 /// - `None` is assignable ONLY to `None`, `T?`, `Any`, or `Json`.
 /// - `T` auto-lifts into `T?`.
 /// - `T?` is NOT assignable to non-optional `T`.
+/// - `ref T` is assignable to `ref U` when `T` is assignable to `U` (and auto-lifts to `(ref U)?`),
+///   but `ref T` is NEVER implicitly assignable to owned `T` (requires explicit `.to_owned()`).
 /// - `Int` widens to `Float` (and `Float?`).
 pub fn is_assignable(got: &Type, expected: &Type) -> bool {
     match (got, expected) {
@@ -236,6 +266,8 @@ pub fn is_assignable(got: &Type, expected: &Type) -> bool {
         (Type::Optional(g), Type::Optional(e)) => is_assignable(g, e),
         (Type::Optional(_), _) => false,
         (g, Type::Optional(e)) => is_assignable(g, e),
+        (Type::Ref(g), Type::Ref(e)) => is_assignable(g, e),
+        (Type::Ref(_), _) | (_, Type::Ref(_)) => false,
         (Type::Int, Type::Float) => true,
         (Type::List(g), Type::List(e)) => is_assignable(g, e),
         (Type::Map(gk, gv), Type::Map(ek, ev)) => is_assignable(gk, ek) && is_assignable(gv, ev),
@@ -261,6 +293,7 @@ pub fn merge_branch_types(left: &Type, right: &Type) -> Type {
         (Type::None, other) | (other, Type::None) => Type::optional(other.clone()),
         (Type::Optional(a), Type::Optional(b)) => Type::optional(merge_branch_types(a, b)),
         (Type::Optional(a), b) | (b, Type::Optional(a)) => Type::optional(merge_branch_types(a, b)),
+        (Type::Ref(a), Type::Ref(b)) => Type::Ref(Box::new(merge_branch_types(a, b))),
         (Type::Int, Type::Float) | (Type::Float, Type::Int) => Type::Float,
         (Type::List(a), Type::List(b)) => Type::List(Box::new(merge_branch_types(a, b))),
         (Type::Map(ak, av), Type::Map(bk, bv)) => Type::Map(

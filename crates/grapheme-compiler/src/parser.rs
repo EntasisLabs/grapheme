@@ -27,6 +27,7 @@ impl ParseState {
             signature: Some(ExecutableSignature {
                 input: TypeRef::Scalar(ScalarKind::Any),
                 output: Some(TypeRef::Scalar(ScalarKind::Any)),
+                return_on: vec![],
             }),
             throws: vec![],
             directives: vec![],
@@ -517,7 +518,13 @@ fn parse_schema(pair: Pair<Rule>) -> Result<SchemaDef, GraphemeError> {
 }
 
 fn parse_struct_def(pair: Pair<Rule>) -> Result<StructDef, GraphemeError> {
-    let mut inner = pair.into_inner();
+    let mut inner = pair.into_inner().peekable();
+    let is_ref = if inner.peek().is_some_and(|p| p.as_rule() == Rule::kw_ref) {
+        inner.next();
+        true
+    } else {
+        false
+    };
     let name = inner.next().unwrap().as_str().to_string();
     let mut fields = Vec::new();
 
@@ -538,7 +545,11 @@ fn parse_struct_def(pair: Pair<Rule>) -> Result<StructDef, GraphemeError> {
         });
     }
 
-    Ok(StructDef { name, fields })
+    Ok(StructDef {
+        name,
+        fields,
+        is_ref,
+    })
 }
 
 fn parse_view_def(pair: Pair<Rule>) -> Result<ViewDef, GraphemeError> {
@@ -1588,7 +1599,13 @@ fn parse_field_def(pair: Pair<Rule>) -> Result<FieldDef, GraphemeError> {
 // ── Type References ───────────────────────────────────────────
 
 fn parse_type_ref(pair: Pair<Rule>) -> Result<TypeRef, GraphemeError> {
-    let mut inner = pair.into_inner();
+    let mut inner = pair.into_inner().peekable();
+    let is_ref = if inner.peek().is_some_and(|p| p.as_rule() == Rule::kw_ref) {
+        inner.next();
+        true
+    } else {
+        false
+    };
     let base_pair = inner.next().unwrap();
     let base_text = base_pair.as_str().to_string();
     let mut ty = match base_pair.as_rule() {
@@ -1638,6 +1655,9 @@ fn parse_type_ref(pair: Pair<Rule>) -> Result<TypeRef, GraphemeError> {
         Rule::qualified_ident => TypeRef::Named(base_pair.as_str().to_string()),
         r => return Err(GraphemeError::UnexpectedRule(format!("{r:?}"))),
     };
+    if is_ref {
+        ty = TypeRef::Ref(Box::new(ty));
+    }
     for suffix in inner {
         match suffix.as_rule() {
             Rule::type_opt => {
@@ -1912,18 +1932,43 @@ fn parse_executable_signature(
 ) -> Result<(ExecutableSignature, Vec<TypeRef>), GraphemeError> {
     let mut input = None;
     let mut output = None;
+    let mut return_on = Vec::new();
     let mut throws = Vec::new();
     for child in pair.into_inner() {
         match child.as_rule() {
-            Rule::type_ref if input.is_none() => input = Some(parse_type_ref(child)?),
+            Rule::sig_input => {
+                if let Some(ty) = child.into_inner().find(|p| p.as_rule() == Rule::type_ref) {
+                    input = Some(parse_type_ref(ty)?);
+                }
+            }
             Rule::throws_clause => throws = parse_throws_clause(child)?,
-            Rule::type_ref => output = Some(parse_type_ref(child)?),
+            Rule::sig_output => {
+                for out_child in child.into_inner() {
+                    match out_child.as_rule() {
+                        Rule::type_ref => output = Some(parse_type_ref(out_child)?),
+                        Rule::return_on_clause => {
+                            for anchor in out_child.into_inner() {
+                                if anchor.as_rule() == Rule::ident {
+                                    return_on.push(anchor.as_str().to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
-    let input =
-        input.ok_or_else(|| GraphemeError::parse_error("signature is missing 'on' type"))?;
-    Ok((ExecutableSignature { input, output }, throws))
+    let input = input.unwrap_or(TypeRef::Scalar(ScalarKind::Any));
+    Ok((
+        ExecutableSignature {
+            input,
+            output,
+            return_on,
+        },
+        throws,
+    ))
 }
 
 fn parse_throws_clause(pair: Pair<Rule>) -> Result<Vec<TypeRef>, GraphemeError> {
@@ -1935,11 +1980,13 @@ fn parse_throws_clause(pair: Pair<Rule>) -> Result<Vec<TypeRef>, GraphemeError> 
 
 fn parse_op_param(pair: Pair<Rule>) -> Result<VariableDef, GraphemeError> {
     let mut bare = true;
+    let mut is_mut = false;
     let mut name = None;
     let mut type_ref = None;
     let mut default = None;
     for child in pair.into_inner() {
         match child.as_rule() {
+            Rule::kw_mut => is_mut = true,
             Rule::dollar_token => bare = false,
             Rule::ident => name = Some(child.as_str().to_string()),
             Rule::type_ref => type_ref = Some(parse_type_ref(child)?),
@@ -1962,6 +2009,7 @@ fn parse_op_param(pair: Pair<Rule>) -> Result<VariableDef, GraphemeError> {
         type_ref,
         default,
         bare,
+        is_mut,
     })
 }
 
@@ -1999,6 +2047,7 @@ fn parse_variable_def(pair: Pair<Rule>) -> Result<VariableDef, GraphemeError> {
         type_ref,
         default,
         bare: false,
+        is_mut: false,
     })
 }
 
@@ -3148,6 +3197,8 @@ fn parse_stmt(pair: Pair<Rule>) -> Result<Stmt, GraphemeError> {
     match inner.as_rule() {
         Rule::let_tuple_stmt => parse_let_tuple_stmt(inner, span),
         Rule::let_stmt => parse_let_stmt(inner, span),
+        Rule::assign_stmt => parse_assign_stmt(inner, span),
+        Rule::while_stmt => parse_while_stmt(inner, span),
         Rule::fail_stmt => parse_fail_stmt(inner, span),
         Rule::if_stmt => parse_if_stmt(inner, span),
         Rule::match_stmt => parse_match_stmt(inner, span),
@@ -3182,11 +3233,13 @@ fn parse_let_tuple_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, Graph
 }
 
 fn parse_let_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut mutable = false;
     let mut name = None;
     let mut ty = None;
     let mut expr = None;
     for child in pair.into_inner() {
         match child.as_rule() {
+            Rule::kw_mut => mutable = true,
             Rule::ident => name = Some(child.as_str().to_string()),
             Rule::type_ref => ty = Some(parse_type_ref(child)?),
             Rule::stmt_expr => expr = Some(parse_stmt_expr(child)?),
@@ -3197,6 +3250,48 @@ fn parse_let_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeErr
         name: name.ok_or_else(|| GraphemeError::parse_error("let is missing a name"))?,
         ty,
         expr: expr.ok_or_else(|| GraphemeError::parse_error("let is missing an expression"))?,
+        mutable,
+        span,
+    })
+}
+
+fn parse_assign_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut target = None;
+    let mut fields = Vec::new();
+    let mut expr = None;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::assign_target => {
+                let mut parts = child.into_inner();
+                target = parts.next().map(|p| p.as_str().to_string());
+                fields = parts.map(|p| p.as_str().to_string()).collect();
+            }
+            Rule::stmt_expr => expr = Some(parse_stmt_expr(child)?),
+            _ => {}
+        }
+    }
+    Ok(Stmt::Assign {
+        target: target.ok_or_else(|| GraphemeError::parse_error("assignment is missing a target"))?,
+        fields,
+        expr: expr
+            .ok_or_else(|| GraphemeError::parse_error("assignment is missing a value expression"))?,
+        span,
+    })
+}
+
+fn parse_while_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut cond = None;
+    let mut body = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::stmt_expr => cond = Some(parse_stmt_expr(child)?),
+            Rule::stmt_block => body = parse_stmt_block(child)?,
+            _ => {}
+        }
+    }
+    Ok(Stmt::While {
+        cond: cond.ok_or_else(|| GraphemeError::parse_error("while is missing a condition"))?,
+        body,
         span,
     })
 }
@@ -3543,14 +3638,38 @@ fn parse_stmt_unary(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
     let mut ops = Vec::new();
     let mut operand = None;
     for child in pair.into_inner() {
-        if child.as_rule() == Rule::stmt_unary_op {
-            ops.push(if child.as_str().starts_with('!') {
-                UnaryOp::Not
-            } else {
-                UnaryOp::Neg
-            });
-        } else {
-            operand = Some(parse_stmt_expr_rule(child)?);
+        match child.as_rule() {
+            Rule::stmt_move_expr => {
+                let inner = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::stmt_postfix)
+                    .ok_or_else(|| GraphemeError::parse_error("move expression is empty"))?;
+                return Ok(SExpr::Move(Box::new(parse_stmt_postfix(inner)?)));
+            }
+            Rule::stmt_ref_expr => {
+                let inner = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::stmt_postfix)
+                    .ok_or_else(|| GraphemeError::parse_error("ref expression is empty"))?;
+                return Ok(SExpr::Ref(Box::new(parse_stmt_postfix(inner)?)));
+            }
+            Rule::stmt_mut_arg => {
+                let inner = child
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::stmt_postfix)
+                    .ok_or_else(|| GraphemeError::parse_error("mut argument is empty"))?;
+                return Ok(SExpr::MutArg(Box::new(parse_stmt_postfix(inner)?)));
+            }
+            Rule::stmt_unary_op => {
+                ops.push(if child.as_str().starts_with('!') {
+                    UnaryOp::Not
+                } else {
+                    UnaryOp::Neg
+                });
+            }
+            _ => {
+                operand = Some(parse_stmt_expr_rule(child)?);
+            }
         }
     }
     let mut expr =

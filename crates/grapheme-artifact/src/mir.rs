@@ -249,6 +249,12 @@ pub struct MirParam {
     #[serde(default)]
     pub default: Option<JsonValue>,
     pub required: bool,
+    /// True for `mut name: T` exclusive mutable borrow parameter (RFC-0009).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_mut: bool,
+    /// True for `name: ref T` scoped read borrow parameter (RFC-0009).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_ref: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -281,6 +287,9 @@ pub struct MirFunction {
     /// Declared `throws` type names, in source order. Empty when the op does not throw.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub throws: Vec<String>,
+    /// RFC-0009 `on param | ...` provenance anchors for returned references / `ref struct`s.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -354,6 +363,14 @@ pub enum MirCompareOp {
     Lte,
 }
 
+/// Borrow access mode for [`MirInst::Borrow`] (RFC-0009).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirOwnershipMode {
+    Read,
+    Mut,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MirInst {
     Call {
@@ -386,6 +403,36 @@ pub enum MirInst {
     },
     UsingExit {
         scope_id: u32,
+    },
+    /// Initialize an owned slot with a newly constructed rvalue (RFC-0009).
+    SlotInit {
+        slot: u32,
+    },
+    /// Copy/share a value (COW RC increment for heap values; bitcopy for scalars).
+    Copy {
+        dst: u32,
+        src: u32,
+    },
+    /// Transfer ownership without RC increment; `src` slot becomes uninitialized.
+    Move {
+        dst: u32,
+        src: u32,
+    },
+    /// Create a scoped borrow (zero-copy view or exclusive mutable reference) into `src`.
+    Borrow {
+        dst: u32,
+        src: u32,
+        mode: MirOwnershipMode,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path: Vec<String>,
+    },
+    /// Explicitly terminate an active borrow created in `slot`.
+    ReleaseBorrow {
+        slot: u32,
+    },
+    /// Deterministically drop/release an owned slot (RC decrement / cleanup).
+    Drop {
+        slot: u32,
     },
 }
 

@@ -1411,6 +1411,9 @@ fn rewrite_type_ref(
         TypeRef::Optional(inner) => {
             TypeRef::Optional(Box::new(rewrite_type_ref(*inner, scope, module_id)?))
         }
+        TypeRef::Ref(inner) => {
+            TypeRef::Ref(Box::new(rewrite_type_ref(*inner, scope, module_id)?))
+        }
         TypeRef::Scalar(s) => TypeRef::Scalar(s),
     })
 }
@@ -1637,6 +1640,7 @@ fn rewrite_stmts(
                 name,
                 ty,
                 expr,
+                mutable,
                 span,
             } => {
                 let ty = ty
@@ -1648,8 +1652,28 @@ fn rewrite_stmts(
                     name,
                     ty,
                     expr,
+                    mutable,
                     span,
                 });
+            }
+            Stmt::Assign {
+                target,
+                fields,
+                expr,
+                span,
+            } => {
+                let expr = rewrite_sexpr(expr, scope, &shadowed, module_id)?;
+                out.push(Stmt::Assign {
+                    target,
+                    fields,
+                    expr,
+                    span,
+                });
+            }
+            Stmt::While { cond, body, span } => {
+                let cond = rewrite_sexpr(cond, scope, &shadowed, module_id)?;
+                let body = rewrite_stmts(body, scope, &shadowed, module_id)?;
+                out.push(Stmt::While { cond, body, span });
             }
             Stmt::LetTuple {
                 names,
@@ -2377,6 +2401,9 @@ fn rewrite_sexpr(
                 .map(|(n, e)| Ok((n, rewrite_sexpr(e, scope, shadowed, module_id)?)))
                 .collect::<Result<Vec<_>, GraphemeError>>()?,
         },
+        SExpr::Move(inner) => SExpr::Move(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?)),
+        SExpr::Ref(inner) => SExpr::Ref(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?)),
+        SExpr::MutArg(inner) => SExpr::MutArg(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?)),
         SExpr::Object(fields) => SExpr::Object(
             fields
                 .into_iter()

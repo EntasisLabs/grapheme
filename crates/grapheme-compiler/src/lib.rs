@@ -13,6 +13,7 @@ mod expr_types;
 pub mod hir;
 pub mod mir_lower;
 pub mod modules;
+pub mod ownership;
 pub mod parser;
 pub mod pipeline;
 pub mod proofs;

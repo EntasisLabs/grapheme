@@ -433,7 +433,14 @@ fn collect_transitive_calls(
                             }
                             collect_match_target_names(default_target, &chain, &mut stack);
                         }
-                        MirInst::UsingEnter { .. } | MirInst::UsingExit { .. } => {}
+                        MirInst::UsingEnter { .. }
+                        | MirInst::UsingExit { .. }
+                        | MirInst::SlotInit { .. }
+                        | MirInst::Copy { .. }
+                        | MirInst::Move { .. }
+                        | MirInst::Borrow { .. }
+                        | MirInst::ReleaseBorrow { .. }
+                        | MirInst::Drop { .. } => {}
                     }
                 }
             }
@@ -486,8 +493,15 @@ fn collect_stmt_calls<'a>(
 ) {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { expr, .. } | Stmt::LetTuple { expr, .. } | Stmt::Expr { expr, .. } => {
+            Stmt::Let { expr, .. }
+            | Stmt::LetTuple { expr, .. }
+            | Stmt::Assign { expr, .. }
+            | Stmt::Expr { expr, .. } => {
                 collect_sexpr_calls(expr, hir_by_name, chain, stack, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_sexpr_calls(cond, hir_by_name, chain, stack, out);
+                collect_stmt_calls(body, hir_by_name, chain, stack, out);
             }
             Stmt::Assert { cond, .. } => {
                 collect_sexpr_calls(cond, hir_by_name, chain, stack, out);
@@ -561,7 +575,10 @@ fn collect_sexpr_calls<'a>(
         SExpr::Field { base, .. }
         | SExpr::TupleIndex { tuple: base, .. }
         | SExpr::Question(base)
-        | SExpr::Unary(_, base) => {
+        | SExpr::Unary(_, base)
+        | SExpr::Move(base)
+        | SExpr::Ref(base)
+        | SExpr::MutArg(base) => {
             collect_sexpr_calls(base, hir_by_name, chain, stack, out);
         }
         SExpr::Binary(_, l, r) => {
@@ -1073,8 +1090,15 @@ fn collect_stmt_internal_callees<'a>(
 ) {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { expr, .. } | Stmt::LetTuple { expr, .. } | Stmt::Expr { expr, .. } => {
+            Stmt::Let { expr, .. }
+            | Stmt::LetTuple { expr, .. }
+            | Stmt::Assign { expr, .. }
+            | Stmt::Expr { expr, .. } => {
                 collect_sexpr_internal_callees(expr, hir_by_name, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_sexpr_internal_callees(cond, hir_by_name, out);
+                collect_stmt_internal_callees(body, hir_by_name, out);
             }
             Stmt::Assert { cond, .. } => collect_sexpr_internal_callees(cond, hir_by_name, out),
             Stmt::Return { expr: Some(e), .. } => {
@@ -1136,7 +1160,10 @@ fn collect_sexpr_internal_callees<'a>(
         SExpr::Field { base, .. }
         | SExpr::TupleIndex { tuple: base, .. }
         | SExpr::Question(base)
-        | SExpr::Unary(_, base) => {
+        | SExpr::Unary(_, base)
+        | SExpr::Move(base)
+        | SExpr::Ref(base)
+        | SExpr::MutArg(base) => {
             collect_sexpr_internal_callees(base, hir_by_name, out);
         }
         SExpr::Binary(_, l, r) => {
@@ -3192,6 +3219,35 @@ fn sym_exec_stmts(
                         next_active.push(p_env);
                     }
                 }
+                Stmt::Assign {
+                    target,
+                    fields,
+                    expr,
+                    ..
+                } => {
+                    let paths = sym_eval_sexpr(artifact, expr, cur, enums, contracts);
+                    for (mut p_env, val, _rel_var, lin) in paths {
+                        if fields.is_empty() {
+                            p_env.set_with_linear(target.clone(), val, lin);
+                        } else {
+                            p_env.set_with_linear(
+                                target.clone(),
+                                SymVal::Unknown("field mutation".to_string()),
+                                None,
+                            );
+                        }
+                        next_active.push(p_env);
+                    }
+                }
+                Stmt::While { .. } => {
+                    let mut p_env = cur;
+                    p_env.set_with_linear(
+                        "__while".to_string(),
+                        SymVal::Unknown("while loop".to_string()),
+                        None,
+                    );
+                    next_active.push(p_env);
+                }
                 Stmt::Assert { cond, .. } => {
                     let v = sexpr_to_value(cond);
                     if let Some(val) = v {
@@ -3710,7 +3766,14 @@ fn sym_exec_mir(
                             ));
                         }
                     }
-                    MirInst::UsingEnter { .. } | MirInst::UsingExit { .. } => {
+                    MirInst::UsingEnter { .. }
+                    | MirInst::UsingExit { .. }
+                    | MirInst::SlotInit { .. }
+                    | MirInst::Copy { .. }
+                    | MirInst::Move { .. }
+                    | MirInst::Borrow { .. }
+                    | MirInst::ReleaseBorrow { .. }
+                    | MirInst::Drop { .. } => {
                         next_paths.push((cur_env, cur_res));
                     }
                 }

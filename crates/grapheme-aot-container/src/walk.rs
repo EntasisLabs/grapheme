@@ -139,7 +139,13 @@ fn execute_function(
                             }
                         }
                     }
-                    MirInst::UsingExit { .. } => {}
+                    MirInst::UsingExit { .. }
+                    | MirInst::SlotInit { .. }
+                    | MirInst::Copy { .. }
+                    | MirInst::Move { .. }
+                    | MirInst::Borrow { .. }
+                    | MirInst::ReleaseBorrow { .. }
+                    | MirInst::Drop { .. } => {}
                     MirInst::Call {
                         module,
                         op,
