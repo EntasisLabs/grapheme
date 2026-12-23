@@ -143,6 +143,28 @@ const CORE_MAP_ARGS: &[ArgSpec] = &[
         ty: ArgType::String,
         required: false,
     },
+    ArgSpec {
+        name: "op",
+        ty: ArgType::String,
+        required: false,
+    },
+    ArgSpec {
+        name: "args",
+        ty: ArgType::Object,
+        required: false,
+    },
+];
+const CORE_FLAT_MAP_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "items",
+        ty: ArgType::Array,
+        required: false,
+    },
+    ArgSpec {
+        name: "field",
+        ty: ArgType::String,
+        required: false,
+    },
 ];
 const CORE_FILTER_ARGS: &[ArgSpec] = &[
     ArgSpec {
@@ -2067,6 +2089,14 @@ pub const OP_SPECS: &[OpSpec] = &[
         module: "core",
         op: "map",
         args: CORE_MAP_ARGS,
+        effect: SignatureEffect::Pure,
+        input_schema_ref: None,
+        output_schema_ref: None,
+    },
+    OpSpec {
+        module: "core",
+        op: "flat_map",
+        args: CORE_FLAT_MAP_ARGS,
         effect: SignatureEffect::Pure,
         input_schema_ref: None,
         output_schema_ref: None,
@@ -5433,5 +5463,124 @@ pub fn op_output_object_fields(module: &str, op: &str) -> Option<&'static [Objec
         ("media", "transcode") => Some(MEDIA_TRANSCODE_OUTPUT_FIELDS),
 
         _ => None,
+    }
+}
+
+/// Static JSON return type for a registered module operation.
+///
+/// Operations returning a host envelope or structured object return `ArgType::Object`
+/// (with individual fields described by [`op_output_object_fields`]). Array-returning
+/// and number-returning operations return `ArgType::Array` and `ArgType::Number`,
+/// while genuinely polymorphic operations (`json.parse`, `core.get_path`, `core.value`,
+/// etc.) return `ArgType::Any`.
+pub fn op_return_type(module: &str, op: &str) -> ArgType {
+    let module_lc = module.to_ascii_lowercase();
+    let m = module_lc.as_str();
+    if op_uses_host_envelope(m, op) || op_output_object_fields(m, op).is_some() {
+        return ArgType::Object;
+    }
+
+    match (m, op) {
+        (
+            "core",
+            "map" | "flat_map" | "filter" | "split" | "take" | "skip" | "reverse" | "sort_by"
+            | "unique" | "flatten" | "keys" | "values" | "entries" | "lines",
+        )
+        | ("csv", "to_list")
+        | ("regex", "split") => ArgType::Array,
+
+        (
+            "core",
+            "add" | "sub" | "inc" | "dec" | "mul" | "div" | "mod" | "abs" | "round" | "floor"
+            | "ceil" | "min" | "max" | "clamp" | "to_number" | "to_int",
+        ) => ArgType::Number,
+
+        _ => ArgType::Any,
+    }
+}
+
+/// Primary piped `__input` parameter name and expected type for operations that
+/// consume the previous pipeline step's value when their explicit input argument
+/// is omitted.
+///
+/// Operations that accept piped `String` can also unwrap `{ text | body | message }`
+/// objects at runtime when the upstream op returns a text-bearing object; the
+/// compiler checks that compatibility explicitly.
+pub fn op_piped_input_type(module: &str, op: &str) -> Option<(&'static str, ArgType)> {
+    let module_lc = module.to_ascii_lowercase();
+    match (module_lc.as_str(), op) {
+        ("json", "parse")
+        | ("csv", "to_list")
+        | ("yaml", "to_json")
+        | (
+            "core",
+            "trim" | "lower" | "upper" | "split" | "replace" | "lines" | "pad_start" | "pad_end"
+            | "starts_with" | "ends_with",
+        )
+        | ("url", "encode" | "decode" | "query_parse" | "parse")
+        | ("encode", "base64" | "base64_decode" | "hex" | "hex_decode" | "sha256" | "hmac_sha256")
+        | ("regex", "test" | "find" | "find_all" | "replace" | "split") => {
+            Some(("text", ArgType::String))
+        }
+        ("html", "to_md" | "clean_text" | "select") => Some(("html", ArgType::String)),
+        (
+            "core",
+            "map" | "flat_map" | "filter" | "find" | "reduce" | "group_by" | "first" | "last"
+            | "take" | "skip" | "reverse" | "sort_by" | "unique" | "flatten" | "join",
+        ) => Some(("items", ArgType::Array)),
+        (
+            "core",
+            "keys" | "values" | "entries" | "merge" | "pick" | "omit" | "set_fields"
+            | "inc_field" | "dec_field",
+        ) => Some(("input", ArgType::Object)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn op_return_types_cover_arrays_numbers_objects_and_polymorphic_ops() {
+        assert_eq!(op_return_type("core", "map"), ArgType::Array);
+        assert_eq!(op_return_type("core", "flat_map"), ArgType::Array);
+        assert_eq!(op_return_type("core", "filter"), ArgType::Array);
+        assert_eq!(op_return_type("core", "lines"), ArgType::Array);
+        assert_eq!(op_return_type("csv", "to_list"), ArgType::Array);
+        assert_eq!(op_return_type("regex", "split"), ArgType::Array);
+
+        assert_eq!(op_return_type("core", "add"), ArgType::Number);
+        assert_eq!(op_return_type("core", "clamp"), ArgType::Number);
+        assert_eq!(op_return_type("core", "to_int"), ArgType::Number);
+
+        assert_eq!(op_return_type("http", "get"), ArgType::Object);
+        assert_eq!(op_return_type("core", "trim"), ArgType::Object);
+        assert_eq!(op_return_type("encode", "sha256"), ArgType::Object);
+        assert_eq!(op_return_type("time", "now"), ArgType::Object);
+
+        assert_eq!(op_return_type("json", "parse"), ArgType::Any);
+        assert_eq!(op_return_type("core", "get_path"), ArgType::Any);
+    }
+
+    #[test]
+    fn core_flat_map_and_map_op_arg_are_registered() {
+        let map_spec = find_op_spec("core", "map").expect("core.map");
+        assert!(map_spec.args.iter().any(|a| a.name == "op" && a.ty == ArgType::String));
+        assert!(map_spec.args.iter().any(|a| a.name == "args" && a.ty == ArgType::Object));
+
+        let flat_map_spec = find_op_spec("core", "flat_map").expect("core.flat_map");
+        assert_eq!(flat_map_spec.effect, SignatureEffect::Pure);
+        assert!(flat_map_spec.args.iter().any(|a| a.name == "field"));
+        assert!(flat_map_spec.args.iter().any(|a| a.name == "items"));
+    }
+
+    #[test]
+    fn op_piped_input_types_flag_expected_pipeline_shapes() {
+        assert_eq!(op_piped_input_type("json", "parse"), Some(("text", ArgType::String)));
+        assert_eq!(op_piped_input_type("core", "map"), Some(("items", ArgType::Array)));
+        assert_eq!(op_piped_input_type("core", "flat_map"), Some(("items", ArgType::Array)));
+        assert_eq!(op_piped_input_type("core", "keys"), Some(("input", ArgType::Object)));
+        assert_eq!(op_piped_input_type("http", "get"), None);
     }
 }

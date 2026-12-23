@@ -722,6 +722,39 @@
           "ty": "array"
         },
         {
+          "name": "field",
+          "required": false,
+          "ty": "string"
+        }
+      ],
+      "effect": "pure",
+      "input_object_type": {
+        "kind": "object",
+        "properties": {
+          "field": {
+            "required": false,
+            "ty": "string"
+          },
+          "items": {
+            "required": false,
+            "ty": "array"
+          }
+        },
+        "required": []
+      },
+      "module_id": "core",
+      "op": "flat_map",
+      "output_type": "any",
+      "stability": "stable"
+    },
+    {
+      "args": [
+        {
+          "name": "items",
+          "required": false,
+          "ty": "array"
+        },
+        {
           "name": "depth",
           "required": false,
           "ty": "number"
@@ -1424,12 +1457,26 @@
           "name": "field",
           "required": false,
           "ty": "string"
+        },
+        {
+          "name": "op",
+          "required": false,
+          "ty": "string"
+        },
+        {
+          "name": "args",
+          "required": false,
+          "ty": "object"
         }
       ],
       "effect": "pure",
       "input_object_type": {
         "kind": "object",
         "properties": {
+          "args": {
+            "required": false,
+            "ty": "object"
+          },
           "field": {
             "required": false,
             "ty": "string"
@@ -1437,6 +1484,10 @@
           "items": {
             "required": false,
             "ty": "array"
+          },
+          "op": {
+            "required": false,
+            "ty": "string"
           }
         },
         "required": []
