@@ -160,6 +160,10 @@ const CORE_OPS: &[RegisteredOp] = &[
         handler: core::map,
     },
     RegisteredOp {
+        op: "flat_map",
+        handler: core::flat_map,
+    },
+    RegisteredOp {
         op: "filter",
         handler: core::filter,
     },
@@ -650,6 +654,42 @@ pub fn dispatch(module: &str, op: &str, args: &JsonValue) -> Option<JsonValue> {
         .find(|m| m.module_id == module)
         .and_then(|m| (m.handler)(op, args))
         .or_else(|| dispatch_capability(module, op, args))
+}
+
+/// Returns true iff `(module, op)` is a pure, non-effectful stdlib transform
+/// safe to execute inside `core.map(op: "module.op")` without bypassing `PolicyGuard`.
+pub fn is_pure_mappable_op(module: &str, op: &str) -> bool {
+    match module {
+        "core" => op != "map" && CORE_OPS.iter().any(|entry| entry.op == op),
+        "json" => JSON_OPS.iter().any(|entry| entry.op == op),
+        "url" => URL_OPS.iter().any(|entry| entry.op == op),
+        "encode" => ENCODE_OPS.iter().any(|entry| entry.op == op),
+        "regex" => REGEX_OPS.iter().any(|entry| entry.op == op),
+        "time" => matches!(op, "parse" | "format" | "add" | "diff"),
+        #[cfg(feature = "transforms")]
+        "html" => HTML_OPS.iter().any(|entry| entry.op == op),
+        #[cfg(feature = "transforms")]
+        "csv" => CSV_OPS.iter().any(|entry| entry.op == op),
+        #[cfg(feature = "transforms")]
+        "yaml" => YAML_OPS.iter().any(|entry| entry.op == op),
+        _ => false,
+    }
+}
+
+pub(crate) fn dispatch_pure(module: &str, op: &str, args: &JsonValue) -> Result<JsonValue, String> {
+    if module == "core" && op == "map" {
+        return Err("core.map cannot recursively invoke 'core.map'".to_string());
+    }
+    if !is_pure_mappable_op(module, op) {
+        if is_registered_op(module, op) {
+            return Err(format!(
+                "core.map op '{module}.{op}' is not pure; use an iterator @loop for effectful operations"
+            ));
+        }
+        return Err(format!("core.map unknown op '{module}.{op}'"));
+    }
+    dispatch(module, op, args)
+        .ok_or_else(|| format!("core.map op '{module}.{op}' is not available in this build"))
 }
 
 pub fn is_registered_op(module: &str, op: &str) -> bool {
@@ -1514,5 +1554,26 @@ mod tests {
         );
         assert!(out.get("meta").is_some());
         assert!(out.get("error").and_then(|v| v.as_null()).is_some());
+    }
+
+    #[test]
+    fn pure_mappable_ops_match_pure_signature_effect() {
+        for spec in op_specs() {
+            if is_pure_mappable_op(spec.module, spec.op) {
+                assert_eq!(
+                    spec.effect,
+                    grapheme_signatures::SignatureEffect::Pure,
+                    "is_pure_mappable_op allowed non-pure op {}.{}",
+                    spec.module,
+                    spec.op
+                );
+            }
+        }
+        assert!(is_pure_mappable_op("json", "parse"));
+        assert!(is_pure_mappable_op("core", "trim"));
+        assert!(!is_pure_mappable_op("core", "map"));
+        assert!(!is_pure_mappable_op("http", "get"));
+        assert!(!is_pure_mappable_op("io", "read_text"));
+        assert!(!is_pure_mappable_op("env", "get"));
     }
 }

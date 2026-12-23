@@ -2574,4 +2574,94 @@ task T on S {
         };
         assert!(err.contains("must reference $state.<field>"), "{err}");
     }
+
+    #[test]
+    fn pipeline_return_types_catch_array_to_json_parse_and_suggest_core_map_op() {
+        let bad_piped = r#"
+import core from "grapheme/core"
+import json from "grapheme/json"
+
+query BrokenLoki {
+  core.value(value: [["1", "{\"ok\":true}"]])
+  |> core.map(field: "1")
+  |> json.parse()
+}
+"#;
+        let err = compile(bad_piped).unwrap_err().to_string();
+        assert!(
+            err.contains("expects piped string") && err.contains("core.map(op: \"json.parse\")"),
+            "expected array->string error with core.map(op:) hint, got: {err}"
+        );
+
+        let bad_explicit_current = r#"
+import core from "grapheme/core"
+import json from "grapheme/json"
+
+query BrokenExplicit {
+  core.value(value: [["1", "{\"ok\":true}"]])
+  |> core.map(field: "1")
+  |> json.parse(text: $current)
+}
+"#;
+        let err2 = compile(bad_explicit_current).unwrap_err().to_string();
+        assert!(
+            err2.contains("expected string, got `$current` (array")
+                && err2.contains("core.map(op: \"json.parse\")"),
+            "expected $current array mismatch error, got: {err2}"
+        );
+
+        let bad_number_to_array = r#"
+import core from "grapheme/core"
+
+query BrokenNum {
+  core.add(a: 1, b: 2)
+  |> core.map(field: "x")
+}
+"#;
+        let err3 = compile(bad_number_to_array).unwrap_err().to_string();
+        assert!(
+            err3.contains("expects piped array") && err3.contains("returns number"),
+            "expected number->array error, got: {err3}"
+        );
+    }
+
+    #[test]
+    fn core_map_op_and_flat_map_compile_and_reject_effectful_ops() {
+        let good = r#"
+import http from "grapheme/http"
+import core from "grapheme/core"
+import json from "grapheme/json"
+
+query LokiLogs {
+  http.get(url: "https://example.com/loki")
+  |> json.parse()
+  |> core.get_path(path: "data.result")
+  |> core.flat_map(field: "values")
+  |> core.map(field: "1", op: "json.parse")
+}
+"#;
+        compile(good).expect("valid Loki flat_map + map(op: json.parse) pipeline should compile");
+
+        let effectful = r#"
+import core from "grapheme/core"
+
+query BadEffect {
+  core.value(value: ["https://example.com"])
+  |> core.map(op: "http.get")
+}
+"#;
+        let err = compile(effectful).unwrap_err().to_string();
+        assert!(err.contains("is not pure"), "expected non-pure error, got: {err}");
+
+        let unknown = r#"
+import core from "grapheme/core"
+
+query BadUnknown {
+  core.value(value: ["a"])
+  |> core.map(op: "json.bogus")
+}
+"#;
+        let err2 = compile(unknown).unwrap_err().to_string();
+        assert!(err2.contains("unknown op"), "expected unknown op error, got: {err2}");
+    }
 }

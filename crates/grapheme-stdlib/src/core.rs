@@ -104,18 +104,86 @@ pub fn apply_lane(args: &JsonValue) -> JsonValue {
     JsonValue::Object(out)
 }
 
+fn lookup_field_or_path(item: &JsonValue, field: &str) -> Option<JsonValue> {
+    if let Some(direct) = item.get(field) {
+        return Some(direct.clone());
+    }
+    json_get_path_value(item, field)
+}
+
 pub fn map(args: &JsonValue) -> JsonValue {
     let items = core_items(args);
-    let Some(field) = args.get("field").and_then(|v| v.as_str()) else {
-        return JsonValue::Array(items);
+    let field = args.get("field").and_then(|v| v.as_str());
+    let op_ref = args.get("op").and_then(|v| v.as_str());
+
+    let mapped_items: Vec<JsonValue> = match field {
+        Some(path) => items
+            .into_iter()
+            .map(|item| lookup_field_or_path(&item, path).unwrap_or(JsonValue::Null))
+            .collect(),
+        None => items,
     };
 
-    JsonValue::Array(
-        items
-            .into_iter()
-            .map(|item| item.get(field).cloned().unwrap_or(JsonValue::Null))
-            .collect(),
-    )
+    let Some(op_ref) = op_ref else {
+        return JsonValue::Array(mapped_items);
+    };
+
+    let Some((module_raw, op_name)) = op_ref.split_once('.') else {
+        return json!({
+            "error": format!("core.map op '{op_ref}' must be in 'module.op' form (for example, 'json.parse')")
+        });
+    };
+    let module = module_raw.to_ascii_lowercase();
+    if module == "core" && op_name == "map" {
+        return json!({
+            "error": "core.map cannot recursively invoke 'core.map'"
+        });
+    }
+    if !crate::registry::is_pure_mappable_op(&module, op_name) {
+        return match crate::registry::dispatch_pure(&module, op_name, &JsonValue::Null) {
+            Ok(_) => unreachable!(),
+            Err(err) => json!({ "error": err }),
+        };
+    }
+
+    let extra_args = args
+        .get("args")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(mapped_items.len());
+    for item in mapped_items {
+        let mut call_map = extra_args.clone();
+        call_map.insert("__input".to_string(), item);
+        let call_args = JsonValue::Object(call_map);
+        match crate::registry::dispatch_pure(&module, op_name, &call_args) {
+            Ok(res) => out.push(res),
+            Err(err) => return json!({ "error": err }),
+        }
+    }
+
+    JsonValue::Array(out)
+}
+
+pub fn flat_map(args: &JsonValue) -> JsonValue {
+    let items = core_items(args);
+    let field = args.get("field").and_then(|v| v.as_str());
+    let mut out = Vec::new();
+
+    for item in items {
+        let extracted = match field {
+            Some(path) => lookup_field_or_path(&item, path).unwrap_or(JsonValue::Null),
+            None => item,
+        };
+        match extracted {
+            JsonValue::Array(arr) => out.extend(arr),
+            JsonValue::Null => {}
+            other => out.push(other),
+        }
+    }
+
+    JsonValue::Array(out)
 }
 
 pub fn filter(args: &JsonValue) -> JsonValue {
@@ -128,7 +196,11 @@ pub fn filter(args: &JsonValue) -> JsonValue {
     JsonValue::Array(
         items
             .into_iter()
-            .filter(|item| item.get(field).map(|v| v == &equals).unwrap_or(false))
+            .filter(|item| {
+                lookup_field_or_path(item, field)
+                    .map(|v| v == equals)
+                    .unwrap_or(false)
+            })
             .collect(),
     )
 }
@@ -142,7 +214,11 @@ pub fn find(args: &JsonValue) -> JsonValue {
 
     items
         .into_iter()
-        .find(|item| item.get(field).map(|v| v == &equals).unwrap_or(false))
+        .find(|item| {
+            lookup_field_or_path(item, field)
+                .map(|v| v == equals)
+                .unwrap_or(false)
+        })
         .unwrap_or(JsonValue::Null)
 }
 
@@ -205,9 +281,8 @@ pub fn group_by(args: &JsonValue) -> JsonValue {
 
     let mut grouped = Map::new();
     for item in items {
-        let key = item
-            .get(field)
-            .map(core_scalar_to_key)
+        let key = lookup_field_or_path(&item, field)
+            .map(|v| core_scalar_to_key(&v))
             .unwrap_or_else(|| "null".to_string());
 
         let entry = grouped
@@ -564,15 +639,22 @@ fn set_path_recursive(node: &mut JsonValue, segments: &[&str], value: JsonValue)
 }
 
 fn core_arg_text(args: &JsonValue, key: &str) -> String {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            args.get("__input")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_default()
+    if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+        return s.to_owned();
+    }
+    if let Some(piped) = args.get("__input") {
+        if let Some(s) = piped.as_str() {
+            return s.to_owned();
+        }
+        if let Some(obj) = piped.as_object() {
+            for field in ["text", "body", "message"] {
+                if let Some(s) = obj.get(field).and_then(|v| v.as_str()) {
+                    return s.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 fn core_arg_message(args: &JsonValue, key: &str) -> String {
@@ -1494,6 +1576,87 @@ mod tests {
 
         let bad = uuid(&json!({ "version": "v9" }));
         assert!(bad.get("error").is_some());
+    }
+
+    #[test]
+    fn loki_nested_logs_flat_map_index_and_pure_op_map() {
+        // Real-world Loki `data.result` shape: streams containing `values: [[ts, json_line], ...]`.
+        let loki_result = json!([
+            {
+                "stream": { "service": "billing", "level": "error" },
+                "values": [
+                    ["1734790001", "{\"msg\":\"card declined\",\"code\":402}"],
+                    ["1734790002", "{\"msg\":\"timeout\",\"code\":504}"]
+                ]
+            },
+            {
+                "stream": { "service": "auth", "level": "info" },
+                "values": [
+                    ["1734790003", "{\"msg\":\"login ok\",\"code\":200}"]
+                ]
+            }
+        ]);
+
+        // 1. Nested path filter + group_by work on `stream.service` / `stream.level`.
+        let only_errors = filter(&json!({
+            "__input": loki_result,
+            "field": "stream.level",
+            "equals": "error"
+        }));
+        assert_eq!(only_errors.as_array().unwrap().len(), 1);
+        assert_eq!(only_errors[0]["stream"]["service"], "billing");
+
+        let by_service = group_by(&json!({
+            "__input": loki_result,
+            "field": "stream.service"
+        }));
+        assert_eq!(by_service["billing"].as_array().unwrap().len(), 1);
+        assert_eq!(by_service["auth"].as_array().unwrap().len(), 1);
+
+        // 2. flat_map extracts and flattens all `[ts, line]` pairs across streams.
+        let rows = flat_map(&json!({ "__input": loki_result, "field": "values" }));
+        assert_eq!(rows.as_array().unwrap().len(), 3);
+
+        // 3. map(field: "1", op: "json.parse") extracts tuple index 1 and parses each JSON string!
+        let parsed = map(&json!({
+            "__input": rows,
+            "field": "1",
+            "op": "json.parse"
+        }));
+        assert_eq!(
+            parsed,
+            json!([
+                { "msg": "card declined", "code": 402 },
+                { "msg": "timeout", "code": 504 },
+                { "msg": "login ok", "code": 200 }
+            ])
+        );
+
+        // 4. Pure op mapping with extra args (e.g. core.replace) works too.
+        let cleaned = map(&json!({
+            "items": ["a-1", "b-2"],
+            "op": "core.replace",
+            "args": { "from": "-", "to": "_" }
+        }));
+        assert_eq!(cleaned, json!([{ "text": "a_1" }, { "text": "b_2" }]));
+
+        // 5. Effectful ops (http.get, io.read_text) are refused by core.map(op:).
+        let refused = map(&json!({
+            "items": ["https://example.com"],
+            "op": "http.get"
+        }));
+        assert!(
+            refused["error"].as_str().unwrap_or("").contains("not pure"),
+            "expected pure-only refusal, got: {refused}"
+        );
+    }
+
+    #[test]
+    fn core_text_ops_compose_over_piped_text_objects() {
+        let trimmed = trim(&json!({ "text": "  hello  " }));
+        assert_eq!(trimmed, json!({ "text": "hello" }));
+        let loud = upper(&json!({ "__input": trimmed }));
+        assert_eq!(loud, json!({ "text": "HELLO" }));
     }
 }
 
