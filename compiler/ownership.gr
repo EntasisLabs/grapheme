@@ -1,0 +1,1137 @@
+// Self-Hosted Grapheme Compiler (RFC-0013 / Milestone 3) — Ownership & Borrow Checker (RFC-0009)
+
+import { Span } from "./span.gr"
+import {
+    TypeExpr, NamedArg, FieldInit, Expr, MatchPattern, MatchArm, ForBinding, ForIterable,
+    IfCond, Stmt, ReceiverMode, FnDef, TopDecl, Program
+} from "./ast.gr"
+import { Parse } from "./parser.gr"
+import {
+    Diagnostic, Ty, ProgramSymbols, EmptySymbols, LowerTypeExpr,
+    TyIsBorrowed
+} from "./types.gr"
+import { CheckModules } from "./check.gr"
+
+// ── Ownership State Machine & Borrow Graph ────────────────────
+
+enum SlotState {
+    Live,
+    Borrowed,
+    Moved,
+    MaybeMoved,
+    Dropped
+}
+
+enum BorrowMode {
+    Read,
+    Mut
+}
+
+struct BorrowEdge {
+    borrow_slot: Int
+    direct_src: Int
+    root_src: Int
+    mode: BorrowMode
+    path: [String]
+}
+
+struct Place {
+    root: String
+    fields: [String]
+}
+
+struct OwnEnv {
+    slots: Map<String, Int>
+    slot_names: Map<Int, String>
+    states: Map<Int, SlotState>
+    muts: Map<Int, Bool>
+    is_param: Map<Int, Bool>
+    borrows: [BorrowEdge]
+    scopes: [[Int]]
+}
+
+struct OwnershipOutput {
+    diagnostics: [Diagnostic]
+}
+
+struct OwnershipChecker {
+    symbols: ProgramSymbols
+    diagnostics: [Diagnostic]
+    env: OwnEnv
+    next_slot: Int
+    return_on: [String]
+    current_fn_name: String
+}
+
+// ── Pure Lattice & Graph Helpers ──────────────────────────────
+
+query EmptyOwnEnv() -> OwnEnv {
+    return OwnEnv {
+        slots: Map {},
+        slot_names: Map {},
+        states: Map {},
+        muts: Map {},
+        is_param: Map {},
+        borrows: [],
+        scopes: []
+    }
+}
+
+query JoinSlotState(a: SlotState, b: SlotState) -> SlotState {
+    if a == b {
+        return a
+    }
+    if a == SlotState::Borrowed || b == SlotState::Borrowed {
+        return SlotState::Borrowed
+    }
+    if a == SlotState::Live || b == SlotState::Live || a == SlotState::MaybeMoved || b == SlotState::MaybeMoved {
+        return SlotState::MaybeMoved
+    }
+    if a == SlotState::Moved || b == SlotState::Moved {
+        return SlotState::Moved
+    }
+    return SlotState::Dropped
+}
+
+query IsReadableState(st: SlotState) -> Bool {
+    return st == SlotState::Live || st == SlotState::Borrowed
+}
+
+query PathsOverlap(a: [String], b: [String]) -> Bool {
+    let mut min_len = a.len()
+    if b.len() < min_len {
+        min_len = b.len()
+    }
+    let mut i = 0
+    @max(min_len + 1)
+    while i < min_len {
+        let pa = a.get(i) ?? ""
+        let pb = b.get(i) ?? ""
+        if pa != pb {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+query JoinOwnEnvs(a: OwnEnv, b: OwnEnv) -> OwnEnv {
+    let mut out_states = a.states
+    for k in b.states.keys() {
+        let sa = a.states.get(k)
+        let sb = b.states.get(k)
+        if sb is None {
+            // nothing
+        } else if sa is None {
+            out_states = out_states.set(k, sb)
+        } else {
+            out_states = out_states.set(k, JoinSlotState(a: sa, b: sb))
+        }
+    }
+    let mut out_borrows = a.borrows
+    for eb in b.borrows {
+        let mut exists = false
+        for ea in out_borrows {
+            if ea.borrow_slot == eb.borrow_slot && ea.direct_src == eb.direct_src && ea.root_src == eb.root_src && ea.mode == eb.mode {
+                exists = true
+            }
+        }
+        if !exists {
+            out_borrows = out_borrows.push(eb)
+        }
+    }
+    return OwnEnv {
+        slots: a.slots,
+        slot_names: a.slot_names,
+        states: out_states,
+        muts: a.muts,
+        is_param: a.is_param,
+        borrows: out_borrows,
+        scopes: a.scopes
+    }
+}
+
+query ExtractPlace(expr: Expr) -> Place? {
+    match expr {
+        Expr::Ident(name) => {
+            return Place { root: name, fields: [] }
+        },
+        Expr::Field { base, field } => {
+            let inner = ExtractPlace(expr: base)
+            if inner is None {
+                return None
+            }
+            return Place { root: inner.root, fields: inner.fields.push(field) }
+        },
+        _ => { return None }
+    }
+}
+
+query ContainsStr(items: [String], target: String) -> Bool {
+    for x in items {
+        if x == target {
+            return true
+        }
+    }
+    return false
+}
+
+// ── Ownership Checker Methods ─────────────────────────────────
+
+on OwnershipChecker {
+    query New(symbols: ProgramSymbols) -> OwnershipChecker {
+        return OwnershipChecker {
+            symbols: symbols,
+            diagnostics: [],
+            env: EmptyOwnEnv(),
+            next_slot: 0,
+            return_on: [],
+            current_fn_name: ""
+        }
+    }
+
+    query Emit(code: String, message: String, span: Span) on mut Self {
+        self.diagnostics = self.diagnostics.push(Diagnostic {
+            code: code,
+            message: message,
+            span: span
+        })
+    }
+
+    query AllocSlot(name: String, slot_state: SlotState, is_mut: Bool, is_param: Bool) on mut Self -> Int {
+        let id = self.next_slot
+        self.next_slot += 1
+        self.env.states = self.env.states.set(id, slot_state)
+        self.env.muts = self.env.muts.set(id, is_mut)
+        self.env.is_param = self.env.is_param.set(id, is_param)
+        if name != "" && name != "_" {
+            self.env.slots = self.env.slots.set(name, id)
+            self.env.slot_names = self.env.slot_names.set(id, name)
+        }
+        if self.env.scopes.len() > 0 {
+            let top_idx = self.env.scopes.len() - 1
+            let top = self.env.scopes.get(top_idx) ?? []
+            self.env.scopes = self.env.scopes.set(top_idx, top.push(id))
+        }
+        return id
+    }
+
+    query PushScope() on mut Self {
+        let empty: [Int] = []
+        self.env.scopes = self.env.scopes.push(empty)
+    }
+
+    query PopScope() on mut Self {
+        if self.env.scopes.len() == 0 {
+            return
+        }
+        let last_idx = self.env.scopes.len() - 1
+        let popped = self.env.scopes.get(last_idx) ?? []
+        let mut next_scopes: [[Int]] = []
+        let mut i = 0
+        @max(last_idx + 1)
+        while i < last_idx {
+            let sc = self.env.scopes.get(i) ?? []
+            next_scopes = next_scopes.push(sc)
+            i += 1
+        }
+        self.env.scopes = next_scopes
+
+        // Release borrows declared in this scope first
+        for slot in popped {
+            self.ReleaseBorrowSlot(borrow_slot: slot)
+        }
+        // Then mark owned locals dropped and release dependent borrows
+        for slot in popped {
+            self.ReleaseBorrowsTargeting(target_slot: slot)
+            let is_p = self.env.is_param.get(slot) ?? false
+            if !is_p {
+                self.env.states = self.env.states.set(slot, SlotState::Dropped)
+            }
+        }
+    }
+
+    query ReleaseBorrowSlot(borrow_slot: Int) on mut Self {
+        let mut kept: [BorrowEdge] = []
+        for e in self.env.borrows {
+            if e.borrow_slot != borrow_slot {
+                kept = kept.push(e)
+            }
+        }
+        self.env.borrows = kept
+    }
+
+    query ReleaseBorrowsTargeting(target_slot: Int) on mut Self {
+        let mut kept: [BorrowEdge] = []
+        for e in self.env.borrows {
+            if e.direct_src != target_slot && e.root_src != target_slot {
+                kept = kept.push(e)
+            }
+        }
+        self.env.borrows = kept
+    }
+
+    query ResolveRootSlots(src_slot: Int) on ref Self -> [Int] {
+        let mut roots: [Int] = []
+        for e in self.env.borrows {
+            if e.borrow_slot == src_slot {
+                if !ContainsInt(items: roots, target: e.root_src) {
+                    roots = roots.push(e.root_src)
+                }
+            }
+        }
+        if roots.len() == 0 {
+            roots = roots.push(src_slot)
+        }
+        return roots
+    }
+
+    query HasAnyBorrowTargeting(target_slot: Int, path: [String]) on ref Self -> Bool {
+        for e in self.env.borrows {
+            if e.direct_src == target_slot || e.root_src == target_slot {
+                if PathsOverlap(a: e.path, b: path) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    query HasMutBorrowTargeting(target_slot: Int, path: [String]) on ref Self -> Bool {
+        for e in self.env.borrows {
+            if e.mode == BorrowMode::Mut && (e.direct_src == target_slot || e.root_src == target_slot) {
+                if PathsOverlap(a: e.path, b: path) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    query AddBorrowEdge(borrow_slot: Int, src_slot: Int, mode: BorrowMode, path: [String], span: Span) on mut Self {
+        let st = self.env.states.get(src_slot) ?? SlotState::Live
+        if !IsReadableState(st: st) {
+            let sname = self.env.slot_names.get(src_slot) ?? "<slot>"
+            self.Emit(
+                code: "use_after_move",
+                message: "cannot borrow moved value '" + sname + "'",
+                span: span
+            )
+            return
+        }
+        if mode == BorrowMode::Mut {
+            let is_m = self.env.muts.get(src_slot) ?? false
+            if !is_m {
+                let sname = self.env.slot_names.get(src_slot) ?? "<slot>"
+                self.Emit(
+                    code: "mut_required",
+                    message: "cannot mutably borrow immutable binding '" + sname + "'",
+                    span: span
+                )
+            }
+            if self.HasAnyBorrowTargeting(target_slot: src_slot, path: path) {
+                let sname = self.env.slot_names.get(src_slot) ?? "<slot>"
+                self.Emit(
+                    code: "aliasing_mut",
+                    message: "cannot mutably borrow '" + sname + "' while already borrowed",
+                    span: span
+                )
+            }
+        } else {
+            if self.HasMutBorrowTargeting(target_slot: src_slot, path: path) {
+                let sname = self.env.slot_names.get(src_slot) ?? "<slot>"
+                self.Emit(
+                    code: "aliasing_mut",
+                    message: "cannot borrow '" + sname + "' while mutably borrowed",
+                    span: span
+                )
+            }
+        }
+        let roots = self.ResolveRootSlots(src_slot: src_slot)
+        for root in roots {
+            self.env.borrows = self.env.borrows.push(BorrowEdge {
+                borrow_slot: borrow_slot,
+                direct_src: src_slot,
+                root_src: root,
+                mode: mode,
+                path: path
+            })
+        }
+    }
+
+    query CheckReadSlot(slot: Int, span: Span) on mut Self {
+        let st = self.env.states.get(slot) ?? SlotState::Live
+        if !IsReadableState(st: st) {
+            let sname = self.env.slot_names.get(slot) ?? "<slot>"
+            self.Emit(
+                code: "use_after_move",
+                message: "use of moved value '" + sname + "'",
+                span: span
+            )
+            return
+        }
+        if self.HasMutBorrowTargeting(target_slot: slot, path: []) {
+            let sname = self.env.slot_names.get(slot) ?? "<slot>"
+            self.Emit(
+                code: "aliasing_mut",
+                message: "cannot read '" + sname + "' while mutably borrowed",
+                span: span
+            )
+        }
+    }
+
+    query CheckMoveSlot(slot: Int, span: Span) on mut Self {
+        let st = self.env.states.get(slot) ?? SlotState::Live
+        if !IsReadableState(st: st) {
+            let sname = self.env.slot_names.get(slot) ?? "<slot>"
+            self.Emit(
+                code: "use_after_move",
+                message: "cannot move already-moved value '" + sname + "'",
+                span: span
+            )
+            return
+        }
+        if self.HasAnyBorrowTargeting(target_slot: slot, path: []) {
+            let sname = self.env.slot_names.get(slot) ?? "<slot>"
+            self.Emit(
+                code: "move_while_borrowed",
+                message: "cannot move '" + sname + "' while it is borrowed",
+                span: span
+            )
+            return
+        }
+        self.env.states = self.env.states.set(slot, SlotState::Moved)
+    }
+
+    // ── Program & Function Checking ───────────────────────────
+
+    query CheckProgram(program: Program) on mut Self {
+        for d in program.decls {
+            match d {
+                TopDecl::FnDecl(f) => {
+                    self.CheckFn(f: f)
+                },
+                TopDecl::SignDecl(s) => {
+                    for m in s.methods {
+                        self.CheckFn(f: m)
+                    }
+                },
+                TopDecl::OnBlockDecl(o) => {
+                    for m in o.methods {
+                        self.CheckFn(f: m)
+                    }
+                },
+                TopDecl::ContractDecl(c) => {
+                    for m in c.methods {
+                        if m.has_body {
+                            self.CheckFn(f: m)
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
+    query CheckFn(f: FnDef) on mut Self {
+        if !f.has_body {
+            return
+        }
+        self.env = EmptyOwnEnv()
+        self.next_slot = 0
+        self.return_on = f.return_on
+        self.current_fn_name = f.name
+        self.PushScope()
+
+        // Receiver slot (`self`)
+        if f.receiver_mode != ReceiverMode::NoReceiver {
+            let is_ref = f.receiver_mode == ReceiverMode::RefSelf
+            let is_mut = f.receiver_mode == ReceiverMode::MutSelf
+            let st = if is_ref then SlotState::Borrowed else SlotState::Live
+            let _s = self.AllocSlot(name: "self", slot_state: st, is_mut: is_mut, is_param: true)
+        }
+
+        // Function parameter slots
+        for p in f.params {
+            let mut is_ref = false
+            let pty_opt = p.ty
+            if pty_opt is None {
+                is_ref = false
+            } else {
+                let lowered = LowerTypeExpr(te: pty_opt)
+                is_ref = TyIsBorrowed(ty: lowered, ref_structs: self.symbols.ref_structs)
+            }
+            let st = if is_ref then SlotState::Borrowed else SlotState::Live
+            let _s = self.AllocSlot(name: p.name, slot_state: st, is_mut: p.is_mut, is_param: true)
+        }
+
+        self.CheckStmts(stmts: f.body)
+        self.PopScope()
+    }
+
+    query CheckStmts(stmts: [Stmt]) on mut Self {
+        for st in stmts {
+            self.CheckStmt(stmt: st)
+        }
+    }
+
+    query CheckStmt(stmt: Stmt) on mut Self {
+        match stmt {
+            Stmt::Let { name, is_mut, ty, value, span } => {
+                let borrow_roots = self.CheckExprAndCollectBorrowRoots(expr: value, span: span)
+                let mut is_ref_bind = borrow_roots.len() > 0
+                if ty is None {
+                    // inferred
+                } else {
+                    let lowered = LowerTypeExpr(te: ty)
+                    if TyIsBorrowed(ty: lowered, ref_structs: self.symbols.ref_structs) {
+                        is_ref_bind = true
+                    }
+                }
+                let st = if is_ref_bind then SlotState::Borrowed else SlotState::Live
+                let dst = self.AllocSlot(name: name, slot_state: st, is_mut: is_mut, is_param: false)
+                for rslot in borrow_roots {
+                    self.AddBorrowEdge(borrow_slot: dst, src_slot: rslot, mode: BorrowMode::Read, path: [], span: span)
+                }
+            },
+            Stmt::LetTuple { names, ty, value, span } => {
+                let _r = self.CheckExprAndCollectBorrowRoots(expr: value, span: span)
+                for n in names {
+                    if n != "_" {
+                        let _s = self.AllocSlot(name: n, slot_state: SlotState::Live, is_mut: false, is_param: false)
+                    }
+                }
+            },
+            Stmt::Assign { target, fields, op, value, span } => {
+                // Evaluate RHS first (e.g., `self.pos = self.pos + 1`)
+                let rhs_roots = self.CheckExprAndCollectBorrowRoots(expr: value, span: span)
+                let slot_opt = self.env.slots.get(target)
+                if slot_opt is None {
+                    return
+                }
+                let is_m = self.env.muts.get(slot_opt) ?? false
+                if !is_m {
+                    self.Emit(
+                        code: "mut_required",
+                        message: "cannot assign to immutable binding '" + target + "'",
+                        span: span
+                    )
+                }
+                if self.HasAnyBorrowTargeting(target_slot: slot_opt, path: fields) {
+                    self.Emit(
+                        code: "aliasing_mut",
+                        message: "cannot mutate '" + target + "' while it is borrowed",
+                        span: span
+                    )
+                }
+                if fields.len() == 0 {
+                    // Re-initializing whole binding restores Live/Borrowed state
+                    self.ReleaseBorrowSlot(borrow_slot: slot_opt)
+                    if rhs_roots.len() > 0 {
+                        self.env.states = self.env.states.set(slot_opt, SlotState::Borrowed)
+                        for rslot in rhs_roots {
+                            self.AddBorrowEdge(borrow_slot: slot_opt, src_slot: rslot, mode: BorrowMode::Read, path: [], span: span)
+                        }
+                    } else {
+                        self.env.states = self.env.states.set(slot_opt, SlotState::Live)
+                    }
+                }
+            },
+            Stmt::While { cond, max, body, span } => {
+                if max is None {
+                    // none
+                } else {
+                    let _r = self.CheckExprAndCollectBorrowRoots(expr: max, span: span)
+                }
+                let _c = self.CheckExprAndCollectBorrowRoots(expr: cond, span: span)
+                let before = self.env
+                self.PushScope()
+                self.CheckStmts(stmts: body)
+                self.PopScope()
+                // Join loop body exit with pre-loop state (back-edge: moves in body become MaybeMoved)
+                let after_first = JoinOwnEnvs(a: before, b: self.env)
+                // Re-check body once with joined state to catch moves across loop iterations
+                let diag_count_before = self.diagnostics.len()
+                self.env = after_first
+                self.PushScope()
+                self.CheckStmts(stmts: body)
+                self.PopScope()
+                self.env = JoinOwnEnvs(a: before, b: self.env)
+                let _dc = diag_count_before
+            },
+            Stmt::Loop { max, body, span } => {
+                if max is None {
+                    // none
+                } else {
+                    let _r = self.CheckExprAndCollectBorrowRoots(expr: max, span: span)
+                }
+                let before = self.env
+                self.PushScope()
+                self.CheckStmts(stmts: body)
+                self.PopScope()
+                self.env = JoinOwnEnvs(a: before, b: self.env)
+            },
+            Stmt::For { binding, iterable, body, span } => {
+                self.PushScope()
+                let mut iter_src: Int? = None
+                match iterable {
+                    ForIterable::Range { start, end, inclusive } => {
+                        let _a = self.CheckExprAndCollectBorrowRoots(expr: start, span: span)
+                        let _b = self.CheckExprAndCollectBorrowRoots(expr: end, span: span)
+                    },
+                    ForIterable::Collection(col) => {
+                        let _c = self.CheckExprAndCollectBorrowRoots(expr: col, span: span)
+                        let pl = ExtractPlace(expr: col)
+                        if pl is None {
+                            // temporary collection
+                        } else {
+                            let sopt = self.env.slots.get(pl.root)
+                            if sopt is None {
+                                // external
+                            } else {
+                                let iter_slot = self.AllocSlot(name: "", slot_state: SlotState::Borrowed, is_mut: false, is_param: false)
+                                self.AddBorrowEdge(borrow_slot: iter_slot, src_slot: sopt, mode: BorrowMode::Read, path: pl.fields, span: span)
+                                iter_src = sopt
+                            }
+                        }
+                    }
+                }
+                let before = self.env
+                self.PushScope()
+                match binding {
+                    ForBinding::Single(n) => {
+                        let _s = self.AllocSlot(name: n, slot_state: SlotState::Live, is_mut: false, is_param: false)
+                    },
+                    ForBinding::RefBind(n) => {
+                        let s = self.AllocSlot(name: n, slot_state: SlotState::Borrowed, is_mut: false, is_param: false)
+                        if iter_src is None {
+                            // no root
+                        } else {
+                            self.AddBorrowEdge(borrow_slot: s, src_slot: iter_src, mode: BorrowMode::Read, path: [], span: span)
+                        }
+                    },
+                    ForBinding::Indexed { item, index } => {
+                        let _a = self.AllocSlot(name: item, slot_state: SlotState::Live, is_mut: false, is_param: false)
+                        let _b = self.AllocSlot(name: index, slot_state: SlotState::Live, is_mut: false, is_param: false)
+                    },
+                    ForBinding::TupleBind(names) => {
+                        for n in names {
+                            let _s = self.AllocSlot(name: n, slot_state: SlotState::Live, is_mut: false, is_param: false)
+                        }
+                    }
+                }
+                self.CheckStmts(stmts: body)
+                self.PopScope()
+                self.env = JoinOwnEnvs(a: before, b: self.env)
+                self.PopScope()
+            },
+            Stmt::Break(_) | Stmt::Continue(_) => {},
+            Stmt::If { cond, then_body, else_body, has_else, span } => {
+                let mut then_bind: String? = None
+                match cond {
+                    IfCond::BoolCond(e) => {
+                        let _r = self.CheckExprAndCollectBorrowRoots(expr: e, span: span)
+                    },
+                    IfCond::IsNone(e) => {
+                        let _r = self.CheckExprAndCollectBorrowRoots(expr: e, span: span)
+                    },
+                    IfCond::IsType { expr: e, ty_name, binding } => {
+                        let _r = self.CheckExprAndCollectBorrowRoots(expr: e, span: span)
+                        then_bind = binding
+                    }
+                }
+                let before = self.env
+                self.PushScope()
+                if then_bind is None {
+                    // no binding
+                } else {
+                    let _s = self.AllocSlot(name: then_bind, slot_state: SlotState::Live, is_mut: false, is_param: false)
+                }
+                self.CheckStmts(stmts: then_body)
+                self.PopScope()
+                let after_then = self.env
+
+                self.env = before
+                if has_else {
+                    self.PushScope()
+                    self.CheckStmts(stmts: else_body)
+                    self.PopScope()
+                }
+                let after_else = self.env
+                self.env = JoinOwnEnvs(a: after_then, b: after_else)
+            },
+            Stmt::Match { scrutinee, arms, span } => {
+                let _r = self.CheckExprAndCollectBorrowRoots(expr: scrutinee, span: span)
+                let before = self.env
+                let mut joined = before
+                let mut has_joined = false
+                for arm in arms {
+                    self.env = before
+                    self.PushScope()
+                    self.BindPatternSlots(pat: arm.pattern)
+                    if arm.is_block {
+                        self.CheckStmts(stmts: arm.block)
+                    } else {
+                        let ae = arm.expr
+                        if ae is None {
+                            // empty
+                        } else {
+                            let _er = self.CheckExprAndCollectBorrowRoots(expr: ae, span: span)
+                        }
+                    }
+                    self.PopScope()
+                    if !has_joined {
+                        joined = self.env
+                        has_joined = true
+                    } else {
+                        joined = JoinOwnEnvs(a: joined, b: self.env)
+                    }
+                }
+                self.env = joined
+            },
+            Stmt::Return { value, span } => {
+                if value is None {
+                    return
+                }
+                let roots = self.CheckExprAndCollectBorrowRoots(expr: value, span: span)
+                for root_slot in roots {
+                    let transitive = self.ResolveRootSlots(src_slot: root_slot)
+                    for origin in transitive {
+                        let is_p = self.env.is_param.get(origin) ?? false
+                        let pname = self.env.slot_names.get(origin) ?? ""
+                        if !is_p {
+                            self.Emit(
+                                code: "ref_escape",
+                                message: "cannot return reference borrowing local binding '" + pname + "'",
+                                span: span
+                            )
+                        } else if !ContainsStr(items: self.return_on, target: pname) {
+                            self.Emit(
+                                code: "ref_escape",
+                                message: "returned reference borrows parameter '" + pname + "' which is not listed in 'on' return anchor",
+                                span: span
+                            )
+                        }
+                    }
+                }
+            },
+            Stmt::Fail { name, fields, span } => {
+                for f in fields {
+                    let _r = self.CheckExprAndCollectBorrowRoots(expr: f.value, span: span)
+                }
+            },
+            Stmt::Assert { cond, message, span } => {
+                let _r = self.CheckExprAndCollectBorrowRoots(expr: cond, span: span)
+            },
+            Stmt::ExprStmt { expr, span } => {
+                let _r = self.CheckExprAndCollectBorrowRoots(expr: expr, span: span)
+            }
+        }
+    }
+
+    query BindPatternSlots(pat: MatchPattern) on mut Self {
+        match pat {
+            MatchPattern::VariantTuple { enum_name, variant, bindings } => {
+                for b in bindings {
+                    if b != "_" {
+                        let _s = self.AllocSlot(name: b, slot_state: SlotState::Live, is_mut: false, is_param: false)
+                    }
+                }
+            },
+            MatchPattern::VariantRecord { enum_name, variant, fields } => {
+                for rf in fields {
+                    if rf.binding != "_" {
+                        let _s = self.AllocSlot(name: rf.binding, slot_state: SlotState::Live, is_mut: false, is_param: false)
+                    }
+                }
+            },
+            MatchPattern::TypeBind { ty_name, binding } => {
+                if binding != "_" {
+                    let _s = self.AllocSlot(name: binding, slot_state: SlotState::Live, is_mut: false, is_param: false)
+                }
+            },
+            MatchPattern::Or(pats) => {
+                for sub in pats {
+                    self.BindPatternSlots(pat: sub)
+                }
+            },
+            _ => {}
+        }
+    }
+
+    // ── Expression Ownership & Provenance Collection ──────────
+
+    query CheckExprAndCollectBorrowRoots(expr: Expr, span: Span) on mut Self -> [Int] {
+        match expr {
+            Expr::IntLit(_) | Expr::FloatLit(_) | Expr::StringLit(_) | Expr::CharLit(_) | Expr::BoolLit(_) | Expr::NoneLit | Expr::DollarVar(_) | Expr::ErrorExpr => {
+                return []
+            },
+            Expr::VariantUnit { enum_name, variant } => {
+                return []
+            },
+            Expr::Ident(name) => {
+                let sopt = self.env.slots.get(name)
+                if sopt is None {
+                    return []
+                }
+                self.CheckReadSlot(slot: sopt, span: span)
+                let st = self.env.states.get(sopt) ?? SlotState::Live
+                if st == SlotState::Borrowed {
+                    return [sopt]
+                }
+                return []
+            },
+            Expr::Move(inner) => {
+                match inner {
+                    Expr::Ident(name) => {
+                        let sopt = self.env.slots.get(name)
+                        if sopt is None {
+                            return []
+                        }
+                        self.CheckMoveSlot(slot: sopt, span: span)
+                        return []
+                    },
+                    _ => {
+                        return self.CheckExprAndCollectBorrowRoots(expr: inner, span: span)
+                    }
+                }
+            },
+            Expr::Ref(inner) => {
+                let pl = ExtractPlace(expr: inner)
+                if pl is None {
+                    return self.CheckExprAndCollectBorrowRoots(expr: inner, span: span)
+                }
+                let sopt = self.env.slots.get(pl.root)
+                if sopt is None {
+                    return []
+                }
+                let tmp = self.AllocSlot(name: "", slot_state: SlotState::Borrowed, is_mut: false, is_param: false)
+                self.AddBorrowEdge(borrow_slot: tmp, src_slot: sopt, mode: BorrowMode::Read, path: pl.fields, span: span)
+                self.ReleaseBorrowSlot(borrow_slot: tmp)
+                return [sopt]
+            },
+            Expr::MutArg(inner) => {
+                let pl = ExtractPlace(expr: inner)
+                if pl is None {
+                    return self.CheckExprAndCollectBorrowRoots(expr: inner, span: span)
+                }
+                let sopt = self.env.slots.get(pl.root)
+                if sopt is None {
+                    return []
+                }
+                let tmp = self.AllocSlot(name: "", slot_state: SlotState::Borrowed, is_mut: false, is_param: false)
+                self.AddBorrowEdge(borrow_slot: tmp, src_slot: sopt, mode: BorrowMode::Mut, path: pl.fields, span: span)
+                self.ReleaseBorrowSlot(borrow_slot: tmp)
+                return []
+            },
+            Expr::Field { base, field } => {
+                let _br = self.CheckExprAndCollectBorrowRoots(expr: base, span: span)
+                if self.symbols.borrowed_fields.has(field) {
+                    let pl = ExtractPlace(expr: expr)
+                    if pl is None {
+                        return []
+                    }
+                    let sopt = self.env.slots.get(pl.root)
+                    if sopt is None {
+                        return []
+                    }
+                    return [sopt]
+                }
+                return []
+            },
+            Expr::TupleIndex { base, index } => {
+                return self.CheckExprAndCollectBorrowRoots(expr: base, span: span)
+            },
+            Expr::Question(inner) => {
+                return self.CheckExprAndCollectBorrowRoots(expr: inner, span: span)
+            },
+            Expr::Unary { op, expr: inner } => {
+                return self.CheckExprAndCollectBorrowRoots(expr: inner, span: span)
+            },
+            Expr::Binary { op, left, right } => {
+                let _lr = self.CheckExprAndCollectBorrowRoots(expr: left, span: span)
+                let _rr = self.CheckExprAndCollectBorrowRoots(expr: right, span: span)
+                return []
+            },
+            Expr::Call { callee, type_args, args } => {
+                return self.CheckCallArgs(callee: callee, call_args: args, span: span)
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                // Two-phase borrow order: evaluate value/read args before checking receiver mutation
+                let mut temp_muts: [Int] = []
+                for a in args {
+                    match a.value {
+                        Expr::MutArg(_) => {},
+                        _ => {
+                            let _ar = self.CheckExprAndCollectBorrowRoots(expr: a.value, span: span)
+                        }
+                    }
+                }
+                for a in args {
+                    match a.value {
+                        Expr::MutArg(inner) => {
+                            let pl = ExtractPlace(expr: inner)
+                            if pl is None {
+                                let _x = self.CheckExprAndCollectBorrowRoots(expr: inner, span: span)
+                            } else {
+                                let sopt = self.env.slots.get(pl.root)
+                                if sopt is None {
+                                    // unknown
+                                } else {
+                                    let tmp = self.AllocSlot(name: "", slot_state: SlotState::Borrowed, is_mut: false, is_param: false)
+                                    self.AddBorrowEdge(borrow_slot: tmp, src_slot: sopt, mode: BorrowMode::Mut, path: pl.fields, span: span)
+                                    temp_muts = temp_muts.push(tmp)
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+                let recv_roots = self.CheckExprAndCollectBorrowRoots(expr: receiver, span: span)
+                for tmp in temp_muts {
+                    self.ReleaseBorrowSlot(borrow_slot: tmp)
+                }
+                if method == "slice_ref" {
+                    let pl = ExtractPlace(expr: receiver)
+                    if pl is None {
+                        return recv_roots
+                    }
+                    let sopt = self.env.slots.get(pl.root)
+                    if sopt is None {
+                        return recv_roots
+                    }
+                    return [sopt]
+                }
+                return []
+            },
+            Expr::StructLit { name, type_args, fields } => {
+                let mut roots: [Int] = []
+                for f in fields {
+                    let fr = self.CheckExprAndCollectBorrowRoots(expr: f.value, span: span)
+                    for r in fr {
+                        if !ContainsInt(items: roots, target: r) {
+                            roots = roots.push(r)
+                        }
+                    }
+                }
+                if self.symbols.ref_structs.has(name) {
+                    return roots
+                }
+                return []
+            },
+            Expr::VariantTuple { enum_name, type_args, variant, args } => {
+                for a in args {
+                    let _r = self.CheckExprAndCollectBorrowRoots(expr: a, span: span)
+                }
+                return []
+            },
+            Expr::VariantRecord { enum_name, type_args, variant, fields } => {
+                for f in fields {
+                    let _r = self.CheckExprAndCollectBorrowRoots(expr: f.value, span: span)
+                }
+                return []
+            },
+            Expr::ListLit(items) => {
+                for it in items {
+                    let _r = self.CheckExprAndCollectBorrowRoots(expr: it, span: span)
+                }
+                return []
+            },
+            Expr::TupleLit(items) => {
+                for it in items {
+                    let _r = self.CheckExprAndCollectBorrowRoots(expr: it, span: span)
+                }
+                return []
+            },
+            Expr::SetLit(items) => {
+                for it in items {
+                    let _r = self.CheckExprAndCollectBorrowRoots(expr: it, span: span)
+                }
+                return []
+            },
+            Expr::MapLit(entries) => {
+                for e in entries {
+                    let _kr = self.CheckExprAndCollectBorrowRoots(expr: e.key, span: span)
+                    let _vr = self.CheckExprAndCollectBorrowRoots(expr: e.value, span: span)
+                }
+                return []
+            },
+            Expr::IfExpr { cond, then_expr, else_expr } => {
+                let _cr = self.CheckExprAndCollectBorrowRoots(expr: cond, span: span)
+                let before = self.env
+                let tr = self.CheckExprAndCollectBorrowRoots(expr: then_expr, span: span)
+                let after_then = self.env
+                self.env = before
+                let er = self.CheckExprAndCollectBorrowRoots(expr: else_expr, span: span)
+                let after_else = self.env
+                self.env = JoinOwnEnvs(a: after_then, b: after_else)
+                let mut out = tr
+                for r in er {
+                    if !ContainsInt(items: out, target: r) {
+                        out = out.push(r)
+                    }
+                }
+                return out
+            },
+            Expr::MatchExpr { scrutinee, arms } => {
+                let _sr = self.CheckExprAndCollectBorrowRoots(expr: scrutinee, span: span)
+                let before = self.env
+                let mut joined = before
+                let mut has_joined = false
+                let mut out: [Int] = []
+                for arm in arms {
+                    self.env = before
+                    self.PushScope()
+                    self.BindPatternSlots(pat: arm.pattern)
+                    if arm.is_block {
+                        self.CheckStmts(stmts: arm.block)
+                    } else {
+                        let ae = arm.expr
+                        if ae is None {
+                            // empty
+                        } else {
+                            let ar = self.CheckExprAndCollectBorrowRoots(expr: ae, span: span)
+                            for r in ar {
+                                if !ContainsInt(items: out, target: r) {
+                                    out = out.push(r)
+                                }
+                            }
+                        }
+                    }
+                    self.PopScope()
+                    if !has_joined {
+                        joined = self.env
+                        has_joined = true
+                    } else {
+                        joined = JoinOwnEnvs(a: joined, b: self.env)
+                    }
+                }
+                self.env = joined
+                return out
+            }
+        }
+    }
+
+    query CheckCallArgs(callee: String, call_args: [NamedArg], span: Span) on mut Self -> [Int] {
+        let sig_opt = self.symbols.fns.get(callee)
+        let mut return_anchors: [String] = []
+        if sig_opt is None {
+            let msig = self.symbols.methods.get(callee)
+            if msig is None {
+                return_anchors = []
+            } else {
+                return_anchors = msig.return_on
+            }
+        } else {
+            return_anchors = sig_opt.return_on
+        }
+
+        let mut anchor_slots: [Int] = []
+        let mut temp_borrows: [Int] = []
+
+        // Phase 1: evaluate non-`MutArg` arguments first (two-phase borrow order)
+        for a in call_args {
+            match a.value {
+                Expr::MutArg(_) => {},
+                _ => {
+                    let aname = a.name ?? ""
+                    let is_anchor = ContainsStr(items: return_anchors, target: aname)
+                    if is_anchor {
+                        let inner_for_place = match a.value {
+                            Expr::Ref(inner) => inner,
+                            _ => a.value
+                        }
+                        let pl = ExtractPlace(expr: inner_for_place)
+                        if pl is None {
+                            // temp
+                        } else {
+                            let sopt = self.env.slots.get(pl.root)
+                            if sopt is None {
+                                // unknown
+                            } else if !ContainsInt(items: anchor_slots, target: sopt) {
+                                anchor_slots = anchor_slots.push(sopt)
+                            }
+                        }
+                    }
+                    let _ar = self.CheckExprAndCollectBorrowRoots(expr: a.value, span: span)
+                }
+            }
+        }
+
+        // Phase 2: activate exclusive `Mut` borrows for all `MutArg` arguments simultaneously
+        // (detects aliasing like `Swap(a: mut x, b: mut x)`!)
+        for a in call_args {
+            match a.value {
+                Expr::MutArg(inner) => {
+                    let pl = ExtractPlace(expr: inner)
+                    if pl is None {
+                        let _x = self.CheckExprAndCollectBorrowRoots(expr: inner, span: span)
+                    } else {
+                        let sopt = self.env.slots.get(pl.root)
+                        if sopt is None {
+                            // unknown
+                        } else {
+                            let tmp = self.AllocSlot(name: "", slot_state: SlotState::Borrowed, is_mut: false, is_param: false)
+                            self.AddBorrowEdge(borrow_slot: tmp, src_slot: sopt, mode: BorrowMode::Mut, path: pl.fields, span: span)
+                            temp_borrows = temp_borrows.push(tmp)
+                            let aname = a.name ?? ""
+                            if ContainsStr(items: return_anchors, target: aname) && !ContainsInt(items: anchor_slots, target: sopt) {
+                                anchor_slots = anchor_slots.push(sopt)
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Release temporary call-site Mut borrows after the call completes
+        for tmp in temp_borrows {
+            self.ReleaseBorrowSlot(borrow_slot: tmp)
+        }
+        return anchor_slots
+    }
+}
+
+query ContainsInt(items: [Int], target: Int) -> Bool {
+    for x in items {
+        if x == target {
+            return true
+        }
+    }
+    return false
+}
+
+// ── Public Entrypoints ────────────────────────────────────────
+
+query CheckOwnershipModules(programs: [Program], symbols: ProgramSymbols) -> OwnershipOutput {
+    let mut oc = OwnershipChecker::New(symbols: symbols)
+    for prog in programs {
+        oc.CheckProgram(program: prog)
+    }
+    return OwnershipOutput { diagnostics: oc.diagnostics }
+}
+
+query CheckOwnershipSource(source: String) -> OwnershipOutput {
+    let parsed = Parse(source: move source)
+    if parsed.errors.len() > 0 {
+        let mut diags: [Diagnostic] = []
+        for pe in parsed.errors {
+            diags = diags.push(Diagnostic { code: "parse_error", message: pe.message, span: pe.span })
+        }
+        return OwnershipOutput { diagnostics: diags }
+    }
+    let checked = CheckModules(programs: [parsed.program])
+    return CheckOwnershipModules(programs: [parsed.program], symbols: checked.symbols)
+}
+
+test SelfHostedOwnershipSmoke {
+    let uaf = run CheckOwnershipSource(source: "query Bad(s: String) -> String { let a = move s\n return s }")
+    assert uaf.diagnostics.len() == 1
+    let mwb = run CheckOwnershipSource(source: "query Bad2(s: String) -> String { let r = ref s\n let b = move s\n return b }")
+    assert mwb.diagnostics.len() == 1
+    let esc = run CheckOwnershipSource(source: "query Bad3() -> ref String { let local = \"hi\"\n return ref local }")
+    assert esc.diagnostics.len() == 1
+    let ok = run CheckOwnershipSource(source: "query Good(source: String) -> ref String on source { let r = ref source\n return r }")
+    assert ok.diagnostics.len() == 0
+}

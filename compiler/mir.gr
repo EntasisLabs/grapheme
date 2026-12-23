@@ -1,0 +1,1851 @@
+// Self-Hosted Grapheme Compiler (RFC-0013 / Milestone 3) — CFG MIR Lowering & Artifact JSON Emitter
+
+import { Span } from "./span.gr"
+import {
+    TypeExpr, NamedArg, FieldInit, Expr, MatchPattern, MatchArm, ForBinding,
+    ForIterable, IfCond, Stmt, ReceiverMode, FnDef, TopDecl, Program
+} from "./ast.gr"
+import { Parse } from "./parser.gr"
+import {
+    Diagnostic, Ty, ProgramSymbols, EmptySymbols, LowerTypeExpr,
+    TyToString, TyIsBorrowed
+} from "./types.gr"
+import { CheckModules } from "./check.gr"
+import { Place, ExtractPlace, ContainsStr, ContainsInt, CheckOwnershipModules } from "./ownership.gr"
+
+// ── CFG MIR Schema (1-to-1 with grapheme_artifact::mir) ───────
+
+enum MirOwnershipMode {
+    Read,
+    Mut
+}
+
+enum MirInst {
+    SlotInit(Int),
+    Copy { dst: Int, src: Int },
+    Move { dst: Int, src: Int },
+    Borrow { dst: Int, src: Int, mode: MirOwnershipMode, path: [String] },
+    AggregateBorrow { dst: Int, sources: [Int] },
+    ReleaseBorrow(Int),
+    Drop(Int)
+}
+
+enum MirTerminator {
+    ReturnState,
+    Goto(Int),
+    Branch { then_block: Int, else_block: Int },
+    Switch([Int]),
+    Return(Int?),
+    Unwind
+}
+
+struct MirBlock {
+    id: Int
+    instructions: [MirInst]
+    terminator: MirTerminator
+}
+
+struct MirParam {
+    name: String
+    type_name: String?
+    required: Bool
+    is_mut: Bool
+    is_ref: Bool
+}
+
+struct MirFunction {
+    name: String
+    kind: String
+    params: [MirParam]
+    blocks: [MirBlock]
+    throws: [String]
+    return_on: [String]
+}
+
+struct MirErrorField {
+    name: String
+    type_name: String
+}
+
+struct MirErrorDef {
+    name: String
+    fields: [MirErrorField]
+}
+
+struct MirProgram {
+    functions: [MirFunction]
+    errors: [MirErrorDef]
+}
+
+struct CompileMirOutput {
+    mir_json: String
+    function_count: Int
+    block_count: Int
+    parse_errors: [Diagnostic]
+    type_errors: [Diagnostic]
+    ownership_errors: [Diagnostic]
+}
+
+// ── CFG Builder State ─────────────────────────────────────────
+
+struct ScopeEntry {
+    name: String
+    slot: Int
+    is_borrow: Bool
+}
+
+struct CfgEnv {
+    slots: Map<String, Int>
+    live_owned: Set<Int>
+    active_borrows: Map<Int, [Int]>
+    scopes: [[ScopeEntry]]
+}
+
+struct LoopTarget {
+    header_bb: Int
+    exit_bb: Int
+    outer_scope_len: Int
+    break_envs: [CfgEnv]
+}
+
+struct CfgLowerer {
+    symbols: ProgramSymbols
+    fn_name: String
+    param_count: Int
+    param_is_ref: Map<Int, Bool>
+    blocks: [MirBlock]
+    current_bb: Int
+    current_insts: [MirInst]
+    next_block: Int
+    next_slot: Int
+    terminated: Bool
+    env: CfgEnv
+    loop_targets: [LoopTarget]
+}
+
+query EmptyCfgEnv() -> CfgEnv {
+    return CfgEnv {
+        slots: Map {},
+        live_owned: Set [],
+        active_borrows: Map {},
+        scopes: []
+    }
+}
+
+query MergeCfgEnvs(a: CfgEnv, b: CfgEnv) -> CfgEnv {
+    let mut live = a.live_owned
+    for s in b.live_owned.to_list() {
+        live = live.insert(s)
+    }
+    let mut borrows = a.active_borrows
+    for k in b.active_borrows.keys() {
+        let bsrcs = b.active_borrows.get(k) ?? []
+        let asrcs_opt = borrows.get(k)
+        if asrcs_opt is None {
+            borrows = borrows.set(k, bsrcs)
+        } else {
+            let mut merged = asrcs_opt
+            for s in bsrcs {
+                if !ContainsInt(items: merged, target: s) {
+                    merged = merged.push(s)
+                }
+            }
+            borrows = borrows.set(k, merged)
+        }
+    }
+    return CfgEnv {
+        slots: a.slots,
+        live_owned: live,
+        active_borrows: borrows,
+        scopes: a.scopes
+    }
+}
+
+on CfgLowerer {
+    query New(symbols: ProgramSymbols, fn_name: String, params: [MirParam]) -> CfgLowerer {
+        let mut env = EmptyCfgEnv()
+        let mut param_is_ref: Map<Int, Bool> = Map {}
+        let mut idx = 0
+        for p in params {
+            env.slots = env.slots.set(p.name, idx)
+            param_is_ref = param_is_ref.set(idx, p.is_ref)
+            if !p.is_ref {
+                env.live_owned = env.live_owned.insert(idx)
+            }
+            idx += 1
+        }
+        let empty_scope: [ScopeEntry] = []
+        env.scopes = [empty_scope]
+        return CfgLowerer {
+            symbols: symbols,
+            fn_name: fn_name,
+            param_count: idx,
+            param_is_ref: param_is_ref,
+            blocks: [],
+            current_bb: 0,
+            current_insts: [],
+            next_block: 1,
+            next_slot: idx,
+            terminated: false,
+            env: env,
+            loop_targets: []
+        }
+    }
+
+    query AllocSlot() on mut Self -> Int {
+        let s = self.next_slot
+        self.next_slot += 1
+        return s
+    }
+
+    query AllocBlock() on mut Self -> Int {
+        let id = self.next_block
+        self.next_block += 1
+        return id
+    }
+
+    query Emit(inst: MirInst) on mut Self {
+        if !self.terminated {
+            self.current_insts = self.current_insts.push(inst)
+        }
+    }
+
+    query Terminate(term: MirTerminator) on mut Self {
+        if !self.terminated {
+            self.blocks = self.blocks.push(MirBlock {
+                id: self.current_bb,
+                instructions: self.current_insts,
+                terminator: term
+            })
+            self.current_insts = []
+            self.terminated = true
+        }
+    }
+
+    query StartBlock(id: Int, start_env: CfgEnv) on mut Self {
+        self.current_bb = id
+        self.current_insts = []
+        self.terminated = false
+        self.env = start_env
+    }
+
+    query PushScope() on mut Self {
+        let empty: [ScopeEntry] = []
+        self.env.scopes = self.env.scopes.push(empty)
+    }
+
+    query PushScopeEntry(name: String, slot: Int, is_borrow: Bool) on mut Self {
+        if self.env.scopes.len() == 0 {
+            return
+        }
+        let last_idx = self.env.scopes.len() - 1
+        let top = self.env.scopes.get(last_idx) ?? []
+        self.env.scopes = self.env.scopes.set(last_idx, top.push(ScopeEntry {
+            name: name,
+            slot: slot,
+            is_borrow: is_borrow
+        }))
+    }
+
+    query PopScope() on mut Self {
+        if self.env.scopes.len() == 0 {
+            return
+        }
+        let last_idx = self.env.scopes.len() - 1
+        let entries = self.env.scopes.get(last_idx) ?? []
+        let mut next_scopes: [[ScopeEntry]] = []
+        let mut i = 0
+        @max(last_idx + 1)
+        while i < last_idx {
+            let sc = self.env.scopes.get(i) ?? []
+            next_scopes = next_scopes.push(sc)
+            i += 1
+        }
+        self.env.scopes = next_scopes
+
+        // Pass 1 (LIFO): release active borrows declared in this scope
+        let mut r = entries.len() - 1
+        let rbound = entries.len() + 1
+        @max(rbound)
+        while r >= 0 {
+            let entry = entries.get(r)
+            if entry is None {
+                break
+            }
+            if entry.is_borrow && self.env.active_borrows.has(entry.slot) {
+                self.ReleaseBorrowsTargeting(target_slot: entry.slot)
+                if self.env.active_borrows.has(entry.slot) {
+                    self.env.active_borrows = self.env.active_borrows.remove(entry.slot)
+                    self.Emit(inst: MirInst::ReleaseBorrow(entry.slot))
+                }
+            }
+            r -= 1
+        }
+
+        // Pass 2 (LIFO): release dependent borrows and drop owned locals declared in this scope
+        let mut d = entries.len() - 1
+        @max(rbound)
+        while d >= 0 {
+            let entry = entries.get(d)
+            if entry is None {
+                break
+            }
+            if !entry.is_borrow && entry.slot >= self.param_count && self.env.live_owned.has(entry.slot) {
+                self.ReleaseBorrowsTargeting(target_slot: entry.slot)
+                self.env.live_owned = self.env.live_owned.remove(entry.slot)
+                self.Emit(inst: MirInst::Drop(entry.slot))
+            }
+            let cur_slot = self.env.slots.get(entry.name)
+            if cur_slot is None {
+                // already removed
+            } else if cur_slot == entry.slot {
+                self.env.slots = self.env.slots.remove(entry.name)
+            }
+            d -= 1
+        }
+    }
+
+    query PopScopesTo(target_len: Int) on mut Self {
+        let bound = self.env.scopes.len() + 1
+        @max(bound)
+        while self.env.scopes.len() > target_len {
+            self.PopScope()
+        }
+    }
+
+    query EmitAllScopesCleanup(keep_slot: Int?) on mut Self {
+        let keep_id = keep_slot ?? -1
+
+        // Release active borrows in LIFO scope order (except keep_slot)
+        let mut si = self.env.scopes.len() - 1
+        let sbound = self.env.scopes.len() + 1
+        @max(sbound)
+        while si >= 0 {
+            let sc = self.env.scopes.get(si) ?? []
+            let mut ei = sc.len() - 1
+            let ebound = sc.len() + 1
+            @max(ebound)
+            while ei >= 0 {
+                let entry = sc.get(ei)
+                if entry is None {
+                    break
+                }
+                if entry.is_borrow && entry.slot != keep_id && self.env.active_borrows.has(entry.slot) {
+                    self.env.active_borrows = self.env.active_borrows.remove(entry.slot)
+                    self.Emit(inst: MirInst::ReleaseBorrow(entry.slot))
+                }
+                ei -= 1
+            }
+            si -= 1
+        }
+
+        // Release any remaining anonymous active borrows (except keep_slot)
+        let extra_keys = self.env.active_borrows.keys()
+        let mut ek = extra_keys.len() - 1
+        let ekbound = extra_keys.len() + 1
+        @max(ekbound)
+        while ek >= 0 {
+            let bslot = extra_keys.get(ek) ?? -1
+            if bslot >= 0 && bslot != keep_id && self.env.active_borrows.has(bslot) {
+                self.env.active_borrows = self.env.active_borrows.remove(bslot)
+                self.Emit(inst: MirInst::ReleaseBorrow(bslot))
+            }
+            ek -= 1
+        }
+
+        // Drop all live owned local slots (`>= param_count`) in LIFO scope order (except keep_slot)
+        let mut di = self.env.scopes.len() - 1
+        @max(sbound)
+        while di >= 0 {
+            let sc = self.env.scopes.get(di) ?? []
+            let mut ei = sc.len() - 1
+            let ebound = sc.len() + 1
+            @max(ebound)
+            while ei >= 0 {
+                let entry = sc.get(ei)
+                if entry is None {
+                    break
+                }
+                if !entry.is_borrow && entry.slot >= self.param_count && entry.slot != keep_id && self.env.live_owned.has(entry.slot) {
+                    self.env.live_owned = self.env.live_owned.remove(entry.slot)
+                    self.Emit(inst: MirInst::Drop(entry.slot))
+                }
+                ei -= 1
+            }
+            di -= 1
+        }
+
+        // Drop any remaining owned local temps (`>= param_count`, != keep_slot)
+        let rem_owned = self.env.live_owned.to_list()
+        let mut rk = rem_owned.len() - 1
+        let rkbound = rem_owned.len() + 1
+        @max(rkbound)
+        while rk >= 0 {
+            let oslot = rem_owned.get(rk) ?? -1
+            if oslot >= self.param_count && oslot != keep_id && self.env.live_owned.has(oslot) {
+                self.env.live_owned = self.env.live_owned.remove(oslot)
+                self.Emit(inst: MirInst::Drop(oslot))
+            }
+            rk -= 1
+        }
+    }
+
+    query ReleaseBorrowsTargeting(target_slot: Int) on mut Self {
+        let keys = self.env.active_borrows.keys()
+        let mut to_release: [Int] = []
+        for k in keys {
+            let srcs = self.env.active_borrows.get(k) ?? []
+            if ContainsInt(items: srcs, target: target_slot) {
+                to_release = to_release.push(k)
+            }
+        }
+        let mut i = to_release.len() - 1
+        let bound = to_release.len() + 1
+        @max(bound)
+        while i >= 0 {
+            let bslot = to_release.get(i) ?? -1
+            if bslot >= 0 && self.env.active_borrows.has(bslot) {
+                self.ReleaseBorrowsTargeting(target_slot: bslot)
+                if self.env.active_borrows.has(bslot) {
+                    self.env.active_borrows = self.env.active_borrows.remove(bslot)
+                    self.Emit(inst: MirInst::ReleaseBorrow(bslot))
+                }
+            }
+            i -= 1
+        }
+    }
+
+    query IsUsableSlot(slot: Int) on ref Self -> Bool {
+        if slot < self.param_count {
+            let is_r = self.param_is_ref.get(slot) ?? false
+            if is_r {
+                return true
+            }
+            return self.env.live_owned.has(slot)
+        }
+        return self.env.live_owned.has(slot) || self.env.active_borrows.has(slot)
+    }
+
+    query IsBorrowedParamSlot(slot: Int) on ref Self -> Bool {
+        if slot < self.param_count {
+            return self.param_is_ref.get(slot) ?? false
+        }
+        return false
+    }
+
+    // ── Statement CFG Lowering ────────────────────────────────
+
+    query LowerStmts(stmts: [Stmt]) on mut Self {
+        for st in stmts {
+            if self.terminated {
+                break
+            }
+            self.LowerStmt(stmt: st)
+        }
+    }
+
+    query LowerStmt(stmt: Stmt) on mut Self {
+        match stmt {
+            Stmt::Let { name, is_mut, ty, value, span } => {
+                let dst = self.AllocSlot()
+                let is_borrow = self.LowerBindExpr(dst: dst, expr: value)
+                if self.terminated {
+                    return
+                }
+                if name != "_" {
+                    self.env.slots = self.env.slots.set(name, dst)
+                }
+                self.PushScopeEntry(name: name, slot: dst, is_borrow: is_borrow)
+            },
+            Stmt::LetTuple { names, ty, value, span } => {
+                self.LowerExprEffects(expr: value)
+                if self.terminated {
+                    return
+                }
+                for n in names {
+                    if n != "_" {
+                        let dst = self.AllocSlot()
+                        self.Emit(inst: MirInst::SlotInit(dst))
+                        self.env.live_owned = self.env.live_owned.insert(dst)
+                        self.env.slots = self.env.slots.set(n, dst)
+                        self.PushScopeEntry(name: n, slot: dst, is_borrow: false)
+                    }
+                }
+            },
+            Stmt::Assign { target, fields, op, value, span } => {
+                let target_opt = self.env.slots.get(target)
+                if fields.len() == 0 {
+                    if target_opt is None {
+                        self.LowerExprEffects(expr: value)
+                        return
+                    }
+                    let target_slot = target_opt
+                    let val_slot = self.AllocSlot()
+                    let val_is_borrow = self.LowerBindExpr(dst: val_slot, expr: value)
+                    if self.terminated {
+                        return
+                    }
+                    self.ReleaseBorrowsTargeting(target_slot: target_slot)
+                    if self.env.active_borrows.has(target_slot) {
+                        self.env.active_borrows = self.env.active_borrows.remove(target_slot)
+                        self.Emit(inst: MirInst::ReleaseBorrow(target_slot))
+                    }
+                    if self.env.live_owned.has(target_slot) {
+                        self.env.live_owned = self.env.live_owned.remove(target_slot)
+                        self.Emit(inst: MirInst::Drop(target_slot))
+                    }
+                    if val_is_borrow {
+                        let srcs = self.env.active_borrows.get(val_slot) ?? []
+                        self.env.active_borrows = self.env.active_borrows.remove(val_slot)
+                        self.Emit(inst: MirInst::ReleaseBorrow(val_slot))
+                        if srcs.len() == 1 {
+                            let s0 = srcs.get(0) ?? 0
+                            self.Emit(inst: MirInst::Borrow { dst: target_slot, src: s0, mode: MirOwnershipMode::Read, path: [] })
+                            self.env.active_borrows = self.env.active_borrows.set(target_slot, srcs)
+                        } else if srcs.len() > 1 {
+                            self.Emit(inst: MirInst::AggregateBorrow { dst: target_slot, sources: srcs })
+                            self.env.active_borrows = self.env.active_borrows.set(target_slot, srcs)
+                        } else {
+                            self.Emit(inst: MirInst::SlotInit(target_slot))
+                            self.env.live_owned = self.env.live_owned.insert(target_slot)
+                        }
+                    } else {
+                        self.env.live_owned = self.env.live_owned.remove(val_slot)
+                        self.Emit(inst: MirInst::Move { dst: target_slot, src: val_slot })
+                        self.env.live_owned = self.env.live_owned.insert(target_slot)
+                    }
+                } else {
+                    self.LowerExprEffects(expr: value)
+                }
+            },
+            Stmt::While { cond, max, body, span } => {
+                if max is None {
+                    // no @max
+                } else {
+                    self.LowerExprEffects(expr: max)
+                    if self.terminated {
+                        return
+                    }
+                }
+                let header_bb = self.AllocBlock()
+                let body_bb = self.AllocBlock()
+                let exit_bb = self.AllocBlock()
+
+                let pre_env = self.env
+                self.Terminate(term: MirTerminator::Goto(header_bb))
+
+                // Header block
+                self.StartBlock(id: header_bb, start_env: pre_env)
+                self.LowerExprEffects(expr: cond)
+                let after_cond_env = self.env
+                self.Terminate(term: MirTerminator::Branch { then_block: body_bb, else_block: exit_bb })
+
+                // Body block
+                self.StartBlock(id: body_bb, start_env: after_cond_env)
+                let outer_len = self.env.scopes.len()
+                self.loop_targets = self.loop_targets.push(LoopTarget {
+                    header_bb: header_bb,
+                    exit_bb: exit_bb,
+                    outer_scope_len: outer_len,
+                    break_envs: []
+                })
+                self.PushScope()
+                self.LowerStmts(stmts: body)
+                if !self.terminated {
+                    self.PopScope()
+                    self.Terminate(term: MirTerminator::Goto(header_bb))
+                }
+                let target = self.PopLoopTarget()
+
+                let mut exit_env = after_cond_env
+                for benv in target.break_envs {
+                    exit_env = MergeCfgEnvs(a: exit_env, b: benv)
+                }
+                self.StartBlock(id: exit_bb, start_env: exit_env)
+            },
+            Stmt::Loop { max, body, span } => {
+                let mut has_max = false
+                if max is None {
+                    // no @max
+                } else {
+                    has_max = true
+                    self.LowerExprEffects(expr: max)
+                    if self.terminated {
+                        return
+                    }
+                }
+                let header_bb = self.AllocBlock()
+                let body_bb = self.AllocBlock()
+                let exit_bb = self.AllocBlock()
+
+                let pre_env = self.env
+                self.Terminate(term: MirTerminator::Goto(header_bb))
+
+                // Header block
+                self.StartBlock(id: header_bb, start_env: pre_env)
+                if has_max {
+                    self.Terminate(term: MirTerminator::Branch { then_block: body_bb, else_block: exit_bb })
+                } else {
+                    self.Terminate(term: MirTerminator::Goto(body_bb))
+                }
+
+                // Body block
+                self.StartBlock(id: body_bb, start_env: pre_env)
+                let outer_len = self.env.scopes.len()
+                self.loop_targets = self.loop_targets.push(LoopTarget {
+                    header_bb: header_bb,
+                    exit_bb: exit_bb,
+                    outer_scope_len: outer_len,
+                    break_envs: []
+                })
+                self.PushScope()
+                self.LowerStmts(stmts: body)
+                if !self.terminated {
+                    self.PopScope()
+                    self.Terminate(term: MirTerminator::Goto(header_bb))
+                }
+                let target = self.PopLoopTarget()
+
+                if has_max {
+                    let mut exit_env = pre_env
+                    for benv in target.break_envs {
+                        exit_env = MergeCfgEnvs(a: exit_env, b: benv)
+                    }
+                    self.StartBlock(id: exit_bb, start_env: exit_env)
+                } else if target.break_envs.len() > 0 {
+                    let first_b = target.break_envs.get(0) ?? pre_env
+                    let mut exit_env = first_b
+                    let mut bi = 1
+                    let bn = target.break_envs.len()
+                    @max(bn + 1)
+                    while bi < bn {
+                        let next_b = target.break_envs.get(bi) ?? pre_env
+                        exit_env = MergeCfgEnvs(a: exit_env, b: next_b)
+                        bi += 1
+                    }
+                    self.StartBlock(id: exit_bb, start_env: exit_env)
+                } else {
+                    self.terminated = true
+                }
+            },
+            Stmt::For { binding, iterable, body, span } => {
+                // Dedicated outer scope holding collection iterator borrow
+                self.PushScope()
+                let mut iter_borrow_src: Int? = None
+                match iterable {
+                    ForIterable::Range { start, end, inclusive } => {
+                        self.LowerExprEffects(expr: start)
+                        if self.terminated {
+                            return
+                        }
+                        self.LowerExprEffects(expr: end)
+                        if self.terminated {
+                            return
+                        }
+                    },
+                    ForIterable::Collection(col) => {
+                        self.LowerExprEffects(expr: col)
+                        if self.terminated {
+                            return
+                        }
+                        let pl = ExtractPlace(expr: col)
+                        if pl is None {
+                            // temporary collection
+                        } else {
+                            let sopt = self.env.slots.get(pl.root)
+                            if sopt is None {
+                                // external
+                            } else if self.IsUsableSlot(slot: sopt) {
+                                let iter_slot = self.AllocSlot()
+                                self.Emit(inst: MirInst::Borrow { dst: iter_slot, src: sopt, mode: MirOwnershipMode::Read, path: pl.fields })
+                                self.env.active_borrows = self.env.active_borrows.set(iter_slot, [sopt])
+                                self.PushScopeEntry(name: "__for_iter_" + iter_slot.to_string(), slot: iter_slot, is_borrow: true)
+                                iter_borrow_src = sopt
+                            }
+                        }
+                    }
+                }
+
+                let header_bb = self.AllocBlock()
+                let body_bb = self.AllocBlock()
+                let exit_bb = self.AllocBlock()
+
+                let pre_header_env = self.env
+                self.Terminate(term: MirTerminator::Goto(header_bb))
+
+                self.StartBlock(id: header_bb, start_env: pre_header_env)
+                self.Terminate(term: MirTerminator::Branch { then_block: body_bb, else_block: exit_bb })
+
+                self.StartBlock(id: body_bb, start_env: pre_header_env)
+                let outer_len = self.env.scopes.len()
+                self.loop_targets = self.loop_targets.push(LoopTarget {
+                    header_bb: header_bb,
+                    exit_bb: exit_bb,
+                    outer_scope_len: outer_len,
+                    break_envs: []
+                })
+                self.PushScope()
+                match binding {
+                    ForBinding::Single(n) => {
+                        if n != "_" {
+                            let s = self.AllocSlot()
+                            self.Emit(inst: MirInst::SlotInit(s))
+                            self.env.live_owned = self.env.live_owned.insert(s)
+                            self.env.slots = self.env.slots.set(n, s)
+                            self.PushScopeEntry(name: n, slot: s, is_borrow: false)
+                        }
+                    },
+                    ForBinding::RefBind(n) => {
+                        if n != "_" {
+                            let s = self.AllocSlot()
+                            if iter_borrow_src is None {
+                                self.Emit(inst: MirInst::SlotInit(s))
+                                self.env.live_owned = self.env.live_owned.insert(s)
+                                self.env.slots = self.env.slots.set(n, s)
+                                self.PushScopeEntry(name: n, slot: s, is_borrow: false)
+                            } else {
+                                self.Emit(inst: MirInst::Borrow { dst: s, src: iter_borrow_src, mode: MirOwnershipMode::Read, path: [] })
+                                self.env.active_borrows = self.env.active_borrows.set(s, [iter_borrow_src])
+                                self.env.slots = self.env.slots.set(n, s)
+                                self.PushScopeEntry(name: n, slot: s, is_borrow: true)
+                            }
+                        }
+                    },
+                    ForBinding::Indexed { item, index } => {
+                        if item != "_" {
+                            let s1 = self.AllocSlot()
+                            self.Emit(inst: MirInst::SlotInit(s1))
+                            self.env.live_owned = self.env.live_owned.insert(s1)
+                            self.env.slots = self.env.slots.set(item, s1)
+                            self.PushScopeEntry(name: item, slot: s1, is_borrow: false)
+                        }
+                        if index != "_" {
+                            let s2 = self.AllocSlot()
+                            self.Emit(inst: MirInst::SlotInit(s2))
+                            self.env.live_owned = self.env.live_owned.insert(s2)
+                            self.env.slots = self.env.slots.set(index, s2)
+                            self.PushScopeEntry(name: index, slot: s2, is_borrow: false)
+                        }
+                    },
+                    ForBinding::TupleBind(names) => {
+                        for n in names {
+                            if n != "_" {
+                                let s = self.AllocSlot()
+                                self.Emit(inst: MirInst::SlotInit(s))
+                                self.env.live_owned = self.env.live_owned.insert(s)
+                                self.env.slots = self.env.slots.set(n, s)
+                                self.PushScopeEntry(name: n, slot: s, is_borrow: false)
+                            }
+                        }
+                    }
+                }
+                self.LowerStmts(stmts: body)
+                if !self.terminated {
+                    self.PopScope()
+                    self.Terminate(term: MirTerminator::Goto(header_bb))
+                }
+                let target = self.PopLoopTarget()
+
+                let mut exit_env = pre_header_env
+                for benv in target.break_envs {
+                    exit_env = MergeCfgEnvs(a: exit_env, b: benv)
+                }
+                self.StartBlock(id: exit_bb, start_env: exit_env)
+                self.PopScope()
+            },
+            Stmt::Break(_) => {
+                if self.loop_targets.len() == 0 {
+                    return
+                }
+                let tidx = self.loop_targets.len() - 1
+                let t = self.loop_targets.get(tidx)
+                if t is None {
+                    return
+                }
+                self.PopScopesTo(target_len: t.outer_scope_len)
+                let snap = self.env
+                let updated = LoopTarget {
+                    header_bb: t.header_bb,
+                    exit_bb: t.exit_bb,
+                    outer_scope_len: t.outer_scope_len,
+                    break_envs: t.break_envs.push(snap)
+                }
+                self.loop_targets = self.loop_targets.set(tidx, updated)
+                self.Terminate(term: MirTerminator::Goto(t.exit_bb))
+            },
+            Stmt::Continue(_) => {
+                if self.loop_targets.len() == 0 {
+                    return
+                }
+                let tidx = self.loop_targets.len() - 1
+                let t = self.loop_targets.get(tidx)
+                if t is None {
+                    return
+                }
+                self.PopScopesTo(target_len: t.outer_scope_len)
+                self.Terminate(term: MirTerminator::Goto(t.header_bb))
+            },
+            Stmt::If { cond, then_body, else_body, has_else, span } => {
+                let mut then_bind: String? = None
+                match cond {
+                    IfCond::BoolCond(e) => {
+                        self.LowerExprEffects(expr: e)
+                    },
+                    IfCond::IsNone(e) => {
+                        self.LowerExprEffects(expr: e)
+                    },
+                    IfCond::IsType { expr: e, ty_name, binding } => {
+                        self.LowerExprEffects(expr: e)
+                        then_bind = binding
+                    }
+                }
+                if self.terminated {
+                    return
+                }
+
+                let then_bb = self.AllocBlock()
+                let else_bb = self.AllocBlock()
+                let merge_bb = self.AllocBlock()
+                let before_env = self.env
+
+                self.Terminate(term: MirTerminator::Branch { then_block: then_bb, else_block: else_bb })
+
+                // Then branch
+                self.StartBlock(id: then_bb, start_env: before_env)
+                self.PushScope()
+                if then_bind is None {
+                    // no binding
+                } else if then_bind != "_" {
+                    let s = self.AllocSlot()
+                    self.Emit(inst: MirInst::SlotInit(s))
+                    self.env.live_owned = self.env.live_owned.insert(s)
+                    self.env.slots = self.env.slots.set(then_bind, s)
+                    self.PushScopeEntry(name: then_bind, slot: s, is_borrow: false)
+                }
+                self.LowerStmts(stmts: then_body)
+                let mut has_then_out = false
+                let mut then_out = before_env
+                if !self.terminated {
+                    self.PopScope()
+                    then_out = self.env
+                    has_then_out = true
+                    self.Terminate(term: MirTerminator::Goto(merge_bb))
+                }
+
+                // Else branch
+                self.StartBlock(id: else_bb, start_env: before_env)
+                let mut has_else_out = false
+                let mut else_out = before_env
+                if has_else {
+                    self.PushScope()
+                    self.LowerStmts(stmts: else_body)
+                    if !self.terminated {
+                        self.PopScope()
+                        else_out = self.env
+                        has_else_out = true
+                        self.Terminate(term: MirTerminator::Goto(merge_bb))
+                    }
+                } else {
+                    else_out = self.env
+                    has_else_out = true
+                    self.Terminate(term: MirTerminator::Goto(merge_bb))
+                }
+
+                if has_then_out && has_else_out {
+                    self.StartBlock(id: merge_bb, start_env: MergeCfgEnvs(a: then_out, b: else_out))
+                } else if has_then_out {
+                    self.StartBlock(id: merge_bb, start_env: then_out)
+                } else if has_else_out {
+                    self.StartBlock(id: merge_bb, start_env: else_out)
+                } else {
+                    self.terminated = true
+                }
+            },
+            Stmt::Match { scrutinee, arms, span } => {
+                self.LowerExprEffects(expr: scrutinee)
+                if self.terminated || arms.len() == 0 {
+                    return
+                }
+                let mut arm_bbs: [Int] = []
+                for _arm in arms {
+                    arm_bbs = arm_bbs.push(self.AllocBlock())
+                }
+                let merge_bb = self.AllocBlock()
+                let before_env = self.env
+
+                self.Terminate(term: MirTerminator::Switch(arm_bbs))
+
+                let mut reaching: [CfgEnv] = []
+                let mut ai = 0
+                let an = arms.len()
+                @max(an + 1)
+                while ai < an {
+                    let arm_opt = arms.get(ai)
+                    let bb = arm_bbs.get(ai) ?? 0
+                    if arm_opt is None {
+                        break
+                    }
+                    self.StartBlock(id: bb, start_env: before_env)
+                    self.PushScope()
+                    self.LowerPatternBinds(pat: arm_opt.pattern)
+                    if arm_opt.is_block {
+                        self.LowerStmts(stmts: arm_opt.block)
+                    } else {
+                        let ae = arm_opt.expr
+                        if ae is None {
+                            // empty
+                        } else {
+                            self.LowerExprEffects(expr: ae)
+                        }
+                    }
+                    if !self.terminated {
+                        self.PopScope()
+                        reaching = reaching.push(self.env)
+                        self.Terminate(term: MirTerminator::Goto(merge_bb))
+                    }
+                    ai += 1
+                }
+
+                if reaching.len() > 0 {
+                    let mut merged = reaching.get(0) ?? before_env
+                    let mut ri = 1
+                    let rn = reaching.len()
+                    @max(rn + 1)
+                    while ri < rn {
+                        let next_r = reaching.get(ri) ?? before_env
+                        merged = MergeCfgEnvs(a: merged, b: next_r)
+                        ri += 1
+                    }
+                    self.StartBlock(id: merge_bb, start_env: merged)
+                } else {
+                    self.terminated = true
+                }
+            },
+            Stmt::Return { value, span } => {
+                let mut ret_slot: Int? = None
+                if value is None {
+                    ret_slot = None
+                } else {
+                    let dst = self.AllocSlot()
+                    let is_borrow = self.LowerBindExpr(dst: dst, expr: value)
+                    if self.terminated {
+                        return
+                    }
+                    if !is_borrow {
+                        self.env.live_owned = self.env.live_owned.insert(dst)
+                    }
+                    ret_slot = dst
+                }
+                self.EmitAllScopesCleanup(keep_slot: ret_slot)
+                self.Terminate(term: MirTerminator::Return(ret_slot))
+            },
+            Stmt::Fail { name, fields, span } => {
+                for f in fields {
+                    self.LowerExprEffects(expr: f.value)
+                    if self.terminated {
+                        return
+                    }
+                }
+                self.EmitAllScopesCleanup(keep_slot: None)
+                self.Terminate(term: MirTerminator::Unwind)
+            },
+            Stmt::Assert { cond, message, span } => {
+                self.LowerExprEffects(expr: cond)
+            },
+            Stmt::ExprStmt { expr, span } => {
+                self.LowerExprEffects(expr: expr)
+            }
+        }
+    }
+
+    query PopLoopTarget() on mut Self -> LoopTarget {
+        let last_idx = self.loop_targets.len() - 1
+        let popped = self.loop_targets.get(last_idx) ?? LoopTarget {
+            header_bb: 0,
+            exit_bb: 0,
+            outer_scope_len: 0,
+            break_envs: []
+        }
+        let mut next: [LoopTarget] = []
+        let mut i = 0
+        @max(last_idx + 1)
+        while i < last_idx {
+            let item = self.loop_targets.get(i)
+            if item is None {
+                break
+            }
+            next = next.push(item)
+            i += 1
+        }
+        self.loop_targets = next
+        return popped
+    }
+
+    query LowerPatternBinds(pat: MatchPattern) on mut Self {
+        match pat {
+            MatchPattern::VariantTuple { enum_name, variant, bindings } => {
+                for b in bindings {
+                    if b != "_" {
+                        let s = self.AllocSlot()
+                        self.Emit(inst: MirInst::SlotInit(s))
+                        self.env.live_owned = self.env.live_owned.insert(s)
+                        self.env.slots = self.env.slots.set(b, s)
+                        self.PushScopeEntry(name: b, slot: s, is_borrow: false)
+                    }
+                }
+            },
+            MatchPattern::VariantRecord { enum_name, variant, fields } => {
+                for rf in fields {
+                    if rf.binding != "_" {
+                        let s = self.AllocSlot()
+                        self.Emit(inst: MirInst::SlotInit(s))
+                        self.env.live_owned = self.env.live_owned.insert(s)
+                        self.env.slots = self.env.slots.set(rf.binding, s)
+                        self.PushScopeEntry(name: rf.binding, slot: s, is_borrow: false)
+                    }
+                }
+            },
+            MatchPattern::TypeBind { ty_name, binding } => {
+                if binding != "_" {
+                    let s = self.AllocSlot()
+                    self.Emit(inst: MirInst::SlotInit(s))
+                    self.env.live_owned = self.env.live_owned.insert(s)
+                    self.env.slots = self.env.slots.set(binding, s)
+                    self.PushScopeEntry(name: binding, slot: s, is_borrow: false)
+                }
+            },
+            MatchPattern::Or(pats) => {
+                for sub in pats {
+                    self.LowerPatternBinds(pat: sub)
+                }
+            },
+            _ => {}
+        }
+    }
+
+    // ── Expression Lowering (Binding & Side Effects) ──────────
+
+    query LowerBindExpr(dst: Int, expr: Expr) on mut Self -> Bool {
+        match expr {
+            Expr::Move(inner) => {
+                match inner {
+                    Expr::Ident(src_name) => {
+                        let sopt = self.env.slots.get(src_name)
+                        if sopt is None {
+                            // external
+                        } else if self.env.live_owned.has(sopt) {
+                            self.ReleaseBorrowsTargeting(target_slot: sopt)
+                            self.env.live_owned = self.env.live_owned.remove(sopt)
+                            self.Emit(inst: MirInst::Move { dst: dst, src: sopt })
+                            self.env.live_owned = self.env.live_owned.insert(dst)
+                            return false
+                        }
+                    },
+                    _ => {}
+                }
+                self.Emit(inst: MirInst::SlotInit(dst))
+                self.env.live_owned = self.env.live_owned.insert(dst)
+                return false
+            },
+            Expr::Ref(inner) => {
+                let pl = ExtractPlace(expr: inner)
+                if pl is None {
+                    self.LowerExprEffects(expr: inner)
+                    self.Emit(inst: MirInst::SlotInit(dst))
+                    self.env.live_owned = self.env.live_owned.insert(dst)
+                    return false
+                }
+                let sopt = self.env.slots.get(pl.root)
+                if sopt is None {
+                    self.Emit(inst: MirInst::SlotInit(dst))
+                    self.env.live_owned = self.env.live_owned.insert(dst)
+                    return false
+                }
+                if self.IsUsableSlot(slot: sopt) {
+                    self.Emit(inst: MirInst::Borrow { dst: dst, src: sopt, mode: MirOwnershipMode::Read, path: pl.fields })
+                    self.env.active_borrows = self.env.active_borrows.set(dst, [sopt])
+                    return true
+                }
+                self.Emit(inst: MirInst::SlotInit(dst))
+                self.env.live_owned = self.env.live_owned.insert(dst)
+                return false
+            },
+            Expr::Ident(src_name) => {
+                let sopt = self.env.slots.get(src_name)
+                if sopt is None {
+                    self.Emit(inst: MirInst::SlotInit(dst))
+                    self.env.live_owned = self.env.live_owned.insert(dst)
+                    return false
+                }
+                if self.env.active_borrows.has(sopt) || self.IsBorrowedParamSlot(slot: sopt) {
+                    self.Emit(inst: MirInst::Borrow { dst: dst, src: sopt, mode: MirOwnershipMode::Read, path: [] })
+                    self.env.active_borrows = self.env.active_borrows.set(dst, [sopt])
+                    return true
+                }
+                if self.env.live_owned.has(sopt) {
+                    self.Emit(inst: MirInst::Copy { dst: dst, src: sopt })
+                    self.env.live_owned = self.env.live_owned.insert(dst)
+                    return false
+                }
+                self.Emit(inst: MirInst::SlotInit(dst))
+                self.env.live_owned = self.env.live_owned.insert(dst)
+                return false
+            },
+            Expr::Field { base, field } => {
+                if self.symbols.borrowed_fields.has(field) {
+                    let pl = ExtractPlace(expr: expr)
+                    if pl is None {
+                        // not a place
+                    } else {
+                        let sopt = self.env.slots.get(pl.root)
+                        if sopt is None {
+                            // external
+                        } else if self.IsUsableSlot(slot: sopt) {
+                            self.Emit(inst: MirInst::Borrow { dst: dst, src: sopt, mode: MirOwnershipMode::Read, path: pl.fields })
+                            self.env.active_borrows = self.env.active_borrows.set(dst, [sopt])
+                            return true
+                        }
+                    }
+                }
+                self.LowerExprEffects(expr: base)
+                self.Emit(inst: MirInst::SlotInit(dst))
+                self.env.live_owned = self.env.live_owned.insert(dst)
+                return false
+            },
+            Expr::StructLit { name, type_args, fields } => {
+                let mut borrow_sources: [Int] = []
+                for f in fields {
+                    let src_opt = self.ExtractBorrowSourceSlot(expr: f.value)
+                    if src_opt is None {
+                        self.LowerExprEffects(expr: f.value)
+                    } else if !ContainsInt(items: borrow_sources, target: src_opt) {
+                        borrow_sources = borrow_sources.push(src_opt)
+                    }
+                }
+                if borrow_sources.len() > 0 && self.symbols.ref_structs.has(name) {
+                    if borrow_sources.len() == 1 {
+                        let s0 = borrow_sources.get(0) ?? 0
+                        self.Emit(inst: MirInst::Borrow { dst: dst, src: s0, mode: MirOwnershipMode::Read, path: [] })
+                    } else {
+                        self.Emit(inst: MirInst::AggregateBorrow { dst: dst, sources: borrow_sources })
+                    }
+                    self.env.active_borrows = self.env.active_borrows.set(dst, borrow_sources)
+                    return true
+                }
+                self.Emit(inst: MirInst::SlotInit(dst))
+                self.env.live_owned = self.env.live_owned.insert(dst)
+                return false
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                if method == "slice_ref" {
+                    for a in args {
+                        self.LowerExprEffects(expr: a.value)
+                    }
+                    let pl = ExtractPlace(expr: receiver)
+                    if pl is None {
+                        // temp
+                    } else {
+                        let sopt = self.env.slots.get(pl.root)
+                        if sopt is None {
+                            // external
+                        } else if self.IsUsableSlot(slot: sopt) {
+                            self.Emit(inst: MirInst::Borrow { dst: dst, src: sopt, mode: MirOwnershipMode::Read, path: pl.fields })
+                            self.env.active_borrows = self.env.active_borrows.set(dst, [sopt])
+                            return true
+                        }
+                    }
+                }
+                self.LowerExprEffects(expr: expr)
+                self.Emit(inst: MirInst::SlotInit(dst))
+                self.env.live_owned = self.env.live_owned.insert(dst)
+                return false
+            },
+            Expr::Call { callee, type_args, args } => {
+                let anchors = self.LowerCallArgsAndAnchors(callee: callee, call_args: args)
+                if anchors.len() > 0 {
+                    if anchors.len() == 1 {
+                        let s0 = anchors.get(0) ?? 0
+                        self.Emit(inst: MirInst::Borrow { dst: dst, src: s0, mode: MirOwnershipMode::Read, path: [] })
+                    } else {
+                        self.Emit(inst: MirInst::AggregateBorrow { dst: dst, sources: anchors })
+                    }
+                    self.env.active_borrows = self.env.active_borrows.set(dst, anchors)
+                    return true
+                }
+                self.Emit(inst: MirInst::SlotInit(dst))
+                self.env.live_owned = self.env.live_owned.insert(dst)
+                return false
+            },
+            _ => {
+                self.LowerExprEffects(expr: expr)
+                self.Emit(inst: MirInst::SlotInit(dst))
+                self.env.live_owned = self.env.live_owned.insert(dst)
+                return false
+            }
+        }
+    }
+
+    query ExtractBorrowSourceSlot(expr: Expr) on mut Self -> Int? {
+        match expr {
+            Expr::Ref(inner) => {
+                let pl = ExtractPlace(expr: inner)
+                if pl is None {
+                    return None
+                }
+                let sopt = self.env.slots.get(pl.root)
+                if sopt is None {
+                    return None
+                }
+                if self.IsUsableSlot(slot: sopt) {
+                    return sopt
+                }
+                return None
+            },
+            Expr::Ident(name) => {
+                let sopt = self.env.slots.get(name)
+                if sopt is None {
+                    return None
+                }
+                if self.env.active_borrows.has(sopt) || self.IsBorrowedParamSlot(slot: sopt) {
+                    return sopt
+                }
+                return None
+            },
+            Expr::Field { base, field } => {
+                if self.symbols.borrowed_fields.has(field) {
+                    let pl = ExtractPlace(expr: expr)
+                    if pl is None {
+                        return None
+                    }
+                    let sopt = self.env.slots.get(pl.root)
+                    if sopt is None {
+                        return None
+                    }
+                    if self.IsUsableSlot(slot: sopt) {
+                        return sopt
+                    }
+                }
+                return None
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                if method == "slice_ref" {
+                    for a in args {
+                        self.LowerExprEffects(expr: a.value)
+                    }
+                    let pl = ExtractPlace(expr: receiver)
+                    if pl is None {
+                        return None
+                    }
+                    let sopt = self.env.slots.get(pl.root)
+                    if sopt is None {
+                        return None
+                    }
+                    if self.IsUsableSlot(slot: sopt) {
+                        return sopt
+                    }
+                }
+                return None
+            },
+            _ => { return None }
+        }
+    }
+
+    query LowerCallArgsAndAnchors(callee: String, call_args: [NamedArg]) on mut Self -> [Int] {
+        let mut return_anchors: [String] = []
+        let fsig = self.symbols.fns.get(callee)
+        if fsig is None {
+            let msig = self.symbols.methods.get(callee)
+            if msig is None {
+                return_anchors = []
+            } else {
+                return_anchors = msig.return_on
+            }
+        } else {
+            return_anchors = fsig.return_on
+        }
+
+        let mut anchor_slots: [Int] = []
+        let mut mut_borrows: [Int] = []
+
+        // Phase 1: evaluate non-`MutArg` arguments first (two-phase borrow order)
+        for a in call_args {
+            match a.value {
+                Expr::MutArg(_) => {},
+                _ => {
+                    let aname = a.name ?? ""
+                    if ContainsStr(items: return_anchors, target: aname) {
+                        let unwrapped = match a.value {
+                            Expr::Ref(inner) => inner,
+                            _ => a.value
+                        }
+                        let pl = ExtractPlace(expr: unwrapped)
+                        if pl is None {
+                            // temp
+                        } else {
+                            let sopt = self.env.slots.get(pl.root)
+                            if sopt is None {
+                                // external
+                            } else if self.IsUsableSlot(slot: sopt) && !ContainsInt(items: anchor_slots, target: sopt) {
+                                anchor_slots = anchor_slots.push(sopt)
+                            }
+                        }
+                    }
+                    self.LowerExprEffects(expr: a.value)
+                }
+            }
+        }
+
+        // Phase 2: activate exclusive `Mut` borrows for `MutArg` arguments
+        for a in call_args {
+            match a.value {
+                Expr::MutArg(inner) => {
+                    let pl = ExtractPlace(expr: inner)
+                    if pl is None {
+                        self.LowerExprEffects(expr: inner)
+                    } else {
+                        let sopt = self.env.slots.get(pl.root)
+                        if sopt is None {
+                            // external
+                        } else if self.IsUsableSlot(slot: sopt) {
+                            self.ReleaseBorrowsTargeting(target_slot: sopt)
+                            let tmp = self.AllocSlot()
+                            self.Emit(inst: MirInst::Borrow { dst: tmp, src: sopt, mode: MirOwnershipMode::Mut, path: pl.fields })
+                            mut_borrows = mut_borrows.push(tmp)
+                            let aname = a.name ?? ""
+                            if ContainsStr(items: return_anchors, target: aname) && !ContainsInt(items: anchor_slots, target: sopt) {
+                                anchor_slots = anchor_slots.push(sopt)
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Release temporary call-site Mut borrows in LIFO order
+        let mut ri = mut_borrows.len() - 1
+        let rbound = mut_borrows.len() + 1
+        @max(rbound)
+        while ri >= 0 {
+            let tmp = mut_borrows.get(ri) ?? -1
+            if tmp >= 0 {
+                self.Emit(inst: MirInst::ReleaseBorrow(tmp))
+            }
+            ri -= 1
+        }
+        return anchor_slots
+    }
+
+    query LowerExprEffects(expr: Expr) on mut Self {
+        if self.terminated {
+            return
+        }
+        match expr {
+            Expr::IntLit(_) | Expr::FloatLit(_) | Expr::StringLit(_) | Expr::CharLit(_) | Expr::BoolLit(_) | Expr::NoneLit | Expr::Ident(_) | Expr::DollarVar(_) | Expr::ErrorExpr => {},
+            Expr::VariantUnit { enum_name, variant } => {},
+            Expr::Question(inner) => {
+                self.LowerExprEffects(expr: inner)
+                if self.terminated {
+                    return
+                }
+                let ok_bb = self.AllocBlock()
+                let unwind_bb = self.AllocBlock()
+                let snap = self.env
+                self.Terminate(term: MirTerminator::Branch { then_block: ok_bb, else_block: unwind_bb })
+                self.StartBlock(id: unwind_bb, start_env: snap)
+                self.EmitAllScopesCleanup(keep_slot: None)
+                self.Terminate(term: MirTerminator::Unwind)
+                self.StartBlock(id: ok_bb, start_env: snap)
+            },
+            Expr::Move(inner) => {
+                match inner {
+                    Expr::Ident(src_name) => {
+                        let sopt = self.env.slots.get(src_name)
+                        if sopt is None {
+                            // external
+                        } else if self.env.live_owned.has(sopt) {
+                            self.ReleaseBorrowsTargeting(target_slot: sopt)
+                            let tmp = self.AllocSlot()
+                            self.env.live_owned = self.env.live_owned.remove(sopt)
+                            self.Emit(inst: MirInst::Move { dst: tmp, src: sopt })
+                            self.Emit(inst: MirInst::Drop(tmp))
+                        }
+                    },
+                    _ => {
+                        self.LowerExprEffects(expr: inner)
+                    }
+                }
+            },
+            Expr::Ref(inner) => {
+                let pl = ExtractPlace(expr: inner)
+                if pl is None {
+                    self.LowerExprEffects(expr: inner)
+                    return
+                }
+                let sopt = self.env.slots.get(pl.root)
+                if sopt is None {
+                    return
+                }
+                if self.IsUsableSlot(slot: sopt) {
+                    let tmp = self.AllocSlot()
+                    self.Emit(inst: MirInst::Borrow { dst: tmp, src: sopt, mode: MirOwnershipMode::Read, path: pl.fields })
+                    self.Emit(inst: MirInst::ReleaseBorrow(tmp))
+                }
+            },
+            Expr::MutArg(inner) => {
+                let pl = ExtractPlace(expr: inner)
+                if pl is None {
+                    self.LowerExprEffects(expr: inner)
+                    return
+                }
+                let sopt = self.env.slots.get(pl.root)
+                if sopt is None {
+                    return
+                }
+                if self.IsUsableSlot(slot: sopt) {
+                    self.ReleaseBorrowsTargeting(target_slot: sopt)
+                    let tmp = self.AllocSlot()
+                    self.Emit(inst: MirInst::Borrow { dst: tmp, src: sopt, mode: MirOwnershipMode::Mut, path: pl.fields })
+                    self.Emit(inst: MirInst::ReleaseBorrow(tmp))
+                }
+            },
+            Expr::Field { base, field } => {
+                self.LowerExprEffects(expr: base)
+            },
+            Expr::TupleIndex { base, index } => {
+                self.LowerExprEffects(expr: base)
+            },
+            Expr::Unary { op, expr: inner } => {
+                self.LowerExprEffects(expr: inner)
+            },
+            Expr::Binary { op, left, right } => {
+                self.LowerExprEffects(expr: left)
+                self.LowerExprEffects(expr: right)
+            },
+            Expr::Call { callee, type_args, args } => {
+                let _a = self.LowerCallArgsAndAnchors(callee: callee, call_args: args)
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                // Two-phase: evaluate args before receiver
+                for a in args {
+                    self.LowerExprEffects(expr: a.value)
+                }
+                self.LowerExprEffects(expr: receiver)
+            },
+            Expr::StructLit { name, type_args, fields } => {
+                for f in fields {
+                    self.LowerExprEffects(expr: f.value)
+                }
+            },
+            Expr::VariantTuple { enum_name, type_args, variant, args } => {
+                for a in args {
+                    self.LowerExprEffects(expr: a)
+                }
+            },
+            Expr::VariantRecord { enum_name, type_args, variant, fields } => {
+                for f in fields {
+                    self.LowerExprEffects(expr: f.value)
+                }
+            },
+            Expr::ListLit(items) => {
+                for it in items {
+                    self.LowerExprEffects(expr: it)
+                }
+            },
+            Expr::TupleLit(items) => {
+                for it in items {
+                    self.LowerExprEffects(expr: it)
+                }
+            },
+            Expr::SetLit(items) => {
+                for it in items {
+                    self.LowerExprEffects(expr: it)
+                }
+            },
+            Expr::MapLit(entries) => {
+                for e in entries {
+                    self.LowerExprEffects(expr: e.key)
+                    self.LowerExprEffects(expr: e.value)
+                }
+            },
+            Expr::IfExpr { cond, then_expr, else_expr } => {
+                self.LowerExprEffects(expr: cond)
+                self.LowerExprEffects(expr: then_expr)
+                self.LowerExprEffects(expr: else_expr)
+            },
+            Expr::MatchExpr { scrutinee, arms } => {
+                self.LowerExprEffects(expr: scrutinee)
+                for arm in arms {
+                    if arm.is_block {
+                        self.PushScope()
+                        self.LowerPatternBinds(pat: arm.pattern)
+                        self.LowerStmts(stmts: arm.block)
+                        self.PopScope()
+                    } else {
+                        let ae = arm.expr
+                        if ae is None {
+                            // empty
+                        } else {
+                            self.LowerExprEffects(expr: ae)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    query Finish() on mut Self -> [MirBlock] {
+        if !self.terminated {
+            self.PopScope()
+            self.Terminate(term: MirTerminator::ReturnState)
+        }
+        return self.blocks
+    }
+}
+
+// ── Lowering Functions & Whole Programs ───────────────────────
+
+query MirKindFromStr(k: String) -> String {
+    match k {
+        "mutation" => { return "Mutation" },
+        "task" => { return "Task" },
+        _ => { return "Query" }
+    }
+}
+
+query BuildMirParams(f: FnDef, owner_name: String?, symbols: ProgramSymbols) -> [MirParam] {
+    let mut out: [MirParam] = []
+    if f.receiver_mode != ReceiverMode::NoReceiver {
+        let tname = owner_name ?? "Self"
+        let is_ref = f.receiver_mode == ReceiverMode::RefSelf
+        let is_mut = f.receiver_mode == ReceiverMode::MutSelf
+        out = out.push(MirParam {
+            name: "self",
+            type_name: tname,
+            required: true,
+            is_mut: is_mut,
+            is_ref: is_ref
+        })
+    }
+    for p in f.params {
+        let mut tname: String? = None
+        let mut is_ref = false
+        let pty = p.ty
+        if pty is None {
+            tname = None
+        } else {
+            let lowered = LowerTypeExpr(te: pty)
+            tname = TyToString(ty: lowered)
+            is_ref = TyIsBorrowed(ty: lowered, ref_structs: symbols.ref_structs)
+        }
+        out = out.push(MirParam {
+            name: p.name,
+            type_name: tname,
+            required: true,
+            is_mut: p.is_mut,
+            is_ref: is_ref
+        })
+    }
+    return out
+}
+
+query LowerFnToMir(f: FnDef, fn_name: String, owner_name: String?, symbols: ProgramSymbols) -> MirFunction {
+    let params = BuildMirParams(f: f, owner_name: owner_name, symbols: symbols)
+    let mut lowerer = CfgLowerer::New(symbols: symbols, fn_name: fn_name, params: params)
+    lowerer.LowerStmts(stmts: f.body)
+    let blocks = lowerer.Finish()
+    let mut throws_names: [String] = []
+    for th in f.throws {
+        throws_names = throws_names.push(TyToString(ty: LowerTypeExpr(te: th)))
+    }
+    return MirFunction {
+        name: fn_name,
+        kind: MirKindFromStr(k: f.kind),
+        params: params,
+        blocks: blocks,
+        throws: throws_names,
+        return_on: f.return_on
+    }
+}
+
+query LowerModulesToMir(programs: [Program], symbols: ProgramSymbols) -> MirProgram {
+    let mut funcs: [MirFunction] = []
+    let mut errs: [MirErrorDef] = []
+    for prog in programs {
+        for d in prog.decls {
+            match d {
+                TopDecl::FnDecl(f) => {
+                    if f.has_body {
+                        funcs = funcs.push(LowerFnToMir(f: f, fn_name: f.name, owner_name: None, symbols: symbols))
+                    }
+                },
+                TopDecl::SignDecl(s) => {
+                    for m in s.methods {
+                        if m.has_body {
+                            let mname = s.target_name + "__" + s.contract_name + "__" + m.name
+                            funcs = funcs.push(LowerFnToMir(f: m, fn_name: mname, owner_name: s.target_name, symbols: symbols))
+                        }
+                    }
+                },
+                TopDecl::OnBlockDecl(o) => {
+                    for m in o.methods {
+                        if m.has_body {
+                            let mname = o.target_name + "__" + m.name
+                            funcs = funcs.push(LowerFnToMir(f: m, fn_name: mname, owner_name: o.target_name, symbols: symbols))
+                        }
+                    }
+                },
+                TopDecl::ErrorDecl(e) => {
+                    let mut efs: [MirErrorField] = []
+                    for f in e.fields {
+                        efs = efs.push(MirErrorField {
+                            name: f.name,
+                            type_name: TyToString(ty: LowerTypeExpr(te: f.ty))
+                        })
+                    }
+                    errs = errs.push(MirErrorDef { name: e.name, fields: efs })
+                },
+                _ => {}
+            }
+        }
+    }
+    return MirProgram { functions: funcs, errors: errs }
+}
+
+// ── Pure-Grapheme grapheme_artifact JSON Serializer ───────────
+
+query JsonQuote(s: String) -> String {
+    let mut out = "\""
+    let mut i = 0
+    let n = s.len()
+    @max(n + 1)
+    while i < n {
+        let ch = s.char_at(i)
+        if ch is None {
+            break
+        }
+        match ch {
+            '"' => { out = out + "\\\"" },
+            '\\' => { out = out + "\\\\" },
+            '\n' => { out = out + "\\n" },
+            '\r' => { out = out + "\\r" },
+            '\t' => { out = out + "\\t" },
+            _ => { out = out + ch.to_string() }
+        }
+        i += 1
+    }
+    return out + "\""
+}
+
+query JsonStrArray(items: [String]) -> String {
+    let mut out = "["
+    let mut i = 0
+    for s in items {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + JsonQuote(s: s)
+        i += 1
+    }
+    return out + "]"
+}
+
+query JsonIntArray(items: [Int]) -> String {
+    let mut out = "["
+    let mut i = 0
+    for x in items {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + x.to_string()
+        i += 1
+    }
+    return out + "]"
+}
+
+query MirInstToJson(inst: MirInst) -> String {
+    match inst {
+        MirInst::SlotInit(slot) => {
+            return "{\"SlotInit\":{\"slot\":" + slot.to_string() + "}}"
+        },
+        MirInst::Copy { dst, src } => {
+            return "{\"Copy\":{\"dst\":" + dst.to_string() + ",\"src\":" + src.to_string() + "}}"
+        },
+        MirInst::Move { dst, src } => {
+            return "{\"Move\":{\"dst\":" + dst.to_string() + ",\"src\":" + src.to_string() + "}}"
+        },
+        MirInst::Borrow { dst, src, mode, path } => {
+            let mstr = if mode == MirOwnershipMode::Mut then "\"mut\"" else "\"read\""
+            return "{\"Borrow\":{\"dst\":" + dst.to_string() + ",\"src\":" + src.to_string() + ",\"mode\":" + mstr + ",\"path\":" + JsonStrArray(items: path) + "}}"
+        },
+        MirInst::AggregateBorrow { dst, sources } => {
+            return "{\"AggregateBorrow\":{\"dst\":" + dst.to_string() + ",\"sources\":" + JsonIntArray(items: sources) + "}}"
+        },
+        MirInst::ReleaseBorrow(slot) => {
+            return "{\"ReleaseBorrow\":{\"slot\":" + slot.to_string() + "}}"
+        },
+        MirInst::Drop(slot) => {
+            return "{\"Drop\":{\"slot\":" + slot.to_string() + "}}"
+        }
+    }
+}
+
+query MirTerminatorToJson(term: MirTerminator) -> String {
+    match term {
+        MirTerminator::ReturnState => { return "\"ReturnState\"" },
+        MirTerminator::Goto(target) => { return "{\"Goto\":{\"target\":" + target.to_string() + "}}" },
+        MirTerminator::Branch { then_block, else_block } => {
+            return "{\"Branch\":{\"then_block\":" + then_block.to_string() + ",\"else_block\":" + else_block.to_string() + "}}"
+        },
+        MirTerminator::Switch(targets) => {
+            return "{\"Switch\":{\"targets\":" + JsonIntArray(items: targets) + "}}"
+        },
+        MirTerminator::Return(slot_opt) => {
+            if slot_opt is None {
+                return "{\"Return\":{}}"
+            }
+            return "{\"Return\":{\"slot\":" + slot_opt.to_string() + "}}"
+        },
+        MirTerminator::Unwind => { return "\"Unwind\"" }
+    }
+}
+
+query MirBlockToJson(b: MirBlock) -> String {
+    let mut insts = "["
+    let mut i = 0
+    for inst in b.instructions {
+        if i > 0 {
+            insts = insts + ","
+        }
+        insts = insts + MirInstToJson(inst: inst)
+        i += 1
+    }
+    insts = insts + "]"
+    return "{\"id\":" + b.id.to_string() + ",\"instructions\":" + insts + ",\"terminator\":" + MirTerminatorToJson(term: b.terminator) + "}"
+}
+
+query MirParamToJson(p: MirParam) -> String {
+    let mut tjson = "null"
+    let tn = p.type_name
+    if tn is None {
+        tjson = "null"
+    } else {
+        tjson = JsonQuote(s: tn)
+    }
+    let req = if p.required then "true" else "false"
+    let im = if p.is_mut then "true" else "false"
+    let ir = if p.is_ref then "true" else "false"
+    return "{\"name\":" + JsonQuote(s: p.name) + ",\"type_name\":" + tjson + ",\"default\":null,\"required\":" + req + ",\"is_mut\":" + im + ",\"is_ref\":" + ir + "}"
+}
+
+query MirFunctionToJson(f: MirFunction) -> String {
+    let mut ps = "["
+    let mut pi = 0
+    for p in f.params {
+        if pi > 0 {
+            ps = ps + ","
+        }
+        ps = ps + MirParamToJson(p: p)
+        pi += 1
+    }
+    ps = ps + "]"
+
+    let mut bs = "["
+    let mut bi = 0
+    for b in f.blocks {
+        if bi > 0 {
+            bs = bs + ","
+        }
+        bs = bs + MirBlockToJson(b: b)
+        bi += 1
+    }
+    bs = bs + "]"
+
+    return "{\"name\":" + JsonQuote(s: f.name) + ",\"kind\":" + JsonQuote(s: f.kind) + ",\"params\":" + ps + ",\"loop_config\":null,\"blocks\":" + bs + ",\"throws\":" + JsonStrArray(items: f.throws) + ",\"return_on\":" + JsonStrArray(items: f.return_on) + "}"
+}
+
+query MirProgramToArtifactJson(prog: MirProgram) -> String {
+    let mut fs = "["
+    let mut fi = 0
+    for f in prog.functions {
+        if fi > 0 {
+            fs = fs + ","
+        }
+        fs = fs + MirFunctionToJson(f: f)
+        fi += 1
+    }
+    fs = fs + "]"
+
+    let mut es = "["
+    let mut ei = 0
+    for e in prog.errors {
+        if ei > 0 {
+            es = es + ","
+        }
+        let mut efs = "["
+        let mut efi = 0
+        for ef in e.fields {
+            if efi > 0 {
+                efs = efs + ","
+            }
+            efs = efs + "{\"name\":" + JsonQuote(s: ef.name) + ",\"type_name\":" + JsonQuote(s: ef.type_name) + "}"
+            efi += 1
+        }
+        efs = efs + "]"
+        es = es + "{\"name\":" + JsonQuote(s: e.name) + ",\"fields\":" + efs + "}"
+        ei += 1
+    }
+    es = es + "]"
+
+    return "{\"functions\":" + fs + ",\"capabilities\":[],\"errors\":" + es + "}"
+}
+
+// ── End-to-End Self-Hosted Frontend Driver ────────────────────
+
+query CompileModulesToMirJson(sources: [String]) -> CompileMirOutput {
+    let mut programs: [Program] = []
+    let mut parse_errors: [Diagnostic] = []
+    for src in sources {
+        let parsed = Parse(source: move src)
+        for pe in parsed.errors {
+            parse_errors = parse_errors.push(Diagnostic {
+                code: "parse_error",
+                message: pe.message,
+                span: pe.span
+            })
+        }
+        programs = programs.push(parsed.program)
+    }
+
+    let checked = CheckModules(programs: programs)
+    let own = CheckOwnershipModules(programs: programs, symbols: checked.symbols)
+    let mir = LowerModulesToMir(programs: programs, symbols: checked.symbols)
+
+    let mut total_blocks = 0
+    for f in mir.functions {
+        total_blocks += f.blocks.len()
+    }
+    let json_str = MirProgramToArtifactJson(prog: mir)
+
+    return CompileMirOutput {
+        mir_json: json_str,
+        function_count: mir.functions.len(),
+        block_count: total_blocks,
+        parse_errors: parse_errors,
+        type_errors: checked.diagnostics,
+        ownership_errors: own.diagnostics
+    }
+}
+
+query CompileSourceToMirJson(source: String) -> CompileMirOutput {
+    return CompileModulesToMirJson(sources: [source])
+}
+
+test SelfHostedMirSmoke {
+    let out = run CompileSourceToMirJson(source: "query Echo(source: String) -> ref String on source { let r = ref source\n return r }")
+    assert out.parse_errors.len() == 0
+    assert out.type_errors.len() == 0
+    assert out.ownership_errors.len() == 0
+    assert out.function_count == 1
+    assert out.block_count >= 1
+}

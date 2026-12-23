@@ -1,0 +1,1577 @@
+// Self-Hosted Grapheme Compiler (RFC-0013 / Milestone 3) — Type & Semantic Checker
+
+import { Span } from "./span.gr"
+import {
+    TypeExpr, TypeParam, Param, FieldDef, NamedArg, FieldInit, MapEntry,
+    Expr, MatchPattern, MatchArm, ForBinding, ForIterable, IfCond, Stmt,
+    ReceiverMode, FnDef, StructDef, EnumVariantKind, EnumDef, ErrorDef,
+    ContractDef, SignDef, OnBlockDef, ConstDef, ImportKind, ImportDecl,
+    TopDecl, Program
+} from "./ast.gr"
+import { Parse } from "./parser.gr"
+import {
+    Diagnostic, Ty, FieldSym, StructSym, VariantPayloadSym, EnumVariantSym,
+    EnumSym, ErrorSym, ParamSym, FnSym, ContractSym, ProgramSymbols,
+    EmptySymbols, LowerTypeExpr, TyToString, StripRef, TyIsBorrowed,
+    TyContainsRef, TyBaseName, TyIsNumeric, TyIsWildcard, TyAssignable,
+    SubstituteTy, LookupBuiltinMethod
+} from "./types.gr"
+
+// ── Scope & Checker State ─────────────────────────────────────
+
+struct VarSym {
+    ty: Ty
+    is_mut: Bool
+}
+
+struct CheckOutput {
+    symbols: ProgramSymbols
+    diagnostics: [Diagnostic]
+}
+
+struct TypeChecker {
+    symbols: ProgramSymbols
+    diagnostics: [Diagnostic]
+    scopes: [Map<String, VarSym>]
+    current_return_ty: Ty
+    current_throws: [Ty]
+    current_self_ty: Ty?
+    current_self_mut: Bool
+    in_loop: Bool
+    type_params: Set<String>
+}
+
+// ── Helper Functions ──────────────────────────────────────────
+
+query LowerTypeParams(tparams: [TypeParam]) -> [String] {
+    let mut out: [String] = []
+    for tp in tparams {
+        out = out.push(tp.name)
+    }
+    return out
+}
+
+query LowerFieldDefs(fields: [FieldDef]) -> [FieldSym] {
+    let mut out: [FieldSym] = []
+    for f in fields {
+        out = out.push(FieldSym { name: f.name, ty: LowerTypeExpr(te: f.ty) })
+    }
+    return out
+}
+
+query LowerFnSig(f: FnDef, owner_ty: Ty?) -> FnSym {
+    let mut params: [ParamSym] = []
+    for p in f.params {
+        let mut pty = Ty::Any
+        let opt_ty = p.ty
+        if opt_ty is None {
+            pty = Ty::Any
+        } else {
+            pty = LowerTypeExpr(te: opt_ty)
+        }
+        params = params.push(ParamSym { name: p.name, is_mut: p.is_mut, ty: pty })
+    }
+    let mut recv_ty: Ty? = None
+    let r_opt = f.receiver_ty
+    if r_opt is None {
+        recv_ty = None
+    } else {
+        let lowered_r = LowerTypeExpr(te: r_opt)
+        if owner_ty is None {
+            recv_ty = lowered_r
+        } else {
+            let mut subst: Map<String, Ty> = Map {}
+            subst = subst.set("Self", owner_ty)
+            recv_ty = SubstituteTy(ty: lowered_r, subst: subst)
+        }
+    }
+    let mut throws_tys: [Ty] = []
+    for th in f.throws {
+        throws_tys = throws_tys.push(LowerTypeExpr(te: th))
+    }
+    let mut ret_ty = Ty::Void
+    let ret_opt = f.return_ty
+    if ret_opt is None {
+        ret_ty = Ty::Void
+    } else {
+        let lowered_ret = LowerTypeExpr(te: ret_opt)
+        if owner_ty is None {
+            ret_ty = lowered_ret
+        } else {
+            let mut subst: Map<String, Ty> = Map {}
+            subst = subst.set("Self", owner_ty)
+            ret_ty = SubstituteTy(ty: lowered_ret, subst: subst)
+        }
+    }
+    return FnSym {
+        name: f.name,
+        kind: f.kind,
+        type_params: LowerTypeParams(tparams: f.type_params),
+        params: params,
+        receiver_mode: f.receiver_mode,
+        receiver_ty: recv_ty,
+        throws: throws_tys,
+        return_ty: ret_ty,
+        return_on: f.return_on
+    }
+}
+
+query BuildTargetTy(name: String, type_args: [TypeExpr]) -> Ty {
+    if type_args.len() == 0 {
+        return Ty::Named(name)
+    }
+    let mut lowered: [Ty] = []
+    for a in type_args {
+        lowered = lowered.push(LowerTypeExpr(te: a))
+    }
+    return Ty::Generic { name: name, args: lowered }
+}
+
+query BuildSubstMap(param_names: [String], arg_tys: [Ty]) -> Map<String, Ty> {
+    let mut subst: Map<String, Ty> = Map {}
+    let mut i = 0
+    let n = param_names.len()
+    @max(n + 1)
+    while i < n {
+        if i < arg_tys.len() {
+            let pname = param_names.get(i) ?? ""
+            let aty = arg_tys.get(i) ?? Ty::Unknown
+            if pname != "" {
+                subst = subst.set(pname, aty)
+            }
+        }
+        i += 1
+    }
+    return subst
+}
+
+query StmtsAlwaysDiverge(stmts: [Stmt]) -> Bool {
+    for st in stmts {
+        match st {
+            Stmt::Return { value, span } => { return true },
+            Stmt::Fail { name, fields, span } => { return true },
+            Stmt::Break(_) => { return true },
+            Stmt::Continue(_) => { return true },
+            Stmt::If { cond, then_body, else_body, has_else, span } => {
+                if has_else && StmtsAlwaysDiverge(stmts: then_body) && StmtsAlwaysDiverge(stmts: else_body) {
+                    return true
+                }
+            },
+            _ => {}
+        }
+    }
+    return false
+}
+
+// ── Symbol Collection Pass ────────────────────────────────────
+
+on TypeChecker {
+    query New(symbols: ProgramSymbols) -> TypeChecker {
+        return TypeChecker {
+            symbols: symbols,
+            diagnostics: [],
+            scopes: [],
+            current_return_ty: Ty::Void,
+            current_throws: [],
+            current_self_ty: None,
+            current_self_mut: false,
+            in_loop: false,
+            type_params: Set []
+        }
+    }
+
+    query Emit(code: String, message: String, span: Span) on mut Self {
+        self.diagnostics = self.diagnostics.push(Diagnostic {
+            code: code,
+            message: message,
+            span: span
+        })
+    }
+
+    query PushScope() on mut Self {
+        let empty: Map<String, VarSym> = Map {}
+        self.scopes = self.scopes.push(empty)
+    }
+
+    query PopScope() on mut Self {
+        if self.scopes.len() == 0 {
+            return
+        }
+        let mut next: [Map<String, VarSym>] = []
+        let limit = self.scopes.len() - 1
+        let mut i = 0
+        @max(limit + 1)
+        while i < limit {
+            let sc = self.scopes.get(i)
+            if sc is None {
+                break
+            }
+            next = next.push(sc)
+            i += 1
+        }
+        self.scopes = next
+    }
+
+    query DefineVar(name: String, ty: Ty, is_mut: Bool) on mut Self {
+        if name == "_" || self.scopes.len() == 0 {
+            return
+        }
+        let idx = self.scopes.len() - 1
+        let top = self.scopes.get(idx)
+        if top is None {
+            return
+        }
+        let updated = top.set(name, VarSym { ty: ty, is_mut: is_mut })
+        self.scopes = self.scopes.set(idx, updated)
+    }
+
+    query LookupVar(name: String) on ref Self -> VarSym? {
+        let mut i = self.scopes.len() - 1
+        let bound = self.scopes.len() + 1
+        @max(bound)
+        while i >= 0 {
+            let sc = self.scopes.get(i)
+            if sc is None {
+                break
+            }
+            let found = sc.get(name)
+            if found is None {
+                i -= 1
+            } else {
+                return found
+            }
+        }
+        return None
+    }
+
+    query NarrowVarOptional(name: String) on mut Self {
+        let mut i = self.scopes.len() - 1
+        let bound = self.scopes.len() + 1
+        @max(bound)
+        while i >= 0 {
+            let sc = self.scopes.get(i)
+            if sc is None {
+                break
+            }
+            let found = sc.get(name)
+            if found is None {
+                i -= 1
+            } else {
+                match found.ty {
+                    Ty::Optional(inner) => {
+                        let updated = sc.set(name, VarSym { ty: inner, is_mut: found.is_mut })
+                        self.scopes = self.scopes.set(i, updated)
+                    },
+                    _ => {}
+                }
+                return
+            }
+        }
+    }
+
+    query CollectProgramSymbols(program: Program) on mut Self {
+        // Record imported symbol names
+        for imp in program.imports {
+            match imp.kind {
+                ImportKind::Namespace(ns) => {
+                    self.symbols.imported_names = self.symbols.imported_names.insert(ns)
+                },
+                ImportKind::TypeOnly(ns) => {
+                    self.symbols.imported_names = self.symbols.imported_names.insert(ns)
+                },
+                ImportKind::Named(names) => {
+                    for n in names {
+                        self.symbols.imported_names = self.symbols.imported_names.insert(n)
+                    }
+                }
+            }
+        }
+
+        // First pass: collect ref_structs so field quarantine checks work regardless of order
+        for d in program.decls {
+            match d {
+                TopDecl::StructDecl(s) => {
+                    if s.is_ref {
+                        self.symbols.ref_structs = self.symbols.ref_structs.insert(s.name)
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Second pass: register all declarations
+        for d in program.decls {
+            match d {
+                TopDecl::StructDecl(s) => {
+                    let fields = LowerFieldDefs(fields: s.fields)
+                    for f in fields {
+                        if TyIsBorrowed(ty: f.ty, ref_structs: self.symbols.ref_structs) {
+                            self.symbols.borrowed_fields = self.symbols.borrowed_fields.insert(f.name)
+                            if !s.is_ref {
+                                self.Emit(
+                                    code: "ref_quarantine",
+                                    message: "non-ref struct '" + s.name + "' cannot store borrowed field '" + f.name + "'",
+                                    span: s.span
+                                )
+                            }
+                        }
+                    }
+                    let sym = StructSym {
+                        name: s.name,
+                        is_ref: s.is_ref,
+                        type_params: LowerTypeParams(tparams: s.type_params),
+                        fields: fields
+                    }
+                    self.symbols.structs = self.symbols.structs.set(s.name, sym)
+                },
+                TopDecl::EnumDecl(e) => {
+                    let mut vars: [EnumVariantSym] = []
+                    for v in e.variants {
+                        match v.kind {
+                            EnumVariantKind::Unit => {
+                                vars = vars.push(EnumVariantSym { name: v.name, payload: VariantPayloadSym::Unit })
+                            },
+                            EnumVariantKind::Tuple(ts) => {
+                                let mut lowered: [Ty] = []
+                                for t in ts {
+                                    lowered = lowered.push(LowerTypeExpr(te: t))
+                                }
+                                vars = vars.push(EnumVariantSym { name: v.name, payload: VariantPayloadSym::Tuple(lowered) })
+                            },
+                            EnumVariantKind::Record(fs) => {
+                                vars = vars.push(EnumVariantSym {
+                                    name: v.name,
+                                    payload: VariantPayloadSym::Record(LowerFieldDefs(fields: fs))
+                                })
+                            }
+                        }
+                    }
+                    let sym = EnumSym {
+                        name: e.name,
+                        type_params: LowerTypeParams(tparams: e.type_params),
+                        variants: vars
+                    }
+                    self.symbols.enums = self.symbols.enums.set(e.name, sym)
+                },
+                TopDecl::ErrorDecl(err) => {
+                    let mut fields = LowerFieldDefs(fields: err.fields)
+                    let mut has_msg = false
+                    for f in fields {
+                        if f.name == "message" {
+                            has_msg = true
+                        }
+                    }
+                    if !has_msg {
+                        fields = fields.push(FieldSym { name: "message", ty: Ty::String })
+                    }
+                    self.symbols.errors = self.symbols.errors.set(err.name, ErrorSym { name: err.name, fields: fields })
+                },
+                TopDecl::ContractDecl(c) => {
+                    let mut ms: [FnSym] = []
+                    for m in c.methods {
+                        ms = ms.push(LowerFnSig(f: m, owner_ty: None))
+                    }
+                    let sym = ContractSym {
+                        name: c.name,
+                        type_params: LowerTypeParams(tparams: c.type_params),
+                        super_contracts: c.super_contracts,
+                        methods: ms
+                    }
+                    self.symbols.contracts = self.symbols.contracts.set(c.name, sym)
+                },
+                TopDecl::SignDecl(s) => {
+                    let target_ty = BuildTargetTy(name: s.target_name, type_args: s.target_args)
+                    for m in s.methods {
+                        let sig = LowerFnSig(f: m, owner_ty: target_ty)
+                        let key = s.target_name + "::" + m.name
+                        self.symbols.methods = self.symbols.methods.set(key, sig)
+                    }
+                },
+                TopDecl::OnBlockDecl(o) => {
+                    let target_ty = BuildTargetTy(name: o.target_name, type_args: o.target_args)
+                    for m in o.methods {
+                        let sig = LowerFnSig(f: m, owner_ty: target_ty)
+                        let key = o.target_name + "::" + m.name
+                        self.symbols.methods = self.symbols.methods.set(key, sig)
+                    }
+                },
+                TopDecl::FnDecl(f) => {
+                    let sig = LowerFnSig(f: f, owner_ty: None)
+                    self.symbols.fns = self.symbols.fns.set(f.name, sig)
+                },
+                TopDecl::ConstDecl(c) => {
+                    let cty = self.InferConstExpr(expr: c.value)
+                    self.symbols.consts = self.symbols.consts.set(c.name, cty)
+                },
+                _ => {}
+            }
+        }
+    }
+
+    query InferConstExpr(expr: Expr) on ref Self -> Ty {
+        match expr {
+            Expr::IntLit(_) => { return Ty::Int },
+            Expr::FloatLit(_) => { return Ty::Float },
+            Expr::StringLit(_) => { return Ty::String },
+            Expr::CharLit(_) => { return Ty::Char },
+            Expr::BoolLit(_) => { return Ty::Bool },
+            Expr::NoneLit => { return Ty::NoneTy },
+            Expr::Unary { op, expr: inner } => { return self.InferConstExpr(expr: inner) },
+            _ => { return Ty::Any }
+        }
+    }
+
+    // ── Function & Method Body Checking ───────────────────────
+
+    query CheckProgramBodies(program: Program) on mut Self {
+        for d in program.decls {
+            match d {
+                TopDecl::FnDecl(f) => {
+                    self.CheckFnBody(f: f, owner_ty: None)
+                },
+                TopDecl::SignDecl(s) => {
+                    let target_ty = BuildTargetTy(name: s.target_name, type_args: s.target_args)
+                    for m in s.methods {
+                        self.CheckFnBody(f: m, owner_ty: target_ty)
+                    }
+                },
+                TopDecl::OnBlockDecl(o) => {
+                    let target_ty = BuildTargetTy(name: o.target_name, type_args: o.target_args)
+                    for m in o.methods {
+                        self.CheckFnBody(f: m, owner_ty: target_ty)
+                    }
+                },
+                TopDecl::ContractDecl(c) => {
+                    for m in c.methods {
+                        if m.has_body {
+                            self.CheckFnBody(f: m, owner_ty: Ty::Named("Self"))
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
+    query CheckFnBody(f: FnDef, owner_ty: Ty?) on mut Self {
+        if !f.has_body {
+            return
+        }
+        let sig = LowerFnSig(f: f, owner_ty: owner_ty)
+        self.scopes = []
+        self.PushScope()
+        self.current_return_ty = sig.return_ty
+        self.current_throws = sig.throws
+        self.current_self_ty = owner_ty
+        self.current_self_mut = false
+        self.in_loop = false
+        self.type_params = Set []
+        for tp in sig.type_params {
+            self.type_params = self.type_params.insert(tp)
+        }
+
+        // Bind `self` if method has a receiver
+        if f.receiver_mode != ReceiverMode::NoReceiver {
+            let mut self_ty = Ty::Any
+            let rt_opt = sig.receiver_ty
+            if rt_opt is None {
+                if owner_ty is None {
+                    self_ty = Ty::Any
+                } else {
+                    self_ty = owner_ty
+                }
+            } else {
+                self_ty = StripRef(ty: rt_opt)
+            }
+            let is_mut = f.receiver_mode == ReceiverMode::MutSelf
+            self.current_self_ty = self_ty
+            self.current_self_mut = is_mut
+            self.DefineVar(name: "self", ty: self_ty, is_mut: is_mut)
+        }
+
+        // Bind function parameters
+        for p in sig.params {
+            self.DefineVar(name: p.name, ty: p.ty, is_mut: p.is_mut)
+        }
+
+        self.CheckStmts(stmts: f.body)
+        self.PopScope()
+    }
+
+    query CheckStmts(stmts: [Stmt]) on mut Self {
+        for st in stmts {
+            self.CheckStmt(stmt: st)
+        }
+    }
+
+    query CheckStmt(stmt: Stmt) on mut Self {
+        match stmt {
+            Stmt::Let { name, is_mut, ty, value, span } => {
+                let mut rhs_ty = self.CheckExpr(expr: value, span: span)
+                if ty is None {
+                    self.DefineVar(name: name, ty: rhs_ty, is_mut: is_mut)
+                } else {
+                    let ann_ty = LowerTypeExpr(te: ty)
+                    if !self.CheckTypeAssignable(expected: ann_ty, actual: rhs_ty) {
+                        self.Emit(
+                            code: "type_mismatch",
+                            message: "cannot bind '" + name + "' of type " + TyToString(ty: ann_ty) + " to value of type " + TyToString(ty: rhs_ty),
+                            span: span
+                        )
+                    }
+                    self.DefineVar(name: name, ty: ann_ty, is_mut: is_mut)
+                }
+            },
+            Stmt::LetTuple { names, ty, value, span } => {
+                let rhs_ty = self.CheckExpr(expr: value, span: span)
+                match StripRef(ty: rhs_ty) {
+                    Ty::Tuple(elems) => {
+                        if elems.len() != names.len() {
+                            self.Emit(
+                                code: "tuple_arity",
+                                message: "tuple destructuring arity mismatch",
+                                span: span
+                            )
+                        }
+                        let mut i = 0
+                        let n = names.len()
+                        @max(n + 1)
+                        while i < n {
+                            let bname = names.get(i) ?? "_"
+                            let ety = elems.get(i) ?? Ty::Unknown
+                            self.DefineVar(name: bname, ty: ety, is_mut: false)
+                            i += 1
+                        }
+                    },
+                    _ => {
+                        for bname in names {
+                            self.DefineVar(name: bname, ty: Ty::Unknown, is_mut: false)
+                        }
+                    }
+                }
+            },
+            Stmt::Assign { target, fields, op, value, span } => {
+                let rhs_ty = self.CheckExpr(expr: value, span: span)
+                let var_opt = self.LookupVar(name: target)
+                if var_opt is None {
+                    self.Emit(
+                        code: "undefined_var",
+                        message: "cannot assign to undefined variable '" + target + "'",
+                        span: span
+                    )
+                    return
+                }
+                if !var_opt.is_mut {
+                    self.Emit(
+                        code: "immutable_assign",
+                        message: "cannot assign to immutable binding '" + target + "'",
+                        span: span
+                    )
+                }
+                let mut place_ty = var_opt.ty
+                for fname in fields {
+                    place_ty = self.ResolveFieldTy(base_ty: place_ty, field: fname, span: span)
+                }
+                if op == "=" {
+                    if !self.CheckTypeAssignable(expected: place_ty, actual: rhs_ty) {
+                        self.Emit(
+                            code: "type_mismatch",
+                            message: "cannot assign value of type " + TyToString(ty: rhs_ty) + " to target of type " + TyToString(ty: place_ty),
+                            span: span
+                        )
+                    }
+                } else {
+                    if op == "+=" {
+                        let base_p = StripRef(ty: place_ty)
+                        let base_r = StripRef(ty: rhs_ty)
+                        if !TyIsWildcard(ty: base_p) && !TyIsWildcard(ty: base_r) {
+                            let ok_num = TyIsNumeric(ty: base_p) && TyIsNumeric(ty: base_r)
+                            let ok_str = TyToString(ty: base_p) == "String" && TyToString(ty: base_r) == "String"
+                            if !ok_num && !ok_str {
+                                self.Emit(
+                                    code: "type_mismatch",
+                                    message: "operator '+=' requires matching numeric or String operands",
+                                    span: span
+                                )
+                            }
+                        }
+                    } else {
+                        if !TyIsWildcard(ty: place_ty) && !TyIsNumeric(ty: place_ty) {
+                            self.Emit(
+                                code: "type_mismatch",
+                                message: "compound operator '" + op + "' requires numeric target",
+                                span: span
+                            )
+                        }
+                    }
+                }
+            },
+            Stmt::While { cond, max, body, span } => {
+                let cond_ty = self.CheckExpr(expr: cond, span: span)
+                if !self.CheckTypeAssignable(expected: Ty::Bool, actual: cond_ty) {
+                    self.Emit(
+                        code: "type_mismatch",
+                        message: "'while' condition must be Bool, found " + TyToString(ty: cond_ty),
+                        span: span
+                    )
+                }
+                if max is None {
+                    // no @max expression
+                } else {
+                    let max_ty = self.CheckExpr(expr: max, span: span)
+                    if !self.CheckTypeAssignable(expected: Ty::Int, actual: max_ty) {
+                        self.Emit(
+                            code: "type_mismatch",
+                            message: "'@max(...)' bound must be Int, found " + TyToString(ty: max_ty),
+                            span: span
+                        )
+                    }
+                }
+                let prev_loop = self.in_loop
+                self.in_loop = true
+                self.PushScope()
+                self.CheckStmts(stmts: body)
+                self.PopScope()
+                self.in_loop = prev_loop
+            },
+            Stmt::Loop { max, body, span } => {
+                if max is None {
+                    // no @max
+                } else {
+                    let max_ty = self.CheckExpr(expr: max, span: span)
+                    if !self.CheckTypeAssignable(expected: Ty::Int, actual: max_ty) {
+                        self.Emit(
+                            code: "type_mismatch",
+                            message: "'@max(...)' bound must be Int, found " + TyToString(ty: max_ty),
+                            span: span
+                        )
+                    }
+                }
+                let prev_loop = self.in_loop
+                self.in_loop = true
+                self.PushScope()
+                self.CheckStmts(stmts: body)
+                self.PopScope()
+                self.in_loop = prev_loop
+            },
+            Stmt::For { binding, iterable, body, span } => {
+                let mut elem_ty = Ty::Unknown
+                match iterable {
+                    ForIterable::Range { start, end, inclusive } => {
+                        let st_ty = self.CheckExpr(expr: start, span: span)
+                        let en_ty = self.CheckExpr(expr: end, span: span)
+                        if !self.CheckTypeAssignable(expected: Ty::Int, actual: st_ty) {
+                            self.Emit(code: "type_mismatch", message: "range start must be Int", span: span)
+                        }
+                        if !self.CheckTypeAssignable(expected: Ty::Int, actual: en_ty) {
+                            self.Emit(code: "type_mismatch", message: "range end must be Int", span: span)
+                        }
+                        elem_ty = Ty::Int
+                    },
+                    ForIterable::Collection(col) => {
+                        let col_ty = StripRef(ty: self.CheckExpr(expr: col, span: span))
+                        match col_ty {
+                            Ty::List(e) => { elem_ty = e },
+                            Ty::Set(e) => { elem_ty = e },
+                            Ty::Map { key, val } => { elem_ty = Ty::Tuple([key, val]) },
+                            Ty::String => { elem_ty = Ty::Char },
+                            Ty::Bytes => { elem_ty = Ty::Int },
+                            Ty::Any | Ty::Unknown | Ty::ErrorTy => { elem_ty = Ty::Unknown },
+                            _ => {
+                                self.Emit(
+                                    code: "type_mismatch",
+                                    message: "cannot iterate over type " + TyToString(ty: col_ty),
+                                    span: span
+                                )
+                                elem_ty = Ty::ErrorTy
+                            }
+                        }
+                    }
+                }
+                let prev_loop = self.in_loop
+                self.in_loop = true
+                self.PushScope()
+                match binding {
+                    ForBinding::Single(n) => {
+                        self.DefineVar(name: n, ty: elem_ty, is_mut: false)
+                    },
+                    ForBinding::RefBind(n) => {
+                        self.DefineVar(name: n, ty: Ty::Ref(elem_ty), is_mut: false)
+                    },
+                    ForBinding::Indexed { item, index } => {
+                        self.DefineVar(name: item, ty: elem_ty, is_mut: false)
+                        self.DefineVar(name: index, ty: Ty::Int, is_mut: false)
+                    },
+                    ForBinding::TupleBind(names) => {
+                        match elem_ty {
+                            Ty::Tuple(elems) => {
+                                let mut i = 0
+                                let n = names.len()
+                                @max(n + 1)
+                                while i < n {
+                                    let bname = names.get(i) ?? "_"
+                                    let et = elems.get(i) ?? Ty::Unknown
+                                    self.DefineVar(name: bname, ty: et, is_mut: false)
+                                    i += 1
+                                }
+                            },
+                            _ => {
+                                for bname in names {
+                                    self.DefineVar(name: bname, ty: Ty::Unknown, is_mut: false)
+                                }
+                            }
+                        }
+                    }
+                }
+                self.CheckStmts(stmts: body)
+                self.PopScope()
+                self.in_loop = prev_loop
+            },
+            Stmt::Break(sp) => {
+                if !self.in_loop {
+                    self.Emit(code: "break_outside_loop", message: "'break' is only valid inside a loop", span: sp)
+                }
+            },
+            Stmt::Continue(sp) => {
+                if !self.in_loop {
+                    self.Emit(code: "continue_outside_loop", message: "'continue' is only valid inside a loop", span: sp)
+                }
+            },
+            Stmt::If { cond, then_body, else_body, has_else, span } => {
+                let mut narrow_none_var: String? = None
+                let mut then_bind_name: String? = None
+                let mut then_bind_ty = Ty::Unknown
+                match cond {
+                    IfCond::BoolCond(e) => {
+                        let cty = self.CheckExpr(expr: e, span: span)
+                        if !self.CheckTypeAssignable(expected: Ty::Bool, actual: cty) {
+                            self.Emit(
+                                code: "type_mismatch",
+                                message: "'if' condition must be Bool, found " + TyToString(ty: cty),
+                                span: span
+                            )
+                        }
+                    },
+                    IfCond::IsNone(e) => {
+                        let _ety = self.CheckExpr(expr: e, span: span)
+                        match e {
+                            Expr::Ident(vname) => { narrow_none_var = vname },
+                            _ => {}
+                        }
+                    },
+                    IfCond::IsType { expr: e, ty_name, binding } => {
+                        let _ety = self.CheckExpr(expr: e, span: span)
+                        then_bind_name = binding
+                        then_bind_ty = Ty::Named(ty_name)
+                    }
+                }
+                self.PushScope()
+                if then_bind_name is None {
+                    // no type-narrowing binding
+                } else {
+                    self.DefineVar(name: then_bind_name, ty: then_bind_ty, is_mut: false)
+                }
+                self.CheckStmts(stmts: then_body)
+                self.PopScope()
+
+                if has_else {
+                    self.PushScope()
+                    if narrow_none_var is None {
+                        // no narrowing
+                    } else {
+                        let orig = self.LookupVar(name: narrow_none_var)
+                        if orig is None {
+                            // not a local
+                        } else {
+                            match orig.ty {
+                                Ty::Optional(inner) => {
+                                    self.DefineVar(name: narrow_none_var, ty: inner, is_mut: orig.is_mut)
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.CheckStmts(stmts: else_body)
+                    self.PopScope()
+                } else {
+                    // Flow-sensitive narrowing: `if x is None { return/break/continue/fail }`
+                    if narrow_none_var is None {
+                        // nothing to narrow
+                    } else if StmtsAlwaysDiverge(stmts: then_body) {
+                        self.NarrowVarOptional(name: narrow_none_var)
+                    }
+                }
+            },
+            Stmt::Match { scrutinee, arms, span } => {
+                let scrut_ty = self.CheckExpr(expr: scrutinee, span: span)
+                for arm in arms {
+                    self.PushScope()
+                    self.BindPattern(pat: arm.pattern, scrut_ty: scrut_ty, span: span)
+                    if arm.is_block {
+                        self.CheckStmts(stmts: arm.block)
+                    } else {
+                        let ae = arm.expr
+                        if ae is None {
+                            // empty
+                        } else {
+                            let _t = self.CheckExpr(expr: ae, span: span)
+                        }
+                    }
+                    self.PopScope()
+                }
+            },
+            Stmt::Return { value, span } => {
+                if value is None {
+                    if !TyIsWildcard(ty: self.current_return_ty) && TyToString(ty: self.current_return_ty) != "Void" {
+                        self.Emit(
+                            code: "return_type_mismatch",
+                            message: "bare 'return' in function returning " + TyToString(ty: self.current_return_ty),
+                            span: span
+                        )
+                    }
+                } else {
+                    let rty = self.CheckExpr(expr: value, span: span)
+                    if !self.CheckTypeAssignable(expected: self.current_return_ty, actual: rty) {
+                        self.Emit(
+                            code: "return_type_mismatch",
+                            message: "cannot return " + TyToString(ty: rty) + " from function returning " + TyToString(ty: self.current_return_ty),
+                            span: span
+                        )
+                    }
+                }
+            },
+            Stmt::Fail { name, fields, span } => {
+                let err_opt = self.symbols.errors.get(name)
+                if err_opt is None {
+                    if !self.symbols.imported_names.has(name) {
+                        self.Emit(code: "unknown_error", message: "unknown error type '" + name + "'", span: span)
+                    }
+                }
+                for f in fields {
+                    let _ft = self.CheckExpr(expr: f.value, span: span)
+                }
+                if self.current_throws.len() > 0 {
+                    let mut declared = false
+                    for th in self.current_throws {
+                        if TyToString(ty: th) == name || TyIsWildcard(ty: th) {
+                            declared = true
+                        }
+                    }
+                    if !declared {
+                        self.Emit(
+                            code: "undeclared_throw",
+                            message: "error '" + name + "' is not declared in function 'throws' clause",
+                            span: span
+                        )
+                    }
+                }
+            },
+            Stmt::Assert { cond, message, span } => {
+                let cty = self.CheckExpr(expr: cond, span: span)
+                if !self.CheckTypeAssignable(expected: Ty::Bool, actual: cty) {
+                    self.Emit(
+                        code: "type_mismatch",
+                        message: "'assert' condition must be Bool, found " + TyToString(ty: cty),
+                        span: span
+                    )
+                }
+            },
+            Stmt::ExprStmt { expr, span } => {
+                let _t = self.CheckExpr(expr: expr, span: span)
+            }
+        }
+    }
+
+    // ── Pattern Binding & Validation ──────────────────────────
+
+    query BindPattern(pat: MatchPattern, scrut_ty: Ty, span: Span) on mut Self {
+        match pat {
+            MatchPattern::Wildcard | MatchPattern::NonePat => {},
+            MatchPattern::LitChar(_) | MatchPattern::LitString(_) | MatchPattern::LitInt(_) | MatchPattern::LitBool(_) => {},
+            MatchPattern::VariantUnit { enum_name, variant } => {
+                let _v = self.LookupEnumVariant(enum_name: enum_name, variant: variant, span: span)
+            },
+            MatchPattern::VariantTuple { enum_name, variant, bindings } => {
+                let v_opt = self.LookupEnumVariant(enum_name: enum_name, variant: variant, span: span)
+                if v_opt is None {
+                    for b in bindings {
+                        self.DefineVar(name: b, ty: Ty::Unknown, is_mut: false)
+                    }
+                    return
+                }
+                match v_opt.payload {
+                    VariantPayloadSym::Tuple(ts) => {
+                        let subst = self.EnumSubstFromScrut(enum_name: enum_name, scrut_ty: scrut_ty)
+                        let mut i = 0
+                        let n = bindings.len()
+                        @max(n + 1)
+                        while i < n {
+                            let bname = bindings.get(i) ?? "_"
+                            let raw_t = ts.get(i) ?? Ty::Unknown
+                            let resolved = SubstituteTy(ty: raw_t, subst: subst)
+                            self.DefineVar(name: bname, ty: resolved, is_mut: false)
+                            i += 1
+                        }
+                    },
+                    _ => {
+                        for b in bindings {
+                            self.DefineVar(name: b, ty: Ty::Unknown, is_mut: false)
+                        }
+                    }
+                }
+            },
+            MatchPattern::VariantRecord { enum_name, variant, fields } => {
+                let v_opt = self.LookupEnumVariant(enum_name: enum_name, variant: variant, span: span)
+                if v_opt is None {
+                    for rf in fields {
+                        self.DefineVar(name: rf.binding, ty: Ty::Unknown, is_mut: false)
+                    }
+                    return
+                }
+                match v_opt.payload {
+                    VariantPayloadSym::Record(fs) => {
+                        let subst = self.EnumSubstFromScrut(enum_name: enum_name, scrut_ty: scrut_ty)
+                        for rf in fields {
+                            let mut fty = Ty::Unknown
+                            for decl_f in fs {
+                                if decl_f.name == rf.field {
+                                    fty = SubstituteTy(ty: decl_f.ty, subst: subst)
+                                }
+                            }
+                            self.DefineVar(name: rf.binding, ty: fty, is_mut: false)
+                        }
+                    },
+                    _ => {
+                        for rf in fields {
+                            self.DefineVar(name: rf.binding, ty: Ty::Unknown, is_mut: false)
+                        }
+                    }
+                }
+            },
+            MatchPattern::TypeBind { ty_name, binding } => {
+                self.DefineVar(name: binding, ty: Ty::Named(ty_name), is_mut: false)
+            },
+            MatchPattern::Or(pats) => {
+                for sub in pats {
+                    self.BindPattern(pat: sub, scrut_ty: scrut_ty, span: span)
+                }
+            }
+        }
+    }
+
+    query EnumSubstFromScrut(enum_name: String, scrut_ty: Ty) on ref Self -> Map<String, Ty> {
+        let esym = self.symbols.enums.get(enum_name)
+        if esym is None {
+            return Map {}
+        }
+        match StripRef(ty: scrut_ty) {
+            Ty::Generic { name, args } => {
+                return BuildSubstMap(param_names: esym.type_params, arg_tys: args)
+            },
+            _ => { return Map {} }
+        }
+    }
+
+    query LookupEnumVariant(enum_name: String, variant: String, span: Span) on mut Self -> EnumVariantSym? {
+        let esym = self.symbols.enums.get(enum_name)
+        if esym is None {
+            if !self.symbols.imported_names.has(enum_name) {
+                self.Emit(code: "unknown_enum", message: "unknown enum '" + enum_name + "'", span: span)
+            }
+            return None
+        }
+        for v in esym.variants {
+            if v.name == variant {
+                return v
+            }
+        }
+        self.Emit(
+            code: "unknown_variant",
+            message: "enum '" + enum_name + "' has no variant '" + variant + "'",
+            span: span
+        )
+        return None
+    }
+
+    query CheckTypeAssignable(expected: Ty, actual: Ty) on ref Self -> Bool {
+        if TyAssignable(expected: expected, actual: actual) {
+            return true
+        }
+        // Generic type parameters in scope accept any concrete type in single-pass check
+        match expected {
+            Ty::Named(n) => {
+                if self.type_params.has(n) {
+                    return true
+                }
+            },
+            _ => {}
+        }
+        match actual {
+            Ty::Named(n) => {
+                if self.type_params.has(n) {
+                    return true
+                }
+            },
+            _ => {}
+        }
+        return false
+    }
+
+    query ResolveFieldTy(base_ty: Ty, field: String, span: Span) on mut Self -> Ty {
+        let stripped = StripRef(ty: base_ty)
+        if TyIsWildcard(ty: stripped) {
+            return Ty::Unknown
+        }
+        let bname_opt = TyBaseName(ty: stripped)
+        if bname_opt is None {
+            self.Emit(
+                code: "unknown_field",
+                message: "type " + TyToString(ty: stripped) + " has no field '" + field + "'",
+                span: span
+            )
+            return Ty::ErrorTy
+        }
+        // Check structs first
+        let s_opt = self.symbols.structs.get(bname_opt)
+        if s_opt is None {
+            // Check errors
+            let e_opt = self.symbols.errors.get(bname_opt)
+            if e_opt is None {
+                if self.symbols.imported_names.has(bname_opt) || self.type_params.has(bname_opt) {
+                    return Ty::Unknown
+                }
+                return Ty::Unknown
+            }
+            for ef in e_opt.fields {
+                if ef.name == field {
+                    return ef.ty
+                }
+            }
+            self.Emit(
+                code: "unknown_field",
+                message: "error '" + bname_opt + "' has no field '" + field + "'",
+                span: span
+            )
+            return Ty::ErrorTy
+        }
+        let mut subst: Map<String, Ty> = Map {}
+        match stripped {
+            Ty::Generic { name, args } => {
+                subst = BuildSubstMap(param_names: s_opt.type_params, arg_tys: args)
+            },
+            _ => {}
+        }
+        for sf in s_opt.fields {
+            if sf.name == field {
+                return SubstituteTy(ty: sf.ty, subst: subst)
+            }
+        }
+        self.Emit(
+            code: "unknown_field",
+            message: "struct '" + bname_opt + "' has no field '" + field + "'",
+            span: span
+        )
+        return Ty::ErrorTy
+    }
+
+    // ── Expression Type Inference & Checking ──────────────────
+
+    query CheckExpr(expr: Expr, span: Span) on mut Self -> Ty {
+        match expr {
+            Expr::IntLit(_) => { return Ty::Int },
+            Expr::FloatLit(_) => { return Ty::Float },
+            Expr::StringLit(_) => { return Ty::String },
+            Expr::CharLit(_) => { return Ty::Char },
+            Expr::BoolLit(_) => { return Ty::Bool },
+            Expr::NoneLit => { return Ty::NoneTy },
+            Expr::DollarVar(_) => { return Ty::Any },
+            Expr::ErrorExpr => { return Ty::ErrorTy },
+            Expr::Ident(name) => {
+                let v_opt = self.LookupVar(name: name)
+                if v_opt is None {
+                    let c_opt = self.symbols.consts.get(name)
+                    if c_opt is None {
+                        if self.symbols.imported_names.has(name) {
+                            return Ty::Unknown
+                        }
+                        self.Emit(
+                            code: "undefined_var",
+                            message: "undefined variable '" + name + "'",
+                            span: span
+                        )
+                        return Ty::ErrorTy
+                    }
+                    return c_opt
+                }
+                return v_opt.ty
+            },
+            Expr::Unary { op, expr: inner } => {
+                let it = self.CheckExpr(expr: inner, span: span)
+                if op == "!" {
+                    if !self.CheckTypeAssignable(expected: Ty::Bool, actual: it) {
+                        self.Emit(code: "type_mismatch", message: "'!' expects Bool, found " + TyToString(ty: it), span: span)
+                    }
+                    return Ty::Bool
+                }
+                if op == "-" {
+                    if !TyIsWildcard(ty: it) && !TyIsNumeric(ty: it) {
+                        self.Emit(code: "type_mismatch", message: "unary '-' expects numeric operand, found " + TyToString(ty: it), span: span)
+                    }
+                    return StripRef(ty: it)
+                }
+                return it
+            },
+            Expr::Binary { op, left, right } => {
+                let lt = self.CheckExpr(expr: left, span: span)
+                let rt = self.CheckExpr(expr: right, span: span)
+                if op == "??" {
+                    let lbase = StripRef(ty: lt)
+                    match lbase {
+                        Ty::Optional(inner) => {
+                            if !self.CheckTypeAssignable(expected: inner, actual: rt) {
+                                self.Emit(
+                                    code: "type_mismatch",
+                                    message: "'??' fallback type " + TyToString(ty: rt) + " incompatible with " + TyToString(ty: inner),
+                                    span: span
+                                )
+                            }
+                            return inner
+                        },
+                        Ty::Any | Ty::Unknown | Ty::ErrorTy => { return rt },
+                        _ => {
+                            self.Emit(
+                                code: "non_optional_coalesce",
+                                message: "'??' requires an optional left-hand operand, found " + TyToString(ty: lbase),
+                                span: span
+                            )
+                            return rt
+                        }
+                    }
+                }
+                if op == "&&" || op == "||" {
+                    if !self.CheckTypeAssignable(expected: Ty::Bool, actual: lt) {
+                        self.Emit(code: "type_mismatch", message: "'" + op + "' expects Bool on left", span: span)
+                    }
+                    if !self.CheckTypeAssignable(expected: Ty::Bool, actual: rt) {
+                        self.Emit(code: "type_mismatch", message: "'" + op + "' expects Bool on right", span: span)
+                    }
+                    return Ty::Bool
+                }
+                if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+                    return Ty::Bool
+                }
+                if op == "+" {
+                    let lb = StripRef(ty: lt)
+                    let rb = StripRef(ty: rt)
+                    if !TyIsWildcard(ty: lb) && !TyIsWildcard(ty: rb) {
+                        if TyToString(ty: lb) == "String" && TyToString(ty: rb) == "String" {
+                            return Ty::String
+                        }
+                        if TyIsNumeric(ty: lb) && TyIsNumeric(ty: rb) {
+                            return lb
+                        }
+                        self.Emit(
+                            code: "type_mismatch",
+                            message: "cannot apply '+' to " + TyToString(ty: lb) + " and " + TyToString(ty: rb),
+                            span: span
+                        )
+                        return Ty::ErrorTy
+                    }
+                    if TyIsWildcard(ty: lb) {
+                        return rb
+                    }
+                    return lb
+                }
+                // `-`, `*`, `/`, `%`
+                let lb = StripRef(ty: lt)
+                let rb = StripRef(ty: rt)
+                if !TyIsWildcard(ty: lb) && !TyIsNumeric(ty: lb) {
+                    self.Emit(code: "type_mismatch", message: "'" + op + "' expects numeric operand, found " + TyToString(ty: lb), span: span)
+                }
+                if !TyIsWildcard(ty: rb) && !TyIsNumeric(ty: rb) {
+                    self.Emit(code: "type_mismatch", message: "'" + op + "' expects numeric operand, found " + TyToString(ty: rb), span: span)
+                }
+                return lb
+            },
+            Expr::Move(inner) => {
+                return self.CheckExpr(expr: inner, span: span)
+            },
+            Expr::Ref(inner) => {
+                let it = self.CheckExpr(expr: inner, span: span)
+                return Ty::Ref(StripRef(ty: it))
+            },
+            Expr::MutArg(inner) => {
+                return self.CheckExpr(expr: inner, span: span)
+            },
+            Expr::Field { base, field } => {
+                let bt = self.CheckExpr(expr: base, span: span)
+                return self.ResolveFieldTy(base_ty: bt, field: field, span: span)
+            },
+            Expr::TupleIndex { base, index } => {
+                let bt = StripRef(ty: self.CheckExpr(expr: base, span: span))
+                match bt {
+                    Ty::Tuple(elems) => {
+                        let idx = ParseSmallInt(s: index)
+                        let elem = elems.get(idx)
+                        if elem is None {
+                            self.Emit(code: "tuple_index_oob", message: "tuple index ." + index + " out of bounds", span: span)
+                            return Ty::ErrorTy
+                        }
+                        return elem
+                    },
+                    Ty::Any | Ty::Unknown | Ty::ErrorTy => { return Ty::Unknown },
+                    _ => {
+                        self.Emit(code: "type_mismatch", message: "cannot tuple-index non-tuple type " + TyToString(ty: bt), span: span)
+                        return Ty::ErrorTy
+                    }
+                }
+            },
+            Expr::Question(inner) => {
+                let it = self.CheckExpr(expr: inner, span: span)
+                match StripRef(ty: it) {
+                    Ty::Optional(inner_t) => { return inner_t },
+                    _ => { return it }
+                }
+            },
+            Expr::Call { callee, type_args, args } => {
+                let mut arg_tys: [Ty] = []
+                for a in args {
+                    arg_tys = arg_tys.push(self.CheckExpr(expr: a.value, span: span))
+                }
+                // Check methods table first (associated call `Type::Method`) then free fns
+                let msig = self.symbols.methods.get(callee)
+                if msig is None {
+                    let fsig = self.symbols.fns.get(callee)
+                    if fsig is None {
+                        if self.symbols.imported_names.has(callee) {
+                            return Ty::Unknown
+                        }
+                        // Allow external/stdlib module calls or unknown imported associated methods
+                        return Ty::Unknown
+                    }
+                    return self.CheckCallWithSig(sig: fsig, type_args: type_args, call_args: args, arg_tys: arg_tys, span: span)
+                }
+                return self.CheckCallWithSig(sig: msig, type_args: type_args, call_args: args, arg_tys: arg_tys, span: span)
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                let rty = self.CheckExpr(expr: receiver, span: span)
+                let mut arg_tys: [Ty] = []
+                for a in args {
+                    arg_tys = arg_tys.push(self.CheckExpr(expr: a.value, span: span))
+                }
+                let builtin = LookupBuiltinMethod(recv_ty: rty, method: method)
+                if builtin is None {
+                    let bname_opt = TyBaseName(ty: rty)
+                    if bname_opt is None {
+                        return Ty::Unknown
+                    }
+                    let key = bname_opt + "::" + method
+                    let msig = self.symbols.methods.get(key)
+                    if msig is None {
+                        return Ty::Unknown
+                    }
+                    return self.CheckCallWithSig(sig: msig, type_args: [], call_args: args, arg_tys: arg_tys, span: span)
+                }
+                return builtin
+            },
+            Expr::StructLit { name, type_args, fields } => {
+                let mut lowered_args: [Ty] = []
+                for ta in type_args {
+                    lowered_args = lowered_args.push(LowerTypeExpr(te: ta))
+                }
+                let s_opt = self.symbols.structs.get(name)
+                if s_opt is None {
+                    for f in fields {
+                        let _ft = self.CheckExpr(expr: f.value, span: span)
+                    }
+                    if lowered_args.len() > 0 {
+                        return Ty::Generic { name: name, args: lowered_args }
+                    }
+                    return Ty::Named(name)
+                }
+                let subst = BuildSubstMap(param_names: s_opt.type_params, arg_tys: lowered_args)
+                for f in fields {
+                    let vty = self.CheckExpr(expr: f.value, span: span)
+                    let mut found_field = false
+                    for sf in s_opt.fields {
+                        if sf.name == f.name {
+                            found_field = true
+                            let expected = SubstituteTy(ty: sf.ty, subst: subst)
+                            if !self.CheckTypeAssignable(expected: expected, actual: vty) {
+                                self.Emit(
+                                    code: "type_mismatch",
+                                    message: "field '" + f.name + "' of struct '" + name + "' expects " + TyToString(ty: expected) + ", found " + TyToString(ty: vty),
+                                    span: span
+                                )
+                            }
+                        }
+                    }
+                    if !found_field {
+                        self.Emit(
+                            code: "unknown_field",
+                            message: "struct '" + name + "' has no field '" + f.name + "'",
+                            span: span
+                        )
+                    }
+                }
+                if lowered_args.len() > 0 {
+                    return Ty::Generic { name: name, args: lowered_args }
+                }
+                return Ty::Named(name)
+            },
+            Expr::VariantUnit { enum_name, variant } => {
+                let _v = self.LookupEnumVariant(enum_name: enum_name, variant: variant, span: span)
+                return Ty::Named(enum_name)
+            },
+            Expr::VariantTuple { enum_name, type_args, variant, args } => {
+                let _v = self.LookupEnumVariant(enum_name: enum_name, variant: variant, span: span)
+                for a in args {
+                    let _at = self.CheckExpr(expr: a, span: span)
+                }
+                if type_args.len() > 0 {
+                    let mut lowered: [Ty] = []
+                    for ta in type_args {
+                        lowered = lowered.push(LowerTypeExpr(te: ta))
+                    }
+                    return Ty::Generic { name: enum_name, args: lowered }
+                }
+                return Ty::Named(enum_name)
+            },
+            Expr::VariantRecord { enum_name, type_args, variant, fields } => {
+                let _v = self.LookupEnumVariant(enum_name: enum_name, variant: variant, span: span)
+                for f in fields {
+                    let _ft = self.CheckExpr(expr: f.value, span: span)
+                }
+                if type_args.len() > 0 {
+                    let mut lowered: [Ty] = []
+                    for ta in type_args {
+                        lowered = lowered.push(LowerTypeExpr(te: ta))
+                    }
+                    return Ty::Generic { name: enum_name, args: lowered }
+                }
+                return Ty::Named(enum_name)
+            },
+            Expr::ListLit(items) => {
+                if items.len() == 0 {
+                    return Ty::List(Ty::Unknown)
+                }
+                let mut elem_ty = Ty::Unknown
+                let mut first = true
+                for it in items {
+                    let t = self.CheckExpr(expr: it, span: span)
+                    if first {
+                        elem_ty = t
+                        first = false
+                    }
+                }
+                return Ty::List(elem_ty)
+            },
+            Expr::TupleLit(items) => {
+                let mut ts: [Ty] = []
+                for it in items {
+                    ts = ts.push(self.CheckExpr(expr: it, span: span))
+                }
+                return Ty::Tuple(ts)
+            },
+            Expr::MapLit(entries) => {
+                if entries.len() == 0 {
+                    return Ty::Map { key: Ty::Unknown, val: Ty::Unknown }
+                }
+                let mut kt = Ty::Unknown
+                let mut vt = Ty::Unknown
+                let mut first = true
+                for e in entries {
+                    let k = self.CheckExpr(expr: e.key, span: span)
+                    let v = self.CheckExpr(expr: e.value, span: span)
+                    if TyContainsRef(ty: k, ref_structs: self.symbols.ref_structs) || TyContainsRef(ty: v, ref_structs: self.symbols.ref_structs) {
+                        self.Emit(code: "ref_quarantine", message: "Map cannot store borrowed ref values", span: span)
+                    }
+                    if first {
+                        kt = k
+                        vt = v
+                        first = false
+                    }
+                }
+                return Ty::Map { key: kt, val: vt }
+            },
+            Expr::SetLit(items) => {
+                if items.len() == 0 {
+                    return Ty::Set(Ty::Unknown)
+                }
+                let mut et = Ty::Unknown
+                let mut first = true
+                for it in items {
+                    let t = self.CheckExpr(expr: it, span: span)
+                    if TyContainsRef(ty: t, ref_structs: self.symbols.ref_structs) {
+                        self.Emit(code: "ref_quarantine", message: "Set cannot store borrowed ref values", span: span)
+                    }
+                    if first {
+                        et = t
+                        first = false
+                    }
+                }
+                return Ty::Set(et)
+            },
+            Expr::MatchExpr { scrutinee, arms } => {
+                let scrut_ty = self.CheckExpr(expr: scrutinee, span: span)
+                let mut res_ty = Ty::Unknown
+                let mut first = true
+                for arm in arms {
+                    self.PushScope()
+                    self.BindPattern(pat: arm.pattern, scrut_ty: scrut_ty, span: span)
+                    if arm.is_block {
+                        self.CheckStmts(stmts: arm.block)
+                    } else {
+                        let ae = arm.expr
+                        if ae is None {
+                            // empty
+                        } else {
+                            let at = self.CheckExpr(expr: ae, span: span)
+                            if first {
+                                res_ty = at
+                                first = false
+                            }
+                        }
+                    }
+                    self.PopScope()
+                }
+                return res_ty
+            },
+            Expr::IfExpr { cond, then_expr, else_expr } => {
+                let cty = self.CheckExpr(expr: cond, span: span)
+                if !self.CheckTypeAssignable(expected: Ty::Bool, actual: cty) {
+                    self.Emit(code: "type_mismatch", message: "if-expression condition must be Bool", span: span)
+                }
+                let tt = self.CheckExpr(expr: then_expr, span: span)
+                let et = self.CheckExpr(expr: else_expr, span: span)
+                if !self.CheckTypeAssignable(expected: tt, actual: et) && !self.CheckTypeAssignable(expected: et, actual: tt) {
+                    self.Emit(
+                        code: "type_mismatch",
+                        message: "if-expression branches have incompatible types " + TyToString(ty: tt) + " and " + TyToString(ty: et),
+                        span: span
+                    )
+                }
+                return tt
+            }
+        }
+    }
+
+    query CheckCallWithSig(sig: FnSym, type_args: [TypeExpr], call_args: [NamedArg], arg_tys: [Ty], span: Span) on mut Self -> Ty {
+        let mut lowered_targs: [Ty] = []
+        for ta in type_args {
+            lowered_targs = lowered_targs.push(LowerTypeExpr(te: ta))
+        }
+        let subst = BuildSubstMap(param_names: sig.type_params, arg_tys: lowered_targs)
+        let mut i = 0
+        let n = call_args.len()
+        @max(n + 1)
+        while i < n {
+            let arg_opt = call_args.get(i)
+            let aty = arg_tys.get(i) ?? Ty::Unknown
+            if arg_opt is None {
+                break
+            }
+            let aname = arg_opt.name
+            if aname is None {
+                // positional arg
+                let p_opt = sig.params.get(i)
+                if p_opt is None {
+                    // extra positional arg
+                } else {
+                    let expected = SubstituteTy(ty: p_opt.ty, subst: subst)
+                    if !self.CheckTypeAssignable(expected: expected, actual: aty) {
+                        self.Emit(
+                            code: "type_mismatch",
+                            message: "argument " + i.to_string() + " to '" + sig.name + "' expects " + TyToString(ty: expected) + ", found " + TyToString(ty: aty),
+                            span: span
+                        )
+                    }
+                }
+            } else {
+                // named arg
+                for p in sig.params {
+                    if p.name == aname {
+                        let expected = SubstituteTy(ty: p.ty, subst: subst)
+                        if !self.CheckTypeAssignable(expected: expected, actual: aty) {
+                            self.Emit(
+                                code: "type_mismatch",
+                                message: "argument '" + aname + "' to '" + sig.name + "' expects " + TyToString(ty: expected) + ", found " + TyToString(ty: aty),
+                                span: span
+                            )
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        return SubstituteTy(ty: sig.return_ty, subst: subst)
+    }
+}
+
+query ParseSmallInt(s: String) -> Int {
+    let mut acc = 0
+    let mut i = 0
+    let n = s.len()
+    @max(n + 1)
+    while i < n {
+        let ch = s.char_at(i)
+        if ch is None {
+            break
+        }
+        let d = match ch {
+            '0' => 0,
+            '1' => 1,
+            '2' => 2,
+            '3' => 3,
+            '4' => 4,
+            '5' => 5,
+            '6' => 6,
+            '7' => 7,
+            '8' => 8,
+            '9' => 9,
+            _ => 0
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    return acc
+}
+
+// ── Public Entrypoints ────────────────────────────────────────
+
+query CheckModules(programs: [Program]) -> CheckOutput {
+    let mut tc = TypeChecker::New(symbols: EmptySymbols())
+    for prog in programs {
+        tc.CollectProgramSymbols(program: prog)
+    }
+    for prog in programs {
+        tc.CheckProgramBodies(program: prog)
+    }
+    return CheckOutput {
+        symbols: tc.symbols,
+        diagnostics: tc.diagnostics
+    }
+}
+
+query CheckProgram(program: Program) -> CheckOutput {
+    return CheckModules(programs: [program])
+}
+
+query CheckSource(source: String) -> CheckOutput {
+    let parsed = Parse(source: move source)
+    if parsed.errors.len() > 0 {
+        let mut diags: [Diagnostic] = []
+        for pe in parsed.errors {
+            diags = diags.push(Diagnostic { code: "parse_error", message: pe.message, span: pe.span })
+        }
+        return CheckOutput { symbols: EmptySymbols(), diagnostics: diags }
+    }
+    return CheckProgram(program: parsed.program)
+}
+
+test SelfHostedCheckSmoke {
+    let good = run CheckSource(source: "struct Pt { x: Int, y: Int } query Sum(p: Pt) -> Int { let mut a = p.x\n a += p.y\n return a }")
+    assert good.diagnostics.len() == 0
+    let bad = run CheckSource(source: "query Bad() -> Int { let x: Int = \"oops\"\n return x }")
+    assert bad.diagnostics.len() == 1
+}
