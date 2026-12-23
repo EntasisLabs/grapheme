@@ -75,7 +75,7 @@ pub fn first_error(value: &JsonValue) -> Option<&str> {
 
 fn type_name(value: &JsonValue) -> &'static str {
     match value {
-        JsonValue::Null => "Null",
+        JsonValue::Null => "None",
         JsonValue::Bool(_) => "Bool",
         JsonValue::Number(n) if n.is_f64() => "Float",
         JsonValue::Number(_) => "Int",
@@ -105,7 +105,7 @@ pub fn expr_parts(map: &Map<String, JsonValue>) -> Option<(&str, &[JsonValue])> 
 }
 
 /// Evaluates `op` over unresolved `args`, resolving operands lazily through
-/// `resolve` so `&&`, `||` and `if` only evaluate the branches they need.
+/// `resolve` so `&&`, `||`, `??` and `if` only evaluate the branches they need.
 pub fn evaluate(
     op: &str,
     args: &[JsonValue],
@@ -127,6 +127,14 @@ pub fn evaluate(
                 arg(1)
             } else {
                 arg(2)
+            }
+        }
+        "??" => {
+            let left = operand!(0);
+            if matches!(left, JsonValue::Null) {
+                arg(1)
+            } else {
+                left
             }
         }
         "&&" => JsonValue::Bool(truthy(&operand!(0)) && truthy(&operand!(1))),
@@ -335,5 +343,22 @@ mod tests {
         assert_eq!(eval("!", json!([null])), json!(true));
         assert_eq!(eval("if", json!([true, "a", "b"])), json!("a"));
         assert_eq!(eval("if", json!([false, "a", "b"])), json!("b"));
+    }
+
+    #[test]
+    fn coalesce_short_circuits_and_preserves_falsy_values() {
+        let mut seen = Vec::new();
+        let args = json!([false, "fallback"]);
+        let result = evaluate("??", args.as_array().unwrap(), |v| {
+            seen.push(v.clone());
+            v.clone()
+        });
+        // `false` and `0` and `""` are NOT None — `??` must NOT trigger fallback!
+        assert_eq!(result, json!(false));
+        assert_eq!(seen, vec![json!(false)]);
+        assert_eq!(eval("??", json!([0, 99])), json!(0));
+        assert_eq!(eval("??", json!(["", "fallback"])), json!(""));
+        assert_eq!(eval("??", json!([null, "fallback"])), json!("fallback"));
+        assert_eq!(eval("??", json!([null, null])), json!(null));
     }
 }

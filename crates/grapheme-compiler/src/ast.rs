@@ -13,7 +13,8 @@ pub enum Value {
     Int(i64),
     Float(f64),
     Bool(bool),
-    Null,
+    #[serde(alias = "Null")]
+    None,
     String(String),
     Variable(String), // $name or $name.field
     Symbol(String),   // unquoted symbol target
@@ -101,6 +102,7 @@ pub enum BinaryOp {
     Ge,
     And,
     Or,
+    Coalesce,
 }
 
 impl UnaryOp {
@@ -128,6 +130,7 @@ impl BinaryOp {
             ">=" => BinaryOp::Ge,
             "&&" => BinaryOp::And,
             "||" => BinaryOp::Or,
+            "??" => BinaryOp::Coalesce,
             _ => return None,
         })
     }
@@ -147,6 +150,7 @@ impl BinaryOp {
             BinaryOp::Ge => ">=",
             BinaryOp::And => "&&",
             BinaryOp::Or => "||",
+            BinaryOp::Coalesce => "??",
         }
     }
 }
@@ -160,19 +164,21 @@ pub struct Directive {
 
 // ── Type System ───────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypeRef {
-    Named(String, bool),      // name, non_null
-    List(Box<TypeRef>, bool), // inner, non_null
-    Scalar(ScalarKind, bool),
+    Named(String),
+    List(Box<TypeRef>),
+    Optional(Box<TypeRef>),
+    Scalar(ScalarKind),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScalarKind {
     String,
     Int,
     Float,
     Bool,
+    None,
     Any,
     Json,
 }
@@ -647,6 +653,8 @@ pub struct MatchArm {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MatchPattern {
     Wildcard,
+    /// `None` unit pattern matching optional absence.
+    None,
     /// `Type(binding)`, an error or other named type test.
     Type {
         name: String,
@@ -661,6 +669,10 @@ pub enum Cond {
         expr: SExpr,
         ty_name: String,
         binding: String,
+    },
+    /// `if expr is None` — narrows `T?` to `T` in the `else` (or fallthrough) branch.
+    IsNone {
+        expr: SExpr,
     },
 }
 

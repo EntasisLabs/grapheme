@@ -11,6 +11,7 @@ use crate::ast::{
 };
 use crate::error::{GraphemeError, SpanGuard};
 use crate::hir::{HirExecutable, HirParam, HirProgram, HirStructField};
+use crate::types::{Type, coalesce_type, is_assignable, merge_branch_types, type_ref_label};
 
 pub(crate) fn builtin_type_names() -> impl Iterator<Item = &'static str> {
     ["CapabilityError", "Timeout", "CapabilityStatus"].into_iter()
@@ -112,9 +113,9 @@ impl<'a> Check<'a> {
 
     fn known_type(&self, type_ref: &TypeRef) -> Result<(), GraphemeError> {
         match type_ref {
-            TypeRef::Scalar(_, _) => Ok(()),
-            TypeRef::List(inner, _) => self.known_type(inner),
-            TypeRef::Named(name, _) => {
+            TypeRef::Scalar(_) => Ok(()),
+            TypeRef::List(inner) | TypeRef::Optional(inner) => self.known_type(inner),
+            TypeRef::Named(name) => {
                 if self.errors.contains_key(name)
                     || self.enums.contains_key(name)
                     || self.structs.contains_key(name)
@@ -170,10 +171,10 @@ impl<'a> Check<'a> {
     fn throws_of(&self, def: &HirExecutable) -> Result<BTreeSet<String>, GraphemeError> {
         let mut names = BTreeSet::new();
         for type_ref in &def.throws {
-            let TypeRef::Named(name, _) = type_ref else {
+            let TypeRef::Named(name) = type_ref else {
                 return Err(GraphemeError::type_error(format!(
                     "error[unknown_type]: throws expects an error type, found {}",
-                    type_label(type_ref)
+                    type_ref_label(type_ref)
                 )));
             };
             if !self.errors.contains_key(name) {
@@ -191,7 +192,7 @@ impl<'a> Check<'a> {
     }
 
     fn on_fields(&self, def: &HirExecutable) -> Vec<(String, TypeRef)> {
-        let Some(TypeRef::Named(name, _)) = &def.input_type else {
+        let Some(TypeRef::Named(name)) = &def.input_type else {
             return Vec::new();
         };
         if let Some(store) = self.hir.stores.iter().find(|store| &store.name == name) {
@@ -228,27 +229,27 @@ impl<'a> Check<'a> {
                 return Err(GraphemeError::type_error(format!(
                     "error[unchecked_error]: '{op}' returns {success} | {thrown}; a pipeline has no '?', 'is', or 'match' to handle it",
                     op = step.op,
-                    success = success_label(&self.result_success(callee)),
+                    success = self.result_success(callee),
                 )));
             }
         }
         Ok(())
     }
 
-    fn result_success(&self, def: &HirExecutable) -> Success {
+    fn result_success(&self, def: &HirExecutable) -> Type {
         if let Some(output) = &def.output_type {
-            success_of(output)
+            Type::from_type_ref(output)
         } else if let Some(input) = &def.input_type {
-            success_of(input)
+            Type::from_type_ref(input)
         } else {
-            Success::Any
+            Type::Any
         }
     }
 
     fn error_list(&self, def: &HirExecutable) -> String {
         def.throws
             .iter()
-            .map(type_label)
+            .map(type_ref_label)
             .collect::<Vec<_>>()
             .join(" | ")
     }
@@ -274,13 +275,12 @@ impl FnCheck<'_> {
         for param in &self.def.params {
             self.cx.known_type(&param.type_ref)?;
             if let Some(default) = &param.default {
-                let got = success_of_json(default);
-                if !assignable(&got, &success_of(&param.type_ref)) {
+                let got = Type::from_json(default);
+                let expected = Type::from_type_ref(&param.type_ref);
+                if !is_assignable(&got, &expected) {
                     return Err(GraphemeError::type_error(format!(
                         "error[type_mismatch]: parameter '{name}' is {expected}, but its default is {got}",
                         name = param.name,
-                        expected = success_label(&success_of(&param.type_ref)),
-                        got = success_label(&got),
                     )));
                 }
             }
@@ -353,7 +353,7 @@ impl FnCheck<'_> {
             } => {
                 let _guard = SpanGuard::for_pos(*span);
                 let ty = self.eval(cond, Use::Value)?;
-                if !matches!(ty.success, Success::Bool | Success::Any | Success::Json) {
+                if !matches!(ty.success, Type::Bool | Type::Any | Type::Json) {
                     return Err(GraphemeError::type_error(format!(
                         "error[type_mismatch]: assert condition expects Bool, found {}",
                         ty.render()
@@ -377,7 +377,7 @@ impl FnCheck<'_> {
         match cond {
             Cond::Expr(expr) => {
                 let ty = self.eval(expr, Use::Value)?;
-                if !matches!(ty.success, Success::Bool | Success::Any | Success::Json) {
+                if !matches!(ty.success, Type::Bool | Type::Any | Type::Json) {
                     return Err(GraphemeError::type_error(format!(
                         "error[type_mismatch]: if condition must be Bool, found {}",
                         ty.render()
@@ -401,6 +401,35 @@ impl FnCheck<'_> {
                 if let Some(else_body) = else_body {
                     let narrowed = self.narrowed_else(expr, &ty, ty_name);
                     self.in_block(else_body, narrowed)?;
+                } else if stmts_diverge(then_body)
+                    && let Some((name, narrowed_ty)) = self.narrowed_else(expr, &ty, ty_name)
+                {
+                    self.locals.push(Local {
+                        name,
+                        ty: narrowed_ty,
+                        depth: self.depth,
+                    });
+                }
+            }
+            Cond::IsNone { expr } => {
+                let ty = self.eval(expr, Use::Scrutinee)?;
+                self.ensure_none_test(&ty, expr)?;
+                let then_narrowed = match expr {
+                    SExpr::Name(name) => Some((name.clone(), Ty::plain(Type::None))),
+                    _ => None,
+                };
+                self.in_block(then_body, then_narrowed)?;
+                if let Some(else_body) = else_body {
+                    let narrowed = self.narrowed_without_none(expr, &ty);
+                    self.in_block(else_body, narrowed)?;
+                } else if stmts_diverge(then_body)
+                    && let Some((name, narrowed_ty)) = self.narrowed_without_none(expr, &ty)
+                {
+                    self.locals.push(Local {
+                        name,
+                        ty: narrowed_ty,
+                        depth: self.depth,
+                    });
                 }
             }
         }
@@ -413,9 +442,18 @@ impl FnCheck<'_> {
         };
         let mut next = ty.clone();
         next.errors.remove(removed);
-        if matches!(&next.success, Success::Named(success) if success == removed) {
-            next.success = Success::Never;
+        if matches!(&next.success, Type::Named(success) if success == removed) {
+            next.success = Type::Never;
         }
+        Some((name.clone(), next))
+    }
+
+    fn narrowed_without_none(&self, expr: &SExpr, ty: &Ty) -> Option<(String, Ty)> {
+        let SExpr::Name(name) = expr else {
+            return None;
+        };
+        let mut next = ty.clone();
+        next.success = next.success.without_none();
         Some((name.clone(), next))
     }
 
@@ -446,6 +484,7 @@ impl FnCheck<'_> {
         expression: bool,
     ) -> Result<Ty, GraphemeError> {
         let mut seen = BTreeSet::new();
+        let mut seen_none = false;
         let mut wildcard = false;
         for arm in arms {
             match &arm.pattern {
@@ -456,6 +495,15 @@ impl FnCheck<'_> {
                         ));
                     }
                     wildcard = true;
+                }
+                MatchPattern::None => {
+                    if seen_none {
+                        return Err(GraphemeError::type_error(
+                            "error[duplicate_type]: match tests 'None' more than once".to_string(),
+                        ));
+                    }
+                    self.ensure_none_test(ty, scrutinee)?;
+                    seen_none = true;
                 }
                 MatchPattern::Type { name, binding } => {
                     if !self.cx.errors.contains_key(name) {
@@ -474,8 +522,8 @@ impl FnCheck<'_> {
             }
         }
         if !wildcard {
-            let rest = self.wildcard_type(ty, &seen);
-            if rest.success != Success::Never || !rest.errors.is_empty() {
+            let rest = self.wildcard_type(ty, &seen, seen_none);
+            if rest.success != Type::Never || !rest.errors.is_empty() {
                 return Err(GraphemeError::type_error(format!(
                     "error[non_exhaustive]: match does not cover {}",
                     rest.render()
@@ -484,19 +532,22 @@ impl FnCheck<'_> {
         }
         let mut arm_types = Vec::new();
         for arm in arms {
-            arm_types.push(self.eval_arm(scrutinee, ty, &seen, arm, expression)?);
+            arm_types.push(self.eval_arm(scrutinee, ty, &seen, seen_none, arm, expression)?);
         }
         Ok(self.merge_types(&arm_types))
     }
 
-    fn wildcard_type(&self, ty: &Ty, matched: &BTreeSet<String>) -> Ty {
+    fn wildcard_type(&self, ty: &Ty, matched: &BTreeSet<String>, matched_none: bool) -> Ty {
         let mut rest = ty.clone();
         rest.errors.retain(|name| !matched.contains(name));
-        if let Success::Named(name) = &rest.success
+        if let Type::Named(name) = &rest.success
             && matched.contains(name)
             && self.cx.errors.contains_key(name)
         {
-            rest.success = Success::Never;
+            rest.success = Type::Never;
+        }
+        if matched_none {
+            rest.success = rest.success.without_none();
         }
         rest
     }
@@ -508,6 +559,7 @@ impl FnCheck<'_> {
         scrutinee: &SExpr,
         ty: &Ty,
         matched: &BTreeSet<String>,
+        matched_none: bool,
         arm: &MatchArm,
         expression: bool,
     ) -> Result<Ty, GraphemeError> {
@@ -518,7 +570,13 @@ impl FnCheck<'_> {
         }
         let extra = match &arm.pattern {
             MatchPattern::Wildcard => match scrutinee {
-                SExpr::Name(name) => Some((name.clone(), self.wildcard_type(ty, matched))),
+                SExpr::Name(name) => {
+                    Some((name.clone(), self.wildcard_type(ty, matched, matched_none)))
+                }
+                _ => None,
+            },
+            MatchPattern::None => match scrutinee {
+                SExpr::Name(name) => Some((name.clone(), Ty::plain(Type::None))),
                 _ => None,
             },
             MatchPattern::Type { name, binding } => Some((binding.clone(), Ty::error_value(name))),
@@ -546,12 +604,23 @@ impl FnCheck<'_> {
 
     fn ensure_test(&self, ty: &Ty, expr: &SExpr, error_name: &str) -> Result<(), GraphemeError> {
         let included = ty.errors.contains(error_name)
-            || matches!(&ty.success, Success::Named(name) if name == error_name && self.cx.errors.contains_key(name));
+            || matches!(&ty.success, Type::Named(name) if name == error_name && self.cx.errors.contains_key(name));
         if included {
             return Ok(());
         }
         Err(GraphemeError::type_error(format!(
             "error[not_in_type]: {subject} has type {} and does not include {error_name}",
+            ty.render(),
+            subject = subject(expr),
+        )))
+    }
+
+    fn ensure_none_test(&self, ty: &Ty, expr: &SExpr) -> Result<(), GraphemeError> {
+        if ty.success.accepts_none() {
+            return Ok(());
+        }
+        Err(GraphemeError::type_error(format!(
+            "error[not_in_type]: {subject} has type {} and does not include None",
             ty.render(),
             subject = subject(expr),
         )))
@@ -569,10 +638,10 @@ impl FnCheck<'_> {
 
     fn expect_output(&self, ty: &Ty) -> Result<(), GraphemeError> {
         let expected = self.cx.result_success(self.def);
-        if !assignable(&ty.success, &expected) {
+        if !is_assignable(&ty.success, &expected) {
             return Err(GraphemeError::type_error(format!(
                 "error[type_mismatch]: expected {}, found {}",
-                success_label(&expected),
+                expected,
                 ty.render()
             )));
         }
@@ -604,9 +673,9 @@ impl FnCheck<'_> {
                     "has type"
                 },
                 ty = ty.render(),
-                success = success_label(&ty.success),
+                success = ty.success,
             ))),
-            Use::Value if ty.success == Success::Never => Err(GraphemeError::type_error(
+            Use::Value if ty.success == Type::Never => Err(GraphemeError::type_error(
                 "error[unreachable_value]: this value cannot occur".to_string(),
             )),
             _ => Ok(ty),
@@ -637,18 +706,17 @@ impl FnCheck<'_> {
                 binary(*op, &left, &right)
             }
             SExpr::List(items) => {
-                let mut element = Success::Any;
-                for (index, item) in items.iter().enumerate() {
+                let mut element: Option<Type> = None;
+                for item in items {
                     let ty = self.eval(item, Use::Value)?;
-                    element = if index == 0 {
-                        ty.success
-                    } else if element == ty.success {
-                        element
-                    } else {
-                        Success::Any
-                    };
+                    element = Some(match element {
+                        None => ty.success,
+                        Some(current) => merge_branch_types(&current, &ty.success),
+                    });
                 }
-                Ok(Ty::plain(Success::List(Box::new(element))))
+                Ok(Ty::plain(Type::List(Box::new(
+                    element.unwrap_or(Type::Any),
+                ))))
             }
             SExpr::Object(fields) => {
                 for (_, value) in fields {
@@ -662,7 +730,7 @@ impl FnCheck<'_> {
                 else_expr,
             } => {
                 let cond = self.eval(cond, Use::Value)?;
-                if !matches!(cond.success, Success::Bool | Success::Any | Success::Json) {
+                if !matches!(cond.success, Type::Bool | Type::Any | Type::Json) {
                     return Err(GraphemeError::type_error(format!(
                         "error[type_mismatch]: if condition must be Bool, found {}",
                         cond.render()
@@ -680,13 +748,21 @@ impl FnCheck<'_> {
     }
 
     fn eval_question(&mut self, inner: &SExpr) -> Result<Ty, GraphemeError> {
+        let ty = self.eval(inner, Use::Scrutinee)?;
+        if ty.errors.is_empty()
+            && (ty.success.unwrap_optional().is_some() || ty.success == Type::None)
+        {
+            return Err(GraphemeError::type_error(format!(
+                "error[question_mark]: '?' propagates throws errors, not optional 'None'; use '??' or 'if ... is None' to handle {}",
+                ty.render()
+            )));
+        }
         if self.throws.is_empty() {
             return Err(GraphemeError::type_error(
                 "error[question_mark]: '?' is only legal inside an op that declares throws"
                     .to_string(),
             ));
         }
-        let ty = self.eval(inner, Use::Scrutinee)?;
         if ty.errors.is_empty() {
             return Err(GraphemeError::type_error(format!(
                 "error[question_mark]: '?' needs a value of type T | E, but this value is {}",
@@ -739,7 +815,7 @@ impl FnCheck<'_> {
                 self.check_args(name, &callee.params, args)?;
                 let mut ty = Ty::plain(self.cx.result_success(callee));
                 for thrown in &callee.throws {
-                    if let TypeRef::Named(error_name, _) = thrown {
+                    if let TypeRef::Named(error_name) = thrown {
                         ty.errors.insert(error_name.clone());
                     }
                 }
@@ -767,10 +843,11 @@ impl FnCheck<'_> {
                 )));
             };
             let ty = self.eval(expr, Use::Value)?;
-            if !assignable(&ty.success, &success_of(&param.type_ref)) {
+            let expected = Type::from_type_ref(&param.type_ref);
+            if !is_assignable(&ty.success, &expected) {
                 return Err(GraphemeError::type_error(format!(
                     "error[type_mismatch]: '{name}' parameter '{arg_name}' is {}, found {}",
-                    type_label(&param.type_ref),
+                    type_ref_label(&param.type_ref),
                     ty.render()
                 )));
             }
@@ -817,12 +894,12 @@ impl FnCheck<'_> {
                     "error[unknown_field]: '{name}' has no field '{field_name}'"
                 )));
             };
-            let expected = success_of(&field.type_ref);
+            let expected = Type::from_type_ref(&field.type_ref);
             let ty = self.eval_expected(expr, Use::Value, Some(&expected))?;
-            if !assignable(&ty.success, &expected) {
+            if !is_assignable(&ty.success, &expected) {
                 return Err(GraphemeError::type_error(format!(
                     "error[type_mismatch]: '{name}.{field_name}' is {}, found {}",
-                    type_label(&field.type_ref),
+                    type_ref_label(&field.type_ref),
                     ty.render()
                 )));
             }
@@ -842,24 +919,37 @@ impl FnCheck<'_> {
         &mut self,
         expr: &SExpr,
         use_: Use,
-        expected: Option<&Success>,
+        expected: Option<&Type>,
     ) -> Result<Ty, GraphemeError> {
-        if let (SExpr::Name(name), Some(expected)) = (expr, expected)
+        let enum_target = expected.and_then(|ty| match ty {
+            Type::Named(name) => Some(name),
+            Type::Optional(inner) => match inner.as_ref() {
+                Type::Named(name) => Some(name),
+                _ => None,
+            },
+            _ => None,
+        });
+        if let (SExpr::Name(name), Some(enum_name)) = (expr, enum_target)
             && self.lookup_raw(name).is_none()
-            && let Success::Named(enum_name) = expected
             && self
                 .cx
                 .enums
                 .get(enum_name)
                 .is_some_and(|members| members.contains(name))
         {
-            return Ok(Ty::plain(expected.clone()));
+            return Ok(Ty::plain(Type::Named(enum_name.clone())));
         }
         self.eval(expr, use_)
     }
 
     fn field_type(&self, ty: &Ty, field: &str) -> Result<Ty, GraphemeError> {
-        let Success::Named(name) = &ty.success else {
+        if let Type::Optional(_) = &ty.success {
+            return Err(GraphemeError::type_error(format!(
+                "error[optional_access]: cannot access field '{field}' on optional type {}; narrow with 'is None' or coalesce with '??' first",
+                ty.render()
+            )));
+        }
+        let Type::Named(name) = &ty.success else {
             return Ok(Ty::any());
         };
         let record = self
@@ -875,10 +965,10 @@ impl FnCheck<'_> {
                 "error[unknown_field]: '{name}' has no field '{field}'"
             )));
         };
-        Ok(Ty::plain(success_of(&found.type_ref)))
+        Ok(Ty::plain(Type::from_type_ref(&found.type_ref)))
     }
 
-    fn lookup(&self, name: &str, _expected: Option<&Success>) -> Result<Ty, GraphemeError> {
+    fn lookup(&self, name: &str, _expected: Option<&Type>) -> Result<Ty, GraphemeError> {
         self.lookup_raw(name).ok_or_else(|| {
             GraphemeError::type_error(format!("error[unresolved_name]: '{name}' is not in scope"))
         })
@@ -889,21 +979,21 @@ impl FnCheck<'_> {
             return Some(local.ty.clone());
         }
         if let Some(param) = self.def.params.iter().find(|param| param.name == name) {
-            return Some(Ty::plain(success_of(&param.type_ref)));
+            return Some(Ty::plain(Type::from_type_ref(&param.type_ref)));
         }
         self.fields
             .iter()
             .find(|(field, _)| field == name)
-            .map(|(_, type_ref)| Ty::plain(success_of(type_ref)))
+            .map(|(_, type_ref)| Ty::plain(Type::from_type_ref(type_ref)))
     }
 
     fn eval_value(&self, value: &Value) -> Result<Ty, GraphemeError> {
         match value {
-            Value::Int(_) => Ok(Ty::plain(Success::Int)),
-            Value::Float(_) => Ok(Ty::plain(Success::Float)),
-            Value::Bool(_) => Ok(Ty::plain(Success::Bool)),
-            Value::String(_) => Ok(Ty::plain(Success::Str)),
-            Value::Null => Ok(Ty::plain(Success::Null)),
+            Value::Int(_) => Ok(Ty::plain(Type::Int)),
+            Value::Float(_) => Ok(Ty::plain(Type::Float)),
+            Value::Bool(_) => Ok(Ty::plain(Type::Bool)),
+            Value::String(_) => Ok(Ty::plain(Type::String)),
+            Value::None => Ok(Ty::plain(Type::None)),
             Value::Variable(path) => self.tag(path),
             Value::Symbol(name) => self.lookup(name, None),
             Value::List(_)
@@ -939,7 +1029,7 @@ impl FnCheck<'_> {
                 .fields
                 .iter()
                 .find(|item| item.name == field)
-                .map(|item| Ty::plain(success_of(&item.type_ref)))
+                .map(|item| Ty::plain(Type::from_type_ref(&item.type_ref)))
                 .ok_or_else(|| {
                     GraphemeError::type_error(format!(
                         "error[unknown_tag]: '${path}' is not a field of tag '{}'",
@@ -955,7 +1045,7 @@ impl FnCheck<'_> {
         let mut found = Vec::new();
         for binding in &self.cx.hir.tag_bindings {
             if let Some(field) = binding.fields.iter().find(|item| item.name == root) {
-                found.push(success_of(&field.type_ref));
+                found.push(Type::from_type_ref(&field.type_ref));
             }
         }
         match found.as_slice() {
@@ -970,6 +1060,21 @@ impl FnCheck<'_> {
     }
 }
 
+fn stmts_diverge(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Return { .. } | Stmt::Fail { .. } => return true,
+            Stmt::If {
+                then_body,
+                else_body: Some(else_body),
+                ..
+            } if stmts_diverge(then_body) && stmts_diverge(else_body) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy)]
 enum Use {
     Value,
@@ -977,28 +1082,14 @@ enum Use {
     Scrutinee,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Success {
-    Any,
-    Json,
-    Never,
-    Int,
-    Float,
-    Str,
-    Bool,
-    Null,
-    Named(String),
-    List(Box<Success>),
-}
-
 #[derive(Clone, Debug)]
 struct Ty {
-    success: Success,
+    success: Type,
     errors: BTreeSet<String>,
 }
 
 impl Ty {
-    fn plain(success: Success) -> Self {
+    fn plain(success: Type) -> Self {
         Self {
             success,
             errors: BTreeSet::new(),
@@ -1006,15 +1097,15 @@ impl Ty {
     }
 
     fn any() -> Self {
-        Self::plain(Success::Any)
+        Self::plain(Type::Any)
     }
 
     fn never() -> Self {
-        Self::plain(Success::Never)
+        Self::plain(Type::Never)
     }
 
     fn named(name: &str) -> Self {
-        Self::plain(Success::Named(name.to_string()))
+        Self::plain(Type::Named(name.to_string()))
     }
 
     fn error_value(name: &str) -> Self {
@@ -1022,10 +1113,10 @@ impl Ty {
     }
 
     fn render(&self) -> String {
-        let success = success_label(&self.success);
+        let success = self.success.to_string();
         if self.errors.is_empty() {
             success
-        } else if self.success == Success::Never {
+        } else if self.success == Type::Never {
             self.errors.iter().cloned().collect::<Vec<_>>().join(" | ")
         } else {
             format!(
@@ -1042,120 +1133,53 @@ impl FnCheck<'_> {
             return Ty::never();
         }
         let mut errors = BTreeSet::new();
-        let mut success: Option<Success> = None;
+        let mut success: Option<Type> = None;
         for ty in types {
             errors.extend(ty.errors.iter().cloned());
-            if let Success::Named(name) = &ty.success
+            if let Type::Named(name) = &ty.success
                 && self.cx.errors.contains_key(name)
                 && types.iter().any(|other| other.success != ty.success)
             {
                 errors.insert(name.clone());
                 continue;
             }
-            match &ty.success {
-                Success::Never => {}
-                Success::Any | Success::Json => success = Some(ty.success.clone()),
-                other => match &success {
-                    None => success = Some(other.clone()),
-                    Some(current) if current == other => {}
-                    Some(Success::Any) | Some(Success::Json) => {}
-                    Some(_) => success = Some(Success::Any),
-                },
+            if ty.success == Type::Never {
+                continue;
             }
+            success = Some(match success {
+                None => ty.success.clone(),
+                Some(current) => merge_branch_types(&current, &ty.success),
+            });
         }
         Ty {
-            success: success.unwrap_or(Success::Never),
+            success: success.unwrap_or(Type::Never),
             errors,
         }
     }
 }
 
-fn success_of(type_ref: &TypeRef) -> Success {
-    match type_ref {
-        TypeRef::Scalar(ScalarKind::String, _) => Success::Str,
-        TypeRef::Scalar(ScalarKind::Int, _) => Success::Int,
-        TypeRef::Scalar(ScalarKind::Float, _) => Success::Float,
-        TypeRef::Scalar(ScalarKind::Bool, _) => Success::Bool,
-        TypeRef::Scalar(ScalarKind::Any, _) => Success::Any,
-        TypeRef::Scalar(ScalarKind::Json, _) => Success::Json,
-        TypeRef::Named(name, _) => Success::Named(name.clone()),
-        TypeRef::List(inner, _) => Success::List(Box::new(success_of(inner))),
-    }
-}
-
-fn success_of_json(value: &serde_json::Value) -> Success {
-    match value {
-        serde_json::Value::Null => Success::Null,
-        serde_json::Value::Bool(_) => Success::Bool,
-        serde_json::Value::Number(number) if number.is_f64() => Success::Float,
-        serde_json::Value::Number(_) => Success::Int,
-        serde_json::Value::String(_) => Success::Str,
-        serde_json::Value::Array(_) => Success::List(Box::new(Success::Any)),
-        serde_json::Value::Object(_) => Success::Any,
-    }
-}
-
-fn success_label(success: &Success) -> String {
-    match success {
-        Success::Any => "Any".to_string(),
-        Success::Json => "Json".to_string(),
-        Success::Never => "nothing".to_string(),
-        Success::Int => "Int".to_string(),
-        Success::Float => "Float".to_string(),
-        Success::Str => "String".to_string(),
-        Success::Bool => "Bool".to_string(),
-        Success::Null => "Null".to_string(),
-        Success::Named(name) => name.clone(),
-        Success::List(inner) => format!("[{}]", success_label(inner)),
-    }
-}
-
-fn type_label(type_ref: &TypeRef) -> String {
-    success_label(&success_of(type_ref))
-}
-
-fn assignable(got: &Success, expected: &Success) -> bool {
-    match (got, expected) {
-        (Success::Any | Success::Json, _) | (_, Success::Any | Success::Json) => true,
-        (Success::Never, _) => false,
-        (Success::Int, Success::Float) => true,
-        (Success::List(left), Success::List(right)) => assignable(left, right),
-        (left, right) => left == right,
-    }
-}
-
-fn narrow(got: &Success, annotation: &TypeRef) -> Result<Success, GraphemeError> {
-    let expected = success_of(annotation);
+fn narrow(got: &Type, annotation: &TypeRef) -> Result<Type, GraphemeError> {
+    let expected = Type::from_type_ref(annotation);
     match got {
-        Success::Any | Success::Json => Ok(expected),
-        Success::List(inner)
-            if matches!(inner.as_ref(), Success::Any | Success::Json)
-                && matches!(expected, Success::List(_)) =>
+        Type::Any | Type::Json => Ok(expected),
+        Type::List(inner)
+            if matches!(inner.as_ref(), Type::Any | Type::Json)
+                && matches!(expected, Type::List(_)) =>
         {
             Ok(expected)
         }
-        got if assignable(got, &expected) && flexible_pair(got, &expected) => Ok(expected),
-        got if got == &expected => Ok(expected),
+        got if is_assignable(got, &expected) => Ok(expected),
         got => Err(GraphemeError::type_error(format!(
-            "error[type_mismatch]: expected {}, found {}",
-            success_label(&expected),
-            success_label(got)
+            "error[type_mismatch]: expected {expected}, found {got}",
         ))),
     }
-}
-
-fn flexible_pair(got: &Success, expected: &Success) -> bool {
-    matches!(
-        (got, expected),
-        (Success::Int, Success::Float) | (Success::Any | Success::Json, _)
-    ) || matches!(expected, Success::Any | Success::Json)
 }
 
 fn unary(op: UnaryOp, ty: &Ty) -> Result<Ty, GraphemeError> {
     match op {
         UnaryOp::Not => {
-            if matches!(ty.success, Success::Bool | Success::Any | Success::Json) {
-                Ok(Ty::plain(Success::Bool))
+            if matches!(ty.success, Type::Bool | Type::Any | Type::Json) {
+                Ok(Ty::plain(Type::Bool))
             } else {
                 Err(GraphemeError::type_error(format!(
                     "error[type_mismatch]: '!' expects Bool, found {}",
@@ -1166,7 +1190,7 @@ fn unary(op: UnaryOp, ty: &Ty) -> Result<Ty, GraphemeError> {
         UnaryOp::Neg => {
             if matches!(
                 ty.success,
-                Success::Int | Success::Float | Success::Any | Success::Json
+                Type::Int | Type::Float | Type::Any | Type::Json
             ) {
                 Ok(Ty::plain(ty.success.clone()))
             } else {
@@ -1180,34 +1204,35 @@ fn unary(op: UnaryOp, ty: &Ty) -> Result<Ty, GraphemeError> {
 }
 
 fn binary(op: BinaryOp, left: &Ty, right: &Ty) -> Result<Ty, GraphemeError> {
-    let flexible = matches!(left.success, Success::Any | Success::Json | Success::Never)
-        || matches!(right.success, Success::Any | Success::Json | Success::Never);
+    let flexible = matches!(left.success, Type::Any | Type::Json | Type::Never)
+        || matches!(right.success, Type::Any | Type::Json | Type::Never);
     let result = match op {
+        BinaryOp::Coalesce => {
+            coalesce_type(&left.success, &right.success).map_err(GraphemeError::type_error)?
+        }
         BinaryOp::And | BinaryOp::Or => {
             if flexible
-                || (matches!(left.success, Success::Bool) && matches!(right.success, Success::Bool))
+                || (matches!(left.success, Type::Bool) && matches!(right.success, Type::Bool))
             {
-                Success::Bool
+                Type::Bool
             } else {
                 return Err(op_error(op, left, right));
             }
         }
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            Success::Bool
+            Type::Bool
         }
         BinaryOp::Add
-            if matches!(left.success, Success::Str | Success::Any | Success::Json)
-                && matches!(right.success, Success::Str | Success::Any | Success::Json) =>
+            if matches!(left.success, Type::String | Type::Any | Type::Json)
+                && matches!(right.success, Type::String | Type::Any | Type::Json) =>
         {
-            Success::Str
+            Type::String
         }
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
             match (&left.success, &right.success) {
-                (Success::Int, Success::Int) => Success::Int,
-                (Success::Int | Success::Float, Success::Int | Success::Float) => Success::Float,
-                (Success::Any | Success::Json, _) | (_, Success::Any | Success::Json) => {
-                    Success::Any
-                }
+                (Type::Int, Type::Int) => Type::Int,
+                (Type::Int | Type::Float, Type::Int | Type::Float) => Type::Float,
+                (Type::Any | Type::Json, _) | (_, Type::Any | Type::Json) => Type::Any,
                 _ => return Err(op_error(op, left, right)),
             }
         }
@@ -1239,17 +1264,30 @@ fn subject(expr: &SExpr) -> String {
 fn fields_of(fields: &[HirStructField], keep_optional: bool) -> Vec<Field> {
     fields
         .iter()
-        .map(|field| Field {
-            name: field.name.clone(),
-            type_ref: field.type_ref.clone(),
-            optional: keep_optional && field.optional,
+        .map(|field| {
+            let is_optional = keep_optional && field.optional;
+            let type_ref = if is_optional {
+                match &field.type_ref {
+                    TypeRef::Optional(_) | TypeRef::Scalar(ScalarKind::None) => {
+                        field.type_ref.clone()
+                    }
+                    other => TypeRef::Optional(Box::new(other.clone())),
+                }
+            } else {
+                field.type_ref.clone()
+            };
+            Field {
+                name: field.name.clone(),
+                type_ref,
+                optional: is_optional,
+            }
         })
         .collect()
 }
 
 fn builtins() -> HashMap<String, Vec<Field>> {
-    let string = TypeRef::Scalar(ScalarKind::String, false);
-    let status = TypeRef::Named("CapabilityStatus".to_string(), false);
+    let string = TypeRef::Scalar(ScalarKind::String);
+    let status = TypeRef::Named("CapabilityStatus".to_string());
     HashMap::from([
         (
             "CapabilityError".to_string(),

@@ -1,0 +1,288 @@
+//! Canonical static type representation for Grapheme (RFC-0008).
+//!
+//! Single source of truth for type normalization (`(T?)? -> T?`, `None? -> None`),
+//! assignability (non-optional by default; `T` auto-lifts to `T?`; `None` only
+//! inhabits `None`, `T?`, `Any`, or `Json`), coalesce (`??`) typing, and display
+//! formatting across compiler passes.
+
+use std::fmt;
+
+use serde_json::Value as JsonValue;
+
+use crate::ast::{ScalarKind, TypeRef};
+
+/// Canonical resolved type shared across compiler passes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Type {
+    Int,
+    Float,
+    Bool,
+    String,
+    /// Unit/singleton absence type (`None`).
+    None,
+    /// Diverging / uninhabited type (e.g., `return` / `fail` branch).
+    Never,
+    Any,
+    Json,
+    /// Optional type `T?` (`T | None`), always normalized (never nested `Optional(Optional(_))`).
+    Optional(Box<Type>),
+    /// Homogeneous list `[T]`.
+    List(Box<Type>),
+    /// Named user or built-in type (struct, enum, error, store).
+    Named(String),
+}
+
+impl Type {
+    /// Construct a normalized optional type:
+    /// - `(T?)?` -> `T?`
+    /// - `None?` -> `None`
+    /// - `Never?` -> `None`
+    /// - `Any?` -> `Any`
+    /// - `Json?` -> `Json`
+    pub fn optional(inner: Type) -> Type {
+        match inner {
+            Type::Optional(_) | Type::None | Type::Any | Type::Json => inner,
+            Type::Never => Type::None,
+            other => Type::Optional(Box::new(other)),
+        }
+    }
+
+    /// Lower an AST [`TypeRef`] into a normalized [`Type`].
+    pub fn from_type_ref(type_ref: &TypeRef) -> Type {
+        match type_ref {
+            TypeRef::Scalar(kind) => match kind {
+                ScalarKind::String => Type::String,
+                ScalarKind::Int => Type::Int,
+                ScalarKind::Float => Type::Float,
+                ScalarKind::Bool => Type::Bool,
+                ScalarKind::None => Type::None,
+                ScalarKind::Any => Type::Any,
+                ScalarKind::Json => Type::Json,
+            },
+            TypeRef::Named(name) => Type::Named(name.clone()),
+            TypeRef::List(inner) => Type::List(Box::new(Type::from_type_ref(inner))),
+            TypeRef::Optional(inner) => Type::optional(Type::from_type_ref(inner)),
+        }
+    }
+
+    /// Infer a [`Type`] from a static JSON value (such as a parameter default).
+    pub fn from_json(value: &JsonValue) -> Type {
+        match value {
+            JsonValue::Null => Type::None,
+            JsonValue::Bool(_) => Type::Bool,
+            JsonValue::Number(number) if number.is_f64() => Type::Float,
+            JsonValue::Number(_) => Type::Int,
+            JsonValue::String(_) => Type::String,
+            JsonValue::Array(_) => Type::List(Box::new(Type::Any)),
+            JsonValue::Object(_) => Type::Any,
+        }
+    }
+
+    /// Returns the inner non-optional type if `self` is `Optional(T)`.
+    pub fn unwrap_optional(&self) -> Option<&Type> {
+        match self {
+            Type::Optional(inner) => Some(inner),
+            _ => None,
+        }
+    }
+
+    /// True if `self` is `Optional(_)`, `None`, `Any`, or `Json`.
+    pub fn accepts_none(&self) -> bool {
+        matches!(self, Type::Optional(_) | Type::None | Type::Any | Type::Json)
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Type::Any | Type::Json)
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Type::Int | Type::Float)
+    }
+
+    /// Narrow away `None` (e.g., in the `else` branch of `if x is None`, or the
+    /// `_` arm of `match x { None => ..., _ => ... }`).
+    pub fn without_none(&self) -> Type {
+        match self {
+            Type::Optional(inner) => (**inner).clone(),
+            Type::None => Type::Never,
+            other => other.clone(),
+        }
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Int => f.write_str("Int"),
+            Type::Float => f.write_str("Float"),
+            Type::Bool => f.write_str("Bool"),
+            Type::String => f.write_str("String"),
+            Type::None => f.write_str("None"),
+            Type::Never => f.write_str("nothing"),
+            Type::Any => f.write_str("Any"),
+            Type::Json => f.write_str("Json"),
+            Type::Optional(inner) => write!(f, "{inner}?"),
+            Type::List(inner) => write!(f, "[{inner}]"),
+            Type::Named(name) => f.write_str(name),
+        }
+    }
+}
+
+/// Format an AST [`TypeRef`] using canonical Grapheme type notation (`T?`, `[T]`, `None`, ...).
+pub fn type_ref_label(type_ref: &TypeRef) -> String {
+    Type::from_type_ref(type_ref).to_string()
+}
+
+/// Fail-closed assignability check:
+/// - `Any` and `Json` remain dynamic escape hatches.
+/// - `None` is assignable ONLY to `None`, `T?`, `Any`, or `Json`.
+/// - `T` auto-lifts into `T?`.
+/// - `T?` is NOT assignable to non-optional `T`.
+/// - `Int` widens to `Float` (and `Float?`).
+pub fn is_assignable(got: &Type, expected: &Type) -> bool {
+    match (got, expected) {
+        (Type::Any | Type::Json, _) | (_, Type::Any | Type::Json) => true,
+        (Type::Never, _) => false,
+        (Type::None, Type::None | Type::Optional(_)) => true,
+        (Type::None, _) => false,
+        (Type::Optional(g), Type::Optional(e)) => is_assignable(g, e),
+        (Type::Optional(_), _) => false,
+        (g, Type::Optional(e)) => is_assignable(g, e),
+        (Type::Int, Type::Float) => true,
+        (Type::List(g), Type::List(e)) => is_assignable(g, e),
+        (left, right) => left == right,
+    }
+}
+
+/// Merge two branch result types (e.g., `if`/`else` or `match` arms).
+///
+/// - `T` merged with `None` produces `T?`!
+/// - `T` merged with `T?` produces `T?`!
+/// - `Int` merged with `Float` produces `Float` (and `Int` with `Float?` produces `Float?`).
+/// - Incompatible types widen to `Any`.
+pub fn merge_branch_types(left: &Type, right: &Type) -> Type {
+    match (left, right) {
+        (Type::Never, other) | (other, Type::Never) => other.clone(),
+        (Type::Any, _) | (_, Type::Any) => Type::Any,
+        (Type::Json, _) | (_, Type::Json) => Type::Json,
+        (Type::None, other) | (other, Type::None) => Type::optional(other.clone()),
+        (Type::Optional(a), Type::Optional(b)) => Type::optional(merge_branch_types(a, b)),
+        (Type::Optional(a), b) | (b, Type::Optional(a)) => Type::optional(merge_branch_types(a, b)),
+        (Type::Int, Type::Float) | (Type::Float, Type::Int) => Type::Float,
+        (Type::List(a), Type::List(b)) => Type::List(Box::new(merge_branch_types(a, b))),
+        (a, b) if a == b => a.clone(),
+        _ => Type::Any,
+    }
+}
+
+/// Type-check `lhs ?? rhs` (short-circuiting optional coalesce).
+///
+/// - `T? ?? T` -> `T`
+/// - `T? ?? T?` -> `T?`
+/// - `None ?? T` -> `T`
+/// - `Any ?? T` -> `T` (or `Any` if `T` is `None`)
+/// - Non-optional `T ?? rhs` -> `error[non_optional_coalesce]`
+pub fn coalesce_type(lhs: &Type, rhs: &Type) -> Result<Type, String> {
+    match lhs {
+        Type::Never => Ok(rhs.clone()),
+        Type::None => Ok(rhs.clone()),
+        Type::Any | Type::Json => {
+            if matches!(rhs, Type::None) {
+                Ok(lhs.clone())
+            } else {
+                Ok(rhs.clone())
+            }
+        }
+        Type::Optional(inner) => match rhs {
+            Type::Never => Ok((**inner).clone()),
+            Type::None => Ok(lhs.clone()),
+            Type::Any | Type::Json => Ok(rhs.clone()),
+            Type::Optional(r_inner) => {
+                if is_assignable(r_inner, inner) {
+                    Ok(Type::optional((**inner).clone()))
+                } else if is_assignable(inner, r_inner) {
+                    Ok(Type::optional((**r_inner).clone()))
+                } else {
+                    Err(format!(
+                        "error[type_mismatch]: '??' fallback has type {rhs}, incompatible with {lhs}"
+                    ))
+                }
+            }
+            other => {
+                if is_assignable(other, inner) {
+                    Ok((**inner).clone())
+                } else if is_assignable(inner, other) {
+                    Ok(other.clone())
+                } else {
+                    Err(format!(
+                        "error[type_mismatch]: '??' fallback has type {other}, incompatible with {lhs}"
+                    ))
+                }
+            }
+        },
+        other => Err(format!(
+            "error[non_optional_coalesce]: '??' requires an optional left-hand operand, found {other}"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_normalizes_nested_and_none() {
+        let s = Type::String;
+        let opt = Type::optional(s.clone());
+        assert_eq!(opt, Type::Optional(Box::new(Type::String)));
+        assert_eq!(Type::optional(opt.clone()), opt);
+        assert_eq!(Type::optional(Type::None), Type::None);
+        assert_eq!(Type::optional(Type::Never), Type::None);
+        assert_eq!(Type::optional(Type::Any), Type::Any);
+    }
+
+    #[test]
+    fn assignability_is_non_optional_by_default() {
+        let int = Type::Int;
+        let opt_int = Type::optional(Type::Int);
+        assert!(is_assignable(&Type::None, &Type::None));
+        assert!(is_assignable(&Type::None, &opt_int));
+        assert!(is_assignable(&Type::None, &Type::Any));
+        assert!(is_assignable(&Type::None, &Type::Json));
+        assert!(!is_assignable(&Type::None, &int));
+        assert!(!is_assignable(&Type::None, &Type::String));
+
+        // Auto-lifting T -> T?, but never T? -> T
+        assert!(is_assignable(&int, &opt_int));
+        assert!(is_assignable(&int, &Type::optional(Type::Float)));
+        assert!(!is_assignable(&opt_int, &int));
+    }
+
+    #[test]
+    fn coalesce_rules() {
+        let opt_str = Type::optional(Type::String);
+        let opt_int = Type::optional(Type::Int);
+        assert_eq!(coalesce_type(&opt_str, &Type::String), Ok(Type::String));
+        assert_eq!(coalesce_type(&opt_str, &opt_str), Ok(opt_str.clone()));
+        assert_eq!(coalesce_type(&Type::None, &Type::Int), Ok(Type::Int));
+        assert_eq!(coalesce_type(&opt_int, &Type::Float), Ok(Type::Float));
+        assert!(coalesce_type(&Type::String, &Type::String)
+            .unwrap_err()
+            .contains("error[non_optional_coalesce]"));
+        assert!(coalesce_type(&opt_int, &Type::String)
+            .unwrap_err()
+            .contains("error[type_mismatch]"));
+    }
+
+    #[test]
+    fn merge_branches_promotes_none_to_optional() {
+        assert_eq!(
+            merge_branch_types(&Type::Int, &Type::None),
+            Type::optional(Type::Int)
+        );
+        assert_eq!(
+            merge_branch_types(&Type::None, &Type::String),
+            Type::optional(Type::String)
+        );
+    }
+}

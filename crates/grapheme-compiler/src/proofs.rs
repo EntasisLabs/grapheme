@@ -508,7 +508,7 @@ fn collect_stmt_calls<'a>(
                 ..
             } => {
                 match cond {
-                    Cond::Expr(e) | Cond::Is { expr: e, .. } => {
+                    Cond::Expr(e) | Cond::Is { expr: e, .. } | Cond::IsNone { expr: e } => {
                         collect_sexpr_calls(e, hir_by_name, chain, stack, out);
                     }
                 }
@@ -773,7 +773,7 @@ fn collect_declared_throws(exec: &HirExecutable) -> BTreeSet<String> {
     exec.throws
         .iter()
         .map(|t| match t {
-            crate::ast::TypeRef::Named(name, _) => name.clone(),
+            crate::ast::TypeRef::Named(name) => name.clone(),
             other => format!("{other:?}"),
         })
         .collect()
@@ -1044,7 +1044,7 @@ fn collect_stmt_internal_callees<'a>(
                 ..
             } => {
                 match cond {
-                    Cond::Expr(e) | Cond::Is { expr: e, .. } => {
+                    Cond::Expr(e) | Cond::Is { expr: e, .. } | Cond::IsNone { expr: e } => {
                         collect_sexpr_internal_callees(e, hir_by_name, out);
                     }
                 }
@@ -2325,7 +2325,7 @@ fn eval_sym_value(env: &SymEnv, val: &Value, enums: &HashSet<String>) -> SymVal 
         Value::Int(i) => SymVal::Int(IntInterval::exact(*i as i128)),
         Value::Bool(b) => SymVal::Bool(Some(*b)),
         Value::String(s) => SymVal::Str(StrDom::Exact(s.clone())),
-        Value::Null => SymVal::Null,
+        Value::None => SymVal::Null,
         Value::Float(_) => SymVal::Unknown("floating-point arithmetic".to_string()),
         Value::Variable(v) => {
             let key = v.strip_prefix("state.").unwrap_or(v);
@@ -2418,6 +2418,14 @@ fn eval_sym_value_expr(env: &SymEnv, expr: &ValueExpr, enums: &HashSet<String>) 
                     Truth::AlwaysTrue => SymVal::Bool(Some(true)),
                     Truth::AlwaysFalse => SymVal::Bool(Some(false)),
                     Truth::Unknown(_) => SymVal::Bool(None),
+                };
+            }
+
+            if matches!(op, BinaryOp::Coalesce) {
+                return match eval_sym_value(env, left, enums) {
+                    SymVal::Null => eval_sym_value(env, right, enums),
+                    SymVal::Unknown(u) => SymVal::Unknown(u),
+                    non_none => non_none,
                 };
             }
 
@@ -2986,10 +2994,11 @@ fn narrow_var_against_val(env: &mut SymEnv, name: &str, op: BinaryOp, rv: &SymVa
 fn sym_val_for_type(artifact: &CompilationArtifact, type_ref: &crate::ast::TypeRef) -> SymVal {
     use crate::ast::{ScalarKind, TypeRef};
     match type_ref {
-        TypeRef::Scalar(ScalarKind::Int, _) => SymVal::Int(IntInterval::unbounded()),
-        TypeRef::Scalar(ScalarKind::Bool, _) => SymVal::Bool(None),
-        TypeRef::Scalar(ScalarKind::String, _) => SymVal::Str(StrDom::Any),
-        TypeRef::Named(name, _) => {
+        TypeRef::Scalar(ScalarKind::Int) => SymVal::Int(IntInterval::unbounded()),
+        TypeRef::Scalar(ScalarKind::Bool) => SymVal::Bool(None),
+        TypeRef::Scalar(ScalarKind::String) => SymVal::Str(StrDom::Any),
+        TypeRef::Scalar(ScalarKind::None) => SymVal::Null,
+        TypeRef::Named(name) => {
             if let Some(en) = find_enum(artifact, name) {
                 SymVal::Enum(en.members.iter().cloned().collect())
             } else {
@@ -3016,7 +3025,7 @@ fn bind_param_into_env(
     name: &str,
     type_ref: &crate::ast::TypeRef,
 ) {
-    if let crate::ast::TypeRef::Named(st_name, _) = type_ref
+    if let crate::ast::TypeRef::Named(st_name) = type_ref
         && let Some(st) = artifact.ast.definitions.iter().find_map(|d| match d {
             Definition::Struct(s) if s.name == *st_name => Some(s),
             _ => None,
@@ -3112,7 +3121,7 @@ fn sym_exec_stmts(
                                 (cur.clone(), cur.clone())
                             }
                         }
-                        Cond::Is { .. } => (cur.clone(), cur.clone()),
+                        Cond::Is { .. } | Cond::IsNone { .. } => (cur.clone(), cur.clone()),
                     };
                     if !t_env.unsat {
                         for (end_env, ret) in
@@ -3640,7 +3649,7 @@ fn branch_inst_to_value(
 /// (`{"$var": ...}`, `{"$symbol": ...}`, `{"$path": ...}`, `{"$expr": {"op": ..., "args": [...]}}`).
 fn json_to_value(json: &JsonValue) -> Option<Value> {
     match json {
-        JsonValue::Null => Some(Value::Null),
+        JsonValue::Null => Some(Value::None),
         JsonValue::Bool(b) => Some(Value::Bool(*b)),
         JsonValue::Number(n) => n
             .as_i64()
@@ -3703,6 +3712,7 @@ fn json_to_value(json: &JsonValue) -> Option<Value> {
                         ">=" => BinaryOp::Ge,
                         "&&" => BinaryOp::And,
                         "||" => BinaryOp::Or,
+                        "??" => BinaryOp::Coalesce,
                         _ => return None,
                     };
                     return Some(Value::Expr(Box::new(ValueExpr::Binary(
@@ -3760,7 +3770,7 @@ fn format_env_witness(env: &SymEnv, filter_keys: Option<&HashSet<String>>) -> St
             SymVal::Str(StrDom::Exact(s)) => format!("{display_k} = \"{s}\""),
             SymVal::Str(StrDom::NonEmpty) => format!("{display_k} = \"x\""),
             SymVal::Str(StrDom::Any) => format!("{display_k} = \"\""),
-            SymVal::Null => format!("{display_k} = null"),
+            SymVal::Null => format!("{display_k} = None"),
             SymVal::Unknown(u) => format!("{display_k} = <{u}>"),
         };
         parts.push(s);
@@ -4043,7 +4053,7 @@ fn split_enum_fields(
 ) -> Vec<SymEnv> {
     let mut envs = vec![env];
     for f in fields {
-        if let crate::ast::TypeRef::Named(tn, _) = &f.type_ref
+        if let crate::ast::TypeRef::Named(tn) = &f.type_ref
             && find_enum(artifact, tn).is_some()
         {
             let mut next = Vec::new();

@@ -7,7 +7,7 @@ use grapheme_artifact::{
 };
 use serde_json::Value as JsonValue;
 
-use crate::ast::{ScalarKind, TypeRef};
+use crate::ast::TypeRef;
 use crate::hir::{HirExecutableKind, HirParam, HirProgram};
 
 pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
@@ -445,36 +445,5 @@ fn lower_params(params: &[HirParam]) -> Vec<MirParam> {
 }
 
 fn type_ref_label(type_ref: &TypeRef) -> String {
-    match type_ref {
-        TypeRef::Named(name, non_null) => {
-            if *non_null {
-                format!("{name}!")
-            } else {
-                name.clone()
-            }
-        }
-        TypeRef::List(inner, non_null) => {
-            let label = format!("[{}]", type_ref_label(inner));
-            if *non_null {
-                format!("{label}!")
-            } else {
-                label
-            }
-        }
-        TypeRef::Scalar(kind, non_null) => {
-            let name = match kind {
-                ScalarKind::String => "String",
-                ScalarKind::Int => "Int",
-                ScalarKind::Float => "Float",
-                ScalarKind::Bool => "Bool",
-                ScalarKind::Any => "Any",
-                ScalarKind::Json => "Json",
-            };
-            if *non_null {
-                format!("{name}!")
-            } else {
-                name.to_string()
-            }
-        }
-    }
+    crate::types::type_ref_label(type_ref)
 }

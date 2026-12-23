@@ -1062,7 +1062,7 @@ pub(crate) fn value_to_json(value: &Value) -> JsonValue {
         Value::Int(v) => JsonValue::from(*v),
         Value::Float(v) => JsonValue::from(*v),
         Value::Bool(v) => JsonValue::from(*v),
-        Value::Null => JsonValue::Null,
+        Value::None => JsonValue::Null,
         Value::String(v) => JsonValue::from(v.clone()),
         Value::Variable(name) => {
             let mut object = Map::new();

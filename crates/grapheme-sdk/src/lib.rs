@@ -7,7 +7,7 @@
 use grapheme_artifact::build_stage_b_container_from_aot;
 use grapheme_artifact::mir::MirFunctionKind;
 use grapheme_artifact::{AotEnvelope, ArtifactEnvelope, CapabilityPolicy, ExecutionResult};
-use grapheme_compiler::ast::{ScalarKind, TypeRef};
+use grapheme_compiler::ast::TypeRef;
 use grapheme_compiler::hir::HirExecutableKind;
 use grapheme_compiler::verifier::LintWarning;
 pub mod testing;
@@ -1857,38 +1857,7 @@ fn intent_goal_from_hir(intent_args: Option<&JsonValue>) -> Option<String> {
 }
 
 fn type_ref_label(ty: &TypeRef) -> String {
-    match ty {
-        TypeRef::Named(name, non_null) => {
-            if *non_null {
-                format!("{}!", name)
-            } else {
-                name.clone()
-            }
-        }
-        TypeRef::List(inner, non_null) => {
-            let inner_label = type_ref_label(inner);
-            if *non_null {
-                format!("[{}]!", inner_label)
-            } else {
-                format!("[{}]", inner_label)
-            }
-        }
-        TypeRef::Scalar(kind, non_null) => {
-            let base = match kind {
-                ScalarKind::String => "String",
-                ScalarKind::Int => "Int",
-                ScalarKind::Float => "Float",
-                ScalarKind::Bool => "Bool",
-                ScalarKind::Any => "Any",
-                ScalarKind::Json => "Json",
-            };
-            if *non_null {
-                format!("{}!", base)
-            } else {
-                base.to_string()
-            }
-        }
-    }
+    grapheme_compiler::types::type_ref_label(ty)
 }
 
 fn effect_name(effect: &grapheme_runtime::EffectKind) -> &'static str {

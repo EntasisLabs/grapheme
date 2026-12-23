@@ -188,7 +188,7 @@ pub(crate) fn lower_views(
             .iter()
             .map(|item| MirConst {
                 name: item.name.clone(),
-                type_name: literal_type_name(&item.value).unwrap_or("Null").to_string(),
+                type_name: literal_type_name(&item.value).unwrap_or("None").to_string(),
                 value: value_to_json(&item.value),
             })
             .collect(),
@@ -660,7 +660,7 @@ impl Ctx<'_> {
         if let Some(index) = &repeat.index {
             inner.push(Bind {
                 name: index.clone(),
-                ty: Some(TypeRef::Scalar(ScalarKind::Int, false)),
+                ty: Some(TypeRef::Scalar(ScalarKind::Int)),
             });
         }
         let key_expr = self.lower_value(&key, &repeat.key, &inner)?;
@@ -937,8 +937,32 @@ impl Ctx<'_> {
         items: &[Bind],
     ) -> Result<(), GraphemeError> {
         match ty {
-            PropType::Text => Ok(()),
+            PropType::Text => {
+                if let Some(actual) = self.value_type(value, items)?
+                    && matches!(
+                        actual,
+                        TypeRef::Optional(_) | TypeRef::Scalar(ScalarKind::None)
+                    )
+                {
+                    return Err(self.error(
+                        key,
+                        format!(
+                            "prop '{name}' expects String, found {}",
+                            type_ref_label(&actual)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
             PropType::String | PropType::Int | PropType::Float | PropType::Bool => {
+                if let Some(actual) = self.value_type(value, items)?
+                    && matches!(
+                        actual,
+                        TypeRef::Optional(_) | TypeRef::Scalar(ScalarKind::None)
+                    )
+                {
+                    return Err(self.prop_mismatch(key, name, ty, &type_ref_label(&actual)));
+                }
                 let lowered = self.lower_value(key, value, items)?;
                 if let Some(actual) = self.static_type(&lowered)
                     && !scalar_fits(ty, actual)
@@ -1242,7 +1266,7 @@ impl Ctx<'_> {
         items: &[Bind],
     ) -> Result<JsonValue, GraphemeError> {
         let mut json = match value {
-            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null | Value::String(_) => {
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None | Value::String(_) => {
                 value_to_json(value)
             }
             Value::List(entries) => JsonValue::Array(
@@ -1525,7 +1549,7 @@ impl Ctx<'_> {
         items: &[Bind],
     ) -> Result<Option<TypeRef>, GraphemeError> {
         match self.value_type(source, items)? {
-            Some(TypeRef::List(inner, _)) => Ok(Some(*inner)),
+            Some(TypeRef::List(inner)) => Ok(Some(*inner)),
             Some(ty) if is_unchecked_type(&ty) => Ok(None),
             Some(ty) => Err(self.error(
                 key,
@@ -1555,14 +1579,20 @@ impl Ctx<'_> {
             Some(_) => Ok(()),
             None => match value {
                 Value::Symbol(name) if symbol_fits(self.enums, name, expected) => Ok(()),
-                Value::Symbol(name) if !matches!(expected, TypeRef::Named(_, _)) => Err(self
-                    .error(
+                Value::Symbol(name)
+                    if !matches!(
+                        expected,
+                        TypeRef::Named(_) | TypeRef::Optional(_)
+                    ) =>
+                {
+                    Err(self.error(
                         key,
                         format!(
                             "'{what}' expects {}, found '{name}'",
                             type_ref_label(expected)
                         ),
-                    )),
+                    ))
+                }
                 Value::Expr(_) => Ok(()),
                 _ => Ok(()),
             },
@@ -1571,11 +1601,11 @@ impl Ctx<'_> {
 
     fn value_type(&self, value: &Value, items: &[Bind]) -> Result<Option<TypeRef>, GraphemeError> {
         match value {
-            Value::Int(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Int, false))),
-            Value::Float(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Float, false))),
-            Value::Bool(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Bool, false))),
-            Value::String(_) => Ok(Some(TypeRef::Scalar(ScalarKind::String, false))),
-            Value::Null => Ok(None),
+            Value::Int(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Int))),
+            Value::Float(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Float))),
+            Value::Bool(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Bool))),
+            Value::String(_) => Ok(Some(TypeRef::Scalar(ScalarKind::String))),
+            Value::None => Ok(Some(TypeRef::Scalar(ScalarKind::None))),
             Value::Symbol(name) => self.bare_type(name, items),
             Value::Path(path) => self.path_type(path, items),
             Value::Variable(path) => self.dollar_type(path, items),
@@ -1586,14 +1616,13 @@ impl Ctx<'_> {
                         element = Some(match element {
                             None => ty,
                             Some(current) if types_compatible(&current, &ty) => current,
-                            Some(_) => TypeRef::Scalar(ScalarKind::Any, false),
+                            Some(_) => TypeRef::Scalar(ScalarKind::Any),
                         });
                     }
                 }
-                Ok(Some(TypeRef::List(
-                    Box::new(element.unwrap_or(TypeRef::Scalar(ScalarKind::Any, false))),
-                    false,
-                )))
+                Ok(Some(TypeRef::List(Box::new(
+                    element.unwrap_or(TypeRef::Scalar(ScalarKind::Any)),
+                ))))
             }
             Value::Object(_) | Value::Expr(_) | Value::Length(_) => Ok(None),
         }
@@ -1691,7 +1720,7 @@ impl Ctx<'_> {
         }
         let (field, more) = split_path(rest);
         let next = match ty {
-            TypeRef::Named(name, _) => {
+            TypeRef::Named(name) => {
                 let Some(record) = self.structs.iter().find(|item| &item.name == name) else {
                     return Err(self.error(
                         path,
@@ -1701,7 +1730,16 @@ impl Ctx<'_> {
                 let Some(found) = record.fields.iter().find(|item| item.name == field) else {
                     return Err(self.error(path, format!("'{name}' has no field '{field}'")));
                 };
-                found.type_ref.clone()
+                if found.optional {
+                    match &found.type_ref {
+                        TypeRef::Optional(_) | TypeRef::Scalar(ScalarKind::None) => {
+                            found.type_ref.clone()
+                        }
+                        other => TypeRef::Optional(Box::new(other.clone())),
+                    }
+                } else {
+                    found.type_ref.clone()
+                }
             }
             _ => {
                 return Err(self.error(
@@ -1896,14 +1934,16 @@ impl Ctx<'_> {
 
     fn require_known_type(&self, ty: &TypeRef, what: &str) -> Result<(), GraphemeError> {
         match ty {
-            TypeRef::Scalar(_, _) => Ok(()),
-            TypeRef::List(inner, _) => self.require_known_type(inner, what),
-            TypeRef::Named(name, _) => {
+            TypeRef::Scalar(_) => Ok(()),
+            TypeRef::List(inner) | TypeRef::Optional(inner) => {
+                self.require_known_type(inner, what)
+            }
+            TypeRef::Named(name) => {
                 if self.structs.iter().any(|item| &item.name == name)
                     || self.enums.iter().any(|item| &item.name == name)
                     || matches!(
                         name.as_str(),
-                        "String" | "Int" | "Float" | "Bool" | "Any" | "Json"
+                        "String" | "Int" | "Float" | "Bool" | "None" | "Any" | "Json"
                     )
                 {
                     Ok(())
@@ -2009,10 +2049,11 @@ fn strip_light(value: &mut JsonValue) {
 
 fn literal_type(value: &Value) -> Option<TypeRef> {
     match value {
-        Value::Int(_) => Some(TypeRef::Scalar(ScalarKind::Int, false)),
-        Value::Float(_) => Some(TypeRef::Scalar(ScalarKind::Float, false)),
-        Value::String(_) => Some(TypeRef::Scalar(ScalarKind::String, false)),
-        Value::Bool(_) => Some(TypeRef::Scalar(ScalarKind::Bool, false)),
+        Value::Int(_) => Some(TypeRef::Scalar(ScalarKind::Int)),
+        Value::Float(_) => Some(TypeRef::Scalar(ScalarKind::Float)),
+        Value::String(_) => Some(TypeRef::Scalar(ScalarKind::String)),
+        Value::Bool(_) => Some(TypeRef::Scalar(ScalarKind::Bool)),
+        Value::None => Some(TypeRef::Scalar(ScalarKind::None)),
         _ => None,
     }
 }
@@ -2023,29 +2064,26 @@ fn literal_type_name(value: &Value) -> Option<&'static str> {
         Value::Float(_) => Some("Float"),
         Value::String(_) => Some("String"),
         Value::Bool(_) => Some("Bool"),
-        Value::Null => Some("Null"),
+        Value::None => Some("None"),
         _ => None,
     }
 }
 
 fn types_compatible(expected: &TypeRef, actual: &TypeRef) -> bool {
-    if is_unchecked_type(expected) || is_unchecked_type(actual) {
-        return true;
-    }
-    match (expected, actual) {
-        (TypeRef::Scalar(ScalarKind::Float, _), TypeRef::Scalar(ScalarKind::Int, _)) => true,
-        (TypeRef::Scalar(left, _), TypeRef::Scalar(right, _)) => {
-            std::mem::discriminant(left) == std::mem::discriminant(right)
-        }
-        (TypeRef::List(left, _), TypeRef::List(right, _)) => types_compatible(left, right),
-        (TypeRef::Named(left, _), TypeRef::Named(right, _)) => left == right,
-        _ => false,
-    }
+    crate::types::is_assignable(
+        &crate::types::Type::from_type_ref(actual),
+        &crate::types::Type::from_type_ref(expected),
+    )
 }
 
 fn symbol_fits(enums: &[HirEnumDef], name: &str, expected: &TypeRef) -> bool {
-    let TypeRef::Named(type_name, _) = expected else {
-        return false;
+    let type_name = match expected {
+        TypeRef::Named(name) => name,
+        TypeRef::Optional(inner) => match inner.as_ref() {
+            TypeRef::Named(name) => name,
+            _ => return false,
+        },
+        _ => return false,
     };
     enums
         .iter()
@@ -2200,7 +2238,7 @@ fn closed_value(
     themes: &[ThemeDef],
 ) -> Result<JsonValue, GraphemeError> {
     match value {
-        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Null | Value::String(_) => {
+        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None | Value::String(_) => {
             Ok(value_to_json(value))
         }
         Value::List(entries) => Ok(JsonValue::Array(
@@ -2326,7 +2364,7 @@ fn describe_value(value: &Value) -> String {
         Value::Int(_) => "Int".to_string(),
         Value::Float(_) => "Float".to_string(),
         Value::Bool(_) => "Bool".to_string(),
-        Value::Null => "null".to_string(),
+        Value::None => "None".to_string(),
         Value::String(_) => "String".to_string(),
         Value::Variable(path) => format!("a field '${path}'"),
         Value::Symbol(name) => format!("'{name}'"),
@@ -2360,11 +2398,11 @@ enum ItemCompat {
 /// `None` when the field is a compatible list, or its type is unchecked.
 /// `Some` is the type to print after `found`.
 fn list_prop_mismatch(item: &PropType, type_ref: &TypeRef, enums: &[HirEnumDef]) -> Option<String> {
-    if is_unchecked_type(type_ref) && !matches!(type_ref, TypeRef::List(_, _)) {
+    if is_unchecked_type(type_ref) && !matches!(type_ref, TypeRef::List(_)) {
         return None;
     }
     match type_ref {
-        TypeRef::List(inner, _) => match item_compatible(item, inner, enums) {
+        TypeRef::List(inner) => match item_compatible(item, inner, enums) {
             ItemCompat::Yes | ItemCompat::Unknown => None,
             ItemCompat::No(found) => Some(format!("[{found}]")),
             ItemCompat::Member(message) => Some(message),
@@ -2382,7 +2420,7 @@ fn item_compatible(expected: &PropType, inner: &TypeRef, enums: &[HirEnumDef]) -
     }
     match expected {
         PropType::List(item) => match inner {
-            TypeRef::List(nested, _) => match item_compatible(item, nested, enums) {
+            TypeRef::List(nested) => match item_compatible(item, nested, enums) {
                 ItemCompat::No(found) => ItemCompat::No(format!("[{found}]")),
                 other => other,
             },
@@ -2404,7 +2442,7 @@ fn item_compatible(expected: &PropType, inner: &TypeRef, enums: &[HirEnumDef]) -
 }
 
 fn source_enum<'a>(enums: &'a [HirEnumDef], type_ref: &TypeRef) -> Option<&'a HirEnumDef> {
-    let TypeRef::Named(name, _) = type_ref else {
+    let TypeRef::Named(name) = type_ref else {
         return None;
     };
     enums.iter().find(|def| &def.name == name)
@@ -2449,39 +2487,29 @@ fn english_and(items: &[String]) -> String {
 
 fn is_unchecked_type(type_ref: &TypeRef) -> bool {
     match type_ref {
-        TypeRef::Scalar(ScalarKind::Any | ScalarKind::Json, _) => true,
-        TypeRef::Named(name, _) => matches!(name.as_str(), "Any" | "Json"),
+        TypeRef::Scalar(ScalarKind::Any | ScalarKind::Json) => true,
+        TypeRef::Named(name) => matches!(name.as_str(), "Any" | "Json"),
         _ => false,
     }
 }
 
 fn type_ref_label(type_ref: &TypeRef) -> String {
-    match type_ref {
-        TypeRef::List(inner, _) => format!("[{}]", type_ref_label(inner)),
-        TypeRef::Scalar(kind, _) => match kind {
-            ScalarKind::String => "String",
-            ScalarKind::Int => "Int",
-            ScalarKind::Float => "Float",
-            ScalarKind::Bool => "Bool",
-            ScalarKind::Any => "Any",
-            ScalarKind::Json => "Json",
-        }
-        .to_string(),
-        TypeRef::Named(name, _) => name.clone(),
-    }
+    crate::types::type_ref_label(type_ref)
 }
 
 fn scalar_name(type_ref: &TypeRef) -> Option<&'static str> {
     match type_ref {
-        TypeRef::Scalar(ScalarKind::String, _) => Some("String"),
-        TypeRef::Scalar(ScalarKind::Int, _) => Some("Int"),
-        TypeRef::Scalar(ScalarKind::Float, _) => Some("Float"),
-        TypeRef::Scalar(ScalarKind::Bool, _) => Some("Bool"),
-        TypeRef::Named(name, _) => match name.as_str() {
+        TypeRef::Scalar(ScalarKind::String) => Some("String"),
+        TypeRef::Scalar(ScalarKind::Int) => Some("Int"),
+        TypeRef::Scalar(ScalarKind::Float) => Some("Float"),
+        TypeRef::Scalar(ScalarKind::Bool) => Some("Bool"),
+        TypeRef::Scalar(ScalarKind::None) => Some("None"),
+        TypeRef::Named(name) => match name.as_str() {
             "String" => Some("String"),
             "Int" => Some("Int"),
             "Float" => Some("Float"),
             "Bool" => Some("Bool"),
+            "None" => Some("None"),
             _ => None,
         },
         _ => None,

@@ -541,7 +541,7 @@ pub(crate) fn build_code_actions(
                     "state" => "    pure\n    terminates\n    invariant true\n",
                     "state_machine" => "    no_dead_states\n    all_transitions_valid\n",
                     "struct" => "    invariant true\n",
-                    _ => "    pure\n    terminates\n    ensures result != null\n",
+                    _ => "    pure\n    terminates\n    ensures result != None\n",
                 };
                 let snippet = format!(
                     "\nproof {}Safety on {} {{\n{proof_body}}}\n",
@@ -579,7 +579,7 @@ pub(crate) fn build_code_actions(
                 let test_body = if sym.kind_label == "state" {
                     "    fuzz 20 steps {\n        assert true\n    }\n"
                 } else {
-                    "    let out = run()\n    assert out != null\n"
+                    "    let out = run()\n    assert out != None\n"
                 };
                 let snippet = format!(
                     "\ntest {}Works on {} {{\n{test_body}}}\n",

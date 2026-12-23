@@ -749,12 +749,12 @@ fn complete_top_level(out: &mut Vec<CompletionItem>) {
         ),
         (
             "test",
-            "test ${1:Name} on ${2:Target} {\n    let out = run(${3})\n    assert ${4:out != null}\n}",
+            "test ${1:Name} on ${2:Target} {\n    let out = run(${3})\n    assert ${4:out != None}\n}",
             "Declare a test block (supports `mock`, `given`, `forall`, `fuzz`).",
         ),
         (
             "proof",
-            "proof ${1:Name} on ${2:Target} {\n    pure\n    terminates\n    ${3:ensures result != null}\n}",
+            "proof ${1:Name} on ${2:Target} {\n    pure\n    terminates\n    ${3:ensures result != None}\n}",
             "Declare a static proof verified by `grapheme verify` and live in LSP.",
         ),
         (

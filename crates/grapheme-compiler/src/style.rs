@@ -1064,7 +1064,7 @@ fn value_kind(value: &Value) -> &'static str {
     match value {
         Value::Int(_) | Value::Float(_) => "a number",
         Value::Bool(_) => "Bool",
-        Value::Null => "null",
+        Value::None => "None",
         Value::String(_) => "a string",
         Value::List(_) => "a list",
         Value::Object(_) => "an object",
@@ -1193,7 +1193,7 @@ fn number_json(number: &LengthNum) -> JsonValue {
 
 fn json_kind(value: &JsonValue) -> &'static str {
     match value {
-        JsonValue::Null => "null",
+        JsonValue::Null => "None",
         JsonValue::Bool(_) => "Bool",
         JsonValue::Number(_) => "a number",
         JsonValue::String(_) => "a string",
