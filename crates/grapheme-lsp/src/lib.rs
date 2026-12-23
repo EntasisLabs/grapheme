@@ -1842,6 +1842,8 @@ pub(crate) fn signature_summary(spec: &OpSpec) -> &'static str {
         ("csv", "stringify") => "Serializes an array of objects or rows into RFC 4180 CSV text.",
         ("yaml", "stringify") => "Serializes any JSON/Grapheme value into YAML text.",
         ("html", "select") => "Queries HTML with a CSS selector, returning matched elements, texts, and attributes.",
+        ("core", "map") => "Maps an array by extracting a nested field/index path (`field: \"stream.app\"` or `\"1\"`) and/or applying a pure stdlib op (`op: \"json.parse\"`) to each element.",
+        ("core", "flat_map") => "Extracts a field/path from each array element and flattens one level of nested arrays (e.g. Loki `values` rows).",
         _ => "Operation from shared signature registry.",
     }
 }
@@ -1871,9 +1873,9 @@ pub(crate) fn signature_return_shape(spec: &OpSpec) -> String {
 
     match (spec.module, spec.op) {
         ("html", "to_md") => "{ text: string, markdown: string, ... }".to_string(),
-        ("json", "parse") => "JsonValue".to_string(),
         ("csv", "to_list") => "Array<Object<string, string>>".to_string(),
-        ("yaml", "to_json") => "JsonValue".to_string(),
+        ("core", "split" | "lines" | "keys") | ("regex", "split") => "Array<string>".to_string(),
+        ("core", "entries") => "Array<{ key: string, value: any }>".to_string(),
         _ => {
             if let Some(fields) = op_output_object_fields(spec.module, spec.op) {
                 let joined = fields
@@ -1885,7 +1887,14 @@ pub(crate) fn signature_return_shape(spec: &OpSpec) -> String {
                     return format!("{{ {joined} }}");
                 }
             }
-            "JsonValue".to_string()
+            match grapheme_signatures::op_return_type(spec.module, spec.op) {
+                ArgType::String => "String".to_string(),
+                ArgType::Number => "Number".to_string(),
+                ArgType::Boolean => "Boolean".to_string(),
+                ArgType::Object => "Object".to_string(),
+                ArgType::Array => "Array".to_string(),
+                ArgType::Any => "Any".to_string(),
+            }
         }
     }
 }
@@ -4200,5 +4209,53 @@ query Fetch(user: String) {
         assert_eq!(sig_help.signatures[0].parameters.as_ref().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn typed_op_return_shapes_and_pipeline_mismatch_diagnostics() {
+        assert_eq!(
+            signature_return_shape(find_op_spec("core", "map").unwrap()),
+            "Array"
+        );
+        assert_eq!(
+            signature_return_shape(find_op_spec("core", "flat_map").unwrap()),
+            "Array"
+        );
+        assert_eq!(
+            signature_return_shape(find_op_spec("core", "split").unwrap()),
+            "Array<string>"
+        );
+        assert_eq!(
+            signature_return_shape(find_op_spec("core", "add").unwrap()),
+            "Number"
+        );
+        let http_shape = signature_return_shape(find_op_spec("http", "get").unwrap());
+        assert!(
+            http_shape.contains("status: number")
+                && http_shape.contains("body: string")
+                && http_shape.contains("json: any"),
+            "expected structured http.get return fields, got: {http_shape}"
+        );
+
+        let bad_src = r#"import core from "grapheme/core"
+import json from "grapheme/json"
+
+query BadPipeline {
+  core.value(value: [["1", "{\"ok\":true}"]])
+  |> core.map(field: "1")
+  |> json.parse()
+}
+"#;
+        let diags = diagnostics_for_source(
+            bad_src,
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+        );
+        assert_eq!(diags.len(), 1, "expected 1 compile diagnostic: {diags:?}");
+        assert!(
+            diags[0].message.contains("core.map(op: \"json.parse\")"),
+            "expected actionable core.map(op:) hint in LSP diagnostic: {}",
+            diags[0].message
+        );
     }
 }

@@ -1,6 +1,9 @@
 use crate::error::GraphemeError;
 use grapheme_artifact::{CapabilityPolicy, MirProgram};
-use grapheme_signatures::{ArgType, find_op_spec, op_specs};
+use grapheme_signatures::{
+    ArgType, SignatureEffect, find_op_spec, op_output_object_fields, op_piped_input_type,
+    op_return_type, op_specs,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
@@ -243,8 +246,20 @@ pub(crate) fn verify_hir_with_lints_mode_catalogs(
                 struct_field_types: &struct_field_types_by_name,
                 enum_members: &enum_members_by_name,
             };
+            let mut current_pipeline_type: Option<(ArgType, Option<(String, String)>)> =
+                def.input_type
+                    .as_ref()
+                    .and_then(|ty| type_ref_to_arg_type(ty, &struct_fields_by_name))
+                    .map(|ty| (ty, None));
             for (step_idx, step) in pipeline.steps.iter().enumerate() {
-                verify_step_types(&def.name, i, step_idx, step, capability_catalog)?;
+                verify_step_types(
+                    &def.name,
+                    i,
+                    step_idx,
+                    step,
+                    capability_catalog,
+                    current_pipeline_type.as_ref(),
+                )?;
                 verify_call_step(
                     &def.name,
                     i,
@@ -311,6 +326,12 @@ pub(crate) fn verify_hir_with_lints_mode_catalogs(
                     step_idx,
                     step,
                 )?;
+                current_pipeline_type = next_pipeline_type(
+                    step,
+                    current_pipeline_type,
+                    &executable_by_name,
+                    &struct_fields_by_name,
+                );
             }
 
             verify_state_machine_transitions_in_pipeline(
@@ -1491,6 +1512,7 @@ fn verify_step_types(
     step_idx: usize,
     step: &HirStep,
     capability_catalog: &crate::CapabilityCatalog,
+    current_pipeline_type: Option<&(ArgType, Option<(String, String)>)>,
 ) -> Result<(), GraphemeError> {
     let Some(module_raw) = step.module.as_deref() else {
         return Ok(());
@@ -1540,6 +1562,43 @@ fn verify_step_types(
         match args.get(*arg_name) {
             Some(value) => {
                 if is_variable_placeholder(value) {
+                    // Check direct `$current` argument against the previous step's inferred return type
+                    // (except `core.echo` / `core.tap` which intentionally stringify any value).
+                    if is_exact_current_placeholder(value)
+                        && !(module == "core" && matches!(step.op.as_str(), "echo" | "tap"))
+                        && let Some((actual_ty, prev_op)) = current_pipeline_type
+                        && *actual_ty != ArgType::Any
+                        && *arg_ty != ArgType::Any
+                        && *actual_ty != *arg_ty
+                    {
+                        let prev_label = prev_op
+                            .as_ref()
+                            .map(|(m, o)| format!(" from '{m}.{o}'"))
+                            .unwrap_or_default();
+                        let hint = if *actual_ty == ArgType::Array
+                            && *arg_ty == ArgType::String
+                            && find_op_spec(&module, &step.op)
+                                .is_some_and(|s| s.effect == SignatureEffect::Pure)
+                        {
+                            format!(
+                                "\nhelp: use `core.map(op: \"{}.{}\")` to transform each array element",
+                                module, step.op
+                            )
+                        } else {
+                            String::new()
+                        };
+                        return Err(GraphemeError::type_error(format!(
+                            "definition '{}', pipeline {}, step {}: '{}.{}' arg '{}' expected {}, got `$current` ({}{prev_label}){hint}",
+                            def_name,
+                            pipeline_idx,
+                            step_idx,
+                            module_raw,
+                            step.op,
+                            arg_name,
+                            arg_type_label(*arg_ty),
+                            arg_type_label(*actual_ty),
+                        )));
+                    }
                     continue;
                 }
 
@@ -1588,7 +1647,231 @@ fn verify_step_types(
         }
     }
 
+    // Validate `core.map(op: "module.op")` statically so typos and non-pure ops fail at compile time.
+    if module == "core"
+        && step.op == "map"
+        && let Some(op_ref) = args.get("op").and_then(|v| v.as_str())
+        && !op_ref.starts_with('$')
+    {
+        let Some((target_mod_raw, target_op)) = op_ref.split_once('.') else {
+            return Err(GraphemeError::type_error(format!(
+                "definition '{}', pipeline {}, step {}: core.map arg 'op' must be in 'module.op' form (got '{}')",
+                def_name, pipeline_idx, step_idx, op_ref
+            )));
+        };
+        let target_mod = target_mod_raw.to_ascii_lowercase();
+        if target_mod == "core" && target_op == "map" {
+            return Err(GraphemeError::type_error(format!(
+                "definition '{}', pipeline {}, step {}: core.map cannot recursively invoke 'core.map'",
+                def_name, pipeline_idx, step_idx
+            )));
+        }
+        let Some(target_spec) = find_op_spec(&target_mod, target_op) else {
+            return Err(GraphemeError::type_error(format!(
+                "definition '{}', pipeline {}, step {}: core.map unknown op '{}'",
+                def_name, pipeline_idx, step_idx, op_ref
+            )));
+        };
+        if target_spec.effect != SignatureEffect::Pure {
+            return Err(GraphemeError::type_error(format!(
+                "definition '{}', pipeline {}, step {}: core.map op '{}' is not pure (effect: {:?}); use an iterator @loop for effectful operations",
+                def_name, pipeline_idx, step_idx, op_ref, target_spec.effect
+            )));
+        }
+    }
+
+    // Validate piped `__input` compatibility when an op relies on the previous pipeline step's value.
+    verify_piped_input_type(
+        def_name,
+        pipeline_idx,
+        step_idx,
+        module_raw,
+        &module,
+        &step.op,
+        args,
+        current_pipeline_type,
+    )?;
+
     Ok(())
+}
+
+fn is_exact_current_placeholder(value: &JsonValue) -> bool {
+    value.as_str() == Some("$current")
+        || value
+            .as_object()
+            .and_then(|map| map.get("$var"))
+            .and_then(|v| v.as_str())
+            == Some("current")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_piped_input_type(
+    def_name: &str,
+    pipeline_idx: usize,
+    step_idx: usize,
+    module_raw: &str,
+    module: &str,
+    op: &str,
+    args: &serde_json::Map<String, JsonValue>,
+    current_pipeline_type: Option<&(ArgType, Option<(String, String)>)>,
+) -> Result<(), GraphemeError> {
+    let Some((primary_arg, expected_ty)) = op_piped_input_type(module, op) else {
+        return Ok(());
+    };
+    let Some((actual_ty, prev_op)) = current_pipeline_type else {
+        return Ok(());
+    };
+    if *actual_ty == ArgType::Any || expected_ty == ArgType::Any {
+        return Ok(());
+    }
+
+    // If the caller supplied the primary input argument (or an accepted alias), `__input` is not used.
+    let explicit_keys: &[&str] = match expected_ty {
+        ArgType::String => &[primary_arg, "text", "value", "url", "query", "html", "input"],
+        ArgType::Array => &[primary_arg, "items", "input"],
+        ArgType::Object => &[primary_arg, "input", "left"],
+        _ => &[primary_arg],
+    };
+    if explicit_keys.iter().any(|k| args.contains_key(*k)) {
+        return Ok(());
+    }
+
+    // Text-accepting ops (`json.parse`, `core.trim`, `url.*`, `encode.*`, `regex.*`) unwrap
+    // `{ text | body | message | url | query | value }` from piped objects at runtime.
+    if expected_ty == ArgType::String && *actual_ty == ArgType::Object {
+        let has_text_field = match prev_op {
+            Some((pm, po)) => match op_output_object_fields(pm, po) {
+                Some(fields) => {
+                    fields.is_empty()
+                        || fields.iter().any(|f| {
+                            matches!(
+                                f.name,
+                                "text" | "body" | "message" | "url" | "query" | "value"
+                            )
+                        })
+                }
+                None => true,
+            },
+            None => true,
+        };
+        if has_text_field {
+            return Ok(());
+        }
+    }
+
+    if *actual_ty == expected_ty {
+        return Ok(());
+    }
+
+    let prev_desc = prev_op
+        .as_ref()
+        .map(|(m, o)| format!("previous step '{m}.{o}' returns {}", arg_type_label(*actual_ty)))
+        .unwrap_or_else(|| format!("piped value has type {}", arg_type_label(*actual_ty)));
+    let hint = if *actual_ty == ArgType::Array
+        && expected_ty == ArgType::String
+        && find_op_spec(module, op).is_some_and(|s| s.effect == SignatureEffect::Pure)
+    {
+        format!(
+            "\nhelp: use `core.map(op: \"{}.{}\")` to transform each element, or pass `{}:` explicitly",
+            module, op, primary_arg
+        )
+    } else {
+        format!("\nhelp: pass `{primary_arg}:` explicitly or transform the piped value first")
+    };
+
+    Err(GraphemeError::type_error(format!(
+        "definition '{}', pipeline {}, step {}: '{}.{}' expects piped {}, but {}{}",
+        def_name,
+        pipeline_idx,
+        step_idx,
+        module_raw,
+        op,
+        arg_type_label(expected_ty),
+        prev_desc,
+        hint
+    )))
+}
+
+fn type_ref_to_arg_type(
+    ty: &TypeRef,
+    struct_fields_by_name: &HashMap<String, HashSet<String>>,
+) -> Option<ArgType> {
+    match ty {
+        TypeRef::Scalar(crate::ast::ScalarKind::String, _) => Some(ArgType::String),
+        TypeRef::Scalar(crate::ast::ScalarKind::Int | crate::ast::ScalarKind::Float, _) => {
+            Some(ArgType::Number)
+        }
+        TypeRef::Scalar(crate::ast::ScalarKind::Bool, _) => Some(ArgType::Boolean),
+        TypeRef::Scalar(crate::ast::ScalarKind::Any | crate::ast::ScalarKind::Json, _) => None,
+        TypeRef::List(_, _) => Some(ArgType::Array),
+        TypeRef::Named(name, _) => {
+            if name.contains("::") || struct_fields_by_name.contains_key(name) {
+                Some(ArgType::Object)
+            } else {
+                match name.as_str() {
+                    "String" => Some(ArgType::String),
+                    "Int" | "Float" => Some(ArgType::Number),
+                    "Bool" => Some(ArgType::Boolean),
+                    "Object" => Some(ArgType::Object),
+                    "List" => Some(ArgType::Array),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+fn next_pipeline_type(
+    step: &HirStep,
+    current: Option<(ArgType, Option<(String, String)>)>,
+    executable_by_name: &HashMap<String, &HirExecutable>,
+    struct_fields_by_name: &HashMap<String, HashSet<String>>,
+) -> Option<(ArgType, Option<(String, String)>)> {
+    if let Some(module_raw) = step.module.as_deref() {
+        let module = module_raw.to_ascii_lowercase();
+        if module == "runtime" {
+            return current;
+        }
+        if module == "flow" {
+            return None;
+        }
+        if module == "core" && matches!(step.op.as_str(), "tap" | "assert") {
+            return current;
+        }
+        if module == "core"
+            && step.op == "value"
+            && let Some(val) = step.args.get("value")
+            && !is_variable_placeholder(val)
+        {
+            let inferred = match val {
+                JsonValue::String(_) => ArgType::String,
+                JsonValue::Number(_) => ArgType::Number,
+                JsonValue::Bool(_) => ArgType::Boolean,
+                JsonValue::Array(_) => ArgType::Array,
+                JsonValue::Object(_) => ArgType::Object,
+                JsonValue::Null => ArgType::Any,
+            };
+            return Some((inferred, Some((module, step.op.clone()))));
+        }
+        if find_op_spec(&module, &step.op).is_some() {
+            let ret = op_return_type(&module, &step.op);
+            return Some((ret, Some((module, step.op.clone()))));
+        }
+        return None;
+    }
+
+    // No module: either `set { ... }`, struct constructor, or user executable call.
+    if step.op == "set" || struct_fields_by_name.contains_key(&step.op) {
+        return Some((ArgType::Object, None));
+    }
+    if let Some(callee) = executable_by_name.get(&step.op) {
+        return callee
+            .output_type
+            .as_ref()
+            .and_then(|ty| type_ref_to_arg_type(ty, struct_fields_by_name))
+            .map(|ty| (ty, None));
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

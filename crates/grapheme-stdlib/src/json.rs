@@ -34,15 +34,22 @@ pub fn stringify(args: &JsonValue) -> JsonValue {
 }
 
 fn arg_text(args: &JsonValue, key: &str) -> String {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            args.get("__input")
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_default()
+    if let Some(s) = args.get(key).and_then(|v| v.as_str()) {
+        return s.to_owned();
+    }
+    if let Some(piped) = args.get("__input") {
+        if let Some(s) = piped.as_str() {
+            return s.to_owned();
+        }
+        if let Some(obj) = piped.as_object() {
+            for field in ["text", "body", "message"] {
+                if let Some(s) = obj.get(field).and_then(|v| v.as_str()) {
+                    return s.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 #[cfg(test)]
@@ -59,5 +66,18 @@ mod tests {
 
         let pretty = stringify(&json!({ "value": { "ok": true }, "pretty": true }));
         assert_eq!(pretty["text"], json!("{\n  \"ok\": true\n}"));
+    }
+
+    #[test]
+    fn parse_accepts_direct_string_and_piped_text_or_body_object() {
+        assert_eq!(parse(&json!({ "__input": "{\"ok\":true}" })), json!({ "ok": true }));
+        assert_eq!(
+            parse(&json!({ "__input": { "body": "{\"count\":3}", "status": 200 } })),
+            json!({ "count": 3 })
+        );
+        assert_eq!(
+            parse(&json!({ "__input": { "text": "[1,2]" } })),
+            json!([1, 2])
+        );
     }
 }
