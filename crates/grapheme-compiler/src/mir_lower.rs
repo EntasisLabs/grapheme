@@ -12,15 +12,33 @@ use crate::ast::{Cond, SExpr, Stmt, TypeRef};
 use crate::hir::{HirExecutable, HirExecutableKind, HirParam, HirProgram};
 
 pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
+    let ops: HashMap<&str, &HirExecutable> = hir
+        .executable_defs
+        .iter()
+        .map(|d| (d.name.as_str(), d))
+        .collect();
+    let ref_structs: HashSet<&str> = hir
+        .struct_defs
+        .iter()
+        .filter(|s| s.is_ref)
+        .map(|s| s.name.as_str())
+        .collect();
+    let borrowed_fields: HashSet<&str> = hir
+        .struct_defs
+        .iter()
+        .flat_map(|s| s.fields.iter())
+        .filter(|f| type_ref_is_borrowed(&f.type_ref, &ref_structs))
+        .map(|f| f.name.as_str())
+        .collect();
+
     let functions = hir
         .executable_defs
         .iter()
         .map(|def| {
-            let mut instructions = Vec::new();
-
-            if !def.statements.is_empty() && def.pipelines.is_empty() {
-                lower_statements_to_mir(def, &mut instructions);
+            let blocks = if !def.statements.is_empty() && def.pipelines.is_empty() {
+                lower_statements_to_cfg_mir(def, &ops, &ref_structs, &borrowed_fields)
             } else {
+                let mut instructions = Vec::new();
                 for pipeline in &def.pipelines {
                     for step in &pipeline.steps {
                         if let Some(branch_inst) = lower_flow_branch(step, def.recursive_max_depth)
@@ -49,12 +67,11 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
                         });
                     }
                 }
-            }
-
-            let block = MirBlock {
-                id: 0,
-                instructions,
-                terminator: MirTerminator::ReturnState,
+                vec![MirBlock {
+                    id: 0,
+                    instructions,
+                    terminator: MirTerminator::ReturnState,
+                }]
             };
 
             MirFunction {
@@ -65,7 +82,7 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
                 timeout_config: lower_timeout_config(def.timeout_args.as_ref()),
                 intent_config: lower_intent_config(def.intent_args.as_ref()),
                 loop_config: lower_loop_config(def.loop_args.as_ref()),
-                blocks: vec![block],
+                blocks,
                 store: def.store.clone(),
                 from_states: Default::default(),
                 span: def.span.map(|pos| MirSpan {
@@ -457,23 +474,51 @@ fn type_ref_label(type_ref: &TypeRef) -> String {
     crate::types::type_ref_label(type_ref)
 }
 
-// ── Statement-Body Ownership MIR Lowering (RFC-0009 §5) ───────
+// ── Explicit Multi-Block CFG Statement MIR Lowering (RFC-0009 Hardening) ──
 
-struct StmtMirLowerer<'a> {
-    out: &'a mut Vec<MirInst>,
-    next_slot: u32,
+fn type_ref_is_borrowed(type_ref: &TypeRef, ref_structs: &HashSet<&str>) -> bool {
+    match type_ref {
+        TypeRef::Ref(_) => true,
+        TypeRef::Named(n) => ref_structs.contains(n.as_str()),
+        TypeRef::Optional(inner) => type_ref_is_borrowed(inner, ref_structs),
+        TypeRef::Tuple(elems) => elems.iter().any(|e| type_ref_is_borrowed(e, ref_structs)),
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CfgEnv {
     /// Binding name -> slot id.
     slots: HashMap<String, u32>,
-    /// Currently live (owned, initialized, not moved/dropped) slots.
+    /// Currently live (or maybe-live after a branch merge) owned slots that still require Drop.
     live_owned: HashSet<u32>,
-    /// Currently active borrow slots (`borrow_slot -> target_slot`).
-    active_borrows: HashMap<u32, u32>,
+    /// Currently active borrow slots (`borrow_slot -> source slots it directly references`).
+    active_borrows: HashMap<u32, Vec<u32>>,
     /// Lexical scopes of `(binding_name, slot, is_borrow)`.
     scopes: Vec<Vec<(String, u32, bool)>>,
 }
 
-impl<'a> StmtMirLowerer<'a> {
-    fn new(def: &HirExecutable, out: &'a mut Vec<MirInst>) -> Self {
+struct StmtCfgBuilder<'a> {
+    def: &'a HirExecutable,
+    ops: &'a HashMap<&'a str, &'a HirExecutable>,
+    borrowed_fields: &'a HashSet<&'a str>,
+    param_count: u32,
+    next_slot: u32,
+    next_block: u32,
+    blocks: Vec<MirBlock>,
+    current_block: u32,
+    current_insts: Vec<MirInst>,
+    terminated: bool,
+    env: CfgEnv,
+}
+
+impl<'a> StmtCfgBuilder<'a> {
+    fn new(
+        def: &'a HirExecutable,
+        ops: &'a HashMap<&'a str, &'a HirExecutable>,
+        ref_structs: &HashSet<&str>,
+        borrowed_fields: &'a HashSet<&'a str>,
+    ) -> Self {
         let mut slots = HashMap::new();
         let mut live_owned = HashSet::new();
         let mut next_slot = 0u32;
@@ -481,17 +526,27 @@ impl<'a> StmtMirLowerer<'a> {
             let slot = next_slot;
             next_slot += 1;
             slots.insert(param.name.clone(), slot);
-            if !matches!(param.type_ref, TypeRef::Ref(_)) {
+            if !type_ref_is_borrowed(&param.type_ref, ref_structs) {
                 live_owned.insert(slot);
             }
         }
         Self {
-            out,
+            def,
+            ops,
+            borrowed_fields,
+            param_count: next_slot,
             next_slot,
-            slots,
-            live_owned,
-            active_borrows: HashMap::new(),
-            scopes: vec![Vec::new()],
+            next_block: 1,
+            blocks: Vec::new(),
+            current_block: 0,
+            current_insts: Vec::new(),
+            terminated: false,
+            env: CfgEnv {
+                slots,
+                live_owned,
+                active_borrows: HashMap::new(),
+                scopes: vec![Vec::new()],
+            },
         }
     }
 
@@ -501,45 +556,141 @@ impl<'a> StmtMirLowerer<'a> {
         s
     }
 
+    fn alloc_block(&mut self) -> u32 {
+        let b = self.next_block;
+        self.next_block += 1;
+        b
+    }
+
+    fn emit(&mut self, inst: MirInst) {
+        if !self.terminated {
+            self.current_insts.push(inst);
+        }
+    }
+
+    fn terminate(&mut self, terminator: MirTerminator) {
+        if self.terminated {
+            return;
+        }
+        let instructions = std::mem::take(&mut self.current_insts);
+        self.blocks.push(MirBlock {
+            id: self.current_block,
+            instructions,
+            terminator,
+        });
+        self.terminated = true;
+    }
+
+    fn start_block(&mut self, id: u32, env: CfgEnv) {
+        self.current_block = id;
+        self.current_insts.clear();
+        self.terminated = false;
+        self.env = env;
+    }
+
     fn push_scope(&mut self) {
-        self.scopes.push(Vec::new());
+        self.env.scopes.push(Vec::new());
     }
 
     fn pop_scope(&mut self) {
-        let Some(entries) = self.scopes.pop() else {
+        let Some(entries) = self.env.scopes.pop() else {
             return;
         };
-        // Release active borrows first (LIFO), then drop live owned locals (LIFO).
+        // First pass (LIFO): release all active borrows declared in this scope.
+        for (_, slot, is_borrow) in entries.iter().rev() {
+            if *is_borrow && self.env.active_borrows.remove(slot).is_some() {
+                self.emit(MirInst::ReleaseBorrow { slot: *slot });
+            }
+        }
+        // Second pass (LIFO): release any dependent borrows and drop owned locals declared in this scope.
         for (name, slot, is_borrow) in entries.iter().rev() {
-            if *is_borrow && self.active_borrows.remove(slot).is_some() {
-                self.out.push(MirInst::ReleaseBorrow { slot: *slot });
-            }
-            if !*is_borrow && self.live_owned.remove(slot) {
+            if !*is_borrow && self.env.live_owned.remove(slot) {
                 self.release_borrows_targeting(*slot);
-                self.out.push(MirInst::Drop { slot: *slot });
+                self.emit(MirInst::Drop { slot: *slot });
             }
-            if self.slots.get(name) == Some(slot) {
-                self.slots.remove(name);
+            if self.env.slots.get(name) == Some(slot) {
+                self.env.slots.remove(name);
             }
+        }
+    }
+
+    /// Emit deterministic LIFO cleanup across ALL active scopes for early `return` or `Unwind` (`fail` / `?`).
+    /// Preserves `keep_slot` (the returned value or returned param-anchored borrow) if specified.
+    fn emit_all_scopes_cleanup(&mut self, keep_slot: Option<u32>) {
+        // Release all active local borrows in LIFO order except `keep_slot`.
+        let mut borrow_order: Vec<u32> = Vec::new();
+        for scope in self.env.scopes.iter().rev() {
+            for (_, slot, is_borrow) in scope.iter().rev() {
+                if *is_borrow && Some(*slot) != keep_slot && self.env.active_borrows.contains_key(slot)
+                {
+                    borrow_order.push(*slot);
+                }
+            }
+        }
+        for slot in borrow_order {
+            self.env.active_borrows.remove(&slot);
+            self.emit(MirInst::ReleaseBorrow { slot });
+        }
+        // Release any remaining anonymous active borrows (other than keep_slot).
+        let mut extra_borrows: Vec<u32> = self
+            .env
+            .active_borrows
+            .keys()
+            .copied()
+            .filter(|s| Some(*s) != keep_slot)
+            .collect();
+        extra_borrows.sort_unstable_by(|a, b| b.cmp(a));
+        for slot in extra_borrows {
+            self.env.active_borrows.remove(&slot);
+            self.emit(MirInst::ReleaseBorrow { slot });
+        }
+        // Drop all live owned local slots (`>= param_count`) in LIFO order except `keep_slot`.
+        let mut owned_order: Vec<u32> = Vec::new();
+        for scope in self.env.scopes.iter().rev() {
+            for (_, slot, is_borrow) in scope.iter().rev() {
+                if !*is_borrow
+                    && *slot >= self.param_count
+                    && Some(*slot) != keep_slot
+                    && self.env.live_owned.contains(slot)
+                {
+                    owned_order.push(*slot);
+                }
+            }
+        }
+        for slot in owned_order {
+            self.env.live_owned.remove(&slot);
+            self.emit(MirInst::Drop { slot });
         }
     }
 
     fn release_borrows_targeting(&mut self, target_slot: u32) {
         let mut to_release: Vec<u32> = self
+            .env
             .active_borrows
             .iter()
-            .filter(|(_, src)| **src == target_slot)
+            .filter(|(_, srcs)| srcs.contains(&target_slot))
             .map(|(borrow_slot, _)| *borrow_slot)
             .collect();
         to_release.sort_unstable_by(|a, b| b.cmp(a));
         for borrow_slot in to_release {
-            self.active_borrows.remove(&borrow_slot);
-            self.out.push(MirInst::ReleaseBorrow { slot: borrow_slot });
+            self.release_borrows_targeting(borrow_slot);
+            if self.env.active_borrows.remove(&borrow_slot).is_some() {
+                self.emit(MirInst::ReleaseBorrow { slot: borrow_slot });
+            }
         }
+    }
+
+    fn is_usable_slot(&self, slot: u32) -> bool {
+        slot < self.param_count
+            || self.env.live_owned.contains(&slot)
+            || self.env.active_borrows.contains_key(&slot)
     }
 
     fn lower_stmts(&mut self, stmts: &[Stmt]) {
         for stmt in stmts {
+            if self.terminated {
+                break;
+            }
             self.lower_stmt(stmt);
         }
     }
@@ -549,20 +700,26 @@ impl<'a> StmtMirLowerer<'a> {
             Stmt::Let { name, expr, .. } => {
                 let dst = self.alloc_slot();
                 let is_borrow = self.lower_bind_expr(dst, expr);
-                self.slots.insert(name.clone(), dst);
-                if let Some(scope) = self.scopes.last_mut() {
+                if self.terminated {
+                    return;
+                }
+                self.env.slots.insert(name.clone(), dst);
+                if let Some(scope) = self.env.scopes.last_mut() {
                     scope.push((name.clone(), dst, is_borrow));
                 }
             }
             Stmt::LetTuple { names, expr, .. } => {
                 self.lower_expr_effects(expr);
+                if self.terminated {
+                    return;
+                }
                 for name in names {
                     if name != "_" {
                         let dst = self.alloc_slot();
-                        self.out.push(MirInst::SlotInit { slot: dst });
-                        self.live_owned.insert(dst);
-                        self.slots.insert(name.clone(), dst);
-                        if let Some(scope) = self.scopes.last_mut() {
+                        self.emit(MirInst::SlotInit { slot: dst });
+                        self.env.live_owned.insert(dst);
+                        self.env.slots.insert(name.clone(), dst);
+                        if let Some(scope) = self.env.scopes.last_mut() {
                             scope.push((name.clone(), dst, false));
                         }
                     }
@@ -575,23 +732,85 @@ impl<'a> StmtMirLowerer<'a> {
                 ..
             } => {
                 if fields.is_empty()
-                    && let Some(&target_slot) = self.slots.get(target)
+                    && let Some(&target_slot) = self.env.slots.get(target)
                 {
-                    // Release any borrows on the overwritten target and drop its prior value.
-                    self.release_borrows_targeting(target_slot);
-                    if self.live_owned.remove(&target_slot) {
-                        self.out.push(MirInst::Drop { slot: target_slot });
+                    let val_slot = self.alloc_slot();
+                    let val_is_borrow = self.lower_bind_expr(val_slot, expr);
+                    if self.terminated {
+                        return;
                     }
-                    self.lower_bind_expr(target_slot, expr);
+                    self.release_borrows_targeting(target_slot);
+                    if self.env.active_borrows.remove(&target_slot).is_some() {
+                        self.emit(MirInst::ReleaseBorrow { slot: target_slot });
+                    }
+                    if self.env.live_owned.remove(&target_slot) {
+                        self.emit(MirInst::Drop { slot: target_slot });
+                    }
+                    if val_is_borrow {
+                        let srcs = self
+                            .env
+                            .active_borrows
+                            .remove(&val_slot)
+                            .unwrap_or_default();
+                        self.emit(MirInst::ReleaseBorrow { slot: val_slot });
+                        if srcs.len() == 1 {
+                            self.emit(MirInst::Borrow {
+                                dst: target_slot,
+                                src: srcs[0],
+                                mode: MirOwnershipMode::Read,
+                                path: vec![],
+                            });
+                            self.env.active_borrows.insert(target_slot, srcs);
+                        } else if !srcs.is_empty() {
+                            self.emit(MirInst::AggregateBorrow {
+                                dst: target_slot,
+                                sources: srcs.clone(),
+                            });
+                            self.env.active_borrows.insert(target_slot, srcs);
+                        } else {
+                            self.emit(MirInst::SlotInit { slot: target_slot });
+                            self.env.live_owned.insert(target_slot);
+                        }
+                    } else {
+                        self.env.live_owned.remove(&val_slot);
+                        self.emit(MirInst::Move {
+                            dst: target_slot,
+                            src: val_slot,
+                        });
+                        self.env.live_owned.insert(target_slot);
+                    }
                 } else {
                     self.lower_expr_effects(expr);
                 }
             }
             Stmt::While { cond, body, .. } => {
+                let header_bb = self.alloc_block();
+                let body_bb = self.alloc_block();
+                let exit_bb = self.alloc_block();
+
+                let pre_env = self.env.clone();
+                self.terminate(MirTerminator::Goto { target: header_bb });
+
+                // Loop header: evaluate condition and branch to body or exit.
+                self.start_block(header_bb, pre_env.clone());
                 self.lower_expr_effects(cond);
+                let after_cond_env = self.env.clone();
+                self.terminate(MirTerminator::Branch {
+                    then_block: body_bb,
+                    else_block: exit_bb,
+                });
+
+                // Loop body: run in inner scope, clean up loop-local slots, jump back to header!
+                self.start_block(body_bb, after_cond_env.clone());
                 self.push_scope();
                 self.lower_stmts(body);
-                self.pop_scope();
+                if !self.terminated {
+                    self.pop_scope();
+                    self.terminate(MirTerminator::Goto { target: header_bb });
+                }
+
+                // Loop exit block: continue execution after the loop.
+                self.start_block(exit_bb, after_cond_env);
             }
             Stmt::If {
                 cond,
@@ -599,25 +818,100 @@ impl<'a> StmtMirLowerer<'a> {
                 else_body,
                 ..
             } => {
+                let mut then_binding: Option<String> = None;
                 match cond {
-                    Cond::Expr(e) | Cond::Is { expr: e, .. } | Cond::IsNone { expr: e } => {
-                        self.lower_expr_effects(e);
+                    Cond::Expr(e) | Cond::IsNone { expr: e } => self.lower_expr_effects(e),
+                    Cond::Is { expr, binding, .. } => {
+                        self.lower_expr_effects(expr);
+                        then_binding = Some(binding.clone());
                     }
                 }
+                if self.terminated {
+                    return;
+                }
+
+                let then_bb = self.alloc_block();
+                let else_bb = self.alloc_block();
+                let merge_bb = self.alloc_block();
+                let before_env = self.env.clone();
+
+                self.terminate(MirTerminator::Branch {
+                    then_block: then_bb,
+                    else_block: else_bb,
+                });
+
+                // Then block
+                self.start_block(then_bb, before_env.clone());
                 self.push_scope();
+                if let Some(binding) = then_binding {
+                    let s = self.alloc_slot();
+                    self.emit(MirInst::SlotInit { slot: s });
+                    self.env.live_owned.insert(s);
+                    self.env.slots.insert(binding.clone(), s);
+                    if let Some(scope) = self.env.scopes.last_mut() {
+                        scope.push((binding, s, false));
+                    }
+                }
                 self.lower_stmts(then_body);
-                self.pop_scope();
-                if let Some(eb) = else_body {
+                let then_out = if !self.terminated {
+                    self.pop_scope();
+                    let out = self.env.clone();
+                    self.terminate(MirTerminator::Goto { target: merge_bb });
+                    Some(out)
+                } else {
+                    None
+                };
+
+                // Else block
+                self.start_block(else_bb, before_env);
+                let else_out = if let Some(eb) = else_body {
                     self.push_scope();
                     self.lower_stmts(eb);
-                    self.pop_scope();
+                    if !self.terminated {
+                        self.pop_scope();
+                        let out = self.env.clone();
+                        self.terminate(MirTerminator::Goto { target: merge_bb });
+                        Some(out)
+                    } else {
+                        None
+                    }
+                } else {
+                    let out = self.env.clone();
+                    self.terminate(MirTerminator::Goto { target: merge_bb });
+                    Some(out)
+                };
+
+                match (then_out, else_out) {
+                    (Some(a), Some(b)) => {
+                        self.start_block(merge_bb, merge_cfg_envs(&a, &b));
+                    }
+                    (Some(only), None) | (None, Some(only)) => {
+                        self.start_block(merge_bb, only);
+                    }
+                    (None, None) => {
+                        // Both branches diverged; current path is terminated.
+                        self.terminated = true;
+                    }
                 }
             }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
                 self.lower_expr_effects(scrutinee);
-                for arm in arms {
+                if self.terminated || arms.is_empty() {
+                    return;
+                }
+                let arm_bbs: Vec<u32> = (0..arms.len()).map(|_| self.alloc_block()).collect();
+                let merge_bb = self.alloc_block();
+                let before_env = self.env.clone();
+
+                self.terminate(MirTerminator::Switch {
+                    targets: arm_bbs.clone(),
+                });
+
+                let mut reaching: Vec<CfgEnv> = Vec::new();
+                for (arm, bb) in arms.iter().zip(arm_bbs) {
+                    self.start_block(bb, before_env.clone());
                     self.push_scope();
                     if let Some(e) = &arm.expr {
                         self.lower_expr_effects(e);
@@ -625,167 +919,408 @@ impl<'a> StmtMirLowerer<'a> {
                     if let Some(b) = &arm.block {
                         self.lower_stmts(b);
                     }
-                    self.pop_scope();
+                    if !self.terminated {
+                        self.pop_scope();
+                        reaching.push(self.env.clone());
+                        self.terminate(MirTerminator::Goto { target: merge_bb });
+                    }
+                }
+
+                if let Some(first) = reaching.first() {
+                    let mut merged = first.clone();
+                    for next in &reaching[1..] {
+                        merged = merge_cfg_envs(&merged, next);
+                    }
+                    self.start_block(merge_bb, merged);
+                } else {
+                    self.terminated = true;
                 }
             }
             Stmt::Return { expr, .. } => {
-                if let Some(e) = expr {
-                    self.lower_expr_effects(e);
-                }
+                let ret_slot = if let Some(e) = expr {
+                    let dst = self.alloc_slot();
+                    let is_borrow = self.lower_bind_expr(dst, e);
+                    if self.terminated {
+                        return;
+                    }
+                    // Keep `dst` alive across cleanup only if it is a returned borrow or returned owned value.
+                    if !is_borrow {
+                        self.env.live_owned.insert(dst);
+                    }
+                    Some(dst)
+                } else {
+                    None
+                };
+                self.emit_all_scopes_cleanup(ret_slot);
+                self.terminate(MirTerminator::Return { slot: ret_slot });
             }
             Stmt::Fail { fields, .. } => {
                 for (_, e) in fields {
                     self.lower_expr_effects(e);
+                    if self.terminated {
+                        return;
+                    }
                 }
+                self.emit_all_scopes_cleanup(None);
+                self.terminate(MirTerminator::Unwind);
             }
             Stmt::Assert { cond, .. } => self.lower_expr_effects(cond),
             Stmt::Expr { expr, .. } => self.lower_expr_effects(expr),
         }
     }
 
-    /// Lower an expression bound directly to `dst`. Returns `true` if `dst` is a borrow slot.
+    /// Lower an expression bound directly to `dst`. Returns `true` if `dst` is an active borrow slot.
     fn lower_bind_expr(&mut self, dst: u32, expr: &SExpr) -> bool {
         match expr {
             SExpr::Move(inner) => {
                 if let SExpr::Name(src_name) = inner.as_ref()
-                    && let Some(&src_slot) = self.slots.get(src_name)
-                    && self.live_owned.contains(&src_slot)
+                    && let Some(&src_slot) = self.env.slots.get(src_name)
+                    && self.env.live_owned.contains(&src_slot)
                 {
                     self.release_borrows_targeting(src_slot);
-                    self.live_owned.remove(&src_slot);
-                    self.out.push(MirInst::Move { dst, src: src_slot });
-                    self.live_owned.insert(dst);
+                    self.env.live_owned.remove(&src_slot);
+                    self.emit(MirInst::Move { dst, src: src_slot });
+                    self.env.live_owned.insert(dst);
                     return false;
                 }
-                self.out.push(MirInst::SlotInit { slot: dst });
-                self.live_owned.insert(dst);
+                self.emit(MirInst::SlotInit { slot: dst });
+                self.env.live_owned.insert(dst);
                 false
             }
             SExpr::Ref(inner) => {
                 if let Some(place) = crate::ownership::extract_place(inner)
-                    && let Some(&src_slot) = self.slots.get(&place.root)
-                    && (self.live_owned.contains(&src_slot)
-                        || self.active_borrows.contains_key(&src_slot))
+                    && let Some(&src_slot) = self.env.slots.get(&place.root)
+                    && self.is_usable_slot(src_slot)
                 {
-                    self.out.push(MirInst::Borrow {
+                    self.emit(MirInst::Borrow {
                         dst,
                         src: src_slot,
                         mode: MirOwnershipMode::Read,
                         path: place.fields,
                     });
-                    self.active_borrows.insert(dst, src_slot);
+                    self.env.active_borrows.insert(dst, vec![src_slot]);
                     return true;
                 }
                 self.lower_expr_effects(inner);
-                self.out.push(MirInst::SlotInit { slot: dst });
-                self.live_owned.insert(dst);
+                self.emit(MirInst::SlotInit { slot: dst });
+                self.env.live_owned.insert(dst);
                 false
             }
             SExpr::Name(src_name) => {
-                if let Some(&src_slot) = self.slots.get(src_name)
-                    && self.live_owned.contains(&src_slot)
-                {
-                    self.out.push(MirInst::Copy { dst, src: src_slot });
-                    self.live_owned.insert(dst);
-                    return false;
+                if let Some(&src_slot) = self.env.slots.get(src_name) {
+                    if self.env.active_borrows.contains_key(&src_slot)
+                        || (src_slot < self.param_count
+                            && self
+                                .def
+                                .params
+                                .get(src_slot as usize)
+                                .is_some_and(|p| matches!(p.type_ref, TypeRef::Ref(_)) || !self.env.live_owned.contains(&src_slot)))
+                    {
+                        self.emit(MirInst::Borrow {
+                            dst,
+                            src: src_slot,
+                            mode: MirOwnershipMode::Read,
+                            path: vec![],
+                        });
+                        self.env.active_borrows.insert(dst, vec![src_slot]);
+                        return true;
+                    }
+                    if self.env.live_owned.contains(&src_slot) {
+                        self.emit(MirInst::Copy { dst, src: src_slot });
+                        self.env.live_owned.insert(dst);
+                        return false;
+                    }
                 }
-                self.out.push(MirInst::SlotInit { slot: dst });
-                self.live_owned.insert(dst);
+                self.emit(MirInst::SlotInit { slot: dst });
+                self.env.live_owned.insert(dst);
+                false
+            }
+            SExpr::Field { base, field } => {
+                if self.borrowed_fields.contains(field.as_str())
+                    && let Some(place) = crate::ownership::extract_place(expr)
+                    && let Some(&src_slot) = self.env.slots.get(&place.root)
+                    && self.is_usable_slot(src_slot)
+                {
+                    self.emit(MirInst::Borrow {
+                        dst,
+                        src: src_slot,
+                        mode: MirOwnershipMode::Read,
+                        path: place.fields,
+                    });
+                    self.env.active_borrows.insert(dst, vec![src_slot]);
+                    return true;
+                }
+                self.lower_expr_effects(base);
+                self.emit(MirInst::SlotInit { slot: dst });
+                self.env.live_owned.insert(dst);
+                false
+            }
+            SExpr::Struct { fields, .. } => {
+                let mut borrow_sources = Vec::new();
+                for (_, val_expr) in fields {
+                    if let Some(src) = self.extract_borrow_source_slot(val_expr) {
+                        if !borrow_sources.contains(&src) {
+                            borrow_sources.push(src);
+                        }
+                    } else {
+                        self.lower_expr_effects(val_expr);
+                    }
+                }
+                if !borrow_sources.is_empty() {
+                    if borrow_sources.len() == 1 {
+                        self.emit(MirInst::Borrow {
+                            dst,
+                            src: borrow_sources[0],
+                            mode: MirOwnershipMode::Read,
+                            path: vec![],
+                        });
+                    } else {
+                        self.emit(MirInst::AggregateBorrow {
+                            dst,
+                            sources: borrow_sources.clone(),
+                        });
+                    }
+                    self.env.active_borrows.insert(dst, borrow_sources);
+                    return true;
+                }
+                self.emit(MirInst::SlotInit { slot: dst });
+                self.env.live_owned.insert(dst);
+                false
+            }
+            SExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } if method == "slice_ref" => {
+                for (_, a) in args {
+                    self.lower_expr_effects(a);
+                }
+                if let Some(place) = crate::ownership::extract_place(receiver)
+                    && let Some(&src_slot) = self.env.slots.get(&place.root)
+                    && self.is_usable_slot(src_slot)
+                {
+                    self.emit(MirInst::Borrow {
+                        dst,
+                        src: src_slot,
+                        mode: MirOwnershipMode::Read,
+                        path: place.fields,
+                    });
+                    self.env.active_borrows.insert(dst, vec![src_slot]);
+                    return true;
+                }
+                self.lower_expr_effects(receiver);
+                self.emit(MirInst::SlotInit { slot: dst });
+                self.env.live_owned.insert(dst);
+                false
+            }
+            SExpr::Call {
+                module: None,
+                name,
+                args,
+            } => {
+                let anchor_slots = self.lower_call_args_and_anchors(name, args);
+                if !anchor_slots.is_empty() {
+                    if anchor_slots.len() == 1 {
+                        self.emit(MirInst::Borrow {
+                            dst,
+                            src: anchor_slots[0],
+                            mode: MirOwnershipMode::Read,
+                            path: vec![],
+                        });
+                    } else {
+                        self.emit(MirInst::AggregateBorrow {
+                            dst,
+                            sources: anchor_slots.clone(),
+                        });
+                    }
+                    self.env.active_borrows.insert(dst, anchor_slots);
+                    return true;
+                }
+                self.emit(MirInst::SlotInit { slot: dst });
+                self.env.live_owned.insert(dst);
                 false
             }
             _ => {
                 self.lower_expr_effects(expr);
-                self.out.push(MirInst::SlotInit { slot: dst });
-                self.live_owned.insert(dst);
+                self.emit(MirInst::SlotInit { slot: dst });
+                self.env.live_owned.insert(dst);
                 false
             }
         }
     }
 
+    /// Extract a borrow-source slot when an expression constructs a borrowed field (`ref x`, `slice`, `lex.source`).
+    fn extract_borrow_source_slot(&mut self, expr: &SExpr) -> Option<u32> {
+        match expr {
+            SExpr::Ref(inner) => {
+                let place = crate::ownership::extract_place(inner)?;
+                let &src_slot = self.env.slots.get(&place.root)?;
+                self.is_usable_slot(src_slot).then_some(src_slot)
+            }
+            SExpr::Name(name) => {
+                let &src_slot = self.env.slots.get(name)?;
+                if self.env.active_borrows.contains_key(&src_slot)
+                    || (src_slot < self.param_count && !self.env.live_owned.contains(&src_slot))
+                {
+                    Some(src_slot)
+                } else {
+                    None
+                }
+            }
+            SExpr::Field { field, .. } if self.borrowed_fields.contains(field.as_str()) => {
+                let place = crate::ownership::extract_place(expr)?;
+                let &src_slot = self.env.slots.get(&place.root)?;
+                self.is_usable_slot(src_slot).then_some(src_slot)
+            }
+            SExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } if method == "slice_ref" => {
+                for (_, a) in args {
+                    self.lower_expr_effects(a);
+                }
+                let place = crate::ownership::extract_place(receiver)?;
+                let &src_slot = self.env.slots.get(&place.root)?;
+                self.is_usable_slot(src_slot).then_some(src_slot)
+            }
+            _ => None,
+        }
+    }
+
+    /// Lower call arguments (emitting call-site `Mut` borrows and releasing them after the call),
+    /// returning the source slots corresponding to the callee's `return_on` anchors (if any).
+    fn lower_call_args_and_anchors(&mut self, name: &str, args: &[(String, SExpr)]) -> Vec<u32> {
+        let callee = self.ops.get(name).copied();
+        let mut mut_borrows = Vec::new();
+        let mut anchor_slots = Vec::new();
+        for (arg_name, arg) in args {
+            let is_anchor = callee.is_some_and(|c| c.return_on.contains(arg_name));
+            if let SExpr::MutArg(inner) = arg
+                && let Some(place) = crate::ownership::extract_place(inner)
+                && let Some(&src_slot) = self.env.slots.get(&place.root)
+                && self.is_usable_slot(src_slot)
+            {
+                self.release_borrows_targeting(src_slot);
+                let tmp = self.alloc_slot();
+                self.emit(MirInst::Borrow {
+                    dst: tmp,
+                    src: src_slot,
+                    mode: MirOwnershipMode::Mut,
+                    path: place.fields,
+                });
+                mut_borrows.push(tmp);
+                if is_anchor && !anchor_slots.contains(&src_slot) {
+                    anchor_slots.push(src_slot);
+                }
+            } else {
+                if is_anchor {
+                    let unwrapped = match arg {
+                        SExpr::Ref(inner) => inner.as_ref(),
+                        other => other,
+                    };
+                    if let Some(place) = crate::ownership::extract_place(unwrapped)
+                        && let Some(&src_slot) = self.env.slots.get(&place.root)
+                        && self.is_usable_slot(src_slot)
+                        && !anchor_slots.contains(&src_slot)
+                    {
+                        anchor_slots.push(src_slot);
+                    }
+                }
+                self.lower_expr_effects(arg);
+            }
+        }
+        for tmp in mut_borrows.into_iter().rev() {
+            self.emit(MirInst::ReleaseBorrow { slot: tmp });
+        }
+        anchor_slots
+    }
+
     fn lower_expr_effects(&mut self, expr: &SExpr) {
+        if self.terminated {
+            return;
+        }
         match expr {
             SExpr::Value(_) | SExpr::Name(_) => {}
+            SExpr::Question(inner) => {
+                // Lower inner expression, then branch to an explicit Unwind cleanup block on error!
+                self.lower_expr_effects(inner);
+                if self.terminated {
+                    return;
+                }
+                let ok_bb = self.alloc_block();
+                let unwind_bb = self.alloc_block();
+                let snapshot = self.env.clone();
+                self.terminate(MirTerminator::Branch {
+                    then_block: ok_bb,
+                    else_block: unwind_bb,
+                });
+                self.start_block(unwind_bb, snapshot.clone());
+                self.emit_all_scopes_cleanup(None);
+                self.terminate(MirTerminator::Unwind);
+                self.start_block(ok_bb, snapshot);
+            }
             SExpr::Move(inner) => {
                 if let SExpr::Name(src_name) = inner.as_ref()
-                    && let Some(&src_slot) = self.slots.get(src_name)
-                    && self.live_owned.contains(&src_slot)
+                    && let Some(&src_slot) = self.env.slots.get(src_name)
+                    && self.env.live_owned.contains(&src_slot)
                 {
                     self.release_borrows_targeting(src_slot);
                     let tmp = self.alloc_slot();
-                    self.live_owned.remove(&src_slot);
-                    self.out.push(MirInst::Move {
+                    self.env.live_owned.remove(&src_slot);
+                    self.emit(MirInst::Move {
                         dst: tmp,
                         src: src_slot,
                     });
-                    self.out.push(MirInst::Drop { slot: tmp });
+                    self.emit(MirInst::Drop { slot: tmp });
                 }
             }
             SExpr::Ref(inner) => {
                 if let Some(place) = crate::ownership::extract_place(inner)
-                    && let Some(&src_slot) = self.slots.get(&place.root)
-                    && (self.live_owned.contains(&src_slot)
-                        || self.active_borrows.contains_key(&src_slot))
+                    && let Some(&src_slot) = self.env.slots.get(&place.root)
+                    && self.is_usable_slot(src_slot)
                 {
                     let tmp = self.alloc_slot();
-                    self.out.push(MirInst::Borrow {
+                    self.emit(MirInst::Borrow {
                         dst: tmp,
                         src: src_slot,
                         mode: MirOwnershipMode::Read,
                         path: place.fields,
                     });
-                    self.out.push(MirInst::ReleaseBorrow { slot: tmp });
+                    self.emit(MirInst::ReleaseBorrow { slot: tmp });
                 } else {
                     self.lower_expr_effects(inner);
                 }
             }
             SExpr::MutArg(inner) => {
                 if let Some(place) = crate::ownership::extract_place(inner)
-                    && let Some(&src_slot) = self.slots.get(&place.root)
-                    && self.live_owned.contains(&src_slot)
+                    && let Some(&src_slot) = self.env.slots.get(&place.root)
+                    && self.is_usable_slot(src_slot)
                 {
                     self.release_borrows_targeting(src_slot);
                     let tmp = self.alloc_slot();
-                    self.out.push(MirInst::Borrow {
+                    self.emit(MirInst::Borrow {
                         dst: tmp,
                         src: src_slot,
                         mode: MirOwnershipMode::Mut,
                         path: place.fields,
                     });
-                    self.out.push(MirInst::ReleaseBorrow { slot: tmp });
+                    self.emit(MirInst::ReleaseBorrow { slot: tmp });
                 } else {
                     self.lower_expr_effects(inner);
                 }
             }
-            SExpr::Call { args, .. } => {
-                // Emit all call-site Mut borrows together so aliasing is visible in MIR,
-                // then release them immediately after the call.
-                let mut mut_borrows = Vec::new();
-                for (_, arg) in args {
-                    if let SExpr::MutArg(inner) = arg
-                        && let Some(place) = crate::ownership::extract_place(inner)
-                        && let Some(&src_slot) = self.slots.get(&place.root)
-                        && self.live_owned.contains(&src_slot)
-                    {
-                        self.release_borrows_targeting(src_slot);
-                        let tmp = self.alloc_slot();
-                        self.out.push(MirInst::Borrow {
-                            dst: tmp,
-                            src: src_slot,
-                            mode: MirOwnershipMode::Mut,
-                            path: place.fields,
-                        });
-                        mut_borrows.push(tmp);
-                    } else {
-                        self.lower_expr_effects(arg);
+            SExpr::Call { module, name, args } => {
+                if module.is_none() {
+                    let _ = self.lower_call_args_and_anchors(name, args);
+                } else {
+                    for (_, a) in args {
+                        self.lower_expr_effects(a);
                     }
-                }
-                for tmp in mut_borrows.into_iter().rev() {
-                    self.out.push(MirInst::ReleaseBorrow { slot: tmp });
                 }
             }
             SExpr::Field { base, .. }
             | SExpr::TupleIndex { tuple: base, .. }
-            | SExpr::Question(base)
             | SExpr::Unary(_, base) => self.lower_expr_effects(base),
             SExpr::Binary(_, l, r) => {
                 self.lower_expr_effects(l);
@@ -840,10 +1375,43 @@ impl<'a> StmtMirLowerer<'a> {
             }
         }
     }
+
+    fn finish(mut self) -> Vec<MirBlock> {
+        if !self.terminated {
+            self.pop_scope();
+            self.terminate(MirTerminator::ReturnState);
+        }
+        self.blocks.sort_by_key(|b| b.id);
+        self.blocks
+    }
 }
 
-fn lower_statements_to_mir(def: &HirExecutable, out: &mut Vec<MirInst>) {
-    let mut lowerer = StmtMirLowerer::new(def, out);
-    lowerer.lower_stmts(&def.statements);
-    lowerer.pop_scope();
+/// Merge two reaching CFG environments at a join block:
+/// a slot stays in `live_owned` if live on EITHER path so scope exit emits a conditional Drop
+/// (preventing leaks on the path where it was NOT moved).
+fn merge_cfg_envs(a: &CfgEnv, b: &CfgEnv) -> CfgEnv {
+    let mut out = a.clone();
+    for &slot in &b.live_owned {
+        out.live_owned.insert(slot);
+    }
+    for (&borrow_slot, srcs) in &b.active_borrows {
+        let entry = out.active_borrows.entry(borrow_slot).or_default();
+        for &s in srcs {
+            if !entry.contains(&s) {
+                entry.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn lower_statements_to_cfg_mir(
+    def: &HirExecutable,
+    ops: &HashMap<&str, &HirExecutable>,
+    ref_structs: &HashSet<&str>,
+    borrowed_fields: &HashSet<&str>,
+) -> Vec<MirBlock> {
+    let mut builder = StmtCfgBuilder::new(def, ops, ref_structs, borrowed_fields);
+    builder.lower_stmts(&def.statements);
+    builder.finish()
 }

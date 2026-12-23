@@ -4,6 +4,7 @@
 //! enforces runtime policy, and tracks module lifecycle events.
 
 pub mod capability_mount;
+pub mod cow;
 pub mod error;
 pub mod eval_tree;
 pub mod fuel;
@@ -33,6 +34,10 @@ pub use capability_mount::{
     LoadedCapabilityMount, check_grapheme_version_compat, check_required_grants,
     discover_installed_capabilities, load_capability_manifest, resolve_capability_manifest_path,
     resolve_capability_manifest_path_versioned,
+};
+pub use cow::{
+    BytesSlice, CowBytes, CowList, CowMetrics, CowMutationKind, CowRecord, CowString, CowValue,
+    StrSlice, record_drop, record_move, reset_cow_metrics, snapshot_cow_metrics,
 };
 pub use error::RuntimeError;
 pub use eval_tree::{

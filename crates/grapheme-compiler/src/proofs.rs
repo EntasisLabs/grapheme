@@ -439,6 +439,7 @@ fn collect_transitive_calls(
                         | MirInst::Copy { .. }
                         | MirInst::Move { .. }
                         | MirInst::Borrow { .. }
+                        | MirInst::AggregateBorrow { .. }
                         | MirInst::ReleaseBorrow { .. }
                         | MirInst::Drop { .. } => {}
                     }
@@ -3772,6 +3773,7 @@ fn sym_exec_mir(
                     | MirInst::Copy { .. }
                     | MirInst::Move { .. }
                     | MirInst::Borrow { .. }
+                    | MirInst::AggregateBorrow { .. }
                     | MirInst::ReleaseBorrow { .. }
                     | MirInst::Drop { .. } => {
                         next_paths.push((cur_env, cur_res));

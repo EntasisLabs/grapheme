@@ -299,6 +299,7 @@ impl<'a> Vm<'a> {
                     | MirInst::Copy { .. }
                     | MirInst::Move { .. }
                     | MirInst::Borrow { .. }
+                    | MirInst::AggregateBorrow { .. }
                     | MirInst::ReleaseBorrow { .. }
                     | MirInst::Drop { .. } => {}
                 }
@@ -660,6 +661,7 @@ fn scan(
                 | MirInst::Copy { .. }
                 | MirInst::Move { .. }
                 | MirInst::Borrow { .. }
+                | MirInst::AggregateBorrow { .. }
                 | MirInst::ReleaseBorrow { .. }
                 | MirInst::Drop { .. } => {}
             }

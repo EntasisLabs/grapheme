@@ -364,7 +364,7 @@ pub enum MirCompareOp {
 }
 
 /// Borrow access mode for [`MirInst::Borrow`] (RFC-0009).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MirOwnershipMode {
     Read,
@@ -426,6 +426,13 @@ pub enum MirInst {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         path: Vec<String>,
     },
+    /// Combine multiple source borrow/value slots into a single view/aggregate borrow
+    /// (e.g., `ref struct` construction or multi-anchor `on a | b` call results).
+    AggregateBorrow {
+        dst: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sources: Vec<u32>,
+    },
     /// Explicitly terminate an active borrow created in `slot`.
     ReleaseBorrow {
         slot: u32,
@@ -462,7 +469,21 @@ pub enum MirMatchTarget {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MirTerminator {
+    /// Legacy pipeline return (and implicit statement-body exit).
     ReturnState,
+    /// Unconditional jump to target basic block `target` (branch merges, loop back-edges).
+    Goto { target: u32 },
+    /// Conditional branch to `then_block` or `else_block`.
+    Branch { then_block: u32, else_block: u32 },
+    /// Multi-way branch (`match` arms) to `targets`.
+    Switch { targets: Vec<u32> },
+    /// Explicit statement-body return (optionally carrying returned `slot` for escape verification).
+    Return {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<u32>,
+    },
+    /// Error / unwind exit (`fail` or `?` propagation) after running LIFO cleanup drops.
+    Unwind,
 }
