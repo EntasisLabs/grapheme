@@ -580,3 +580,33 @@ query Demo() -> Int {
 "#;
     compile_ok(src);
 }
+
+#[test]
+fn two_phase_mut_method_call_with_ref_self_argument_verifies_mir() {
+    let src = r#"
+struct Buf {
+    text: String
+    log: [String]
+}
+
+on Buf {
+    query Peek() on ref Self -> String {
+        return self.text
+    }
+
+    query Record(msg: String) on mut Self -> Int {
+        self.log = self.log.push(msg)
+        return self.log.len()
+    }
+
+    query Step() on mut Self -> Int {
+        return self.Record(msg: "saw:" + self.Peek())
+    }
+}
+"#;
+    let artifact = compile_ok(src);
+    for func in &artifact.mir.functions {
+        grapheme_compiler::mir_verify::verify_function(func)
+            .unwrap_or_else(|e| panic!("MIR verification failed for '{}': {e}", func.name));
+    }
+}

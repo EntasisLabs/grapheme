@@ -2252,9 +2252,27 @@ fn eval_sexpr(
                 });
             };
 
-            // Physical move-in / move-out for `mut` arguments preserves RC == 1 uniqueness inside callee!
+            // Two-phase call evaluation: evaluate non-`mut` value/read arguments first while
+            // `env` still owns `mut` places (e.g. `self.RecordError(message: self.Peek().lexeme)`),
+            // then physically move `mut` arguments out of `env` to preserve RC == 1 uniqueness!
             let mut inner_env: HashMap<String, CowValue> = HashMap::new();
             let mut mut_writebacks: Vec<(String, String, Vec<String>)> = Vec::new();
+            for (arg_name, arg_expr) in args {
+                let param = callee.params.iter().find(|p| &p.name == arg_name);
+                if param.is_some_and(|p| p.is_mut)
+                    && let SExpr::MutArg(place_expr) = arg_expr
+                    && extract_sexpr_place(place_expr).is_some()
+                {
+                    continue;
+                }
+                let v = eval_sexpr(arg_expr, env, compilation, host)?;
+                let v = if param.is_some_and(|p| matches!(p.type_ref, TypeRef::Ref(_))) {
+                    v.borrow_ref()
+                } else {
+                    v
+                };
+                inner_env.insert(arg_name.clone(), v);
+            }
             for (arg_name, arg_expr) in args {
                 let param = callee.params.iter().find(|p| &p.name == arg_name);
                 if param.is_some_and(|p| p.is_mut)
@@ -2269,14 +2287,6 @@ fn eval_sexpr(
                     })?;
                     inner_env.insert(arg_name.clone(), taken);
                     mut_writebacks.push((arg_name.clone(), root, fields));
-                } else {
-                    let v = eval_sexpr(arg_expr, env, compilation, host)?;
-                    let v = if param.is_some_and(|p| matches!(p.type_ref, TypeRef::Ref(_))) {
-                        v.borrow_ref()
-                    } else {
-                        v
-                    };
-                    inner_env.insert(arg_name.clone(), v);
                 }
             }
             for param in &callee.params {

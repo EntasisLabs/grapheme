@@ -1462,6 +1462,30 @@ impl<'a> StmtCfgBuilder<'a> {
         let callee = self.ops.get(name).copied();
         let mut mut_borrows = Vec::new();
         let mut anchor_slots = Vec::new();
+        // Phase 1: evaluate non-`mut` value/read arguments first (two-phase borrow order),
+        // so calls like `self.RecordError(message: self.Peek().lexeme)` complete and release
+        // their temporary `ref self` borrows before activating the outer `mut self` borrow.
+        for (arg_name, arg) in args {
+            if matches!(arg, SExpr::MutArg(_)) {
+                continue;
+            }
+            let is_anchor = callee.is_some_and(|c| c.return_on.contains(arg_name));
+            if is_anchor {
+                let unwrapped = match arg {
+                    SExpr::Ref(inner) => inner.as_ref(),
+                    other => other,
+                };
+                if let Some(place) = crate::ownership::extract_place(unwrapped)
+                    && let Some(&src_slot) = self.env.slots.get(&place.root)
+                    && self.is_usable_slot(src_slot)
+                    && !anchor_slots.contains(&src_slot)
+                {
+                    anchor_slots.push(src_slot);
+                }
+            }
+            self.lower_expr_effects(arg);
+        }
+        // Phase 2: activate exclusive `Mut` borrows for `mut` arguments.
         for (arg_name, arg) in args {
             let is_anchor = callee.is_some_and(|c| c.return_on.contains(arg_name));
             if let SExpr::MutArg(inner) = arg
@@ -1481,21 +1505,6 @@ impl<'a> StmtCfgBuilder<'a> {
                 if is_anchor && !anchor_slots.contains(&src_slot) {
                     anchor_slots.push(src_slot);
                 }
-            } else {
-                if is_anchor {
-                    let unwrapped = match arg {
-                        SExpr::Ref(inner) => inner.as_ref(),
-                        other => other,
-                    };
-                    if let Some(place) = crate::ownership::extract_place(unwrapped)
-                        && let Some(&src_slot) = self.env.slots.get(&place.root)
-                        && self.is_usable_slot(src_slot)
-                        && !anchor_slots.contains(&src_slot)
-                    {
-                        anchor_slots.push(src_slot);
-                    }
-                }
-                self.lower_expr_effects(arg);
             }
         }
         for tmp in mut_borrows.into_iter().rev() {

@@ -1,0 +1,305 @@
+// Self-Hosted Grapheme Compiler (RFC-0013 / Milestone 2) — Abstract Syntax Tree
+
+import { Span } from "./span.gr"
+
+// ── Types ─────────────────────────────────────────────────────
+
+enum TypeExpr {
+    Named(String),
+    Generic { name: String, args: [TypeExpr] },
+    List(TypeExpr),
+    Map { key: TypeExpr, val: TypeExpr },
+    Set(TypeExpr),
+    Tuple([TypeExpr]),
+    Optional(TypeExpr),
+    Ref(TypeExpr)
+}
+
+struct TypeParam {
+    name: String
+    bounds: [String]
+}
+
+struct Param {
+    name: String
+    is_mut: Bool
+    ty: TypeExpr?
+}
+
+struct FieldDef {
+    name: String
+    ty: TypeExpr
+}
+
+// ── Expressions ───────────────────────────────────────────────
+
+struct NamedArg {
+    name: String?
+    value: Expr
+}
+
+struct FieldInit {
+    name: String
+    value: Expr
+}
+
+struct MapEntry {
+    key: Expr
+    value: Expr
+}
+
+enum Expr {
+    IntLit(String),
+    FloatLit(String),
+    StringLit(String),
+    CharLit(String),
+    BoolLit(Bool),
+    NoneLit,
+    Ident(String),
+    DollarVar(String),
+    Unary { op: String, expr: Expr },
+    Binary { op: String, left: Expr, right: Expr },
+    Move(Expr),
+    Ref(Expr),
+    MutArg(Expr),
+    Field { base: Expr, field: String },
+    TupleIndex { base: Expr, index: String },
+    Question(Expr),
+    Call { callee: String, type_args: [TypeExpr], args: [NamedArg] },
+    MethodCall { receiver: Expr, method: String, args: [NamedArg] },
+    StructLit { name: String, type_args: [TypeExpr], fields: [FieldInit] },
+    VariantUnit { enum_name: String, variant: String },
+    VariantTuple { enum_name: String, type_args: [TypeExpr], variant: String, args: [Expr] },
+    VariantRecord { enum_name: String, type_args: [TypeExpr], variant: String, fields: [FieldInit] },
+    ListLit([Expr]),
+    TupleLit([Expr]),
+    MapLit([MapEntry]),
+    SetLit([Expr]),
+    MatchExpr { scrutinee: Expr, arms: [MatchArm] },
+    IfExpr { cond: Expr, then_expr: Expr, else_expr: Expr },
+    ErrorExpr
+}
+
+// ── Patterns & Statements ─────────────────────────────────────
+
+struct RecordPatternField {
+    field: String
+    binding: String
+}
+
+enum MatchPattern {
+    Wildcard,
+    NonePat,
+    LitChar(String),
+    LitString(String),
+    LitInt(String),
+    LitBool(Bool),
+    VariantUnit { enum_name: String, variant: String },
+    VariantTuple { enum_name: String, variant: String, bindings: [String] },
+    VariantRecord { enum_name: String, variant: String, fields: [RecordPatternField] },
+    TypeBind { ty_name: String, binding: String },
+    Or([MatchPattern])
+}
+
+struct MatchArm {
+    pattern: MatchPattern
+    expr: Expr?
+    block: [Stmt]
+    is_block: Bool
+}
+
+enum ForBinding {
+    Single(String),
+    RefBind(String),
+    Indexed { item: String, index: String },
+    TupleBind([String])
+}
+
+enum ForIterable {
+    Collection(Expr),
+    Range { start: Expr, end: Expr, inclusive: Bool }
+}
+
+enum IfCond {
+    BoolCond(Expr),
+    IsNone(Expr),
+    IsType { expr: Expr, ty_name: String, binding: String }
+}
+
+enum Stmt {
+    Let { name: String, is_mut: Bool, ty: TypeExpr?, value: Expr, span: Span },
+    LetTuple { names: [String], ty: TypeExpr?, value: Expr, span: Span },
+    Assign { target: String, fields: [String], op: String, value: Expr, span: Span },
+    While { cond: Expr, max: Expr?, body: [Stmt], span: Span },
+    Loop { max: Expr?, body: [Stmt], span: Span },
+    For { binding: ForBinding, iterable: ForIterable, body: [Stmt], span: Span },
+    Break(Span),
+    Continue(Span),
+    If { cond: IfCond, then_body: [Stmt], else_body: [Stmt], has_else: Bool, span: Span },
+    Match { scrutinee: Expr, arms: [MatchArm], span: Span },
+    Return { value: Expr?, span: Span },
+    Fail { name: String, fields: [FieldInit], span: Span },
+    Assert { cond: Expr, message: String?, span: Span },
+    ExprStmt { expr: Expr, span: Span }
+}
+
+// ── Top-Level Declarations ────────────────────────────────────
+
+enum ReceiverMode {
+    NoReceiver,
+    OwnedSelf,
+    RefSelf,
+    MutSelf
+}
+
+struct FnDef {
+    kind: String
+    name: String
+    type_params: [TypeParam]
+    params: [Param]
+    receiver_mode: ReceiverMode
+    receiver_ty: TypeExpr?
+    throws: [TypeExpr]
+    return_ty: TypeExpr?
+    return_on: [String]
+    body: [Stmt]
+    has_body: Bool
+    span: Span
+}
+
+struct SignAttr {
+    name: String
+    args: [String]
+}
+
+struct StructDef {
+    name: String
+    is_ref: Bool
+    type_params: [TypeParam]
+    sign_attrs: [SignAttr]
+    fields: [FieldDef]
+    span: Span
+}
+
+enum EnumVariantKind {
+    Unit,
+    Tuple([TypeExpr]),
+    Record([FieldDef])
+}
+
+struct EnumVariant {
+    name: String
+    kind: EnumVariantKind
+}
+
+struct EnumDef {
+    name: String
+    type_params: [TypeParam]
+    sign_attrs: [SignAttr]
+    variants: [EnumVariant]
+    span: Span
+}
+
+struct ErrorDef {
+    name: String
+    fields: [FieldDef]
+    span: Span
+}
+
+struct ProofClause {
+    kind: String
+    args: [String]
+}
+
+struct ContractDef {
+    name: String
+    type_params: [TypeParam]
+    super_contracts: [String]
+    methods: [FnDef]
+    proof_clauses: [ProofClause]
+    span: Span
+}
+
+struct SignDef {
+    contract_name: String
+    contract_args: [TypeExpr]
+    target_name: String
+    target_args: [TypeExpr]
+    methods: [FnDef]
+    span: Span
+}
+
+struct OnBlockDef {
+    target_name: String
+    target_args: [TypeExpr]
+    signed_contracts: [String]
+    methods: [FnDef]
+    span: Span
+}
+
+struct ProofDef {
+    name: String
+    target: String
+    clauses: [ProofClause]
+    span: Span
+}
+
+enum TestStmt {
+    TestLet { name: String, value: Expr },
+    TestRun { name: String, target: String, args: [NamedArg] },
+    TestAssert { cond: Expr },
+    TestOther(String)
+}
+
+struct TestDef {
+    name: String
+    target: String?
+    stmts: [TestStmt]
+    span: Span
+}
+
+struct ConstDef {
+    name: String
+    value: Expr
+    span: Span
+}
+
+enum ImportKind {
+    Namespace(String),
+    Named([String]),
+    TypeOnly(String)
+}
+
+struct ImportDecl {
+    kind: ImportKind
+    path: String
+    span: Span
+}
+
+enum TopDecl {
+    FnDecl(FnDef),
+    StructDecl(StructDef),
+    EnumDecl(EnumDef),
+    ErrorDecl(ErrorDef),
+    ContractDecl(ContractDef),
+    SignDecl(SignDef),
+    OnBlockDecl(OnBlockDef),
+    ProofDecl(ProofDef),
+    TestDecl(TestDef),
+    ConstDecl(ConstDef)
+}
+
+struct Program {
+    imports: [ImportDecl]
+    decls: [TopDecl]
+}
+
+struct ParseError {
+    message: String
+    span: Span
+}
+
+struct ParseOutput {
+    program: Program
+    errors: [ParseError]
+}

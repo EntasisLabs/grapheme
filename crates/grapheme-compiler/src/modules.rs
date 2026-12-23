@@ -2443,6 +2443,15 @@ fn rewrite_sexpr(
                     module = None;
                     name = entry.canonical_name;
                 }
+            } else if let Some((lhs, rhs)) = name.split_once("::") {
+                if let Some(entry) = scope.resolve_namespace_member(lhs, rhs, module_id)?
+                    && entry.kind == SymbolKind::Executable
+                {
+                    name = entry.canonical_name;
+                } else {
+                    let resolved = scope.resolve_name_if_present(lhs, module_id)?;
+                    name = format!("{resolved}::{rhs}");
+                }
             } else if let Some(entry) = scope.resolve_symbol(&name, module_id)?
                 && entry.kind == SymbolKind::Executable
             {
