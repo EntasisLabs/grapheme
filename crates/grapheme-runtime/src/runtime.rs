@@ -1080,6 +1080,14 @@ impl RuntimeEngine {
                             }
                             continue;
                         }
+                        MirInst::SlotInit { .. }
+                        | MirInst::Copy { .. }
+                        | MirInst::Move { .. }
+                        | MirInst::Borrow { .. }
+                        | MirInst::ReleaseBorrow { .. }
+                        | MirInst::Drop { .. } => {
+                            continue;
+                        }
                         MirInst::Call {
                             module,
                             op,
@@ -2450,6 +2458,7 @@ mod tests {
             from_states: Default::default(),
             span: None,
             throws: vec![],
+            return_on: vec![],
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -2524,6 +2533,7 @@ mod tests {
                 from_states: Default::default(),
                 span: None,
                 throws: vec![],
+            return_on: vec![],
                 blocks: vec![MirBlock {
                     id: 0,
                     instructions: vec![],
@@ -2649,12 +2659,16 @@ mod tests {
                 type_name: Some("String".to_string()),
                 default: Some(json!("fallback")),
                 required: false,
+                is_mut: false,
+                is_ref: false,
             },
             MirParam {
                 name: "priority".to_string(),
                 type_name: Some("String".to_string()),
                 default: None,
                 required: true,
+                is_mut: false,
+                is_ref: false,
             },
         ];
 
@@ -3306,6 +3320,7 @@ mod tests {
             from_states: Default::default(),
             span: None,
             throws: vec![],
+            return_on: vec![],
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -3446,6 +3461,7 @@ mod tests {
             from_states: Default::default(),
             span: None,
             throws: vec![],
+            return_on: vec![],
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -3548,6 +3564,7 @@ mod tests {
             from_states: Default::default(),
             span: None,
             throws: vec![],
+            return_on: vec![],
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],

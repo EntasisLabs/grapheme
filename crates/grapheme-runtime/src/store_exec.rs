@@ -295,6 +295,12 @@ impl<'a> Vm<'a> {
                             .to_string()
                             .into());
                     }
+                    MirInst::SlotInit { .. }
+                    | MirInst::Copy { .. }
+                    | MirInst::Move { .. }
+                    | MirInst::Borrow { .. }
+                    | MirInst::ReleaseBorrow { .. }
+                    | MirInst::Drop { .. } => {}
                 }
             }
         }
@@ -650,6 +656,12 @@ fn scan(
                     }
                 }
                 MirInst::UsingEnter { .. } | MirInst::UsingExit { .. } => return false,
+                MirInst::SlotInit { .. }
+                | MirInst::Copy { .. }
+                | MirInst::Move { .. }
+                | MirInst::Borrow { .. }
+                | MirInst::ReleaseBorrow { .. }
+                | MirInst::Drop { .. } => {}
             }
         }
     }

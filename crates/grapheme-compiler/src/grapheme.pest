@@ -148,15 +148,20 @@ tuple_type = { "(" ~ type_ref ~ "," ~ type_ref ~ ("," ~ type_ref)* ~ ","? ~ ")" 
 type_opt = { "?" }
 type_removed_bang = { "!" }
 
-type_ref = { (scalar_type | map_type | set_type | list_type | tuple_type | qualified_ident) ~ (type_opt | type_removed_bang)* }
+kw_mut   = @{ "mut" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_move  = @{ "move" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_ref   = @{ "ref" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_while = @{ "while" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+type_ref = { kw_ref? ~ (scalar_type | map_type | set_type | list_type | tuple_type | qualified_ident) ~ (type_opt | type_removed_bang)* }
 
 field_def = { ident ~ ":" ~ type_ref ~ directive* }
 
 struct_field_def = { ident ~ "?"? ~ ":" ~ type_ref }
 
 struct_def = {
-    "struct" ~ ident ~ "{"
-    ~ struct_field_def+
+    kw_ref? ~ "struct" ~ ident ~ "{"
+    ~ struct_field_def ~ (","? ~ struct_field_def)* ~ ","?
     ~ "}"
 }
 
@@ -506,8 +511,11 @@ stmt_and_expr      = { stmt_cmp_expr ~ (and_op ~ stmt_cmp_expr)* }
 stmt_cmp_expr      = { stmt_add_expr ~ (value_cmp_op ~ stmt_add_expr)? }
 stmt_add_expr      = { stmt_mul_expr ~ (add_op ~ stmt_mul_expr)* }
 stmt_mul_expr      = { stmt_unary_expr ~ (mul_op ~ stmt_unary_expr)* }
-stmt_unary_expr    = { stmt_unary_op* ~ stmt_postfix }
-stmt_unary_op      = { "!" ~ !"=" | "-" }
+stmt_move_expr  = { kw_move ~ stmt_postfix }
+stmt_ref_expr   = { kw_ref ~ stmt_postfix }
+stmt_mut_arg    = { kw_mut ~ stmt_postfix }
+stmt_unary_expr = { stmt_move_expr | stmt_ref_expr | stmt_mut_arg | stmt_unary_op* ~ stmt_postfix }
+stmt_unary_op   = { "!" ~ !"=" | "-" }
 
 stmt_question = @{ "?" ~ !"?" }
 
@@ -575,7 +583,13 @@ stmt_brace = { "{" ~ stmt_field_list ~ "}" }
 
 let_tuple_stmt = { kw_let ~ "(" ~ ident ~ ("," ~ ident)+ ~ ","? ~ ")" ~ (":" ~ type_ref)? ~ "=" ~ stmt_expr }
 
-let_stmt = { kw_let ~ ident ~ (":" ~ type_ref)? ~ "=" ~ stmt_expr }
+let_stmt = { kw_let ~ kw_mut? ~ ident ~ (":" ~ type_ref)? ~ "=" ~ stmt_expr }
+
+assign_target = { ident ~ ("." ~ ident)* }
+
+assign_stmt = { assign_target ~ "=" ~ !"=" ~ stmt_expr }
+
+while_stmt = { kw_while ~ stmt_expr ~ stmt_block }
 
 fail_stmt = { kw_fail ~ qualified_ident ~ stmt_brace }
 
@@ -614,7 +628,7 @@ return_stmt = { kw_return ~ stmt_expr? }
 // A call, a name, or chained postfix ops (`a.b(x)?`). Literals stay on the query expression-body path.
 expr_stmt = { stmt_path ~ stmt_postfix_op* }
 
-stmt = { let_tuple_stmt | let_stmt | fail_stmt | if_stmt | match_stmt | return_stmt | assert_stmt | expr_stmt }
+stmt = { let_tuple_stmt | let_stmt | fail_stmt | if_stmt | while_stmt | match_stmt | return_stmt | assert_stmt | assign_stmt | expr_stmt }
 
 stmt_list = { stmt ~ (";"? ~ stmt)* ~ ";"? }
 
@@ -641,17 +655,26 @@ variable_def = { "$" ~ ident ~ ":" ~ type_ref ~ ("=" ~ value)? }
 
 dollar_token = { "$" }
 
-op_param = { dollar_token? ~ ident ~ (":" ~ type_ref)? ~ ("=" ~ value)? }
+op_param = { kw_mut? ~ dollar_token? ~ ident ~ (":" ~ type_ref)? ~ ("=" ~ value)? }
 
-variable_defs = { "(" ~ (op_param ~ ("," ~ op_param)*)? ~ ")" }
+variable_defs = { "(" ~ (op_param ~ ("," ~ op_param)* ~ ","?)? ~ ")" }
 
 kw_throws = @{ "throws" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 throws_clause = { kw_throws ~ type_ref ~ ("|" ~ type_ref)* }
 
-// `throws` sits between `on` and `->` (spec §3.1). A signature with no `on`
-// puts `throws` in the op header instead.
-executable_signature = { "on" ~ type_ref ~ throws_clause? ~ ("->" ~ type_ref)? }
+return_on_clause = { kw_on ~ ident ~ ("|" ~ ident)* }
+
+sig_input = { kw_on ~ type_ref }
+
+sig_output = { "->" ~ type_ref ~ return_on_clause? }
+
+// `throws` sits between `on` and `->` (spec §3.1). A signature may omit `on T`
+// when specifying `-> ReturnType [on param | ...]` directly (defaulting input to `Any`).
+executable_signature = {
+    sig_input ~ throws_clause? ~ sig_output?
+  | throws_clause? ~ sig_output
+}
 
 // Workflow glyph: `glyph Name { pipeline+ }`.
 // UI glyph (RFC-0007 Part H): `glyph Name on Store { expose …; Element }`.
@@ -672,17 +695,18 @@ glyph_def = {
 // A query body is a pipeline, or a single expression whose value is the result (RFC-0007 B.5).
 expr_body = { value }
 
-// `fail Name { ... }` and `return expr` can look like legacy `field_call` steps.
-// A body that starts that way is the statement form. A bare `fail` step is not.
+// `fail Name { ... }`, `return expr`, `if ... { ... }`, and `while ... { ... }`
+// can look like legacy `field_call` steps with selection sets. A body that
+// starts that way is the statement form.
 query_def = {
     "query" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
     ~ "}"
 }
 
 mutation_def = {
     "mutation" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
@@ -690,21 +714,21 @@ mutation_def = {
 // may call capabilities. Declared `on Store` (enforced in lowering).
 task_def = {
     "task" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
 // Iterators: reusable named executable pipelines (like functions)
 iterator_def = {
     "iterator" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
 // Node alias: semantic equivalent of iterator
 node_def = {
     "node" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
@@ -718,7 +742,7 @@ fragment_def = {
 // Subscription: event-driven / reactive loop
 subscription_def = {
     "subscription" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!fail_stmt ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 

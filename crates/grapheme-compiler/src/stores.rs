@@ -49,6 +49,7 @@ pub(crate) fn bind_stores(
                     optional: false,
                 })
                 .collect(),
+            is_ref: false,
         });
     }
 

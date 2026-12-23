@@ -233,7 +233,14 @@ impl Walk<'_> {
                         default_target,
                         ..
                     } => self.matched(field, cases, default_target, state, &mut targets),
-                    MirInst::UsingEnter { .. } | MirInst::UsingExit { .. } => {
+                    MirInst::UsingEnter { .. }
+                    | MirInst::UsingExit { .. }
+                    | MirInst::SlotInit { .. }
+                    | MirInst::Copy { .. }
+                    | MirInst::Move { .. }
+                    | MirInst::Borrow { .. }
+                    | MirInst::ReleaseBorrow { .. }
+                    | MirInst::Drop { .. } => {
                         next.insert(state);
                     }
                 }

@@ -78,6 +78,9 @@ pub struct HirStoreField {
 pub struct HirStructDef {
     pub name: String,
     pub fields: Vec<HirStructField>,
+    /// True for `ref struct Name { ... }` (RFC-0009 scoped zero-copy view).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_ref: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +141,9 @@ pub struct HirParam {
     /// Declared without `$`. Statement bodies require this; pipeline bodies reject it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bare: bool,
+    /// True for `mut name: T` exclusive mutable borrow parameter (RFC-0009).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_mut: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +153,9 @@ pub struct HirExecutable {
     pub params: Vec<HirParam>,
     pub input_type: Option<TypeRef>,
     pub output_type: Option<TypeRef>,
+    /// RFC-0009 `on param | ...` provenance anchors for returned references / `ref struct`s.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_on: Vec<String>,
     pub loop_directive_count: usize,
     pub loop_args: Option<JsonValue>,
     pub recursive_directive_count: usize,
@@ -314,6 +323,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 params: Vec::new(),
                 input_type: None,
                 output_type: None,
+                return_on: Vec::new(),
                 loop_directive_count: 0,
                 loop_args: None,
                 recursive_directive_count: 0,
@@ -347,6 +357,11 @@ pub(crate) fn lower_from_ast_with_catalog(
                     params: lower_params(&q.variables, &unit_enums),
                     input_type: q.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: q.signature.as_ref().and_then(|sig| sig.output.clone()),
+                    return_on: q
+                        .signature
+                        .as_ref()
+                        .map(|sig| sig.return_on.clone())
+                        .unwrap_or_default(),
                     loop_directive_count: loop_directive_count(&directives),
                     loop_args: first_loop_args(&directives),
                     recursive_directive_count: recursive_directive_count(&directives),
@@ -382,6 +397,11 @@ pub(crate) fn lower_from_ast_with_catalog(
                     params: lower_params(&m.variables, &unit_enums),
                     input_type: m.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: m.signature.as_ref().and_then(|sig| sig.output.clone()),
+                    return_on: m
+                        .signature
+                        .as_ref()
+                        .map(|sig| sig.return_on.clone())
+                        .unwrap_or_default(),
                     loop_directive_count: loop_directive_count(&directives),
                     loop_args: first_loop_args(&directives),
                     recursive_directive_count: recursive_directive_count(&directives),
@@ -417,6 +437,11 @@ pub(crate) fn lower_from_ast_with_catalog(
                     params: lower_params(&t.variables, &unit_enums),
                     input_type: t.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: t.signature.as_ref().and_then(|sig| sig.output.clone()),
+                    return_on: t
+                        .signature
+                        .as_ref()
+                        .map(|sig| sig.return_on.clone())
+                        .unwrap_or_default(),
                     loop_directive_count: loop_directive_count(&directives),
                     loop_args: first_loop_args(&directives),
                     recursive_directive_count: recursive_directive_count(&directives),
@@ -452,6 +477,11 @@ pub(crate) fn lower_from_ast_with_catalog(
                     params: lower_params(&s.variables, &unit_enums),
                     input_type: s.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: s.signature.as_ref().and_then(|sig| sig.output.clone()),
+                    return_on: s
+                        .signature
+                        .as_ref()
+                        .map(|sig| sig.return_on.clone())
+                        .unwrap_or_default(),
                     loop_directive_count: loop_directive_count(&directives),
                     loop_args: first_loop_args(&directives),
                     recursive_directive_count: recursive_directive_count(&directives),
@@ -487,6 +517,11 @@ pub(crate) fn lower_from_ast_with_catalog(
                     params: lower_params(&f.variables, &unit_enums),
                     input_type: f.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: f.signature.as_ref().and_then(|sig| sig.output.clone()),
+                    return_on: f
+                        .signature
+                        .as_ref()
+                        .map(|sig| sig.return_on.clone())
+                        .unwrap_or_default(),
                     loop_directive_count: loop_directive_count(&directives),
                     loop_args: first_loop_args(&directives),
                     recursive_directive_count: recursive_directive_count(&directives),
@@ -654,6 +689,7 @@ fn lower_struct_def(struct_def: &StructDef) -> HirStructDef {
                 optional: field.optional,
             })
             .collect(),
+        is_ref: struct_def.is_ref,
     }
 }
 
@@ -927,6 +963,7 @@ fn lower_params(variables: &[VariableDef], unit_enums: &HashSet<String>) -> Vec<
                 .map(|v| value_to_json_with_unit_enums(v, unit_enums)),
             required: variable.default.is_none(),
             bare: variable.bare,
+            is_mut: variable.is_mut,
         })
         .collect()
 }

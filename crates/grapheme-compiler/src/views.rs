@@ -2044,7 +2044,7 @@ impl Ctx<'_> {
     fn require_known_type(&self, ty: &TypeRef, what: &str) -> Result<(), GraphemeError> {
         match ty {
             TypeRef::Scalar(_) => Ok(()),
-            TypeRef::List(inner) | TypeRef::Optional(inner) => {
+            TypeRef::List(inner) | TypeRef::Optional(inner) | TypeRef::Ref(inner) => {
                 self.require_known_type(inner, what)
             }
             TypeRef::Tuple(elems) => {

@@ -21,9 +21,11 @@ pub(crate) fn builtin_type_names() -> impl Iterator<Item = &'static str> {
 pub(crate) fn check(hir: &HirProgram) -> Result<(), GraphemeError> {
     let cx = Check::new(hir)?;
     cx.check_error_defs()?;
+    cx.check_ref_quarantine()?;
     for def in &hir.executable_defs {
         cx.check_executable(def)?;
     }
+    crate::ownership::check(hir)?;
     Ok(())
 }
 
@@ -40,6 +42,7 @@ struct Check<'a> {
     enum_variants: HashMap<String, Vec<EnumVariantDef>>,
     unit_enums: HashSet<String>,
     structs: HashMap<String, Vec<Field>>,
+    ref_structs: HashSet<String>,
     ops: HashMap<String, &'a HirExecutable>,
 }
 
@@ -130,6 +133,13 @@ impl<'a> Check<'a> {
             .map(|item| (item.name.clone(), fields_of(&item.fields, true)))
             .collect();
 
+        let ref_structs: HashSet<String> = hir
+            .struct_defs
+            .iter()
+            .filter(|item| item.is_ref)
+            .map(|item| item.name.clone())
+            .collect();
+
         let ops = hir
             .executable_defs
             .iter()
@@ -143,8 +153,81 @@ impl<'a> Check<'a> {
             enum_variants,
             unit_enums,
             structs,
+            ref_structs,
             ops,
         })
+    }
+
+    fn contains_ref_type(&self, ty: &Type) -> bool {
+        ty.contains_ref(&|name| self.ref_structs.contains(name))
+    }
+
+    fn check_ref_quarantine(&self) -> Result<(), GraphemeError> {
+        for s in &self.hir.struct_defs {
+            if !s.is_ref {
+                for f in &s.fields {
+                    let fty = Type::from_type_ref(&f.type_ref);
+                    if self.contains_ref_type(&fty) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[ref_escape]: regular struct '{}' cannot store borrowed field '{}: {}'; declare it as 'ref struct {}' or materialize with '.to_owned()'",
+                            s.name, f.name, fty, s.name
+                        )));
+                    }
+                }
+            }
+        }
+        for e in &self.hir.enum_defs {
+            for v in &e.variants {
+                match &v.kind {
+                    EnumVariantKind::Unit => {}
+                    EnumVariantKind::Tuple(elems) => {
+                        for elem in elems {
+                            let ety = Type::from_type_ref(elem);
+                            if self.contains_ref_type(&ety) {
+                                return Err(GraphemeError::type_error(format!(
+                                    "error[ref_escape]: enum variant '{}::{}' cannot store borrowed payload type '{}'",
+                                    e.name, v.name, ety
+                                )));
+                            }
+                        }
+                    }
+                    EnumVariantKind::Record(fields) => {
+                        for f in fields {
+                            let fty = Type::from_type_ref(&f.type_ref);
+                            if self.contains_ref_type(&fty) {
+                                return Err(GraphemeError::type_error(format!(
+                                    "error[ref_escape]: enum variant '{}::{}' cannot store borrowed field '{}: {}'",
+                                    e.name, v.name, f.name, fty
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for err in &self.hir.error_defs {
+            for f in &err.fields {
+                let fty = Type::from_type_ref(&f.type_ref);
+                if self.contains_ref_type(&fty) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[ref_escape]: error '{}' cannot store borrowed field '{}: {}'",
+                        err.name, f.name, fty
+                    )));
+                }
+            }
+        }
+        for store in &self.hir.stores {
+            for f in &store.fields {
+                let fty = Type::from_type_ref(&f.type_ref);
+                if self.contains_ref_type(&fty) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[ref_escape]: state store '{}' cannot store borrowed field '{}: {}'",
+                        store.name, f.name, fty
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_error_defs(&self) -> Result<(), GraphemeError> {
@@ -159,7 +242,18 @@ impl<'a> Check<'a> {
     fn known_type(&self, type_ref: &TypeRef) -> Result<(), GraphemeError> {
         match type_ref {
             TypeRef::Scalar(_) => Ok(()),
-            TypeRef::List(inner) | TypeRef::Optional(inner) => self.known_type(inner),
+            TypeRef::Ref(inner) => self.known_type(inner),
+            TypeRef::Optional(inner) => self.known_type(inner),
+            TypeRef::List(inner) => {
+                self.known_type(inner)?;
+                let inner_ty = Type::from_type_ref(inner);
+                if self.contains_ref_type(&inner_ty) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[ref_escape]: list type '[{inner_ty}]' cannot store borrowed values"
+                    )));
+                }
+                Ok(())
+            }
             TypeRef::Tuple(elems) => {
                 for elem in elems {
                     self.known_type(elem)?;
@@ -169,6 +263,13 @@ impl<'a> Check<'a> {
             TypeRef::Map(k, v) => {
                 self.known_type(k)?;
                 self.known_type(v)?;
+                let kt = Type::from_type_ref(k);
+                let vt = Type::from_type_ref(v);
+                if self.contains_ref_type(&kt) || self.contains_ref_type(&vt) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[ref_escape]: Map<{kt}, {vt}> cannot store borrowed values"
+                    )));
+                }
                 crate::types::validate_type_ref_keyability(type_ref, &|name| {
                     self.unit_enums.contains(name)
                 })
@@ -176,6 +277,12 @@ impl<'a> Check<'a> {
             }
             TypeRef::Set(elem) => {
                 self.known_type(elem)?;
+                let et = Type::from_type_ref(elem);
+                if self.contains_ref_type(&et) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[ref_escape]: Set<{et}> cannot store borrowed values"
+                    )));
+                }
                 crate::types::validate_type_ref_keyability(type_ref, &|name| {
                     self.unit_enums.contains(name)
                 })
@@ -200,8 +307,28 @@ impl<'a> Check<'a> {
     fn check_executable(&self, def: &HirExecutable) -> Result<(), GraphemeError> {
         let _guard = def.span.map(SpanGuard::for_pos);
         let throws = self.throws_of(def)?;
+        for anchor in &def.return_on {
+            if !def.params.iter().any(|p| &p.name == anchor) {
+                return Err(GraphemeError::type_error(format!(
+                    "error[unknown_anchor]: return lifetime anchor 'on {anchor}' on '{}' does not match any parameter",
+                    def.name
+                )));
+            }
+        }
+        if let Some(output_ref) = &def.output_type {
+            let output_ty = Type::from_type_ref(output_ref);
+            if self.contains_ref_type(&output_ty) && def.return_on.is_empty() {
+                return Err(GraphemeError::type_error(format!(
+                    "error[missing_on_contract]: '{}' returns borrowed type '{}' without an 'on <param>' lifetime contract",
+                    def.name, output_ty
+                )));
+            }
+        }
         let statement_body = !def.statements.is_empty();
         if statement_body {
+            if let Some(output_ref) = &def.output_type {
+                self.known_type(output_ref)?;
+            }
             for param in &def.params {
                 if !param.bare {
                     return Err(GraphemeError::type_error(format!(
@@ -324,6 +451,7 @@ impl<'a> Check<'a> {
 struct Local {
     name: String,
     ty: Ty,
+    mutable: bool,
     depth: usize,
 }
 
@@ -337,6 +465,16 @@ struct FnCheck<'a> {
 }
 
 impl FnCheck<'_> {
+    fn is_binding_mutable(&self, name: &str) -> bool {
+        if let Some(local) = self.locals.iter().rev().find(|l| l.name == name) {
+            return local.mutable;
+        }
+        if let Some(param) = self.def.params.iter().find(|p| p.name == name) {
+            return param.is_mut;
+        }
+        false
+    }
+
     fn check_params(&self) -> Result<(), GraphemeError> {
         for param in &self.def.params {
             self.cx.known_type(&param.type_ref)?;
@@ -367,6 +505,7 @@ impl FnCheck<'_> {
                 name,
                 ty,
                 expr,
+                mutable,
                 span,
             } => {
                 let _guard = SpanGuard::for_pos(*span);
@@ -384,6 +523,7 @@ impl FnCheck<'_> {
                 self.locals.push(Local {
                     name: name.clone(),
                     ty: got,
+                    mutable: *mutable,
                     depth: self.depth,
                 });
             }
@@ -430,6 +570,7 @@ impl FnCheck<'_> {
                                 self.locals.push(Local {
                                     name: name.clone(),
                                     ty: Ty::plain(elem_ty.clone()),
+                                    mutable: false,
                                     depth: self.depth,
                                 });
                             }
@@ -441,6 +582,7 @@ impl FnCheck<'_> {
                                 self.locals.push(Local {
                                     name: name.clone(),
                                     ty: Ty::any(),
+                                    mutable: false,
                                     depth: self.depth,
                                 });
                             }
@@ -452,6 +594,52 @@ impl FnCheck<'_> {
                         )));
                     }
                 }
+            }
+            Stmt::Assign {
+                target,
+                fields,
+                expr,
+                span,
+            } => {
+                let _guard = SpanGuard::for_pos(*span);
+                let mut place_ty = self.lookup(target, None)?;
+                if !self.is_binding_mutable(target) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[immutable_assign]: cannot assign to immutable binding '{target}'; declare it with 'let mut' or a 'mut' parameter"
+                    )));
+                }
+                if !fields.is_empty() && matches!(place_ty.success, Type::Ref(_)) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[immutable_assign]: cannot mutate field through read-only borrow '{target}'"
+                    )));
+                }
+                for field in fields {
+                    place_ty = self.field_type(&place_ty, field)?;
+                }
+                let val_ty = self.eval_expected(expr, Use::Value, Some(&place_ty.success))?;
+                if !is_assignable(&val_ty.success, &place_ty.success) {
+                    let place_label = if fields.is_empty() {
+                        target.clone()
+                    } else {
+                        format!("{target}.{}", fields.join("."))
+                    };
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: cannot assign {} to '{place_label}' of type {}",
+                        val_ty.render(),
+                        place_ty.render()
+                    )));
+                }
+            }
+            Stmt::While { cond, body, span } => {
+                let _guard = SpanGuard::for_pos(*span);
+                let cond_ty = self.eval(cond, Use::Value)?;
+                if !matches!(cond_ty.success, Type::Bool | Type::Any | Type::Json) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: while condition must be Bool, found {}",
+                        cond_ty.render()
+                    )));
+                }
+                self.in_block(body, None)?;
             }
             Stmt::Fail { name, fields, span } => {
                 let _guard = SpanGuard::for_pos(*span);
@@ -542,9 +730,11 @@ impl FnCheck<'_> {
                 } else if stmts_diverge(then_body)
                     && let Some((name, narrowed_ty)) = self.narrowed_else(expr, &ty, ty_name)
                 {
+                    let mutable = self.is_binding_mutable(&name);
                     self.locals.push(Local {
                         name,
                         ty: narrowed_ty,
+                        mutable,
                         depth: self.depth,
                     });
                 }
@@ -563,9 +753,11 @@ impl FnCheck<'_> {
                 } else if stmts_diverge(then_body)
                     && let Some((name, narrowed_ty)) = self.narrowed_without_none(expr, &ty)
                 {
+                    let mutable = self.is_binding_mutable(&name);
                     self.locals.push(Local {
                         name,
                         ty: narrowed_ty,
+                        mutable,
                         depth: self.depth,
                     });
                 }
@@ -602,9 +794,11 @@ impl FnCheck<'_> {
     ) -> Result<(), GraphemeError> {
         self.depth += 1;
         if let Some((name, ty)) = extra {
+            let mutable = self.is_binding_mutable(&name);
             self.locals.push(Local {
                 name,
                 ty,
+                mutable,
                 depth: self.depth,
             });
         }
@@ -942,9 +1136,11 @@ impl FnCheck<'_> {
         }
         self.depth += 1;
         for (name, extra_ty) in extras {
+            let mutable = self.is_binding_mutable(&name);
             self.locals.push(Local {
                 name,
                 ty: extra_ty,
+                mutable,
                 depth: self.depth,
             });
         }
@@ -1202,6 +1398,12 @@ impl FnCheck<'_> {
                 let mut element: Option<Type> = None;
                 for item in items {
                     let ty = self.eval(item, Use::Value)?;
+                    if self.cx.contains_ref_type(&ty.success) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[ref_escape]: list literal cannot store borrowed value of type {}",
+                            ty.render()
+                        )));
+                    }
                     element = Some(match element {
                         None => ty.success,
                         Some(current) => merge_branch_types(&current, &ty.success),
@@ -1228,6 +1430,19 @@ impl FnCheck<'_> {
                 }
                 Ok(Ty::any())
             }
+            SExpr::Move(inner) => self.eval(inner, Use::Value),
+            SExpr::Ref(inner) => {
+                let ty = self.eval(inner, Use::Value)?;
+                let ref_ty = match ty.success {
+                    Type::Ref(_) => ty.success,
+                    other => Type::Ref(Box::new(other)),
+                };
+                Ok(Ty::plain(ref_ty))
+            }
+            SExpr::MutArg(_) => Err(GraphemeError::type_error(
+                "error[invalid_mut_arg]: 'mut' argument can only be passed to a parameter declared 'mut'"
+                    .to_string(),
+            )),
             SExpr::If {
                 cond,
                 then_expr,
@@ -1368,8 +1583,44 @@ impl FnCheck<'_> {
                 )));
             };
             let expected = Type::from_type_ref(&param.type_ref);
+            if param.is_mut {
+                let SExpr::MutArg(place) = expr else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[missing_mut_arg]: '{name}' parameter '{arg_name}' is 'mut'; pass 'mut <place>' explicitly at the call site"
+                    )));
+                };
+                let Some(root_name) = place_root_name(place) else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[immutable_assign]: 'mut' argument for '{name}' parameter '{arg_name}' must be a mutable binding or field path"
+                    )));
+                };
+                if !self.is_binding_mutable(root_name) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[immutable_assign]: cannot pass immutable binding '{root_name}' as 'mut' argument to '{name}.{arg_name}'"
+                    )));
+                }
+                let ty = self.eval_expected(place, Use::Value, Some(&expected))?;
+                if !is_assignable(&ty.success, &expected) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: '{name}' parameter '{arg_name}' is {}, found {}",
+                        type_ref_label(&param.type_ref),
+                        ty.render()
+                    )));
+                }
+                continue;
+            }
+            if matches!(expr, SExpr::MutArg(_)) {
+                return Err(GraphemeError::type_error(format!(
+                    "error[invalid_mut_arg]: '{name}' parameter '{arg_name}' is not declared 'mut'"
+                )));
+            }
             let ty = self.eval_expected(expr, Use::Value, Some(&expected))?;
-            if !is_assignable(&ty.success, &expected) {
+            let ok = if let Type::Ref(inner_expected) = &expected {
+                is_assignable(&ty.success, &expected) || is_assignable(&ty.success, inner_expected)
+            } else {
+                is_assignable(&ty.success, &expected)
+            };
+            if !ok {
                 return Err(GraphemeError::type_error(format!(
                     "error[type_mismatch]: '{name}' parameter '{arg_name}' is {}, found {}",
                     type_ref_label(&param.type_ref),
@@ -1561,6 +1812,11 @@ impl FnCheck<'_> {
             ));
         };
 
+        if self.cx.contains_ref_type(&k_ty) || self.cx.contains_ref_type(&v_ty) {
+            return Err(GraphemeError::type_error(format!(
+                "error[ref_escape]: Map<{k_ty}, {v_ty}> cannot store borrowed values"
+            )));
+        }
         let map_ty = Type::Map(Box::new(k_ty), Box::new(v_ty));
         crate::types::validate_keyability(&map_ty, &|name| self.cx.unit_enums.contains(name))
             .map_err(GraphemeError::type_error)?;
@@ -1605,6 +1861,11 @@ impl FnCheck<'_> {
             ));
         };
 
+        if self.cx.contains_ref_type(&elem_ty) {
+            return Err(GraphemeError::type_error(format!(
+                "error[ref_escape]: Set<{elem_ty}> cannot store borrowed values"
+            )));
+        }
         let set_ty = Type::Set(Box::new(elem_ty));
         crate::types::validate_keyability(&set_ty, &|name| self.cx.unit_enums.contains(name))
             .map_err(GraphemeError::type_error)?;
@@ -1660,7 +1921,19 @@ impl FnCheck<'_> {
             Ok(())
         };
 
-        match &recv.success {
+        if let Type::Ref(inner) = &recv.success
+            && method == "to_owned"
+        {
+            check_arity(0)?;
+            return Ok(Ty::plain((**inner).clone()));
+        }
+
+        let target_ty = match &recv.success {
+            Type::Ref(inner) => inner.as_ref(),
+            other => other,
+        };
+
+        match target_ty {
             Type::Map(k, v) => match method {
                 "get" => {
                     check_arity(1)?;
@@ -1976,6 +2249,24 @@ impl FnCheck<'_> {
                     }
                     Ok(Ty::plain(Type::optional(Type::String)))
                 }
+                "slice_ref" => {
+                    check_arity(2)?;
+                    let st = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&st.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.slice_ref expects Int start, found {}",
+                            st.render()
+                        )));
+                    }
+                    let et = self.eval(arg_exprs[1], Use::Value)?;
+                    if !is_assignable(&et.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.slice_ref expects Int end, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Ref(Box::new(Type::String)))))
+                }
                 "starts_with_at" => {
                     check_arity(2)?;
                     let ot = self.eval(arg_exprs[0], Use::Value)?;
@@ -2124,7 +2415,11 @@ impl FnCheck<'_> {
                 ty.render()
             )));
         }
-        let Type::Named(name) = &ty.success else {
+        let target = match &ty.success {
+            Type::Ref(inner) => inner.as_ref(),
+            other => other,
+        };
+        let Type::Named(name) = target else {
             return Ok(Ty::any());
         };
         let record = self
@@ -2518,4 +2813,13 @@ fn unify_collection_elem(current: &Type, next: &Type, label: &str) -> Result<Typ
         ))),
     }
 }
+
+fn place_root_name(expr: &SExpr) -> Option<&str> {
+    match expr {
+        SExpr::Name(name) => Some(name.as_str()),
+        SExpr::Field { base, .. } => place_root_name(base),
+        _ => None,
+    }
+}
+
 
