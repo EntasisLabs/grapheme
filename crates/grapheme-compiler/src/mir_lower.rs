@@ -8,7 +8,7 @@ use grapheme_artifact::{
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Cond, SExpr, Stmt, TypeRef};
+use crate::ast::{Cond, ForBinding, ForIterable, SExpr, Stmt, TypeRef};
 use crate::hir::{HirExecutable, HirExecutableKind, HirParam, HirProgram};
 
 pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
@@ -498,6 +498,13 @@ struct CfgEnv {
     scopes: Vec<Vec<(String, u32, bool)>>,
 }
 
+struct LoopTarget {
+    header_bb: u32,
+    exit_bb: u32,
+    outer_scope_len: usize,
+    break_envs: Vec<CfgEnv>,
+}
+
 struct StmtCfgBuilder<'a> {
     def: &'a HirExecutable,
     ops: &'a HashMap<&'a str, &'a HirExecutable>,
@@ -510,6 +517,7 @@ struct StmtCfgBuilder<'a> {
     current_insts: Vec<MirInst>,
     terminated: bool,
     env: CfgEnv,
+    loop_targets: Vec<LoopTarget>,
 }
 
 impl<'a> StmtCfgBuilder<'a> {
@@ -547,6 +555,7 @@ impl<'a> StmtCfgBuilder<'a> {
                 active_borrows: HashMap::new(),
                 scopes: vec![Vec::new()],
             },
+            loop_targets: Vec::new(),
         }
     }
 
@@ -611,6 +620,12 @@ impl<'a> StmtCfgBuilder<'a> {
             if self.env.slots.get(name) == Some(slot) {
                 self.env.slots.remove(name);
             }
+        }
+    }
+
+    fn pop_scopes_to(&mut self, target_len: usize) {
+        while self.env.scopes.len() > target_len {
+            self.pop_scope();
         }
     }
 
@@ -783,7 +798,15 @@ impl<'a> StmtCfgBuilder<'a> {
                     self.lower_expr_effects(expr);
                 }
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond, max, body, ..
+            } => {
+                if let Some(m) = max {
+                    self.lower_expr_effects(m);
+                    if self.terminated {
+                        return;
+                    }
+                }
                 let header_bb = self.alloc_block();
                 let body_bb = self.alloc_block();
                 let exit_bb = self.alloc_block();
@@ -792,7 +815,7 @@ impl<'a> StmtCfgBuilder<'a> {
                 self.terminate(MirTerminator::Goto { target: header_bb });
 
                 // Loop header: evaluate condition and branch to body or exit.
-                self.start_block(header_bb, pre_env.clone());
+                self.start_block(header_bb, pre_env);
                 self.lower_expr_effects(cond);
                 let after_cond_env = self.env.clone();
                 self.terminate(MirTerminator::Branch {
@@ -800,17 +823,261 @@ impl<'a> StmtCfgBuilder<'a> {
                     else_block: exit_bb,
                 });
 
-                // Loop body: run in inner scope, clean up loop-local slots, jump back to header!
+                // Loop body: run in inner scope, clean up loop-local slots, jump back to header.
                 self.start_block(body_bb, after_cond_env.clone());
+                let outer_scope_len = self.env.scopes.len();
+                self.loop_targets.push(LoopTarget {
+                    header_bb,
+                    exit_bb,
+                    outer_scope_len,
+                    break_envs: Vec::new(),
+                });
                 self.push_scope();
                 self.lower_stmts(body);
                 if !self.terminated {
                     self.pop_scope();
                     self.terminate(MirTerminator::Goto { target: header_bb });
                 }
+                let target = self.loop_targets.pop().unwrap();
 
-                // Loop exit block: continue execution after the loop.
-                self.start_block(exit_bb, after_cond_env);
+                // Loop exit block: merge header fallthrough with any `break` paths.
+                let mut exit_env = after_cond_env;
+                for b_env in &target.break_envs {
+                    exit_env = merge_cfg_envs(&exit_env, b_env);
+                }
+                self.start_block(exit_bb, exit_env);
+            }
+            Stmt::Loop { max, body, .. } => {
+                if let Some(m) = max {
+                    self.lower_expr_effects(m);
+                    if self.terminated {
+                        return;
+                    }
+                }
+                let header_bb = self.alloc_block();
+                let body_bb = self.alloc_block();
+                let exit_bb = self.alloc_block();
+
+                let pre_env = self.env.clone();
+                self.terminate(MirTerminator::Goto { target: header_bb });
+
+                // Header: bounded `@max(n) loop` may exit via cap; unbounded `loop` always enters body.
+                self.start_block(header_bb, pre_env.clone());
+                if max.is_some() {
+                    self.terminate(MirTerminator::Branch {
+                        then_block: body_bb,
+                        else_block: exit_bb,
+                    });
+                } else {
+                    self.terminate(MirTerminator::Goto { target: body_bb });
+                }
+
+                // Loop body
+                self.start_block(body_bb, pre_env.clone());
+                let outer_scope_len = self.env.scopes.len();
+                self.loop_targets.push(LoopTarget {
+                    header_bb,
+                    exit_bb,
+                    outer_scope_len,
+                    break_envs: Vec::new(),
+                });
+                self.push_scope();
+                self.lower_stmts(body);
+                if !self.terminated {
+                    self.pop_scope();
+                    self.terminate(MirTerminator::Goto { target: header_bb });
+                }
+                let target = self.loop_targets.pop().unwrap();
+
+                if max.is_some() {
+                    let mut exit_env = pre_env;
+                    for b_env in &target.break_envs {
+                        exit_env = merge_cfg_envs(&exit_env, b_env);
+                    }
+                    self.start_block(exit_bb, exit_env);
+                } else if let Some(first) = target.break_envs.first() {
+                    let mut exit_env = first.clone();
+                    for b_env in &target.break_envs[1..] {
+                        exit_env = merge_cfg_envs(&exit_env, b_env);
+                    }
+                    self.start_block(exit_bb, exit_env);
+                } else {
+                    self.terminated = true;
+                }
+            }
+            Stmt::For {
+                binding,
+                iterable,
+                body,
+                ..
+            } => {
+                // Dedicated outer scope holding the collection iterator borrow (if any)
+                // so both normal loop exhaustion and `break` release it cleanly at `exit_bb`.
+                self.push_scope();
+                let iter_borrow_src: Option<u32> = match iterable {
+                    ForIterable::Range { start, end, .. } => {
+                        self.lower_expr_effects(start);
+                        if self.terminated {
+                            return;
+                        }
+                        self.lower_expr_effects(end);
+                        if self.terminated {
+                            return;
+                        }
+                        None
+                    }
+                    ForIterable::Collection(e) => {
+                        self.lower_expr_effects(e);
+                        if self.terminated {
+                            return;
+                        }
+                        if let Some(place) = crate::ownership::extract_place(e)
+                            && let Some(&src_slot) = self.env.slots.get(&place.root)
+                        {
+                            let iter_slot = self.alloc_slot();
+                            self.emit(MirInst::Borrow {
+                                dst: iter_slot,
+                                src: src_slot,
+                                mode: MirOwnershipMode::Read,
+                                path: place.fields,
+                            });
+                            self.env.active_borrows.insert(iter_slot, vec![src_slot]);
+                            if let Some(scope) = self.env.scopes.last_mut() {
+                                scope.push((format!("__for_iter_{iter_slot}"), iter_slot, true));
+                            }
+                            Some(src_slot)
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                let header_bb = self.alloc_block();
+                let body_bb = self.alloc_block();
+                let exit_bb = self.alloc_block();
+
+                let pre_header_env = self.env.clone();
+                self.terminate(MirTerminator::Goto { target: header_bb });
+
+                // Header: branch to body while elements remain, else exit.
+                self.start_block(header_bb, pre_header_env.clone());
+                self.terminate(MirTerminator::Branch {
+                    then_block: body_bb,
+                    else_block: exit_bb,
+                });
+
+                // Body block
+                self.start_block(body_bb, pre_header_env.clone());
+                let outer_scope_len = self.env.scopes.len();
+                self.loop_targets.push(LoopTarget {
+                    header_bb,
+                    exit_bb,
+                    outer_scope_len,
+                    break_envs: Vec::new(),
+                });
+                self.push_scope();
+                match binding {
+                    ForBinding::Single(name) => {
+                        if name != "_" {
+                            let s = self.alloc_slot();
+                            self.emit(MirInst::SlotInit { slot: s });
+                            self.env.live_owned.insert(s);
+                            self.env.slots.insert(name.clone(), s);
+                            if let Some(scope) = self.env.scopes.last_mut() {
+                                scope.push((name.clone(), s, false));
+                            }
+                        }
+                    }
+                    ForBinding::Ref(name) => {
+                        if name != "_" {
+                            let s = self.alloc_slot();
+                            if let Some(src_slot) = iter_borrow_src {
+                                self.emit(MirInst::Borrow {
+                                    dst: s,
+                                    src: src_slot,
+                                    mode: MirOwnershipMode::Read,
+                                    path: vec![],
+                                });
+                                self.env.active_borrows.insert(s, vec![src_slot]);
+                                self.env.slots.insert(name.clone(), s);
+                                if let Some(scope) = self.env.scopes.last_mut() {
+                                    scope.push((name.clone(), s, true));
+                                }
+                            } else {
+                                self.emit(MirInst::SlotInit { slot: s });
+                                self.env.live_owned.insert(s);
+                                self.env.slots.insert(name.clone(), s);
+                                if let Some(scope) = self.env.scopes.last_mut() {
+                                    scope.push((name.clone(), s, false));
+                                }
+                            }
+                        }
+                    }
+                    ForBinding::Indexed { item, index } => {
+                        for name in [item, index] {
+                            if name != "_" {
+                                let s = self.alloc_slot();
+                                self.emit(MirInst::SlotInit { slot: s });
+                                self.env.live_owned.insert(s);
+                                self.env.slots.insert(name.clone(), s);
+                                if let Some(scope) = self.env.scopes.last_mut() {
+                                    scope.push((name.clone(), s, false));
+                                }
+                            }
+                        }
+                    }
+                    ForBinding::Tuple(names) => {
+                        for name in names {
+                            if name != "_" {
+                                let s = self.alloc_slot();
+                                self.emit(MirInst::SlotInit { slot: s });
+                                self.env.live_owned.insert(s);
+                                self.env.slots.insert(name.clone(), s);
+                                if let Some(scope) = self.env.scopes.last_mut() {
+                                    scope.push((name.clone(), s, false));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.lower_stmts(body);
+                if !self.terminated {
+                    self.pop_scope();
+                    self.terminate(MirTerminator::Goto { target: header_bb });
+                }
+                let target = self.loop_targets.pop().unwrap();
+
+                let mut exit_env = pre_header_env;
+                for b_env in &target.break_envs {
+                    exit_env = merge_cfg_envs(&exit_env, b_env);
+                }
+                self.start_block(exit_bb, exit_env);
+                // Release the collection iterator borrow once after exiting the loop.
+                self.pop_scope();
+            }
+            Stmt::Break { .. } => {
+                if let Some((exit_bb, outer_scope_len)) = self
+                    .loop_targets
+                    .last()
+                    .map(|t| (t.exit_bb, t.outer_scope_len))
+                {
+                    self.pop_scopes_to(outer_scope_len);
+                    let snap = self.env.clone();
+                    if let Some(target) = self.loop_targets.last_mut() {
+                        target.break_envs.push(snap);
+                    }
+                    self.terminate(MirTerminator::Goto { target: exit_bb });
+                }
+            }
+            Stmt::Continue { .. } => {
+                if let Some((header_bb, outer_scope_len)) = self
+                    .loop_targets
+                    .last()
+                    .map(|t| (t.header_bb, t.outer_scope_len))
+                {
+                    self.pop_scopes_to(outer_scope_len);
+                    self.terminate(MirTerminator::Goto { target: header_bb });
+                }
             }
             Stmt::If {
                 cond,

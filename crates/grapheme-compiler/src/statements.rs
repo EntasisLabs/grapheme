@@ -7,8 +7,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
-    BinaryOp, Cond, EnumVariantDef, EnumVariantKind, MatchArm, MatchPattern, SExpr, ScalarKind,
-    Stmt, TypeRef, UnaryOp, Value,
+    BinaryOp, Cond, EnumVariantDef, EnumVariantKind, ForBinding, ForIterable, MatchArm,
+    MatchPattern, SExpr, ScalarKind, Stmt, TypeRef, UnaryOp, Value,
 };
 use crate::error::{GraphemeError, SpanGuard};
 use crate::hir::{HirExecutable, HirParam, HirProgram, HirStructField};
@@ -350,6 +350,7 @@ impl<'a> Check<'a> {
                 fields: self.on_fields(def),
                 locals: Vec::new(),
                 depth: 0,
+                loop_depth: 0,
             };
             fun.check_params()?;
             fun.check_stmts(&def.statements)?;
@@ -454,6 +455,30 @@ impl<'a> Check<'a> {
     }
 }
 
+#[derive(Default)]
+struct MatchCheckState {
+    seen: BTreeSet<String>,
+    seen_variants: BTreeSet<String>,
+    seen_literals: BTreeSet<String>,
+    seen_bool_true: bool,
+    seen_bool_false: bool,
+    seen_none: bool,
+    wildcard: bool,
+}
+
+fn pattern_has_bindings(pattern: &MatchPattern) -> bool {
+    match pattern {
+        MatchPattern::Wildcard
+        | MatchPattern::None
+        | MatchPattern::Literal(_)
+        | MatchPattern::VariantUnit { .. } => false,
+        MatchPattern::Type { binding, .. } => binding != "_",
+        MatchPattern::VariantTuple { bindings, .. } => bindings.iter().any(|b| b != "_"),
+        MatchPattern::VariantRecord { fields, .. } => fields.iter().any(|(_, b)| b != "_"),
+        MatchPattern::Or(alts) => alts.iter().any(pattern_has_bindings),
+    }
+}
+
 struct Local {
     name: String,
     ty: Ty,
@@ -468,6 +493,7 @@ struct FnCheck<'a> {
     fields: Vec<(String, TypeRef)>,
     locals: Vec<Local>,
     depth: usize,
+    loop_depth: usize,
 }
 
 impl FnCheck<'_> {
@@ -636,8 +662,22 @@ impl FnCheck<'_> {
                     )));
                 }
             }
-            Stmt::While { cond, body, span } => {
+            Stmt::While {
+                cond,
+                max,
+                body,
+                span,
+            } => {
                 let _guard = SpanGuard::for_pos(*span);
+                if let Some(max_expr) = max {
+                    let max_ty = self.eval(max_expr, Use::Value)?;
+                    if !is_assignable(&max_ty.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: @max(...) bound must be Int, found {}",
+                            max_ty.render()
+                        )));
+                    }
+                }
                 let cond_ty = self.eval(cond, Use::Value)?;
                 if !matches!(cond_ty.success, Type::Bool | Type::Any | Type::Json) {
                     return Err(GraphemeError::type_error(format!(
@@ -645,7 +685,156 @@ impl FnCheck<'_> {
                         cond_ty.render()
                     )));
                 }
-                self.in_block(body, None)?;
+                self.in_loop_block(body, Vec::new())?;
+            }
+            Stmt::Loop { max, body, span } => {
+                let _guard = SpanGuard::for_pos(*span);
+                if let Some(max_expr) = max {
+                    let max_ty = self.eval(max_expr, Use::Value)?;
+                    if !is_assignable(&max_ty.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: @max(...) bound must be Int, found {}",
+                            max_ty.render()
+                        )));
+                    }
+                }
+                self.in_loop_block(body, Vec::new())?;
+            }
+            Stmt::For {
+                binding,
+                iterable,
+                body,
+                span,
+            } => {
+                let _guard = SpanGuard::for_pos(*span);
+                let (elem_ty, is_range) = match iterable {
+                    ForIterable::Range { start, end, .. } => {
+                        let start_ty = self.eval(start, Use::Value)?;
+                        if !is_assignable(&start_ty.success, &Type::Int) {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[type_mismatch]: range start must be Int, found {}",
+                                start_ty.render()
+                            )));
+                        }
+                        let end_ty = self.eval(end, Use::Value)?;
+                        if !is_assignable(&end_ty.success, &Type::Int) {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[type_mismatch]: range end must be Int, found {}",
+                                end_ty.render()
+                            )));
+                        }
+                        (Type::Int, true)
+                    }
+                    ForIterable::Collection(expr) => {
+                        let iter_ty = self.eval(expr, Use::Value)?;
+                        let base = match &iter_ty.success {
+                            Type::Ref(inner) => inner.as_ref(),
+                            other => other,
+                        };
+                        let elem = match base {
+                            Type::List(inner) | Type::Set(inner) => (**inner).clone(),
+                            Type::Map(k, v) => Type::Tuple(vec![(**k).clone(), (**v).clone()]),
+                            Type::String => Type::Char,
+                            Type::Bytes => Type::Int,
+                            Type::Any | Type::Json => Type::Any,
+                            _ => {
+                                return Err(GraphemeError::type_error(format!(
+                                    "error[not_iterable]: cannot iterate over value of type {}",
+                                    iter_ty.render()
+                                )));
+                            }
+                        };
+                        (elem, false)
+                    }
+                };
+                let mut extras = Vec::new();
+                match binding {
+                    ForBinding::Single(name) => {
+                        if name != "_" {
+                            self.shadow(name)?;
+                            extras.push((name.clone(), Ty::plain(elem_ty)));
+                        }
+                    }
+                    ForBinding::Ref(name) => {
+                        if is_range {
+                            return Err(GraphemeError::type_error(
+                                "error[borrow_of_temporary]: cannot bind 'ref' element when iterating over an integer range"
+                                    .to_string(),
+                            ));
+                        }
+                        if name != "_" {
+                            self.shadow(name)?;
+                            extras.push((name.clone(), Ty::plain(Type::Ref(Box::new(elem_ty)))));
+                        }
+                    }
+                    ForBinding::Indexed { item, index } => {
+                        if item != "_" {
+                            self.shadow(item)?;
+                            extras.push((item.clone(), Ty::plain(elem_ty)));
+                        }
+                        if index != "_" {
+                            self.shadow(index)?;
+                            if item == index {
+                                return Err(GraphemeError::type_error(format!(
+                                    "error[shadow]: '{index}' is bound more than once in for loop"
+                                )));
+                            }
+                            extras.push((index.clone(), Ty::plain(Type::Int)));
+                        }
+                    }
+                    ForBinding::Tuple(names) => {
+                        let elem_types = match &elem_ty {
+                            Type::Tuple(ts) => {
+                                if names.len() != ts.len() {
+                                    return Err(GraphemeError::type_error(format!(
+                                        "error[wrong_arity]: for tuple binding has {} name(s), but element type {} has {} field(s)",
+                                        names.len(),
+                                        elem_ty,
+                                        ts.len()
+                                    )));
+                                }
+                                ts.clone()
+                            }
+                            Type::Any | Type::Json => vec![Type::Any; names.len()],
+                            _ => {
+                                return Err(GraphemeError::type_error(format!(
+                                    "error[type_mismatch]: cannot destructure tuple binding from element of type {elem_ty}"
+                                )));
+                            }
+                        };
+                        let mut seen_names = HashSet::new();
+                        for (name, ty) in names.iter().zip(elem_types) {
+                            if name != "_" {
+                                self.shadow(name)?;
+                                if !seen_names.insert(name.as_str()) {
+                                    return Err(GraphemeError::type_error(format!(
+                                        "error[shadow]: '{name}' is bound more than once in for tuple binding"
+                                    )));
+                                }
+                                extras.push((name.clone(), Ty::plain(ty)));
+                            }
+                        }
+                    }
+                }
+                self.in_loop_block(body, extras)?;
+            }
+            Stmt::Break { span } => {
+                let _guard = SpanGuard::for_pos(*span);
+                if self.loop_depth == 0 {
+                    return Err(GraphemeError::type_error(
+                        "error[invalid_loop_control]: 'break' is only valid inside a loop"
+                            .to_string(),
+                    ));
+                }
+            }
+            Stmt::Continue { span } => {
+                let _guard = SpanGuard::for_pos(*span);
+                if self.loop_depth == 0 {
+                    return Err(GraphemeError::type_error(
+                        "error[invalid_loop_control]: 'continue' is only valid inside a loop"
+                            .to_string(),
+                    ));
+                }
             }
             Stmt::Fail { name, fields, span } => {
                 let _guard = SpanGuard::for_pos(*span);
@@ -814,6 +1003,29 @@ impl FnCheck<'_> {
         result
     }
 
+    fn in_loop_block(
+        &mut self,
+        stmts: &[Stmt],
+        extras: Vec<(String, Ty)>,
+    ) -> Result<(), GraphemeError> {
+        self.depth += 1;
+        self.loop_depth += 1;
+        for (name, ty) in extras {
+            let mutable = self.is_binding_mutable(&name);
+            self.locals.push(Local {
+                name,
+                ty,
+                mutable,
+                depth: self.depth,
+            });
+        }
+        let result = self.check_stmts(stmts);
+        self.locals.retain(|local| local.depth < self.depth);
+        self.loop_depth -= 1;
+        self.depth -= 1;
+        result
+    }
+
     fn check_match(
         &mut self,
         scrutinee: &SExpr,
@@ -821,173 +1033,47 @@ impl FnCheck<'_> {
         arms: &[MatchArm],
         expression: bool,
     ) -> Result<Ty, GraphemeError> {
-        let mut seen = BTreeSet::new();
-        let mut seen_variants = BTreeSet::new();
-        let mut seen_none = false;
-        let mut wildcard = false;
+        let mut state = MatchCheckState::default();
         let scrutinee_base = match &ty.success {
             Type::Ref(inner) => inner.as_ref(),
             other => other,
         };
-        let scrutinee_enum: Option<&str> = match scrutinee_base {
-            Type::Named(name) if self.cx.enum_variants.contains_key(name) => Some(name.as_str()),
+        let scrutinee_inner = match scrutinee_base {
             Type::Optional(inner) => match inner.as_ref() {
-                Type::Ref(r) => match r.as_ref() {
-                    Type::Named(name) if self.cx.enum_variants.contains_key(name) => {
-                        Some(name.as_str())
-                    }
-                    _ => None,
-                },
-                Type::Named(name) if self.cx.enum_variants.contains_key(name) => {
-                    Some(name.as_str())
-                }
-                _ => None,
+                Type::Ref(r) => r.as_ref(),
+                other => other,
             },
+            other => other,
+        };
+        let scrutinee_enum: Option<&str> = match scrutinee_inner {
+            Type::Named(name) if self.cx.enum_variants.contains_key(name) => Some(name.as_str()),
             _ => None,
         };
+        let scrutinee_is_bool = matches!(scrutinee_inner, Type::Bool);
         for arm in arms {
-            if wildcard && !matches!(arm.pattern, MatchPattern::Wildcard) {
+            if state.wildcard && !matches!(arm.pattern, MatchPattern::Wildcard) {
                 return Err(GraphemeError::type_error(
                     "error[unreachable_arm]: match arm after '_' wildcard is unreachable"
                         .to_string(),
                 ));
             }
-            match &arm.pattern {
-                MatchPattern::Wildcard => {
-                    if wildcard {
-                        return Err(GraphemeError::type_error(
-                            "error[duplicate_type]: match has more than one '_' arm".to_string(),
-                        ));
-                    }
-                    wildcard = true;
-                }
-                MatchPattern::None => {
-                    if seen_none {
-                        return Err(GraphemeError::type_error(
-                            "error[duplicate_type]: match tests 'None' more than once".to_string(),
-                        ));
-                    }
-                    self.ensure_none_test(ty, scrutinee)?;
-                    seen_none = true;
-                }
-                MatchPattern::Type { name, binding } => {
-                    if !self.cx.errors.contains_key(name) {
-                        return Err(GraphemeError::type_error(format!(
-                            "error[unknown_type]: '{name}' is not an error type"
-                        )));
-                    }
-                    if !seen.insert(name.clone()) {
-                        return Err(GraphemeError::type_error(format!(
-                            "error[duplicate_type]: match tests '{name}' more than once"
-                        )));
-                    }
-                    self.ensure_test(ty, scrutinee, name)?;
-                    if binding != "_" {
-                        self.shadow(binding)?;
-                    }
-                }
-                MatchPattern::VariantUnit { enum_name, variant } => {
-                    let variant_def =
-                        self.validate_enum_match_arm(ty, scrutinee_enum, enum_name, variant, &mut seen_variants)?;
-                    if !matches!(variant_def.kind, EnumVariantKind::Unit) {
-                        return Err(GraphemeError::type_error(format!(
-                            "error[type_mismatch]: variant '{enum_name}::{variant}' carries a payload and cannot be matched as a unit variant"
-                        )));
-                    }
-                }
-                MatchPattern::VariantTuple {
-                    enum_name,
-                    variant,
-                    bindings,
-                } => {
-                    if bindings.len() == 1 && !self.cx.enum_variants.contains_key(enum_name) {
-                        let full = format!("{enum_name}::{variant}");
-                        if !self.cx.errors.contains_key(&full) {
-                            return Err(GraphemeError::type_error(format!(
-                                "error[unknown_type]: '{enum_name}' is not an enum and '{full}' is not an error type"
-                            )));
-                        }
-                        if !seen.insert(full.clone()) {
-                            return Err(GraphemeError::type_error(format!(
-                                "error[duplicate_type]: match tests '{full}' more than once"
-                            )));
-                        }
-                        self.ensure_test(ty, scrutinee, &full)?;
-                        if bindings[0] != "_" {
-                            self.shadow(&bindings[0])?;
-                        }
-                        continue;
-                    }
-                    let variant_def =
-                        self.validate_enum_match_arm(ty, scrutinee_enum, enum_name, variant, &mut seen_variants)?;
-                    let EnumVariantKind::Tuple(elem_types) = &variant_def.kind else {
-                        return Err(GraphemeError::type_error(format!(
-                            "error[type_mismatch]: variant '{enum_name}::{variant}' is not a tuple variant"
-                        )));
-                    };
-                    if bindings.len() != elem_types.len() {
-                        return Err(GraphemeError::type_error(format!(
-                            "error[wrong_arity]: pattern '{enum_name}::{variant}' expects {} binding(s), found {}",
-                            elem_types.len(),
-                            bindings.len()
-                        )));
-                    }
-                    let mut arm_bindings = HashSet::new();
-                    for b in bindings {
-                        if b != "_" {
-                            self.shadow(b)?;
-                            if !arm_bindings.insert(b.as_str()) {
-                                return Err(GraphemeError::type_error(format!(
-                                    "error[shadow]: '{b}' is bound more than once in pattern '{enum_name}::{variant}'"
-                                )));
-                            }
-                        }
-                    }
-                }
-                MatchPattern::VariantRecord {
-                    enum_name,
-                    variant,
-                    fields,
-                } => {
-                    let variant_def =
-                        self.validate_enum_match_arm(ty, scrutinee_enum, enum_name, variant, &mut seen_variants)?;
-                    let EnumVariantKind::Record(def_fields) = &variant_def.kind else {
-                        return Err(GraphemeError::type_error(format!(
-                            "error[type_mismatch]: variant '{enum_name}::{variant}' is not a record variant"
-                        )));
-                    };
-                    let mut seen_fields = HashSet::new();
-                    let mut arm_bindings = HashSet::new();
-                    for (field_name, binding) in fields {
-                        if !seen_fields.insert(field_name.as_str()) {
-                            return Err(GraphemeError::type_error(format!(
-                                "error[duplicate_arm]: field '{field_name}' appears more than once in pattern '{enum_name}::{variant}'"
-                            )));
-                        }
-                        if !def_fields.iter().any(|f| &f.name == field_name) {
-                            return Err(GraphemeError::type_error(format!(
-                                "error[unknown_field]: variant '{enum_name}::{variant}' has no field '{field_name}'"
-                            )));
-                        }
-                        if binding != "_" {
-                            self.shadow(binding)?;
-                            if !arm_bindings.insert(binding.as_str()) {
-                                return Err(GraphemeError::type_error(format!(
-                                    "error[shadow]: '{binding}' is bound more than once in pattern '{enum_name}::{variant}'"
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
+            self.check_match_pattern(
+                scrutinee,
+                ty,
+                scrutinee_inner,
+                scrutinee_enum,
+                &arm.pattern,
+                &mut state,
+                false,
+            )?;
         }
-        if !wildcard {
-            let rest = self.wildcard_type(ty, &seen, seen_none);
+        if !state.wildcard {
+            let rest = self.wildcard_type(ty, &state.seen, state.seen_none);
             if let Some(en) = scrutinee_enum {
                 let variants = &self.cx.enum_variants[en];
                 let missing: Vec<&str> = variants
                     .iter()
-                    .filter(|v| !seen_variants.contains(&v.name))
+                    .filter(|v| !state.seen_variants.contains(&v.name))
                     .map(|v| v.name.as_str())
                     .collect();
                 if !missing.is_empty() {
@@ -996,7 +1082,19 @@ impl FnCheck<'_> {
                         missing.join(", ")
                     )));
                 }
-                if matches!(ty.success, Type::Optional(_)) && !seen_none {
+                if matches!(scrutinee_base, Type::Optional(_)) && !state.seen_none {
+                    return Err(GraphemeError::type_error(
+                        "error[non_exhaustive]: match does not cover None".to_string(),
+                    ));
+                }
+                if !rest.errors.is_empty() {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[non_exhaustive]: match does not cover {}",
+                        rest.errors.iter().cloned().collect::<Vec<_>>().join(" | ")
+                    )));
+                }
+            } else if scrutinee_is_bool && state.seen_bool_true && state.seen_bool_false {
+                if matches!(scrutinee_base, Type::Optional(_)) && !state.seen_none {
                     return Err(GraphemeError::type_error(
                         "error[non_exhaustive]: match does not cover None".to_string(),
                     ));
@@ -1016,9 +1114,231 @@ impl FnCheck<'_> {
         }
         let mut arm_types = Vec::new();
         for arm in arms {
-            arm_types.push(self.eval_arm(scrutinee, ty, &seen, seen_none, arm, expression)?);
+            arm_types.push(self.eval_arm(
+                scrutinee,
+                ty,
+                &state.seen,
+                state.seen_none,
+                arm,
+                expression,
+            )?);
         }
         Ok(self.merge_types(&arm_types))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_match_pattern(
+        &self,
+        scrutinee: &SExpr,
+        ty: &Ty,
+        scrutinee_inner: &Type,
+        scrutinee_enum: Option<&str>,
+        pattern: &MatchPattern,
+        state: &mut MatchCheckState,
+        in_or: bool,
+    ) -> Result<(), GraphemeError> {
+        match pattern {
+            MatchPattern::Wildcard => {
+                if state.wildcard {
+                    return Err(GraphemeError::type_error(
+                        "error[duplicate_type]: match has more than one '_' arm".to_string(),
+                    ));
+                }
+                state.wildcard = true;
+            }
+            MatchPattern::None => {
+                if state.seen_none {
+                    return Err(GraphemeError::type_error(
+                        "error[duplicate_type]: match tests 'None' more than once".to_string(),
+                    ));
+                }
+                self.ensure_none_test(ty, scrutinee)?;
+                state.seen_none = true;
+            }
+            MatchPattern::Literal(val) => {
+                let (lit_ty, key) = match val {
+                    Value::Char(c) => (Type::Char, format!("char:{c:?}")),
+                    Value::String(s) => (Type::String, format!("str:{s:?}")),
+                    Value::Int(n) => (Type::Int, format!("int:{n}")),
+                    Value::Bool(b) => {
+                        if *b {
+                            state.seen_bool_true = true;
+                        } else {
+                            state.seen_bool_false = true;
+                        }
+                        (Type::Bool, format!("bool:{b}"))
+                    }
+                    other => {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[invalid_pattern]: unsupported match literal '{other:?}'"
+                        )));
+                    }
+                };
+                if !matches!(scrutinee_inner, Type::Any | Type::Json)
+                    && !is_assignable(&lit_ty, scrutinee_inner)
+                {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: cannot match {lit_ty} literal against value of type {}",
+                        ty.render()
+                    )));
+                }
+                if !state.seen_literals.insert(key) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[duplicate_arm]: literal pattern '{val:?}' is already matched in an earlier arm"
+                    )));
+                }
+            }
+            MatchPattern::Or(alts) => {
+                for alt in alts {
+                    if pattern_has_bindings(alt) {
+                        return Err(GraphemeError::type_error(
+                            "error[or_pattern_binding]: OR-patterns cannot introduce variable bindings"
+                                .to_string(),
+                        ));
+                    }
+                    self.check_match_pattern(
+                        scrutinee,
+                        ty,
+                        scrutinee_inner,
+                        scrutinee_enum,
+                        alt,
+                        state,
+                        true,
+                    )?;
+                }
+            }
+            MatchPattern::Type { name, binding } => {
+                if in_or && binding != "_" {
+                    return Err(GraphemeError::type_error(
+                        "error[or_pattern_binding]: OR-patterns cannot introduce variable bindings"
+                            .to_string(),
+                    ));
+                }
+                if !self.cx.errors.contains_key(name) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unknown_type]: '{name}' is not an error type"
+                    )));
+                }
+                if !state.seen.insert(name.clone()) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[duplicate_type]: match tests '{name}' more than once"
+                    )));
+                }
+                self.ensure_test(ty, scrutinee, name)?;
+                if binding != "_" {
+                    self.shadow(binding)?;
+                }
+            }
+            MatchPattern::VariantUnit { enum_name, variant } => {
+                let variant_def = self.validate_enum_match_arm(
+                    ty,
+                    scrutinee_enum,
+                    enum_name,
+                    variant,
+                    &mut state.seen_variants,
+                )?;
+                if !matches!(variant_def.kind, EnumVariantKind::Unit) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: variant '{enum_name}::{variant}' carries a payload and cannot be matched as a unit variant"
+                    )));
+                }
+            }
+            MatchPattern::VariantTuple {
+                enum_name,
+                variant,
+                bindings,
+            } => {
+                if bindings.len() == 1 && !self.cx.enum_variants.contains_key(enum_name) {
+                    let full = format!("{enum_name}::{variant}");
+                    if !self.cx.errors.contains_key(&full) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[unknown_type]: '{enum_name}' is not an enum and '{full}' is not an error type"
+                        )));
+                    }
+                    if !state.seen.insert(full.clone()) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[duplicate_type]: match tests '{full}' more than once"
+                        )));
+                    }
+                    self.ensure_test(ty, scrutinee, &full)?;
+                    if bindings[0] != "_" {
+                        self.shadow(&bindings[0])?;
+                    }
+                    return Ok(());
+                }
+                let variant_def = self.validate_enum_match_arm(
+                    ty,
+                    scrutinee_enum,
+                    enum_name,
+                    variant,
+                    &mut state.seen_variants,
+                )?;
+                let EnumVariantKind::Tuple(elem_types) = &variant_def.kind else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: variant '{enum_name}::{variant}' is not a tuple variant"
+                    )));
+                };
+                if bindings.len() != elem_types.len() {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[wrong_arity]: pattern '{enum_name}::{variant}' expects {} binding(s), found {}",
+                        elem_types.len(),
+                        bindings.len()
+                    )));
+                }
+                let mut arm_bindings = HashSet::new();
+                for b in bindings {
+                    if b != "_" {
+                        self.shadow(b)?;
+                        if !arm_bindings.insert(b.as_str()) {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[shadow]: '{b}' is bound more than once in pattern '{enum_name}::{variant}'"
+                            )));
+                        }
+                    }
+                }
+            }
+            MatchPattern::VariantRecord {
+                enum_name,
+                variant,
+                fields,
+            } => {
+                let variant_def = self.validate_enum_match_arm(
+                    ty,
+                    scrutinee_enum,
+                    enum_name,
+                    variant,
+                    &mut state.seen_variants,
+                )?;
+                let EnumVariantKind::Record(def_fields) = &variant_def.kind else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: variant '{enum_name}::{variant}' is not a record variant"
+                    )));
+                };
+                let mut seen_fields = HashSet::new();
+                let mut arm_bindings = HashSet::new();
+                for (field_name, binding) in fields {
+                    if !seen_fields.insert(field_name.as_str()) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[duplicate_arm]: field '{field_name}' appears more than once in pattern '{enum_name}::{variant}'"
+                        )));
+                    }
+                    if !def_fields.iter().any(|f| &f.name == field_name) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[unknown_field]: variant '{enum_name}::{variant}' has no field '{field_name}'"
+                        )));
+                    }
+                    if binding != "_" {
+                        self.shadow(binding)?;
+                        if !arm_bindings.insert(binding.as_str()) {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[shadow]: '{binding}' is bound more than once in pattern '{enum_name}::{variant}'"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_enum_match_arm<'b>(
@@ -1096,6 +1416,7 @@ impl FnCheck<'_> {
                     extras.push((name.clone(), Ty::plain(Type::None)));
                 }
             }
+            MatchPattern::Literal(_) | MatchPattern::Or(_) => {}
             MatchPattern::Type { name, binding } => {
                 if binding != "_" {
                     extras.push((binding.clone(), Ty::error_value(name)));
@@ -2311,6 +2632,24 @@ impl FnCheck<'_> {
                     }
                     Ok(Ty::plain(Type::optional(Type::String)))
                 }
+                "slice_chars" => {
+                    check_arity(2)?;
+                    let st = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&st.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.slice_chars expects Int start, found {}",
+                            st.render()
+                        )));
+                    }
+                    let et = self.eval(arg_exprs[1], Use::Value)?;
+                    if !is_assignable(&et.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.slice_chars expects Int end, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::String))
+                }
                 "slice_ref" => {
                     check_arity(2)?;
                     let st = self.eval(arg_exprs[0], Use::Value)?;
@@ -2610,7 +2949,10 @@ impl FnCheck<'_> {
 fn stmts_diverge(stmts: &[Stmt]) -> bool {
     for stmt in stmts {
         match stmt {
-            Stmt::Return { .. } | Stmt::Fail { .. } => return true,
+            Stmt::Return { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => return true,
             Stmt::If {
                 then_body,
                 else_body: Some(else_body),

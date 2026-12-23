@@ -3306,6 +3306,10 @@ fn parse_stmt(pair: Pair<Rule>) -> Result<Stmt, GraphemeError> {
         Rule::let_stmt => parse_let_stmt(inner, span),
         Rule::assign_stmt => parse_assign_stmt(inner, span),
         Rule::while_stmt => parse_while_stmt(inner, span),
+        Rule::loop_stmt => parse_loop_stmt(inner, span),
+        Rule::for_stmt => parse_for_stmt(inner, span),
+        Rule::break_stmt => Ok(Stmt::Break { span }),
+        Rule::continue_stmt => Ok(Stmt::Continue { span }),
         Rule::fail_stmt => parse_fail_stmt(inner, span),
         Rule::if_stmt => parse_if_stmt(inner, span),
         Rule::match_stmt => parse_match_stmt(inner, span),
@@ -3410,11 +3414,21 @@ fn parse_assign_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, Grapheme
     })
 }
 
+fn parse_loop_max(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    let expr = pair
+        .into_inner()
+        .find(|p| p.as_rule() == Rule::stmt_expr)
+        .ok_or_else(|| GraphemeError::parse_error("@max(...) is missing an expression"))?;
+    parse_stmt_expr(expr)
+}
+
 fn parse_while_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut max = None;
     let mut cond = None;
     let mut body = Vec::new();
     for child in pair.into_inner() {
         match child.as_rule() {
+            Rule::loop_max => max = Some(parse_loop_max(child)?),
             Rule::stmt_expr => cond = Some(parse_stmt_expr(child)?),
             Rule::stmt_block => body = parse_stmt_block(child)?,
             _ => {}
@@ -3422,6 +3436,109 @@ fn parse_while_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeE
     }
     Ok(Stmt::While {
         cond: cond.ok_or_else(|| GraphemeError::parse_error("while is missing a condition"))?,
+        max,
+        body,
+        span,
+    })
+}
+
+fn parse_loop_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut max = None;
+    let mut body = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::loop_max => max = Some(parse_loop_max(child)?),
+            Rule::stmt_block => body = parse_stmt_block(child)?,
+            _ => {}
+        }
+    }
+    Ok(Stmt::Loop { max, body, span })
+}
+
+fn parse_for_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeError> {
+    let mut binding = None;
+    let mut iterable = None;
+    let mut body = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::for_stmt_binding => {
+                let inner = child
+                    .into_inner()
+                    .next()
+                    .ok_or_else(|| GraphemeError::parse_error("for is missing a binding"))?;
+                binding = Some(match inner.as_rule() {
+                    Rule::for_ref_binding => {
+                        let name = inner
+                            .into_inner()
+                            .find(|p| p.as_rule() == Rule::ident)
+                            .unwrap()
+                            .as_str()
+                            .to_string();
+                        ForBinding::Ref(name)
+                    }
+                    Rule::for_tuple_binding => {
+                        let names = inner
+                            .into_inner()
+                            .filter(|p| p.as_rule() == Rule::ident)
+                            .map(|p| p.as_str().to_string())
+                            .collect();
+                        ForBinding::Tuple(names)
+                    }
+                    Rule::for_indexed_binding => {
+                        let mut idents = inner
+                            .into_inner()
+                            .filter(|p| p.as_rule() == Rule::ident)
+                            .map(|p| p.as_str().to_string());
+                        let item = idents.next().unwrap();
+                        let index = idents.next().unwrap();
+                        ForBinding::Indexed { item, index }
+                    }
+                    Rule::ident => ForBinding::Single(inner.as_str().to_string()),
+                    other => return Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+                });
+            }
+            Rule::for_iterable => {
+                let inner = child
+                    .into_inner()
+                    .next()
+                    .ok_or_else(|| GraphemeError::parse_error("for is missing an iterable"))?;
+                iterable = Some(match inner.as_rule() {
+                    Rule::for_range_inclusive => {
+                        let mut exprs = inner
+                            .into_inner()
+                            .filter(|p| p.as_rule() == Rule::stmt_expr);
+                        let start = parse_stmt_expr(exprs.next().unwrap())?;
+                        let end = parse_stmt_expr(exprs.next().unwrap())?;
+                        ForIterable::Range {
+                            start,
+                            end,
+                            inclusive: true,
+                        }
+                    }
+                    Rule::for_range_exclusive => {
+                        let mut exprs = inner
+                            .into_inner()
+                            .filter(|p| p.as_rule() == Rule::stmt_expr);
+                        let start = parse_stmt_expr(exprs.next().unwrap())?;
+                        let end = parse_stmt_expr(exprs.next().unwrap())?;
+                        ForIterable::Range {
+                            start,
+                            end,
+                            inclusive: false,
+                        }
+                    }
+                    Rule::stmt_expr => ForIterable::Collection(parse_stmt_expr(inner)?),
+                    other => return Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+                });
+            }
+            Rule::stmt_block => body = parse_stmt_block(child)?,
+            _ => {}
+        }
+    }
+    Ok(Stmt::For {
+        binding: binding.ok_or_else(|| GraphemeError::parse_error("for is missing a binding"))?,
+        iterable: iterable
+            .ok_or_else(|| GraphemeError::parse_error("for is missing an iterable"))?,
         body,
         span,
     })
@@ -3572,12 +3689,46 @@ fn parse_variant_path_pair(pair: Pair<Rule>) -> Result<(String, String), Graphem
 }
 
 fn parse_match_pattern(pair: Pair<Rule>) -> Result<MatchPattern, GraphemeError> {
+    let mut alternatives = Vec::new();
+    for child in pair.into_inner() {
+        if child.as_rule() == Rule::match_single_pattern {
+            alternatives.push(parse_match_single_pattern(child)?);
+        }
+    }
+    match alternatives.len() {
+        0 => Ok(MatchPattern::Wildcard),
+        1 => Ok(alternatives.pop().unwrap()),
+        _ => Ok(MatchPattern::Or(alternatives)),
+    }
+}
+
+fn parse_match_literal(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
+    let inner = pair
+        .into_inner()
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("empty match literal".to_string()))?;
+    match inner.as_rule() {
+        Rule::char_lit => Ok(Value::Char(parse_char_lit(inner)?)),
+        Rule::string_lit => Ok(Value::String(parse_string_lit(inner))),
+        Rule::int_lit => {
+            let n = inner.as_str().parse::<i64>().map_err(|_| {
+                GraphemeError::parse_error(format!("invalid integer literal '{}'", inner.as_str()))
+            })?;
+            Ok(Value::Int(n))
+        }
+        Rule::match_bool_lit => Ok(Value::Bool(inner.as_str() == "true")),
+        other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_match_single_pattern(pair: Pair<Rule>) -> Result<MatchPattern, GraphemeError> {
     let mut ty = None;
     let mut binding = None;
     for child in pair.into_inner() {
         match child.as_rule() {
             Rule::match_wildcard => return Ok(MatchPattern::Wildcard),
             Rule::none_lit => return Ok(MatchPattern::None),
+            Rule::match_literal => return Ok(MatchPattern::Literal(parse_match_literal(child)?)),
             Rule::match_variant_unit => {
                 let (enum_name, variant) =
                     parse_variant_path_pair(child.into_inner().next().unwrap())?;
@@ -3623,7 +3774,8 @@ fn parse_match_pattern(pair: Pair<Rule>) -> Result<MatchPattern, GraphemeError> 
         (None, None) => Ok(MatchPattern::Wildcard),
         (Some(name), Some(binding)) => Ok(MatchPattern::Type { name, binding }),
         _ => Err(GraphemeError::parse_error(
-            "match pattern must be '_', 'None', Enum::Variant(...), or Type(name)".to_string(),
+            "match pattern must be '_', 'None', a literal, Enum::Variant(...), or Type(name)"
+                .to_string(),
         )),
     }
 }

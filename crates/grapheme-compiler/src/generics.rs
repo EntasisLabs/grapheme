@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::ast::{
-    BinaryOp, Cond, Definition, EnumVariantDef, EnumVariantKind, MatchArm, MatchPattern, Program,
-    SExpr, ScalarKind, Stmt, StructFieldDef, TestDef, TestExpr, TestRunCall, TestStmt, TypeBound,
-    TypeParam, TypeRef, UnaryOp, Value,
+    BinaryOp, Cond, Definition, EnumVariantDef, EnumVariantKind, ForBinding, ForIterable, MatchArm,
+    MatchPattern, Program, SExpr, ScalarKind, Stmt, StructFieldDef, TestDef, TestExpr, TestRunCall,
+    TestStmt, TypeBound, TypeParam, TypeRef, UnaryOp, Value,
 };
 use crate::error::GraphemeError;
 use crate::hir::{HirEnumDef, HirExecutable, HirProgram, HirStructDef, HirStructField};
@@ -324,10 +324,32 @@ fn reject_generic_in_stmts(stmts: &[Stmt]) -> Result<(), GraphemeError> {
                     reject_generic_in_sexpr(e)?;
                 }
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond, max, body, ..
+            } => {
+                if let Some(m) = max {
+                    reject_generic_in_sexpr(m)?;
+                }
                 reject_generic_in_sexpr(cond)?;
                 reject_generic_in_stmts(body)?;
             }
+            Stmt::Loop { max, body, .. } => {
+                if let Some(m) = max {
+                    reject_generic_in_sexpr(m)?;
+                }
+                reject_generic_in_stmts(body)?;
+            }
+            Stmt::For { iterable, body, .. } => {
+                match iterable {
+                    ForIterable::Collection(e) => reject_generic_in_sexpr(e)?,
+                    ForIterable::Range { start, end, .. } => {
+                        reject_generic_in_sexpr(start)?;
+                        reject_generic_in_sexpr(end)?;
+                    }
+                }
+                reject_generic_in_stmts(body)?;
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::If {
                 cond,
                 then_body,
@@ -820,11 +842,45 @@ impl<'a> Monomorphizer<'a> {
                         self.check_sexpr_bounds(e, env, scope, fn_name)?;
                     }
                 }
-                Stmt::While { cond, body, .. } => {
+                Stmt::While {
+                    cond, max, body, ..
+                } => {
+                    if let Some(m) = max {
+                        self.check_sexpr_bounds(m, env, scope, fn_name)?;
+                    }
                     self.check_sexpr_bounds(cond, env, scope, fn_name)?;
                     let mut inner = env.clone();
                     self.check_stmts_bounds(body, &mut inner, scope, fn_name)?;
                 }
+                Stmt::Loop { max, body, .. } => {
+                    if let Some(m) = max {
+                        self.check_sexpr_bounds(m, env, scope, fn_name)?;
+                    }
+                    let mut inner = env.clone();
+                    self.check_stmts_bounds(body, &mut inner, scope, fn_name)?;
+                }
+                Stmt::For {
+                    binding,
+                    iterable,
+                    body,
+                    ..
+                } => {
+                    let elem_ty = match iterable {
+                        ForIterable::Collection(e) => {
+                            let iter_ty = self.check_sexpr_bounds(e, env, scope, fn_name)?;
+                            for_element_type(&iter_ty)
+                        }
+                        ForIterable::Range { start, end, .. } => {
+                            self.check_sexpr_bounds(start, env, scope, fn_name)?;
+                            self.check_sexpr_bounds(end, env, scope, fn_name)?;
+                            TypeRef::Scalar(ScalarKind::Int)
+                        }
+                    };
+                    let mut inner = env.clone();
+                    bind_for_vars(binding, &elem_ty, &mut inner);
+                    self.check_stmts_bounds(body, &mut inner, scope, fn_name)?;
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
                 Stmt::If {
                     cond,
                     then_body,
@@ -1820,11 +1876,45 @@ impl<'a> Monomorphizer<'a> {
                         self.monomorphize_sexpr(e, env, ret_ty, depth)?;
                     }
                 }
-                Stmt::While { cond, body, .. } => {
+                Stmt::While {
+                    cond, max, body, ..
+                } => {
+                    if let Some(m) = max {
+                        self.monomorphize_sexpr(m, env, None, depth)?;
+                    }
                     self.monomorphize_sexpr(cond, env, None, depth)?;
                     let mut inner = env.clone();
                     self.monomorphize_stmts(body, &mut inner, ret_ty, depth)?;
                 }
+                Stmt::Loop { max, body, .. } => {
+                    if let Some(m) = max {
+                        self.monomorphize_sexpr(m, env, None, depth)?;
+                    }
+                    let mut inner = env.clone();
+                    self.monomorphize_stmts(body, &mut inner, ret_ty, depth)?;
+                }
+                Stmt::For {
+                    binding,
+                    iterable,
+                    body,
+                    ..
+                } => {
+                    let elem_ty = match iterable {
+                        ForIterable::Collection(e) => {
+                            let iter_ty = self.monomorphize_sexpr(e, env, None, depth)?;
+                            for_element_type(&iter_ty)
+                        }
+                        ForIterable::Range { start, end, .. } => {
+                            self.monomorphize_sexpr(start, env, None, depth)?;
+                            self.monomorphize_sexpr(end, env, None, depth)?;
+                            TypeRef::Scalar(ScalarKind::Int)
+                        }
+                    };
+                    let mut inner = env.clone();
+                    bind_for_vars(binding, &elem_ty, &mut inner);
+                    self.monomorphize_stmts(body, &mut inner, ret_ty, depth)?;
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {}
                 Stmt::If {
                     cond,
                     then_body,
@@ -1900,16 +1990,7 @@ impl<'a> Monomorphizer<'a> {
             if let (Some(concrete_enum), Some(base_enum)) =
                 (scr_enum_name, scr_generic_base.as_deref())
             {
-                match &mut arm.pattern {
-                    MatchPattern::VariantUnit { enum_name, .. }
-                    | MatchPattern::VariantTuple { enum_name, .. }
-                    | MatchPattern::VariantRecord { enum_name, .. }
-                        if enum_name == base_enum =>
-                    {
-                        *enum_name = concrete_enum.to_string();
-                    }
-                    _ => {}
-                }
+                rewrite_pattern_enum_name(&mut arm.pattern, base_enum, concrete_enum);
             }
 
             let mut arm_env = env.clone();
@@ -3324,7 +3405,8 @@ fn is_builtin_method(recv: &TypeRef, method: &str) -> bool {
         TypeRef::Scalar(ScalarKind::String) => matches!(
             method,
             "len" | "len_bytes" | "byte_at" | "char_at" | "char_at_byte" | "next_char_offset"
-                | "slice_bytes" | "slice_ref" | "to_bytes" | "to_string" | "is_empty"
+                | "slice_bytes" | "slice_chars" | "slice_ref" | "to_bytes" | "to_string"
+                | "is_empty"
         ),
         TypeRef::Scalar(ScalarKind::Bytes) => matches!(
             method,
@@ -3381,7 +3463,7 @@ fn infer_method_return_type(recv: &TypeRef, method: &str, _args: &[TypeRef]) -> 
         TypeRef::Scalar(ScalarKind::String) => match method {
             "len" | "len_bytes" => TypeRef::Scalar(ScalarKind::Int),
             "is_empty" => TypeRef::Scalar(ScalarKind::Bool),
-            "to_string" => TypeRef::Scalar(ScalarKind::String),
+            "to_string" | "slice_chars" => TypeRef::Scalar(ScalarKind::String),
             "to_bytes" => TypeRef::Scalar(ScalarKind::Bytes),
             "slice_ref" => TypeRef::Optional(Box::new(TypeRef::Ref(Box::new(TypeRef::Scalar(
                 ScalarKind::String,
@@ -3411,6 +3493,76 @@ fn infer_method_return_type(recv: &TypeRef, method: &str, _args: &[TypeRef]) -> 
     }
 }
 
+fn for_element_type(iter_ty: &TypeRef) -> TypeRef {
+    let base = match iter_ty {
+        TypeRef::Ref(inner) => inner.as_ref(),
+        other => other,
+    };
+    match base {
+        TypeRef::List(inner) | TypeRef::Set(inner) => (**inner).clone(),
+        TypeRef::Map(k, v) => TypeRef::Tuple(vec![(**k).clone(), (**v).clone()]),
+        TypeRef::Scalar(ScalarKind::String) => TypeRef::Scalar(ScalarKind::Char),
+        TypeRef::Scalar(ScalarKind::Bytes) => TypeRef::Scalar(ScalarKind::Int),
+        _ => TypeRef::Scalar(ScalarKind::Any),
+    }
+}
+
+fn bind_for_vars(binding: &ForBinding, elem_ty: &TypeRef, env: &mut HashMap<String, TypeRef>) {
+    match binding {
+        ForBinding::Single(name) => {
+            if name != "_" {
+                env.insert(name.clone(), elem_ty.clone());
+            }
+        }
+        ForBinding::Ref(name) => {
+            if name != "_" {
+                env.insert(name.clone(), TypeRef::Ref(Box::new(elem_ty.clone())));
+            }
+        }
+        ForBinding::Indexed { item, index } => {
+            if item != "_" {
+                env.insert(item.clone(), elem_ty.clone());
+            }
+            if index != "_" {
+                env.insert(index.clone(), TypeRef::Scalar(ScalarKind::Int));
+            }
+        }
+        ForBinding::Tuple(names) => {
+            if let TypeRef::Tuple(ts) = elem_ty {
+                for (name, ty) in names.iter().zip(ts.iter()) {
+                    if name != "_" {
+                        env.insert(name.clone(), ty.clone());
+                    }
+                }
+            } else {
+                for name in names {
+                    if name != "_" {
+                        env.insert(name.clone(), TypeRef::Scalar(ScalarKind::Any));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rewrite_pattern_enum_name(pattern: &mut MatchPattern, base_enum: &str, concrete_enum: &str) {
+    match pattern {
+        MatchPattern::VariantUnit { enum_name, .. }
+        | MatchPattern::VariantTuple { enum_name, .. }
+        | MatchPattern::VariantRecord { enum_name, .. }
+            if enum_name == base_enum =>
+        {
+            *enum_name = concrete_enum.to_string();
+        }
+        MatchPattern::Or(alts) => {
+            for alt in alts {
+                rewrite_pattern_enum_name(alt, base_enum, concrete_enum);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Recursively substitute type parameters across all `TypeRef`s inside a statement list.
 pub(crate) fn subst_stmts(stmts: &mut [Stmt], subst: &HashMap<String, TypeRef>) {
     for stmt in stmts {
@@ -3427,10 +3579,32 @@ pub(crate) fn subst_stmts(stmts: &mut [Stmt], subst: &HashMap<String, TypeRef>) 
                     subst_sexpr(e, subst);
                 }
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond, max, body, ..
+            } => {
+                if let Some(m) = max {
+                    subst_sexpr(m, subst);
+                }
                 subst_sexpr(cond, subst);
                 subst_stmts(body, subst);
             }
+            Stmt::Loop { max, body, .. } => {
+                if let Some(m) = max {
+                    subst_sexpr(m, subst);
+                }
+                subst_stmts(body, subst);
+            }
+            Stmt::For { iterable, body, .. } => {
+                match iterable {
+                    ForIterable::Collection(e) => subst_sexpr(e, subst),
+                    ForIterable::Range { start, end, .. } => {
+                        subst_sexpr(start, subst);
+                        subst_sexpr(end, subst);
+                    }
+                }
+                subst_stmts(body, subst);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::If {
                 cond,
                 then_body,

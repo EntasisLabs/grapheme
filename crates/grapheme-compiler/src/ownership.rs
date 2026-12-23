@@ -12,7 +12,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::ast::{Cond, MatchArm, MatchPattern, SExpr, Stmt, TypeRef};
+use crate::ast::{
+    Cond, ForBinding, ForIterable, MatchArm, MatchPattern, SExpr, Stmt, TypeRef,
+};
 use crate::error::{GraphemeError, SpanGuard};
 use crate::hir::{HirExecutable, HirProgram};
 
@@ -300,12 +302,19 @@ impl FlowState {
 
 // ── Checker ───────────────────────────────────────────────────
 
+struct LoopFlow {
+    loop_depth: usize,
+    break_flows: Vec<FlowState>,
+    continue_flows: Vec<FlowState>,
+}
+
 struct OwnershipChecker<'a> {
     def: &'a HirExecutable,
     ops: &'a HashMap<&'a str, &'a HirExecutable>,
     borrowed_fields: &'a HashSet<&'a str>,
     flow: FlowState,
     depth: usize,
+    loop_frames: Vec<LoopFlow>,
 }
 
 impl<'a> OwnershipChecker<'a> {
@@ -335,6 +344,7 @@ impl<'a> OwnershipChecker<'a> {
             borrowed_fields,
             flow,
             depth: 1,
+            loop_frames: Vec::new(),
         }
     }
 
@@ -442,33 +452,214 @@ impl<'a> OwnershipChecker<'a> {
                     }
                 }
             }
-            Stmt::While { cond, body, span } => {
+            Stmt::While {
+                cond,
+                max,
+                body,
+                span,
+            } => {
                 let _guard = SpanGuard::for_pos(*span);
+                if let Some(max_expr) = max {
+                    self.eval_expr(max_expr)?;
+                }
                 self.eval_expr(cond)?;
                 let pre_states = self.flow.states.clone();
                 let pre_flow = self.flow.clone();
 
                 let loop_depth = self.depth + 1;
                 self.depth = loop_depth;
+                self.loop_frames.push(LoopFlow {
+                    loop_depth,
+                    break_flows: Vec::new(),
+                    continue_flows: Vec::new(),
+                });
                 let res = self.check_stmts(body);
                 self.flow.exit_depth(loop_depth);
                 self.depth -= 1;
+                let frame = self.loop_frames.pop().unwrap();
                 res?;
 
-                // Verify no outer Owned binding was moved without definite re-init across the back-edge.
-                for (name, pre_state) in &pre_states {
-                    if *pre_state == BindingState::Owned
-                        && let Some(&post_state) = self.flow.states.get(name)
-                        && post_state != BindingState::Owned
-                    {
-                        return Err(GraphemeError::type_error(format!(
-                            "error[move_in_loop]: binding '{name}' is moved inside a 'while' loop body without definite re-initialization"
-                        )));
+                let body_diverges = stmts_diverge(body);
+                if !body_diverges {
+                    check_loop_backedge_moves(&pre_states, &self.flow, "while")?;
+                }
+                for cont_flow in &frame.continue_flows {
+                    check_loop_backedge_moves(&pre_states, cont_flow, "while")?;
+                }
+
+                // Loop may run 0 or more times: join pre-loop, fallthrough (if any), and break flows.
+                let mut post = pre_flow;
+                if !body_diverges {
+                    post = FlowState::join(&post, &self.flow);
+                }
+                for brk in &frame.break_flows {
+                    post = FlowState::join(&post, brk);
+                }
+                self.flow = post;
+            }
+            Stmt::Loop { max, body, span } => {
+                let _guard = SpanGuard::for_pos(*span);
+                if let Some(max_expr) = max {
+                    self.eval_expr(max_expr)?;
+                }
+                let pre_states = self.flow.states.clone();
+                let pre_flow = self.flow.clone();
+
+                let loop_depth = self.depth + 1;
+                self.depth = loop_depth;
+                self.loop_frames.push(LoopFlow {
+                    loop_depth,
+                    break_flows: Vec::new(),
+                    continue_flows: Vec::new(),
+                });
+                let res = self.check_stmts(body);
+                self.flow.exit_depth(loop_depth);
+                self.depth -= 1;
+                let frame = self.loop_frames.pop().unwrap();
+                res?;
+
+                let body_diverges = stmts_diverge(body);
+                if !body_diverges {
+                    check_loop_backedge_moves(&pre_states, &self.flow, "loop")?;
+                }
+                for cont_flow in &frame.continue_flows {
+                    check_loop_backedge_moves(&pre_states, cont_flow, "loop")?;
+                }
+
+                if max.is_some() {
+                    let mut post = pre_flow;
+                    if !body_diverges {
+                        post = FlowState::join(&post, &self.flow);
+                    }
+                    for brk in &frame.break_flows {
+                        post = FlowState::join(&post, brk);
+                    }
+                    self.flow = post;
+                } else if let Some(first) = frame.break_flows.first() {
+                    let mut post = first.clone();
+                    for brk in &frame.break_flows[1..] {
+                        post = FlowState::join(&post, brk);
+                    }
+                    self.flow = post;
+                } else {
+                    self.flow = pre_flow;
+                }
+            }
+            Stmt::For {
+                binding,
+                iterable,
+                body,
+                span,
+            } => {
+                let _guard = SpanGuard::for_pos(*span);
+                let iter_edges: Vec<BorrowEdge> = match iterable {
+                    ForIterable::Range { start, end, .. } => {
+                        self.eval_expr(start)?;
+                        self.eval_expr(end)?;
+                        Vec::new()
+                    }
+                    ForIterable::Collection(expr) => {
+                        let mut edges = self.eval_expr(expr)?;
+                        if let Some(place) = extract_place(expr) {
+                            let edge = BorrowEdge {
+                                target: BorrowTarget::Place(place),
+                                mode: BorrowMode::Read,
+                            };
+                            if !edges.contains(&edge) {
+                                edges.push(edge);
+                            }
+                        }
+                        edges
+                    }
+                };
+
+                let pre_states = self.flow.states.clone();
+                let pre_flow = self.flow.clone();
+
+                let loop_depth = self.depth + 1;
+                self.depth = loop_depth;
+                if !iter_edges.is_empty() {
+                    let holder = format!("__for_iter_{loop_depth}");
+                    self.flow.depths.insert(holder.clone(), loop_depth);
+                    self.flow.edges.insert(holder, iter_edges.clone());
+                }
+                match binding {
+                    ForBinding::Single(name) => {
+                        if name != "_" {
+                            self.flow.states.insert(name.clone(), BindingState::Owned);
+                            self.flow.depths.insert(name.clone(), loop_depth);
+                        }
+                    }
+                    ForBinding::Ref(name) => {
+                        if name != "_" {
+                            self.flow.states.insert(name.clone(), BindingState::Owned);
+                            self.flow.depths.insert(name.clone(), loop_depth);
+                            if !iter_edges.is_empty() {
+                                self.flow.edges.insert(name.clone(), iter_edges);
+                            }
+                        }
+                    }
+                    ForBinding::Indexed { item, index } => {
+                        for name in [item, index] {
+                            if name != "_" {
+                                self.flow.states.insert(name.clone(), BindingState::Owned);
+                                self.flow.depths.insert(name.clone(), loop_depth);
+                            }
+                        }
+                    }
+                    ForBinding::Tuple(names) => {
+                        for name in names {
+                            if name != "_" {
+                                self.flow.states.insert(name.clone(), BindingState::Owned);
+                                self.flow.depths.insert(name.clone(), loop_depth);
+                            }
+                        }
                     }
                 }
 
-                // Loop may run 0 or more times: join pre-loop and post-body states.
-                self.flow = FlowState::join(&pre_flow, &self.flow);
+                self.loop_frames.push(LoopFlow {
+                    loop_depth,
+                    break_flows: Vec::new(),
+                    continue_flows: Vec::new(),
+                });
+                let res = self.check_stmts(body);
+                self.flow.exit_depth(loop_depth);
+                self.depth -= 1;
+                let frame = self.loop_frames.pop().unwrap();
+                res?;
+
+                let body_diverges = stmts_diverge(body);
+                if !body_diverges {
+                    check_loop_backedge_moves(&pre_states, &self.flow, "for")?;
+                }
+                for cont_flow in &frame.continue_flows {
+                    check_loop_backedge_moves(&pre_states, cont_flow, "for")?;
+                }
+
+                let mut post = pre_flow;
+                if !body_diverges {
+                    post = FlowState::join(&post, &self.flow);
+                }
+                for brk in &frame.break_flows {
+                    post = FlowState::join(&post, brk);
+                }
+                self.flow = post;
+            }
+            Stmt::Break { span } => {
+                let _guard = SpanGuard::for_pos(*span);
+                if let Some(frame) = self.loop_frames.last_mut() {
+                    let mut snap = self.flow.clone();
+                    snap.exit_depth(frame.loop_depth);
+                    frame.break_flows.push(snap);
+                }
+            }
+            Stmt::Continue { span } => {
+                let _guard = SpanGuard::for_pos(*span);
+                if let Some(frame) = self.loop_frames.last_mut() {
+                    let mut snap = self.flow.clone();
+                    snap.exit_depth(frame.loop_depth);
+                    frame.continue_flows.push(snap);
+                }
             }
             Stmt::If {
                 cond,
@@ -1049,11 +1240,31 @@ pub(crate) fn extract_place(expr: &SExpr) -> Option<Place> {
     }
 }
 
+fn check_loop_backedge_moves(
+    pre_states: &BTreeMap<String, BindingState>,
+    flow: &FlowState,
+    kind: &str,
+) -> Result<(), GraphemeError> {
+    for (name, pre_state) in pre_states {
+        if *pre_state == BindingState::Owned
+            && let Some(&post_state) = flow.states.get(name)
+            && post_state != BindingState::Owned
+        {
+            return Err(GraphemeError::type_error(format!(
+                "error[move_in_loop]: binding '{name}' is moved inside a '{kind}' loop body without definite re-initialization"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn pattern_bindings(pat: &MatchPattern) -> Vec<String> {
     match pat {
-        MatchPattern::Wildcard | MatchPattern::None | MatchPattern::VariantUnit { .. } => {
-            Vec::new()
-        }
+        MatchPattern::Wildcard
+        | MatchPattern::None
+        | MatchPattern::Literal(_)
+        | MatchPattern::Or(_)
+        | MatchPattern::VariantUnit { .. } => Vec::new(),
         MatchPattern::Type { binding, .. } => {
             if binding == "_" {
                 Vec::new()
@@ -1077,7 +1288,10 @@ fn pattern_bindings(pat: &MatchPattern) -> Vec<String> {
 fn stmts_diverge(stmts: &[Stmt]) -> bool {
     for stmt in stmts {
         match stmt {
-            Stmt::Return { .. } | Stmt::Fail { .. } => return true,
+            Stmt::Return { .. }
+            | Stmt::Fail { .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => return true,
             Stmt::If {
                 then_body,
                 else_body: Some(else_body),
@@ -1098,12 +1312,38 @@ fn collect_stmt_refs(stmt: &Stmt, out: &mut HashSet<String>) {
             out.insert(target.clone());
             collect_expr_refs(expr, out);
         }
-        Stmt::While { cond, body, .. } => {
+        Stmt::While {
+            cond, max, body, ..
+        } => {
+            if let Some(m) = max {
+                collect_expr_refs(m, out);
+            }
             collect_expr_refs(cond, out);
             for s in body {
                 collect_stmt_refs(s, out);
             }
         }
+        Stmt::Loop { max, body, .. } => {
+            if let Some(m) = max {
+                collect_expr_refs(m, out);
+            }
+            for s in body {
+                collect_stmt_refs(s, out);
+            }
+        }
+        Stmt::For { iterable, body, .. } => {
+            match iterable {
+                ForIterable::Collection(e) => collect_expr_refs(e, out),
+                ForIterable::Range { start, end, .. } => {
+                    collect_expr_refs(start, out);
+                    collect_expr_refs(end, out);
+                }
+            }
+            for s in body {
+                collect_stmt_refs(s, out);
+            }
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
         Stmt::Fail { fields, .. } => {
             for (_, e) in fields {
                 collect_expr_refs(e, out);

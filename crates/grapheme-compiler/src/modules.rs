@@ -21,8 +21,9 @@ use std::path::{Component, PathBuf};
 use std::sync::Arc;
 
 use crate::ast::{
-    CallStep, Cond, Definition, Directive, ExecutableSignature, FieldCall, ImportDecl, ImportKind,
-    IteratorDef, MatchArm, MatchPattern, MutationDef, NamedStyleDef, Pipeline, PipelineStep,
+    CallStep, Cond, Definition, Directive, ExecutableSignature, FieldCall, ForBinding, ForIterable,
+    ImportDecl, ImportKind, IteratorDef, MatchArm, MatchPattern, MutationDef, NamedStyleDef,
+    Pipeline, PipelineStep,
     Program, ProofClause, ProofDef, ProofExpr, QueryDef, SExpr, SelectedField, SelectionSet,
     StateMachineDef, Stmt, StoreDef, StructDef, StructInitStep, SubscriptionDef, TagDef, TaskDef,
     TestDef, TestExpr, TestForallBinding, TestForallDomain, TestMockOutcome, TestRunCall, TestStmt,
@@ -1739,11 +1740,84 @@ fn rewrite_stmts(
                     span,
                 });
             }
-            Stmt::While { cond, body, span } => {
+            Stmt::While {
+                cond,
+                max,
+                body,
+                span,
+            } => {
                 let cond = rewrite_sexpr(cond, scope, &shadowed, module_id)?;
+                let max = max
+                    .map(|m| rewrite_sexpr(m, scope, &shadowed, module_id))
+                    .transpose()?;
                 let body = rewrite_stmts(body, scope, &shadowed, module_id)?;
-                out.push(Stmt::While { cond, body, span });
+                out.push(Stmt::While {
+                    cond,
+                    max,
+                    body,
+                    span,
+                });
             }
+            Stmt::Loop { max, body, span } => {
+                let max = max
+                    .map(|m| rewrite_sexpr(m, scope, &shadowed, module_id))
+                    .transpose()?;
+                let body = rewrite_stmts(body, scope, &shadowed, module_id)?;
+                out.push(Stmt::Loop { max, body, span });
+            }
+            Stmt::For {
+                binding,
+                iterable,
+                body,
+                span,
+            } => {
+                let iterable = match iterable {
+                    ForIterable::Collection(e) => {
+                        ForIterable::Collection(rewrite_sexpr(e, scope, &shadowed, module_id)?)
+                    }
+                    ForIterable::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } => ForIterable::Range {
+                        start: rewrite_sexpr(start, scope, &shadowed, module_id)?,
+                        end: rewrite_sexpr(end, scope, &shadowed, module_id)?,
+                        inclusive,
+                    },
+                };
+                let mut inner_shadowed = shadowed.clone();
+                match &binding {
+                    ForBinding::Single(n) | ForBinding::Ref(n) => {
+                        if n != "_" {
+                            inner_shadowed.insert(n.clone());
+                        }
+                    }
+                    ForBinding::Indexed { item, index } => {
+                        if item != "_" {
+                            inner_shadowed.insert(item.clone());
+                        }
+                        if index != "_" {
+                            inner_shadowed.insert(index.clone());
+                        }
+                    }
+                    ForBinding::Tuple(names) => {
+                        for n in names {
+                            if n != "_" {
+                                inner_shadowed.insert(n.clone());
+                            }
+                        }
+                    }
+                }
+                let body = rewrite_stmts(body, scope, &inner_shadowed, module_id)?;
+                out.push(Stmt::For {
+                    binding,
+                    iterable,
+                    body,
+                    span,
+                });
+            }
+            Stmt::Break { span } => out.push(Stmt::Break { span }),
+            Stmt::Continue { span } => out.push(Stmt::Continue { span }),
             Stmt::LetTuple {
                 names,
                 ty,
@@ -2231,16 +2305,21 @@ fn rewrite_proof_expr(
     }
 }
 
-fn rewrite_match_arm(
-    arm: MatchArm,
+fn rewrite_match_pattern(
+    pattern: MatchPattern,
     scope: &ModuleScope,
-    shadowed: &HashSet<String>,
+    inner_shadowed: &mut HashSet<String>,
     module_id: &str,
-) -> Result<MatchArm, GraphemeError> {
-    let mut inner_shadowed = shadowed.clone();
-    let pattern = match arm.pattern {
+) -> Result<MatchPattern, GraphemeError> {
+    Ok(match pattern {
         MatchPattern::Wildcard => MatchPattern::Wildcard,
         MatchPattern::None => MatchPattern::None,
+        MatchPattern::Literal(v) => MatchPattern::Literal(v),
+        MatchPattern::Or(alts) => MatchPattern::Or(
+            alts.into_iter()
+                .map(|alt| rewrite_match_pattern(alt, scope, inner_shadowed, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
         MatchPattern::Type { name, binding } => {
             let name = scope.resolve_name_if_present(&name, module_id)?;
             if binding != "_" {
@@ -2286,7 +2365,17 @@ fn rewrite_match_arm(
                 fields,
             }
         }
-    };
+    })
+}
+
+fn rewrite_match_arm(
+    arm: MatchArm,
+    scope: &ModuleScope,
+    shadowed: &HashSet<String>,
+    module_id: &str,
+) -> Result<MatchArm, GraphemeError> {
+    let mut inner_shadowed = shadowed.clone();
+    let pattern = rewrite_match_pattern(arm.pattern, scope, &mut inner_shadowed, module_id)?;
     let expr = arm
         .expr
         .map(|e| rewrite_sexpr(e, scope, &inner_shadowed, module_id))

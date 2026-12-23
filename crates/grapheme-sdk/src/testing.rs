@@ -4,15 +4,15 @@
 //! mocking (`mock`), denials (`deny`), call spies (`called`), store scenario
 //! driving (`given`, `run`, `refused`), and statement/pipeline execution.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use grapheme_artifact::{ExecutionOutcome, build_artifact_from_mir};
 use grapheme_compiler::ast::{
-    BinaryOp, CapRef, Cond, Definition, MatchPattern, SExpr, ScalarKind, Stmt, TestDef, TestExpr,
-    TestForallBinding, TestForallDomain, TestMockOutcome, TestRunCall, TestStmt, TypeRef, UnaryOp,
-    Value, ValueExpr,
+    BinaryOp, CapRef, Cond, Definition, ForBinding, ForIterable, MatchPattern, SExpr, ScalarKind,
+    Stmt, TestDef, TestExpr, TestForallBinding, TestForallDomain, TestMockOutcome, TestRunCall,
+    TestStmt, TypeRef, UnaryOp, Value, ValueExpr,
 };
 use grapheme_compiler::hir::{HirExecutable, HirExecutableKind};
 use grapheme_compiler::{CompilationArtifact, VerificationReport, verify_program};
@@ -913,7 +913,9 @@ impl TestCtx<'_> {
             self.compilation,
             &mut mock_host,
         ) {
-            StmtFlow::Next => Ok(ExecOutcome::Ok(JsonValue::Null)),
+            StmtFlow::Next | StmtFlow::Break | StmtFlow::Continue => {
+                Ok(ExecOutcome::Ok(JsonValue::Null))
+            }
             StmtFlow::Return(v) => Ok(ExecOutcome::Ok(v.to_json())),
             StmtFlow::Fail {
                 error_type,
@@ -1260,6 +1262,8 @@ fn cap_ref_matches(cap: &CapRef, module: Option<&str>, op: &str) -> bool {
 
 enum StmtFlow {
     Next,
+    Break,
+    Continue,
     Return(CowValue),
     Fail {
         error_type: Option<String>,
@@ -1286,6 +1290,16 @@ fn match_pattern_arm(
         (MatchPattern::Wildcard, _) => true,
         (MatchPattern::None, Ok(CowValue::None)) => true,
         (MatchPattern::None, Ok(_)) => false,
+        (MatchPattern::Literal(val), Ok(v)) => match (val, v) {
+            (Value::Char(expected), CowValue::Char(actual)) => expected == actual,
+            (Value::Int(expected), CowValue::Int(actual)) => expected == actual,
+            (Value::Bool(expected), CowValue::Bool(actual)) => expected == actual,
+            (Value::String(expected), actual) => actual.as_str() == Some(expected.as_str()),
+            _ => false,
+        },
+        (MatchPattern::Or(alts), _) => alts
+            .iter()
+            .any(|alt| match_pattern_arm(alt, res, arm_env, compilation)),
         (
             MatchPattern::Type { name, binding },
             Err(StmtFlow::Fail {
@@ -1378,6 +1392,19 @@ fn match_pattern_arm(
             true
         }
         _ => false,
+    }
+}
+
+fn drop_added_locals(env: &mut HashMap<String, CowValue>, outer_keys: &HashSet<String>) {
+    let added: Vec<String> = env
+        .keys()
+        .filter(|k| !outer_keys.contains(*k))
+        .cloned()
+        .collect();
+    for k in added {
+        if env.remove(&k).is_some() {
+            record_drop();
+        }
     }
 }
 
@@ -1492,10 +1519,34 @@ fn eval_stmt_block(
                     Err(fail) => return fail,
                 }
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond, max, body, ..
+            } => {
                 const MAX_WHILE_ITERS: usize = 1_000_000;
+                let max_cap: Option<usize> = if let Some(max_expr) = max {
+                    match eval_sexpr(max_expr, env, compilation, host) {
+                        Ok(CowValue::Int(n)) => Some(n.max(0) as usize),
+                        Ok(other) => {
+                            return StmtFlow::Fail {
+                                error_type: None,
+                                message: format!(
+                                    "@max(...) bound evaluated to non-Int {:?}",
+                                    other.to_json()
+                                ),
+                            };
+                        }
+                        Err(fail) => return fail,
+                    }
+                } else {
+                    None
+                };
                 let mut iters = 0usize;
                 loop {
+                    if let Some(limit) = max_cap
+                        && iters >= limit
+                    {
+                        break;
+                    }
                     match eval_sexpr(cond, env, compilation, host) {
                         Ok(CowValue::Bool(true)) => {}
                         Ok(CowValue::Bool(false)) => break,
@@ -1511,7 +1562,7 @@ fn eval_stmt_block(
                         Err(fail) => return fail,
                     }
                     iters += 1;
-                    if iters > MAX_WHILE_ITERS {
+                    if max_cap.is_none() && iters > MAX_WHILE_ITERS {
                         return StmtFlow::Fail {
                             error_type: None,
                             message: format!(
@@ -1519,12 +1570,221 @@ fn eval_stmt_block(
                             ),
                         };
                     }
-                    match eval_stmt_block(body, env, compilation, host) {
-                        StmtFlow::Next => {}
+                    let outer_keys: HashSet<String> = env.keys().cloned().collect();
+                    let flow = eval_stmt_block(body, env, compilation, host);
+                    drop_added_locals(env, &outer_keys);
+                    match flow {
+                        StmtFlow::Next | StmtFlow::Continue => {}
+                        StmtFlow::Break => break,
                         other => return other,
                     }
                 }
             }
+            Stmt::Loop { max, body, .. } => {
+                const MAX_LOOP_ITERS: usize = 1_000_000;
+                let max_cap: Option<usize> = if let Some(max_expr) = max {
+                    match eval_sexpr(max_expr, env, compilation, host) {
+                        Ok(CowValue::Int(n)) => Some(n.max(0) as usize),
+                        Ok(other) => {
+                            return StmtFlow::Fail {
+                                error_type: None,
+                                message: format!(
+                                    "@max(...) bound evaluated to non-Int {:?}",
+                                    other.to_json()
+                                ),
+                            };
+                        }
+                        Err(fail) => return fail,
+                    }
+                } else {
+                    None
+                };
+                let mut iters = 0usize;
+                loop {
+                    if let Some(limit) = max_cap
+                        && iters >= limit
+                    {
+                        break;
+                    }
+                    iters += 1;
+                    if max_cap.is_none() && iters > MAX_LOOP_ITERS {
+                        return StmtFlow::Fail {
+                            error_type: None,
+                            message: format!("loop exceeded iteration limit ({MAX_LOOP_ITERS})"),
+                        };
+                    }
+                    let outer_keys: HashSet<String> = env.keys().cloned().collect();
+                    let flow = eval_stmt_block(body, env, compilation, host);
+                    drop_added_locals(env, &outer_keys);
+                    match flow {
+                        StmtFlow::Next | StmtFlow::Continue => {}
+                        StmtFlow::Break => break,
+                        other => return other,
+                    }
+                }
+            }
+            Stmt::For {
+                binding,
+                iterable,
+                body,
+                ..
+            } => {
+                let items: Vec<CowValue> = match iterable {
+                    ForIterable::Range {
+                        start,
+                        end,
+                        inclusive,
+                    } => {
+                        let s = match eval_sexpr(start, env, compilation, host) {
+                            Ok(CowValue::Int(i)) => i,
+                            Ok(other) => {
+                                return StmtFlow::Fail {
+                                    error_type: None,
+                                    message: format!(
+                                        "for range start evaluated to non-Int {:?}",
+                                        other.to_json()
+                                    ),
+                                };
+                            }
+                            Err(fail) => return fail,
+                        };
+                        let e = match eval_sexpr(end, env, compilation, host) {
+                            Ok(CowValue::Int(i)) => i,
+                            Ok(other) => {
+                                return StmtFlow::Fail {
+                                    error_type: None,
+                                    message: format!(
+                                        "for range end evaluated to non-Int {:?}",
+                                        other.to_json()
+                                    ),
+                                };
+                            }
+                            Err(fail) => return fail,
+                        };
+                        if *inclusive {
+                            (s..=e).map(CowValue::Int).collect()
+                        } else {
+                            (s..e).map(CowValue::Int).collect()
+                        }
+                    }
+                    ForIterable::Collection(expr) => match eval_sexpr(expr, env, compilation, host)
+                    {
+                        Ok(CowValue::List(list)) => list.as_slice().to_vec(),
+                        Ok(CowValue::Set(set)) => set.as_slice().to_vec(),
+                        Ok(CowValue::Map(map)) => map
+                            .iter()
+                            .map(|(k, v)| CowValue::Tuple(Arc::new(vec![k.clone(), v.clone()])))
+                            .collect(),
+                        Ok(CowValue::Record(rec)) => {
+                            if rec.fields().len() == 1
+                                && let Some(CowValue::List(pairs)) = rec.get("$map")
+                            {
+                                pairs
+                                    .as_slice()
+                                    .iter()
+                                    .filter_map(|p| match p {
+                                        CowValue::List(kv) if kv.len() == 2 => Some(
+                                            CowValue::Tuple(Arc::new(kv.as_slice().to_vec())),
+                                        ),
+                                        CowValue::Tuple(kv) if kv.len() == 2 => {
+                                            Some(CowValue::Tuple(Arc::clone(kv)))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            } else {
+                                rec.fields()
+                                    .iter()
+                                    .map(|(k, v)| {
+                                        CowValue::Tuple(Arc::new(vec![
+                                            CowValue::String(CowString::new(k.clone())),
+                                            v.clone(),
+                                        ]))
+                                    })
+                                    .collect()
+                            }
+                        }
+                        Ok(CowValue::String(s)) => {
+                            s.as_str().chars().map(CowValue::Char).collect()
+                        }
+                        Ok(CowValue::StrSlice(s)) => {
+                            s.as_str().chars().map(CowValue::Char).collect()
+                        }
+                        Ok(CowValue::Bytes(b)) => b
+                            .as_slice()
+                            .iter()
+                            .map(|byte| CowValue::Int(*byte as i64))
+                            .collect(),
+                        Ok(CowValue::BytesSlice(b)) => b
+                            .as_slice()
+                            .iter()
+                            .map(|byte| CowValue::Int(*byte as i64))
+                            .collect(),
+                        Ok(other) => {
+                            return StmtFlow::Fail {
+                                error_type: None,
+                                message: format!(
+                                    "cannot iterate over non-iterable value {:?}",
+                                    other.to_json()
+                                ),
+                            };
+                        }
+                        Err(fail) => return fail,
+                    },
+                };
+
+                for (idx, item) in items.into_iter().enumerate() {
+                    let outer_keys: HashSet<String> = env.keys().cloned().collect();
+                    match binding {
+                        ForBinding::Single(name) => {
+                            if name != "_" {
+                                env.insert(name.clone(), item);
+                            }
+                        }
+                        ForBinding::Ref(name) => {
+                            if name != "_" {
+                                env.insert(name.clone(), item.borrow_ref());
+                            }
+                        }
+                        ForBinding::Indexed { item: name, index } => {
+                            if name != "_" {
+                                env.insert(name.clone(), item);
+                            }
+                            if index != "_" {
+                                env.insert(index.clone(), CowValue::Int(idx as i64));
+                            }
+                        }
+                        ForBinding::Tuple(names) => match item {
+                            CowValue::Tuple(elems) if elems.len() == names.len() => {
+                                for (name, val) in names.iter().zip(elems.iter()) {
+                                    if name != "_" {
+                                        env.insert(name.clone(), val.clone());
+                                    }
+                                }
+                            }
+                            other => {
+                                drop_added_locals(env, &outer_keys);
+                                return StmtFlow::Fail {
+                                    error_type: None,
+                                    message: format!(
+                                        "cannot destructure tuple binding from {:?}",
+                                        other.to_json()
+                                    ),
+                                };
+                            }
+                        },
+                    }
+                    let flow = eval_stmt_block(body, env, compilation, host);
+                    drop_added_locals(env, &outer_keys);
+                    match flow {
+                        StmtFlow::Next | StmtFlow::Continue => {}
+                        StmtFlow::Break => break,
+                        other => return other,
+                    }
+                }
+            }
+            Stmt::Break { .. } => return StmtFlow::Break,
+            Stmt::Continue { .. } => return StmtFlow::Continue,
             Stmt::Assert { cond, message, .. } => match eval_sexpr(cond, env, compilation, host) {
                 Ok(CowValue::Bool(true)) => {}
                 Ok(other) => {
@@ -2037,7 +2297,7 @@ fn eval_sexpr(
             }
             match flow {
                 StmtFlow::Return(v) => Ok(v),
-                StmtFlow::Next => Ok(CowValue::None),
+                StmtFlow::Next | StmtFlow::Break | StmtFlow::Continue => Ok(CowValue::None),
                 fail @ StmtFlow::Fail { .. } => Err(fail),
             }
         }
@@ -2279,6 +2539,20 @@ fn eval_cow_method(
                     return Ok(CowValue::None);
                 }
                 return Ok(CowValue::String(CowString::new(s[st..en].to_string())));
+            }
+            "slice_chars" => {
+                let (Some(CowValue::Int(start)), Some(CowValue::Int(end))) =
+                    (args.first(), args.get(1))
+                else {
+                    return Ok(CowValue::String(CowString::new(String::new())));
+                };
+                let st = (*start).max(0) as usize;
+                let en = (*end).max(0) as usize;
+                if st >= en {
+                    return Ok(CowValue::String(CowString::new(String::new())));
+                }
+                let sliced: String = s.chars().skip(st).take(en - st).collect();
+                return Ok(CowValue::String(CowString::new(sliced)));
             }
             _ => {}
         }
@@ -2767,6 +3041,26 @@ fn eval_test_method(
 
     if method == "to_owned" {
         return Ok(receiver.clone());
+    }
+    if method == "slice_chars"
+        && let JsonValue::String(s) = receiver
+    {
+        let st = args
+            .first()
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0)
+            .max(0) as usize;
+        let en = args
+            .get(1)
+            .and_then(JsonValue::as_i64)
+            .unwrap_or(0)
+            .max(0) as usize;
+        let sliced: String = if st >= en {
+            String::new()
+        } else {
+            s.chars().skip(st).take(en - st).collect()
+        };
+        return Ok(JsonValue::String(sliced));
     }
     let effective_method = if method == "slice_ref" {
         "slice_bytes"

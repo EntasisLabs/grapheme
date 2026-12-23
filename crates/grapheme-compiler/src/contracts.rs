@@ -2509,9 +2509,29 @@ fn stmt_references_ident(stmt: &Stmt, ident: &str) -> bool {
                     .as_ref()
                     .is_some_and(|b| stmts_reference_ident(b, ident))
         }
-        Stmt::While { cond, body, .. } => {
-            sexpr_references_ident(cond, ident) || stmts_reference_ident(body, ident)
+        Stmt::While {
+            cond, max, body, ..
+        } => {
+            max.as_ref()
+                .is_some_and(|m| sexpr_references_ident(m, ident))
+                || sexpr_references_ident(cond, ident)
+                || stmts_reference_ident(body, ident)
         }
+        Stmt::Loop { max, body, .. } => {
+            max.as_ref()
+                .is_some_and(|m| sexpr_references_ident(m, ident))
+                || stmts_reference_ident(body, ident)
+        }
+        Stmt::For { iterable, body, .. } => {
+            let iter_refs = match iterable {
+                crate::ast::ForIterable::Collection(e) => sexpr_references_ident(e, ident),
+                crate::ast::ForIterable::Range { start, end, .. } => {
+                    sexpr_references_ident(start, ident) || sexpr_references_ident(end, ident)
+                }
+            };
+            iter_refs || stmts_reference_ident(body, ident)
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => false,
         Stmt::Match {
             scrutinee, arms, ..
         } => {

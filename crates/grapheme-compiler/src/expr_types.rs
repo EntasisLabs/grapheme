@@ -458,6 +458,7 @@ impl ExprTypeContext<'_> {
                     }
                     (t, "char_at_byte") if t.is_stringy() => Ok(Ty::optional(Ty::Char)),
                     (t, "slice_bytes") if t.is_stringy() => Ok(Ty::optional(Ty::Str)),
+                    (t, "slice_chars") if t.is_stringy() => Ok(Ty::Str),
                     (t, "starts_with_at") if t.is_stringy() => Ok(Ty::Bool),
                     _ => Ok(Ty::Unknown),
                 }

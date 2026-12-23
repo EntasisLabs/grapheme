@@ -604,7 +604,29 @@ assign_op = { "+=" | "-=" | "*=" | "/=" | "=" ~ !"=" }
 
 assign_stmt = { assign_target ~ assign_op ~ stmt_expr }
 
-while_stmt = { kw_while ~ stmt_expr ~ stmt_block }
+kw_loop     = @{ "loop" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_break    = @{ "break" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_continue = @{ "continue" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+loop_max = { "@max" ~ "(" ~ stmt_expr ~ ")" }
+
+while_stmt = { loop_max? ~ kw_while ~ stmt_expr ~ stmt_block }
+
+loop_stmt = { loop_max? ~ kw_loop ~ stmt_block }
+
+for_ref_binding     = { kw_ref ~ ident }
+for_tuple_binding   = { "(" ~ ident ~ ("," ~ ident)+ ~ ","? ~ ")" }
+for_indexed_binding = { ident ~ "," ~ ident }
+for_stmt_binding    = { for_ref_binding | for_tuple_binding | for_indexed_binding | ident }
+
+for_range_inclusive = { stmt_expr ~ "..=" ~ stmt_expr }
+for_range_exclusive = { stmt_expr ~ ".." ~ !"=" ~ stmt_expr }
+for_iterable        = { for_range_inclusive | for_range_exclusive | stmt_expr }
+
+for_stmt = { kw_for ~ for_stmt_binding ~ kw_in ~ for_iterable ~ stmt_block }
+
+break_stmt    = { kw_break }
+continue_stmt = { kw_continue }
 
 fail_stmt = { kw_fail ~ qualified_ident ~ stmt_brace }
 
@@ -618,20 +640,25 @@ if_stmt = {
 stmt_block = { "{" ~ (stmt ~ ";"?)* ~ "}" }
 
 match_wildcard       = @{ "_" ~ !(ASCII_ALPHANUMERIC | "_") }
+match_bool_lit       = @{ ("true" | "false") ~ !(ASCII_ALPHANUMERIC | "_") }
+match_literal        = { char_lit | string_lit | int_lit | match_bool_lit }
 match_record_field   = { ident ~ (":" ~ ident)? }
 match_variant_path   = { ident ~ type_args? ~ "::" ~ ident }
 match_variant_tuple  = { match_variant_path ~ "(" ~ ident ~ ("," ~ ident)* ~ ","? ~ ")" }
 match_variant_record = { match_variant_path ~ "{" ~ (match_record_field ~ ("," ~ match_record_field)* ~ ","?)? ~ "}" }
 match_variant_unit   = { match_variant_path }
 
-match_pattern = {
+match_single_pattern = {
     match_wildcard
   | none_lit
+  | match_literal
   | match_variant_tuple
   | match_variant_record
   | match_variant_unit
   | type_ref ~ "(" ~ ident ~ ")"
 }
+
+match_pattern = { match_single_pattern ~ ("|" ~ match_single_pattern)* }
 
 match_arm_body = { stmt_block | stmt_expr }
 
@@ -644,7 +671,7 @@ return_stmt = { kw_return ~ stmt_expr? }
 // A call, a name, or chained postfix ops (`a.b(x)?`). Literals stay on the query expression-body path.
 expr_stmt = { stmt_path ~ stmt_postfix_op* }
 
-stmt = { let_tuple_stmt | let_stmt | fail_stmt | if_stmt | while_stmt | match_stmt | return_stmt | assert_stmt | assign_stmt | expr_stmt }
+stmt = { let_tuple_stmt | let_stmt | fail_stmt | if_stmt | while_stmt | loop_stmt | for_stmt | break_stmt | continue_stmt | match_stmt | return_stmt | assert_stmt | assign_stmt | expr_stmt }
 
 stmt_list = { stmt ~ (";"? ~ stmt)* ~ ";"? }
 
@@ -716,13 +743,13 @@ expr_body = { value }
 // starts that way is the statement form.
 query_def = {
     "query" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
     ~ "}"
 }
 
 mutation_def = {
     "mutation" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
@@ -730,21 +757,21 @@ mutation_def = {
 // may call capabilities. Declared `on Store` (enforced in lowering).
 task_def = {
     "task" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
 // Iterators: reusable named executable pipelines (like functions)
 iterator_def = {
     "iterator" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
 // Node alias: semantic equivalent of iterator
 node_def = {
     "node" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
@@ -758,7 +785,7 @@ fragment_def = {
 // Subscription: event-driven / reactive loop
 subscription_def = {
     "subscription" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
