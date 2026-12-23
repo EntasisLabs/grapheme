@@ -239,6 +239,7 @@ impl Walk<'_> {
                     | MirInst::Copy { .. }
                     | MirInst::Move { .. }
                     | MirInst::Borrow { .. }
+                    | MirInst::AggregateBorrow { .. }
                     | MirInst::ReleaseBorrow { .. }
                     | MirInst::Drop { .. } => {
                         next.insert(state);

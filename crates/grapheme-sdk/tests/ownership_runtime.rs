@@ -163,14 +163,78 @@ test ZeroCopyLexerTokenizesSource {
 }
 "#;
 
+    grapheme_runtime::cow::reset_cow_metrics();
     let engine = GraphemeEngine::builder().build();
     let report = engine
         .run_tests_source(source, &TestRunOptions::all())
         .expect("zero-copy Lexer should compile and pass ownership checks");
+    let metrics = grapheme_runtime::cow::snapshot_cow_metrics();
     let tests = report.tests.expect("test results should be present");
     assert_eq!(
         tests.failed_count, 0,
         "unexpected test failures: {tests:#?}"
     );
     assert_eq!(tests.passed_count, 1);
+
+    // Physical COW & zero-copy guarantees observed directly in the runtime:
+    // - 6 tokens sliced via zero-copy `slice_ref` and materialized exactly 6 times via `.to_owned()`
+    // - `mut lex` passed by move-in/move-out mutates `lex.pos` in place (`in_place_mutations > 0`, `cow_detaches == 0`)!
+    assert!(
+        metrics.zero_copy_slices >= 6,
+        "expected >= 6 zero-copy StrSlice borrows, got {metrics:#?}"
+    );
+    assert_eq!(
+        metrics.materialized_to_owned, 6,
+        "expected exactly 6 explicit .to_owned() materializations, got {metrics:#?}"
+    );
+    assert!(
+        metrics.in_place_mutations > 0,
+        "expected unique mut lex updates to mutate in place, got {metrics:#?}"
+    );
+    assert_eq!(
+        metrics.cow_detaches, 0,
+        "unique mut lex should incur 0 COW detaches, got {metrics:#?}"
+    );
+}
+
+#[test]
+fn move_of_shared_struct_triggers_cow_detach_without_mutating_alias() {
+    let source = r#"
+struct Counter {
+  value: Int
+}
+
+query SharedThenMovedDetach() -> (Int, Int) {
+  let a = Counter { value: 10 }
+  let alias = a
+  let mut moved = move a
+  // `moved` was moved, NOT unique (`alias` still shares the backing Arc!) -> must COW-detach!
+  moved.value = 99
+  return (alias.value, moved.value)
+}
+
+test MoveDoesNotCorruptSharedAlias {
+  let res = run SharedThenMovedDetach()
+  assert res.0 == 10
+  assert res.1 == 99
+}
+"#;
+
+    grapheme_runtime::cow::reset_cow_metrics();
+    let engine = GraphemeEngine::builder().build();
+    let report = engine
+        .run_tests_source(source, &TestRunOptions::all())
+        .expect("shared-then-moved COW detach test should compile and run");
+    let metrics = grapheme_runtime::cow::snapshot_cow_metrics();
+    let tests = report.tests.expect("test results should be present");
+    assert_eq!(tests.failed_count, 0, "unexpected failures: {tests:#?}");
+    assert_eq!(tests.passed_count, 1);
+    assert!(
+        metrics.moves >= 1,
+        "expected explicit move counter to increment, got {metrics:#?}"
+    );
+    assert!(
+        metrics.cow_detaches >= 1,
+        "mutating a moved-but-shared struct must trigger a physical COW detach, got {metrics:#?}"
+    );
 }

@@ -4,7 +4,7 @@
 //! mocking (`mock`), denials (`deny`), call spies (`called`), store scenario
 //! driving (`given`, `run`, `refused`), and statement/pipeline execution.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -17,8 +17,9 @@ use grapheme_compiler::ast::{
 use grapheme_compiler::hir::{HirExecutable, HirExecutableKind};
 use grapheme_compiler::{CompilationArtifact, VerificationReport, verify_program};
 use grapheme_runtime::{
-    CapabilityCall, CapabilityHost, HostCallError, MockRule, MockingCapabilityHost, PolicyGuard,
-    RecordedCall, RuntimeEngine, StoreSession,
+    CapabilityCall, CapabilityHost, CowList, CowRecord, CowString, CowValue, HostCallError,
+    MockRule, MockingCapabilityHost, PolicyGuard, RecordedCall, RuntimeEngine, StoreSession,
+    record_drop, record_move,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
@@ -883,7 +884,7 @@ impl TestCtx<'_> {
         hir_fn: &HirExecutable,
         args: &JsonValue,
     ) -> Result<ExecOutcome, String> {
-        let mut env: HashMap<String, JsonValue> = HashMap::new();
+        let mut env: HashMap<String, CowValue> = HashMap::new();
         let arg_obj = args.as_object();
         for param in &hir_fn.params {
             let val = arg_obj
@@ -896,7 +897,7 @@ impl TestCtx<'_> {
                         param.name, hir_fn.name
                     )
                 })?;
-            env.insert(param.name.clone(), val);
+            env.insert(param.name.clone(), CowValue::from_json(&val));
         }
 
         let mut base_host = self.make_base_host();
@@ -913,7 +914,7 @@ impl TestCtx<'_> {
             &mut mock_host,
         ) {
             StmtFlow::Next => Ok(ExecOutcome::Ok(JsonValue::Null)),
-            StmtFlow::Return(v) => Ok(ExecOutcome::Ok(v)),
+            StmtFlow::Return(v) => Ok(ExecOutcome::Ok(v.to_json())),
             StmtFlow::Fail {
                 error_type,
                 message,
@@ -1258,7 +1259,7 @@ fn cap_ref_matches(cap: &CapRef, module: Option<&str>, op: &str) -> bool {
 
 enum StmtFlow {
     Next,
-    Return(JsonValue),
+    Return(CowValue),
     Fail {
         error_type: Option<String>,
         message: String,
@@ -1276,13 +1277,14 @@ fn is_unit_only_enum(compilation: &CompilationArtifact, enum_name: &str) -> bool
 
 fn match_pattern_arm(
     pattern: &MatchPattern,
-    res: &Result<JsonValue, StmtFlow>,
-    arm_env: &mut HashMap<String, JsonValue>,
+    res: &Result<CowValue, StmtFlow>,
+    arm_env: &mut HashMap<String, CowValue>,
     compilation: &CompilationArtifact,
 ) -> bool {
     match (pattern, res) {
         (MatchPattern::Wildcard, _) => true,
-        (MatchPattern::None, Ok(v)) => v.is_null(),
+        (MatchPattern::None, Ok(CowValue::None)) => true,
+        (MatchPattern::None, Ok(_)) => false,
         (
             MatchPattern::Type { name, binding },
             Err(StmtFlow::Fail {
@@ -1291,7 +1293,12 @@ fn match_pattern_arm(
             }),
         ) if error_type.as_deref() == Some(name.as_str()) => {
             if binding != "_" {
-                arm_env.insert(binding.clone(), serde_json::json!({ "message": message }));
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "message".to_string(),
+                    CowValue::String(CowString::new(message.clone())),
+                );
+                arm_env.insert(binding.clone(), CowValue::Record(CowRecord::new(fields)));
             }
             true
         }
@@ -1301,9 +1308,11 @@ fn match_pattern_arm(
             }
             true
         }
-        (MatchPattern::VariantUnit { variant, .. }, Ok(JsonValue::String(s))) => s == variant,
-        (MatchPattern::VariantUnit { variant, .. }, Ok(JsonValue::Object(map))) => {
-            map.get("$variant").and_then(JsonValue::as_str) == Some(variant.as_str())
+        (MatchPattern::VariantUnit { variant, .. }, Ok(v)) if v.as_str() == Some(variant.as_str()) => {
+            true
+        }
+        (MatchPattern::VariantUnit { variant, .. }, Ok(CowValue::Record(rec))) => {
+            rec.get("$variant").and_then(CowValue::as_str) == Some(variant.as_str())
         }
         (
             MatchPattern::VariantTuple {
@@ -1327,14 +1336,16 @@ fn match_pattern_arm(
                 };
                 return match_pattern_arm(&fallback, res, arm_env, compilation);
             }
-            let Ok(JsonValue::Object(map)) = res else {
+            let Ok(CowValue::Record(rec)) = res else {
                 return false;
             };
-            if map.get("$variant").and_then(JsonValue::as_str) != Some(variant.as_str()) {
+            if rec.get("$variant").and_then(CowValue::as_str) != Some(variant.as_str()) {
                 return false;
             }
-            let Some(JsonValue::Array(vals)) = map.get("$values") else {
-                return false;
+            let vals: &[CowValue] = match rec.get("$values") {
+                Some(CowValue::List(l)) => l.as_slice(),
+                Some(CowValue::Tuple(t)) => t.as_slice(),
+                _ => return false,
             };
             if vals.len() != bindings.len() {
                 return false;
@@ -1350,16 +1361,16 @@ fn match_pattern_arm(
             MatchPattern::VariantRecord {
                 variant, fields, ..
             },
-            Ok(JsonValue::Object(map)),
+            Ok(CowValue::Record(rec)),
         ) => {
-            if map.get("$variant").and_then(JsonValue::as_str) != Some(variant.as_str()) {
+            if rec.get("$variant").and_then(CowValue::as_str) != Some(variant.as_str()) {
                 return false;
             }
             for (field_name, binding) in fields {
                 if binding != "_" {
                     arm_env.insert(
                         binding.clone(),
-                        map.get(field_name).cloned().unwrap_or(JsonValue::Null),
+                        rec.get(field_name).cloned().unwrap_or(CowValue::None),
                     );
                 }
             }
@@ -1371,7 +1382,7 @@ fn match_pattern_arm(
 
 fn eval_stmt_block(
     stmts: &[Stmt],
-    env: &mut HashMap<String, JsonValue>,
+    env: &mut HashMap<String, CowValue>,
     compilation: &CompilationArtifact,
     host: &mut dyn CapabilityHost,
 ) -> StmtFlow {
@@ -1384,7 +1395,7 @@ fn eval_stmt_block(
                 Err(fail) => return fail,
             },
             Stmt::LetTuple { names, expr, .. } => match eval_sexpr(expr, env, compilation, host) {
-                Ok(JsonValue::Array(items)) => {
+                Ok(CowValue::Tuple(items)) => {
                     if items.len() != names.len() {
                         return StmtFlow::Fail {
                             error_type: None,
@@ -1395,16 +1406,33 @@ fn eval_stmt_block(
                             ),
                         };
                     }
-                    for (name, val) in names.iter().zip(items) {
+                    for (name, val) in names.iter().zip(items.iter()) {
                         if name != "_" {
-                            env.insert(name.clone(), val);
+                            env.insert(name.clone(), val.clone());
+                        }
+                    }
+                }
+                Ok(CowValue::List(items)) => {
+                    if items.len() != names.len() {
+                        return StmtFlow::Fail {
+                            error_type: None,
+                            message: format!(
+                                "tuple destructuring expected {} elements, found {}",
+                                names.len(),
+                                items.len()
+                            ),
+                        };
+                    }
+                    for (name, val) in names.iter().zip(items.as_slice().iter()) {
+                        if name != "_" {
+                            env.insert(name.clone(), val.clone());
                         }
                     }
                 }
                 Ok(other) => {
                     return StmtFlow::Fail {
                         error_type: None,
-                        message: format!("cannot destructure non-tuple value {other}"),
+                        message: format!("cannot destructure non-tuple value {:?}", other.to_json()),
                     };
                 }
                 Err(fail) => return fail,
@@ -1414,28 +1442,69 @@ fn eval_stmt_block(
                 fields,
                 expr,
                 ..
-            } => match eval_sexpr(expr, env, compilation, host) {
-                Ok(v) => {
-                    if let Err(msg) = assign_env_place(env, target, fields, v) {
-                        return StmtFlow::Fail {
-                            error_type: None,
-                            message: msg,
-                        };
+            } => {
+                // In-place COW reuse: for `x = x.method(args)` (e.g. `tokens = tokens.push(v)`),
+                // evaluate `args` first, then move `x` out of `env` so `RC == 1` stays unique
+                // and mutates in place without a spurious COW detach (while still detaching if aliased).
+                let val_res = if fields.is_empty()
+                    && let SExpr::MethodCall {
+                        receiver,
+                        method,
+                        args,
+                    } = expr
+                    && matches!(receiver.as_ref(), SExpr::Name(n) if n == target)
+                    && env.contains_key(target)
+                {
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    let mut arg_err = None;
+                    for (_, e) in args {
+                        match eval_sexpr(e, env, compilation, host) {
+                            Ok(v) => arg_vals.push(v),
+                            Err(fail) => {
+                                arg_err = Some(fail);
+                                break;
+                            }
+                        }
                     }
+                    if let Some(fail) = arg_err {
+                        Err(fail)
+                    } else if let Some(recv) = env.remove(target) {
+                        eval_cow_method(recv, method, &arg_vals).map_err(|m| StmtFlow::Fail {
+                            error_type: None,
+                            message: m,
+                        })
+                    } else {
+                        eval_sexpr(expr, env, compilation, host)
+                    }
+                } else {
+                    eval_sexpr(expr, env, compilation, host)
+                };
+                match val_res {
+                    Ok(v) => {
+                        if let Err(msg) = assign_env_place(env, target, fields, v) {
+                            return StmtFlow::Fail {
+                                error_type: None,
+                                message: msg,
+                            };
+                        }
+                    }
+                    Err(fail) => return fail,
                 }
-                Err(fail) => return fail,
-            },
+            }
             Stmt::While { cond, body, .. } => {
                 const MAX_WHILE_ITERS: usize = 1_000_000;
                 let mut iters = 0usize;
                 loop {
                     match eval_sexpr(cond, env, compilation, host) {
-                        Ok(JsonValue::Bool(true)) => {}
-                        Ok(JsonValue::Bool(false)) => break,
+                        Ok(CowValue::Bool(true)) => {}
+                        Ok(CowValue::Bool(false)) => break,
                         Ok(other) => {
                             return StmtFlow::Fail {
                                 error_type: None,
-                                message: format!("while condition evaluated to non-Bool {other}"),
+                                message: format!(
+                                    "while condition evaluated to non-Bool {:?}",
+                                    other.to_json()
+                                ),
                             };
                         }
                         Err(fail) => return fail,
@@ -1456,12 +1525,12 @@ fn eval_stmt_block(
                 }
             }
             Stmt::Assert { cond, message, .. } => match eval_sexpr(cond, env, compilation, host) {
-                Ok(JsonValue::Bool(true)) => {}
+                Ok(CowValue::Bool(true)) => {}
                 Ok(other) => {
                     let msg = message
                         .as_deref()
                         .map(|m| format!("assertion failed: {m}"))
-                        .unwrap_or_else(|| format!("assertion failed (got {other})"));
+                        .unwrap_or_else(|| format!("assertion failed (got {})", other.to_json()));
                     return StmtFlow::Fail {
                         error_type: Some("AssertionError".to_string()),
                         message: msg,
@@ -1472,10 +1541,11 @@ fn eval_stmt_block(
             Stmt::Fail { name, fields, .. } => {
                 let mut msg = name.clone();
                 for (k, e) in fields {
-                    if let Ok(JsonValue::String(s)) = eval_sexpr(e, env, compilation, host)
+                    if let Ok(v) = eval_sexpr(e, env, compilation, host)
                         && k == "message"
+                        && let Some(s) = v.as_str()
                     {
-                        msg = s;
+                        msg = s.to_string();
                     }
                 }
                 return StmtFlow::Fail {
@@ -1489,7 +1559,7 @@ fn eval_stmt_block(
                         Ok(v) => v,
                         Err(fail) => return fail,
                     },
-                    None => JsonValue::Null,
+                    None => CowValue::None,
                 };
                 return StmtFlow::Return(val);
             }
@@ -1501,11 +1571,11 @@ fn eval_stmt_block(
             } => {
                 let branch = match cond {
                     Cond::Expr(ce) => match eval_sexpr(ce, env, compilation, host) {
-                        Ok(v) => v == JsonValue::Bool(true),
+                        Ok(v) => v == CowValue::Bool(true),
                         Err(fail) => return fail,
                     },
                     Cond::IsNone { expr } => match eval_sexpr(expr, env, compilation, host) {
-                        Ok(v) => v.is_null(),
+                        Ok(v) => matches!(v, CowValue::None),
                         Err(fail) => return fail,
                     },
                     Cond::Is {
@@ -1514,8 +1584,13 @@ fn eval_stmt_block(
                         binding,
                     } => match eval_sexpr(expr, env, compilation, host) {
                         Ok(v) => {
-                            let matched = v.get("__error_type").and_then(JsonValue::as_str)
-                                == Some(ty_name.as_str());
+                            let matched = match &v {
+                                CowValue::Record(rec) => {
+                                    rec.get("__error_type").and_then(CowValue::as_str)
+                                        == Some(ty_name.as_str())
+                                }
+                                _ => false,
+                            };
                             if matched {
                                 env.insert(binding.clone(), v);
                             }
@@ -1525,7 +1600,12 @@ fn eval_stmt_block(
                             error_type,
                             message,
                         }) if error_type.as_deref() == Some(ty_name.as_str()) => {
-                            env.insert(binding.clone(), serde_json::json!({ "message": message }));
+                            let mut fields = BTreeMap::new();
+                            fields.insert(
+                                "message".to_string(),
+                                CowValue::String(CowString::new(message)),
+                            );
+                            env.insert(binding.clone(), CowValue::Record(CowRecord::new(fields)));
                             true
                         }
                         Err(fail) => return fail,
@@ -1560,10 +1640,9 @@ fn eval_stmt_block(
                         } else {
                             StmtFlow::Next
                         };
-                        // Write back mutations to existing outer bindings.
                         for (k, v) in env.iter_mut() {
-                            if let Some(updated) = arm_env.get(k) {
-                                *v = updated.clone();
+                            if let Some(updated) = arm_env.remove(k) {
+                                *v = updated;
                             }
                         }
                         match flow {
@@ -1585,12 +1664,12 @@ fn eval_stmt_block(
 
 fn eval_sexpr(
     expr: &SExpr,
-    env: &mut HashMap<String, JsonValue>,
+    env: &mut HashMap<String, CowValue>,
     compilation: &CompilationArtifact,
     host: &mut dyn CapabilityHost,
-) -> Result<JsonValue, StmtFlow> {
+) -> Result<CowValue, StmtFlow> {
     match expr {
-        SExpr::Value(v) => eval_plain_value(v, env, compilation).map_err(|m| StmtFlow::Fail {
+        SExpr::Value(v) => eval_plain_cow_value(v, env, compilation).map_err(|m| StmtFlow::Fail {
             error_type: None,
             message: m,
         }),
@@ -1606,11 +1685,16 @@ fn eval_sexpr(
                     .find(|e| e.name == enum_name)
             {
                 if edef.is_unit_only() {
-                    return Ok(JsonValue::String(variant.to_string()));
+                    return Ok(CowValue::String(CowString::new(variant.to_string())));
                 }
-                return Ok(serde_json::json!({ "$variant": variant }));
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "$variant".to_string(),
+                    CowValue::String(CowString::new(variant.to_string())),
+                );
+                return Ok(CowValue::Record(CowRecord::new(fields)));
             }
-            Ok(JsonValue::String(name.clone()))
+            Ok(CowValue::String(CowString::new(name.clone())))
         }
         SExpr::Field { base, field } => {
             if let SExpr::Name(enum_name) = base.as_ref()
@@ -1622,15 +1706,23 @@ fn eval_sexpr(
                     .find(|e| e.name == *enum_name && e.members.iter().any(|v| v == field))
             {
                 if edef.is_unit_only() {
-                    return Ok(JsonValue::String(field.clone()));
+                    return Ok(CowValue::String(CowString::new(field.clone())));
                 }
-                return Ok(serde_json::json!({ "$variant": field }));
+                let mut fields = BTreeMap::new();
+                fields.insert(
+                    "$variant".to_string(),
+                    CowValue::String(CowString::new(field.clone())),
+                );
+                return Ok(CowValue::Record(CowRecord::new(fields)));
             }
             let bv = eval_sexpr(base, env, compilation, host)?;
-            Ok(bv.get(field).cloned().unwrap_or(JsonValue::Null))
+            match &bv {
+                CowValue::Record(rec) => Ok(rec.get(field).cloned().unwrap_or(CowValue::None)),
+                _ => Ok(CowValue::None),
+            }
         }
         SExpr::Struct { name, fields } => {
-            let mut map = Map::new();
+            let mut map = BTreeMap::new();
             if let Some((enum_name, variant)) = name.split_once("::")
                 && compilation
                     .hir
@@ -1638,40 +1730,57 @@ fn eval_sexpr(
                     .iter()
                     .any(|e| e.name == enum_name)
             {
-                map.insert("$variant".to_string(), JsonValue::String(variant.to_string()));
+                map.insert(
+                    "$variant".to_string(),
+                    CowValue::String(CowString::new(variant.to_string())),
+                );
             }
             for (k, e) in fields {
                 map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?);
             }
-            Ok(JsonValue::Object(map))
+            Ok(CowValue::Record(CowRecord::new(map)))
         }
         SExpr::Object(fields) => {
-            let mut map = Map::new();
+            let mut map = BTreeMap::new();
             for (k, e) in fields {
                 map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?);
             }
-            Ok(JsonValue::Object(map))
+            Ok(CowValue::Record(CowRecord::new(map)))
         }
-        SExpr::List(items) | SExpr::Tuple(items) => {
+        SExpr::List(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(eval_sexpr(item, env, compilation, host)?);
             }
-            Ok(JsonValue::Array(out))
+            Ok(CowValue::List(CowList::new(out)))
+        }
+        SExpr::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(eval_sexpr(item, env, compilation, host)?);
+            }
+            Ok(CowValue::Tuple(Arc::new(out)))
         }
         SExpr::TupleIndex { tuple, index } => {
             let tv = eval_sexpr(tuple, env, compilation, host)?;
-            let Some(items) = tv.as_array() else {
-                return Err(StmtFlow::Fail {
-                    error_type: None,
-                    message: format!("tuple index '.{index}' requires a tuple, found {tv}"),
-                });
+            let slice: &[CowValue] = match &tv {
+                CowValue::Tuple(items) => items.as_slice(),
+                CowValue::List(items) => items.as_slice(),
+                other => {
+                    return Err(StmtFlow::Fail {
+                        error_type: None,
+                        message: format!(
+                            "tuple index '.{index}' requires a tuple, found {}",
+                            other.to_json()
+                        ),
+                    });
+                }
             };
-            items.get(*index).cloned().ok_or_else(|| StmtFlow::Fail {
+            slice.get(*index).cloned().ok_or_else(|| StmtFlow::Fail {
                 error_type: None,
                 message: format!(
                     "tuple index '.{index}' out of bounds (len {})",
-                    items.len()
+                    slice.len()
                 ),
             })
         }
@@ -1680,24 +1789,30 @@ fn eval_sexpr(
             for arg in args {
                 vals.push(eval_sexpr(arg, env, compilation, host)?);
             }
-            Ok(serde_json::json!({ "$variant": variant, "$values": vals }))
+            let mut map = BTreeMap::new();
+            map.insert(
+                "$variant".to_string(),
+                CowValue::String(CowString::new(variant.clone())),
+            );
+            map.insert("$values".to_string(), CowValue::List(CowList::new(vals)));
+            Ok(CowValue::Record(CowRecord::new(map)))
         }
         SExpr::Map { entries, .. } => {
             let mut pairs = Vec::with_capacity(entries.len());
             for (k, v) in entries {
                 pairs.push((
-                    eval_sexpr(k, env, compilation, host)?,
-                    eval_sexpr(v, env, compilation, host)?,
+                    eval_sexpr(k, env, compilation, host)?.to_json(),
+                    eval_sexpr(v, env, compilation, host)?.to_json(),
                 ));
             }
-            Ok(build_test_map(pairs))
+            Ok(CowValue::from_json(&build_test_map(pairs)))
         }
         SExpr::Set { items, .. } => {
             let mut vals = Vec::with_capacity(items.len());
             for item in items {
-                vals.push(eval_sexpr(item, env, compilation, host)?);
+                vals.push(eval_sexpr(item, env, compilation, host)?.to_json());
             }
-            Ok(build_test_set(vals))
+            Ok(CowValue::from_json(&build_test_set(vals)))
         }
         SExpr::MethodCall {
             receiver,
@@ -1710,13 +1825,19 @@ fn eval_sexpr(
             {
                 let mut evaluated = Vec::with_capacity(args.len());
                 for (name_opt, e) in args {
-                    evaluated.push((name_opt.clone(), eval_sexpr(e, env, compilation, host)?));
+                    evaluated.push((
+                        name_opt.clone(),
+                        eval_sexpr(e, env, compilation, host)?.to_json(),
+                    ));
                 }
                 let ordered = order_builtin_args(mod_name, method, &evaluated);
-                return eval_test_builtin(mod_name, method, &ordered).map_err(|m| StmtFlow::Fail {
-                    error_type: None,
-                    message: m,
-                });
+                let out = eval_test_builtin(mod_name, method, &ordered).map_err(|m| {
+                    StmtFlow::Fail {
+                        error_type: None,
+                        message: m,
+                    }
+                })?;
+                return Ok(CowValue::from_json(&out));
             }
             if let SExpr::Name(mod_name) = receiver.as_ref()
                 && !env.contains_key(mod_name)
@@ -1726,7 +1847,7 @@ fn eval_sexpr(
                 for (k, e) in args {
                     arg_map.insert(
                         k.clone().unwrap_or_default(),
-                        eval_sexpr(e, env, compilation, host)?,
+                        eval_sexpr(e, env, compilation, host)?.to_json(),
                     );
                 }
                 let cap = format!("{mod_name}.{method}");
@@ -1738,47 +1859,49 @@ fn eval_sexpr(
                     args: JsonValue::Object(arg_map),
                     step_index: 0,
                 };
-                return host.call(&call).map_err(|e| match e {
+                let out = host.call(&call).map_err(|e| match e {
                     HostCallError::Retryable(msg) | HostCallError::Fatal(msg) => StmtFlow::Fail {
                         error_type: None,
                         message: msg,
                     },
-                });
+                })?;
+                return Ok(CowValue::from_json(&out));
             }
+            // Fast path: evaluate receiver directly without JSON serialization for zero-copy ops!
             let recv = eval_sexpr(receiver, env, compilation, host)?;
             let mut arg_vals = Vec::with_capacity(args.len());
             for (_, e) in args {
                 arg_vals.push(eval_sexpr(e, env, compilation, host)?);
             }
-            eval_test_method(&recv, method, &arg_vals).map_err(|m| StmtFlow::Fail {
+            eval_cow_method(recv, method, &arg_vals).map_err(|m| StmtFlow::Fail {
                 error_type: None,
                 message: m,
             })
         }
         SExpr::Unary(op, inner) => {
             let v = eval_sexpr(inner, env, compilation, host)?;
-            eval_unary_json(*op, &v).map_err(|m| StmtFlow::Fail {
+            eval_cow_unary(*op, &v).map_err(|m| StmtFlow::Fail {
                 error_type: None,
                 message: m,
             })
         }
         SExpr::Binary(op, l, r) => {
             let lv = eval_sexpr(l, env, compilation, host)?;
-            if *op == BinaryOp::And && lv == JsonValue::Bool(false) {
-                return Ok(JsonValue::Bool(false));
+            if *op == BinaryOp::And && lv == CowValue::Bool(false) {
+                return Ok(CowValue::Bool(false));
             }
-            if *op == BinaryOp::Or && lv == JsonValue::Bool(true) {
-                return Ok(JsonValue::Bool(true));
+            if *op == BinaryOp::Or && lv == CowValue::Bool(true) {
+                return Ok(CowValue::Bool(true));
             }
             if *op == BinaryOp::Coalesce {
-                return if lv.is_null() {
+                return if matches!(lv, CowValue::None) {
                     eval_sexpr(r, env, compilation, host)
                 } else {
                     Ok(lv)
                 };
             }
             let rv = eval_sexpr(r, env, compilation, host)?;
-            eval_binary_json(*op, &lv, &rv).map_err(|m| StmtFlow::Fail {
+            eval_cow_binary(*op, &lv, &rv).map_err(|m| StmtFlow::Fail {
                 error_type: None,
                 message: m,
             })
@@ -1788,7 +1911,7 @@ fn eval_sexpr(
             then_expr,
             else_expr,
         } => {
-            if eval_sexpr(cond, env, compilation, host)? == JsonValue::Bool(true) {
+            if eval_sexpr(cond, env, compilation, host)? == CowValue::Bool(true) {
                 eval_sexpr(then_expr, env, compilation, host)
             } else {
                 eval_sexpr(else_expr, env, compilation, host)
@@ -1801,19 +1924,23 @@ fn eval_sexpr(
             {
                 let mut evaluated = Vec::with_capacity(args.len());
                 for (k, e) in args {
-                    evaluated.push((Some(k.clone()), eval_sexpr(e, env, compilation, host)?));
+                    evaluated.push((
+                        Some(k.clone()),
+                        eval_sexpr(e, env, compilation, host)?.to_json(),
+                    ));
                 }
                 let ordered = order_builtin_args(m, name, &evaluated);
-                return eval_test_builtin(m, name, &ordered).map_err(|msg| StmtFlow::Fail {
+                let out = eval_test_builtin(m, name, &ordered).map_err(|msg| StmtFlow::Fail {
                     error_type: None,
                     message: msg,
-                });
-            }
-            let mut arg_map = Map::new();
-            for (k, e) in args {
-                arg_map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?);
+                })?;
+                return Ok(CowValue::from_json(&out));
             }
             if let Some(m) = module {
+                let mut arg_map = Map::new();
+                for (k, e) in args {
+                    arg_map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?.to_json());
+                }
                 let cap = format!("{m}.{name}");
                 let call = CapabilityCall {
                     module: Some(m.clone()),
@@ -1823,66 +1950,92 @@ fn eval_sexpr(
                     args: JsonValue::Object(arg_map),
                     step_index: 0,
                 };
-                host.call(&call).map_err(|e| match e {
+                let out = host.call(&call).map_err(|e| match e {
                     HostCallError::Retryable(msg) | HostCallError::Fatal(msg) => StmtFlow::Fail {
                         error_type: None,
                         message: msg,
                     },
-                })
-            } else if let Some(callee) = compilation
+                })?;
+                return Ok(CowValue::from_json(&out));
+            }
+            let Some(callee) = compilation
                 .hir
                 .executable_defs
                 .iter()
                 .find(|e| e.name == *name)
-            {
-                let mut mut_writebacks: Vec<(String, String, Vec<String>)> = Vec::new();
-                for (arg_name, arg_expr) in args {
-                    if callee.params.iter().any(|p| &p.name == arg_name && p.is_mut)
-                        && let SExpr::MutArg(place_expr) = arg_expr
-                        && let Some((root, fields)) = extract_sexpr_place(place_expr)
-                    {
-                        mut_writebacks.push((arg_name.clone(), root, fields));
-                    }
-                }
-                let mut inner_env = HashMap::new();
-                for param in &callee.params {
-                    if let Some(v) = arg_map
-                        .get(&param.name)
-                        .cloned()
-                        .or_else(|| param.default.clone())
-                    {
-                        inner_env.insert(param.name.clone(), v);
-                    }
-                }
-                let flow = eval_stmt_block(&callee.statements, &mut inner_env, compilation, host);
-                for (param_name, root, fields) in mut_writebacks {
-                    if let Some(updated) = inner_env.remove(&param_name) {
-                        let _ = assign_env_place(env, &root, &fields, updated);
-                    }
-                }
-                match flow {
-                    StmtFlow::Return(v) => Ok(v),
-                    StmtFlow::Next => Ok(JsonValue::Null),
-                    fail @ StmtFlow::Fail { .. } => Err(fail),
-                }
-            } else {
-                Err(StmtFlow::Fail {
+            else {
+                return Err(StmtFlow::Fail {
                     error_type: None,
                     message: format!("unknown call '{name}'"),
-                })
+                });
+            };
+
+            // Physical move-in / move-out for `mut` arguments preserves RC == 1 uniqueness inside callee!
+            let mut inner_env: HashMap<String, CowValue> = HashMap::new();
+            let mut mut_writebacks: Vec<(String, String, Vec<String>)> = Vec::new();
+            for (arg_name, arg_expr) in args {
+                let param = callee.params.iter().find(|p| &p.name == arg_name);
+                if param.is_some_and(|p| p.is_mut)
+                    && let SExpr::MutArg(place_expr) = arg_expr
+                    && let Some((root, fields)) = extract_sexpr_place(place_expr)
+                {
+                    let taken = take_env_place(env, &root, &fields).map_err(|msg| {
+                        StmtFlow::Fail {
+                            error_type: None,
+                            message: msg,
+                        }
+                    })?;
+                    inner_env.insert(arg_name.clone(), taken);
+                    mut_writebacks.push((arg_name.clone(), root, fields));
+                } else {
+                    let v = eval_sexpr(arg_expr, env, compilation, host)?;
+                    let v = if param.is_some_and(|p| matches!(p.type_ref, TypeRef::Ref(_))) {
+                        v.borrow_ref()
+                    } else {
+                        v
+                    };
+                    inner_env.insert(arg_name.clone(), v);
+                }
+            }
+            for param in &callee.params {
+                if !inner_env.contains_key(&param.name)
+                    && let Some(def) = &param.default
+                {
+                    inner_env.insert(param.name.clone(), CowValue::from_json(def));
+                }
+            }
+            let flow = eval_stmt_block(&callee.statements, &mut inner_env, compilation, host);
+            for (param_name, root, fields) in mut_writebacks {
+                if let Some(updated) = inner_env.remove(&param_name) {
+                    let _ = assign_env_place(env, &root, &fields, updated);
+                }
+            }
+            for _ in inner_env.drain() {
+                record_drop();
+            }
+            match flow {
+                StmtFlow::Return(v) => Ok(v),
+                StmtFlow::Next => Ok(CowValue::None),
+                fail @ StmtFlow::Fail { .. } => Err(fail),
             }
         }
         SExpr::Move(inner) => {
             if let SExpr::Name(name) = inner.as_ref() {
-                env.remove(name).ok_or_else(|| StmtFlow::Fail {
+                let v = env.remove(name).ok_or_else(|| StmtFlow::Fail {
                     error_type: None,
                     message: format!("use of moved or undefined binding '{name}'"),
-                })
+                })?;
+                record_move();
+                Ok(v)
             } else {
                 eval_sexpr(inner, env, compilation, host)
             }
         }
-        SExpr::Ref(inner) | SExpr::MutArg(inner) => eval_sexpr(inner, env, compilation, host),
+        SExpr::Ref(inner) => {
+            let v = eval_sexpr(inner, env, compilation, host)?;
+            Ok(v.borrow_ref())
+        }
+        SExpr::MutArg(inner) => eval_sexpr(inner, env, compilation, host),
         SExpr::Match { scrutinee, arms } => {
             let res = eval_sexpr(scrutinee, env, compilation, host);
             for arm in arms {
@@ -1898,6 +2051,253 @@ fn eval_sexpr(
     }
 }
 
+fn eval_plain_cow_value(
+    val: &Value,
+    env: &HashMap<String, CowValue>,
+    compilation: &CompilationArtifact,
+) -> Result<CowValue, String> {
+    match val {
+        Value::None => Ok(CowValue::None),
+        Value::Bool(b) => Ok(CowValue::Bool(*b)),
+        Value::Int(i) => Ok(CowValue::Int(*i)),
+        Value::Float(f) => Ok(CowValue::Float(*f)),
+        Value::String(s) => Ok(CowValue::String(CowString::new(s.clone()))),
+        Value::Char(c) => Ok(CowValue::Char(*c)),
+        Value::Variable(v) => env
+            .get(v)
+            .cloned()
+            .ok_or_else(|| format!("undefined variable '${v}'")),
+        Value::Symbol(s) => Ok(env
+            .get(s)
+            .cloned()
+            .unwrap_or_else(|| CowValue::String(CowString::new(s.clone())))),
+        other => {
+            let json_env: HashMap<String, JsonValue> =
+                env.iter().map(|(k, v)| (k.clone(), v.to_json())).collect();
+            eval_plain_value(other, &json_env, compilation).map(|j| CowValue::from_json(&j))
+        }
+    }
+}
+
+fn eval_cow_unary(op: UnaryOp, v: &CowValue) -> Result<CowValue, String> {
+    match (op, v) {
+        (UnaryOp::Not, CowValue::Bool(b)) => Ok(CowValue::Bool(!b)),
+        (UnaryOp::Neg, CowValue::Int(i)) => Ok(CowValue::Int(-i)),
+        (UnaryOp::Neg, CowValue::Float(f)) => Ok(CowValue::Float(-f)),
+        _ => Err(format!("invalid unary op {op:?} on {}", v.to_json())),
+    }
+}
+
+fn eval_cow_binary(op: BinaryOp, l: &CowValue, r: &CowValue) -> Result<CowValue, String> {
+    match op {
+        BinaryOp::Eq => Ok(CowValue::Bool(l == r)),
+        BinaryOp::Ne => Ok(CowValue::Bool(l != r)),
+        BinaryOp::And => match (l, r) {
+            (CowValue::Bool(a), CowValue::Bool(b)) => Ok(CowValue::Bool(*a && *b)),
+            _ => Err("`&&` expects Bool operands".to_string()),
+        },
+        BinaryOp::Or => match (l, r) {
+            (CowValue::Bool(a), CowValue::Bool(b)) => Ok(CowValue::Bool(*a || *b)),
+            _ => Err("`||` expects Bool operands".to_string()),
+        },
+        BinaryOp::Coalesce => {
+            if matches!(l, CowValue::None) {
+                Ok(r.clone())
+            } else {
+                Ok(l.clone())
+            }
+        }
+        BinaryOp::Add => match (l, r) {
+            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a + b)),
+            (CowValue::Float(a), CowValue::Float(b)) => Ok(CowValue::Float(a + b)),
+            (CowValue::Int(a), CowValue::Float(b)) => Ok(CowValue::Float(*a as f64 + b)),
+            (CowValue::Float(a), CowValue::Int(b)) => Ok(CowValue::Float(a + *b as f64)),
+            _ if l.as_str().is_some() && r.as_str().is_some() => Ok(CowValue::String(
+                CowString::new(format!("{}{}", l.as_str().unwrap(), r.as_str().unwrap())),
+            )),
+            _ => Err(format!("`+` cannot add {} and {}", l.to_json(), r.to_json())),
+        },
+        BinaryOp::Sub => match (l, r) {
+            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a - b)),
+            (CowValue::Float(a), CowValue::Float(b)) => Ok(CowValue::Float(a - b)),
+            (CowValue::Int(a), CowValue::Float(b)) => Ok(CowValue::Float(*a as f64 - b)),
+            (CowValue::Float(a), CowValue::Int(b)) => Ok(CowValue::Float(a - *b as f64)),
+            _ => Err("`-` expects numbers".to_string()),
+        },
+        BinaryOp::Mul => match (l, r) {
+            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a * b)),
+            (CowValue::Float(a), CowValue::Float(b)) => Ok(CowValue::Float(a * b)),
+            (CowValue::Int(a), CowValue::Float(b)) => Ok(CowValue::Float(*a as f64 * b)),
+            (CowValue::Float(a), CowValue::Int(b)) => Ok(CowValue::Float(a * *b as f64)),
+            _ => Err("`*` expects numbers".to_string()),
+        },
+        BinaryOp::Div => match (l, r) {
+            (CowValue::Int(_), CowValue::Int(0)) => Err("division by zero".to_string()),
+            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a / b)),
+            (CowValue::Float(a), CowValue::Float(b)) if *b != 0.0 => Ok(CowValue::Float(a / b)),
+            (CowValue::Int(a), CowValue::Float(b)) if *b != 0.0 => {
+                Ok(CowValue::Float(*a as f64 / b))
+            }
+            (CowValue::Float(a), CowValue::Int(b)) if *b != 0 => {
+                Ok(CowValue::Float(a / *b as f64))
+            }
+            _ => Err("division error".to_string()),
+        },
+        BinaryOp::Rem => match (l, r) {
+            (CowValue::Int(_), CowValue::Int(0)) => Err("modulo by zero".to_string()),
+            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a % b)),
+            _ => Err("`%` expects integers".to_string()),
+        },
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            eval_binary_json(op, &l.to_json(), &r.to_json()).map(|j| CowValue::from_json(&j))
+        }
+    }
+}
+
+fn eval_cow_method(
+    recv: CowValue,
+    method: &str,
+    args: &[CowValue],
+) -> Result<CowValue, String> {
+    if method == "to_owned" {
+        return Ok(recv.to_owned_value());
+    }
+    // Zero-copy string/slice fast paths (zero JSON conversion, zero string allocation!).
+    if let Some(s) = recv.as_str() {
+        match method {
+            "len_bytes" => return Ok(CowValue::Int(s.len() as i64)),
+            "byte_at" => {
+                let idx = match args.first() {
+                    Some(CowValue::Int(i)) if *i >= 0 => *i as usize,
+                    _ => return Ok(CowValue::None),
+                };
+                return Ok(s
+                    .as_bytes()
+                    .get(idx)
+                    .map(|b| CowValue::Int(*b as i64))
+                    .unwrap_or(CowValue::None));
+            }
+            "char_at_byte" => {
+                let idx = match args.first() {
+                    Some(CowValue::Int(i)) if *i >= 0 => *i as usize,
+                    _ => return Ok(CowValue::None),
+                };
+                if idx >= s.len() || !s.is_char_boundary(idx) {
+                    return Ok(CowValue::None);
+                }
+                return Ok(s[idx..]
+                    .chars()
+                    .next()
+                    .map(CowValue::Char)
+                    .unwrap_or(CowValue::None));
+            }
+            "next_char_offset" => {
+                let idx = match args.first() {
+                    Some(CowValue::Int(i)) if *i >= 0 => *i as usize,
+                    _ => return Ok(CowValue::None),
+                };
+                if idx >= s.len() || !s.is_char_boundary(idx) {
+                    return Ok(CowValue::None);
+                }
+                return Ok(s[idx..]
+                    .chars()
+                    .next()
+                    .map(|c| CowValue::Int((idx + c.len_utf8()) as i64))
+                    .unwrap_or(CowValue::None));
+            }
+            "starts_with_at" => {
+                let idx = match args.first() {
+                    Some(CowValue::Int(i)) if *i >= 0 => *i as usize,
+                    _ => return Ok(CowValue::Bool(false)),
+                };
+                let prefix = args.get(1).and_then(CowValue::as_str).unwrap_or("");
+                if idx > s.len() || !s.is_char_boundary(idx) {
+                    return Ok(CowValue::Bool(false));
+                }
+                return Ok(CowValue::Bool(s[idx..].starts_with(prefix)));
+            }
+            "slice_ref" => {
+                let (Some(CowValue::Int(start)), Some(CowValue::Int(end))) =
+                    (args.first(), args.get(1))
+                else {
+                    return Ok(CowValue::None);
+                };
+                if *start < 0 || *end < 0 {
+                    return Ok(CowValue::None);
+                }
+                return Ok(recv
+                    .slice_ref(*start as usize, *end as usize)
+                    .unwrap_or(CowValue::None));
+            }
+            "slice_bytes" => {
+                let (Some(CowValue::Int(start)), Some(CowValue::Int(end))) =
+                    (args.first(), args.get(1))
+                else {
+                    return Ok(CowValue::None);
+                };
+                if *start < 0 || *end < 0 {
+                    return Ok(CowValue::None);
+                }
+                let (st, en) = (*start as usize, *end as usize);
+                if st > en || en > s.len() || !s.is_char_boundary(st) || !s.is_char_boundary(en) {
+                    return Ok(CowValue::None);
+                }
+                return Ok(CowValue::String(CowString::new(s[st..en].to_string())));
+            }
+            _ => {}
+        }
+    }
+    // Zero-allocation Char methods.
+    if let CowValue::Char(c) = recv {
+        match method {
+            "to_int" => return Ok(CowValue::Int(c as u32 as i64)),
+            "is_ascii_digit" => return Ok(CowValue::Bool(c.is_ascii_digit())),
+            "is_ascii_alpha" => return Ok(CowValue::Bool(c.is_ascii_alphabetic())),
+            "is_ascii_alnum" => return Ok(CowValue::Bool(c.is_ascii_alphanumeric())),
+            "is_whitespace" => return Ok(CowValue::Bool(c.is_whitespace())),
+            "to_string" => return Ok(CowValue::String(CowString::new(c.to_string()))),
+            _ => {}
+        }
+    }
+    // Physical COW List methods (`push`, `set`, `len`, `is_empty`, `get`, `first`, `last`).
+    let recv = match recv {
+        CowValue::List(mut list) => match method {
+            "len" => return Ok(CowValue::Int(list.len() as i64)),
+            "is_empty" => return Ok(CowValue::Bool(list.is_empty())),
+            "first" => return Ok(list.as_slice().first().cloned().unwrap_or(CowValue::None)),
+            "last" => return Ok(list.as_slice().last().cloned().unwrap_or(CowValue::None)),
+            "get" => {
+                let idx = match args.first() {
+                    Some(CowValue::Int(i)) if *i >= 0 => *i as usize,
+                    _ => return Ok(CowValue::None),
+                };
+                return Ok(list.as_slice().get(idx).cloned().unwrap_or(CowValue::None));
+            }
+            "push" => {
+                if let Some(item) = args.first() {
+                    list.push_cow(item.clone());
+                    return Ok(CowValue::List(list));
+                }
+                CowValue::List(list)
+            }
+            "set" => {
+                if let (Some(CowValue::Int(i)), Some(item)) = (args.first(), args.get(1))
+                    && *i >= 0
+                {
+                    list.set_cow(*i as usize, item.clone())?;
+                    return Ok(CowValue::List(list));
+                }
+                CowValue::List(list)
+            }
+            _ => CowValue::List(list),
+        },
+        other => other,
+    };
+    let json_args: Vec<JsonValue> = args.iter().map(CowValue::to_json).collect();
+    let out = eval_test_method(&recv.to_json(), method, &json_args)?;
+    Ok(CowValue::from_json(&out))
+}
+
 fn extract_sexpr_place(expr: &SExpr) -> Option<(String, Vec<String>)> {
     match expr {
         SExpr::Name(name) => Some((name.clone(), Vec::new())),
@@ -1910,31 +2310,49 @@ fn extract_sexpr_place(expr: &SExpr) -> Option<(String, Vec<String>)> {
     }
 }
 
-fn assign_env_place(
-    env: &mut HashMap<String, JsonValue>,
+fn take_env_place(
+    env: &mut HashMap<String, CowValue>,
     target: &str,
     fields: &[String],
-    val: JsonValue,
+) -> Result<CowValue, String> {
+    if fields.is_empty() {
+        return env
+            .remove(target)
+            .ok_or_else(|| format!("cannot mutably borrow undefined binding '{target}'"));
+    }
+    let mut cur = env
+        .get(target)
+        .ok_or_else(|| format!("cannot mutably borrow undefined binding '{target}'"))?;
+    for field in fields {
+        let CowValue::Record(rec) = cur else {
+            return Err(format!("cannot traverse field '{field}' on non-struct '{target}'"));
+        };
+        cur = rec
+            .get(field)
+            .ok_or_else(|| format!("missing field '{field}' on '{target}'"))?;
+    }
+    Ok(cur.clone())
+}
+
+fn assign_env_place(
+    env: &mut HashMap<String, CowValue>,
+    target: &str,
+    fields: &[String],
+    val: CowValue,
 ) -> Result<(), String> {
     if fields.is_empty() {
-        env.insert(target.to_string(), val);
+        if env.insert(target.to_string(), val).is_some() {
+            record_drop();
+        }
         return Ok(());
     }
     let Some(root_val) = env.get_mut(target) else {
         return Err(format!("cannot assign field on undefined binding '{target}'"));
     };
-    let mut cur = root_val;
-    for field in &fields[..fields.len() - 1] {
-        cur = cur
-            .as_object_mut()
-            .and_then(|map| map.get_mut(field))
-            .ok_or_else(|| format!("cannot traverse field '{field}' on '{target}'"))?;
-    }
-    let last = fields.last().unwrap();
-    let Some(map) = cur.as_object_mut() else {
-        return Err(format!("cannot assign field '{last}' on non-struct value"));
+    let CowValue::Record(rec) = root_val else {
+        return Err(format!("cannot assign field on non-struct binding '{target}'"));
     };
-    map.insert(last.clone(), val);
+    rec.set_path_cow(fields, val)?;
     Ok(())
 }
 

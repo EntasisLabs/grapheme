@@ -144,6 +144,7 @@ fn execute_function(
                     | MirInst::Copy { .. }
                     | MirInst::Move { .. }
                     | MirInst::Borrow { .. }
+                    | MirInst::AggregateBorrow { .. }
                     | MirInst::ReleaseBorrow { .. }
                     | MirInst::Drop { .. } => {}
                     MirInst::Call {
