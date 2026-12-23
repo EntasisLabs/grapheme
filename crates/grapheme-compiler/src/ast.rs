@@ -878,6 +878,36 @@ pub enum MatchPattern {
         /// `(field_name, binding_name)` pairs.
         fields: Vec<(String, String)>,
     },
+    /// Scalar literal pattern: `'+'`, `"let"`, `0`, `true` (RFC-0012).
+    Literal(Value),
+    /// Flat OR-pattern: `' ' | '\t' | '\n'` or `Tok::Plus | Tok::Minus` (RFC-0012).
+    Or(Vec<MatchPattern>),
+}
+
+/// Binding form of a `for` loop header (RFC-0012).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ForBinding {
+    /// `for item in xs`
+    Single(String),
+    /// `for ref item in xs` (zero-copy scoped borrow per element)
+    Ref(String),
+    /// `for item, idx in xs` (matches Grapheme view `for` syntax)
+    Indexed { item: String, index: String },
+    /// `for (k, v) in map` / `for (a, b) in pairs`
+    Tuple(Vec<String>),
+}
+
+/// Iterable target of a `for` loop header (RFC-0012).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ForIterable {
+    /// Collection expression: `[T]`, `Set<T>`, `Map<K, V>`, `String`, `Bytes`.
+    Collection(SExpr),
+    /// Integer range: `start..end` (`inclusive: false`) or `start..=end` (`inclusive: true`).
+    Range {
+        start: SExpr,
+        end: SExpr,
+        inclusive: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -922,7 +952,35 @@ pub enum Stmt {
     },
     While {
         cond: SExpr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<SExpr>,
         body: Vec<Stmt>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    /// `@max(n)? loop { ... }` (RFC-0012).
+    Loop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<SExpr>,
+        body: Vec<Stmt>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    /// `for <binding> in <iterable> { ... }` (RFC-0012).
+    For {
+        binding: ForBinding,
+        iterable: ForIterable,
+        body: Vec<Stmt>,
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    /// `break` exits the innermost enclosing loop (RFC-0012).
+    Break {
+        #[serde(skip, default = "unknown_span")]
+        span: SourcePos,
+    },
+    /// `continue` jumps to the next iteration of the innermost enclosing loop (RFC-0012).
+    Continue {
         #[serde(skip, default = "unknown_span")]
         span: SourcePos,
     },

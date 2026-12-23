@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
 use crate::ast::{
-    BinaryOp, CapRef, Cond, Definition, EnumDef, ProofClause, ProofDef, ProofExpr, SExpr,
-    SourcePos, StateMachineDef, Stmt, StoreDef, StructDef, UnaryOp, Value, ValueExpr,
+    BinaryOp, CapRef, Cond, Definition, EnumDef, ForIterable, ProofClause, ProofDef, ProofExpr,
+    SExpr, SourcePos, StateMachineDef, Stmt, StoreDef, StructDef, UnaryOp, Value, ValueExpr,
 };
 use crate::error::SourceSpan;
 use crate::hir::HirExecutable;
@@ -500,10 +500,34 @@ fn collect_stmt_calls<'a>(
             | Stmt::Expr { expr, .. } => {
                 collect_sexpr_calls(expr, hir_by_name, chain, stack, out);
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond, max, body, ..
+            } => {
+                if let Some(m) = max {
+                    collect_sexpr_calls(m, hir_by_name, chain, stack, out);
+                }
                 collect_sexpr_calls(cond, hir_by_name, chain, stack, out);
                 collect_stmt_calls(body, hir_by_name, chain, stack, out);
             }
+            Stmt::Loop { max, body, .. } => {
+                if let Some(m) = max {
+                    collect_sexpr_calls(m, hir_by_name, chain, stack, out);
+                }
+                collect_stmt_calls(body, hir_by_name, chain, stack, out);
+            }
+            Stmt::For { iterable, body, .. } => {
+                match iterable {
+                    ForIterable::Collection(e) => {
+                        collect_sexpr_calls(e, hir_by_name, chain, stack, out);
+                    }
+                    ForIterable::Range { start, end, .. } => {
+                        collect_sexpr_calls(start, hir_by_name, chain, stack, out);
+                        collect_sexpr_calls(end, hir_by_name, chain, stack, out);
+                    }
+                }
+                collect_stmt_calls(body, hir_by_name, chain, stack, out);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Assert { cond, .. } => {
                 collect_sexpr_calls(cond, hir_by_name, chain, stack, out);
             }
@@ -1023,6 +1047,18 @@ fn verify_terminates(artifact: &CompilationArtifact, target: &TargetKind<'_>) ->
         if let Some(hir_fn) = hir_by_name.get(name)
             && !hir_fn.statements.is_empty()
         {
+            if let Some(kind) = find_unbounded_stmt_loop(&hir_fn.statements) {
+                return ClauseReport {
+                    span: None,
+                    clause: "terminates".to_string(),
+                    status: ClauseStatus::Refuted {
+                        counterexample: format!(
+                            "'{}' has an unbounded `{kind}` loop (add `@max(n)` or use a bounded `for` loop to guarantee termination)",
+                            hir_fn.name
+                        ),
+                    },
+                };
+            }
             let mut stmt_callees = Vec::new();
             collect_stmt_internal_callees(&hir_fn.statements, &hir_by_name, &mut stmt_callees);
             for callee in stmt_callees {
@@ -1070,6 +1106,59 @@ fn verify_terminates(artifact: &CompilationArtifact, target: &TargetKind<'_>) ->
     }
 }
 
+fn find_unbounded_stmt_loop(stmts: &[Stmt]) -> Option<&'static str> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::While { max, body, .. } => {
+                if max.is_none() {
+                    return Some("while");
+                }
+                if let Some(found) = find_unbounded_stmt_loop(body) {
+                    return Some(found);
+                }
+            }
+            Stmt::Loop { max, body, .. } => {
+                if max.is_none() {
+                    return Some("loop");
+                }
+                if let Some(found) = find_unbounded_stmt_loop(body) {
+                    return Some(found);
+                }
+            }
+            Stmt::For { body, .. } => {
+                if let Some(found) = find_unbounded_stmt_loop(body) {
+                    return Some(found);
+                }
+            }
+            Stmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if let Some(found) = find_unbounded_stmt_loop(then_body) {
+                    return Some(found);
+                }
+                if let Some(eb) = else_body
+                    && let Some(found) = find_unbounded_stmt_loop(eb)
+                {
+                    return Some(found);
+                }
+            }
+            Stmt::Match { arms, .. } => {
+                for arm in arms {
+                    if let Some(b) = &arm.block
+                        && let Some(found) = find_unbounded_stmt_loop(b)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn collect_flat_match_targets<'a>(target: &'a MirMatchTarget, out: &mut Vec<&'a str>) {
     match target {
         MirMatchTarget::Target(n) => out.push(n.as_str()),
@@ -1099,10 +1188,34 @@ fn collect_stmt_internal_callees<'a>(
             | Stmt::Expr { expr, .. } => {
                 collect_sexpr_internal_callees(expr, hir_by_name, out);
             }
-            Stmt::While { cond, body, .. } => {
+            Stmt::While {
+                cond, max, body, ..
+            } => {
+                if let Some(m) = max {
+                    collect_sexpr_internal_callees(m, hir_by_name, out);
+                }
                 collect_sexpr_internal_callees(cond, hir_by_name, out);
                 collect_stmt_internal_callees(body, hir_by_name, out);
             }
+            Stmt::Loop { max, body, .. } => {
+                if let Some(m) = max {
+                    collect_sexpr_internal_callees(m, hir_by_name, out);
+                }
+                collect_stmt_internal_callees(body, hir_by_name, out);
+            }
+            Stmt::For { iterable, body, .. } => {
+                match iterable {
+                    ForIterable::Collection(e) => {
+                        collect_sexpr_internal_callees(e, hir_by_name, out);
+                    }
+                    ForIterable::Range { start, end, .. } => {
+                        collect_sexpr_internal_callees(start, hir_by_name, out);
+                        collect_sexpr_internal_callees(end, hir_by_name, out);
+                    }
+                }
+                collect_stmt_internal_callees(body, hir_by_name, out);
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Assert { cond, .. } => collect_sexpr_internal_callees(cond, hir_by_name, out),
             Stmt::Return { expr: Some(e), .. } => {
                 collect_sexpr_internal_callees(e, hir_by_name, out);
@@ -3244,14 +3357,17 @@ fn sym_exec_stmts(
                         next_active.push(p_env);
                     }
                 }
-                Stmt::While { .. } => {
+                Stmt::While { .. } | Stmt::Loop { .. } | Stmt::For { .. } => {
                     let mut p_env = cur;
                     p_env.set_with_linear(
-                        "__while".to_string(),
-                        SymVal::Unknown("while loop".to_string()),
+                        "__loop".to_string(),
+                        SymVal::Unknown("loop".to_string()),
                         None,
                     );
                     next_active.push(p_env);
+                }
+                Stmt::Break { .. } | Stmt::Continue { .. } => {
+                    next_active.push(cur);
                 }
                 Stmt::Assert { cond, .. } => {
                     let v = sexpr_to_value(cond);
