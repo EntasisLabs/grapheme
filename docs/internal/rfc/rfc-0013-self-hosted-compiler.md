@@ -1,6 +1,6 @@
 # RFC-0013: Self-Hosted Grapheme Compiler (Bootstrap Roadmap & Milestone 1 Lexer)
 
-- **Status:** Active (Milestone 1 merged; Milestone 2 in progress)
+- **Status:** Active (Milestone 1 merged; Milestone 2 merged; Milestone 3 in progress)
 - **Depends on:** RFC-0008 (Core Data Types & `None`/`Optional`), RFC-0009 (Ownership, Borrowing & CFG MIR), RFC-0010 (Parametric Generics v1), RFC-0011 (Contracts, `sign`, `on` Blocks & Proofs), RFC-0012 (Loops, `@max(n)`, `break`/`continue` & Match Ergonomics)
 
 ## 1. Motivation
@@ -21,8 +21,8 @@ Rather than building a speculative backend before dogfooding the language on rea
 | --- | --- | --- |
 | **Stage 0** | Existing Rust compiler (`crates/grapheme-compiler`) + SDK statement evaluator (`crates/grapheme-sdk`) | Compiles, verifies (`mir_verify` + `proofs`), and executes multi-file `.gr` compiler modules |
 | **Stage 1 / M1 (merged — PR #107)** | Self-hosted **Lexer** in Grapheme (`compiler/span.gr`, `compiler/token.gr`, `compiler/lexer.gr`) | Tokenizes 100% of Grapheme lexical syntax; self-tokenizes `compiler/*.gr` with 0 errors and exact byte/char span round-trip fidelity; passes `proof { pure; forbids net, fs; terminates }` |
-| **Stage 1 / M2 (this PR)** | Self-hosted **AST & Parser** in Grapheme (`compiler/ast.gr`, `compiler/parser.gr`) | Recursive-descent + Pratt expression parser that parses all 5 `compiler/*.gr` files (including `compiler/parser.gr` itself) with 0 errors and 1-for-1 top-level AST parity against Stage 0 Rust |
-| **Stage 1 / M3** | Self-hosted **Type Checker, Ownership Checker & CFG MIR Lowering** (`compiler/types.gr`, `compiler/check.gr`, `compiler/ownership.gr`, `compiler/mir.gr`) | Produces verified CFG MIR JSON matching `grapheme-artifact` schema; accepted by `mir_verify::verify_function` |
+| **Stage 1 / M2 (merged — PR #108)** | Self-hosted **AST & Parser** in Grapheme (`compiler/ast.gr`, `compiler/parser.gr`) | Recursive-descent + Pratt expression parser with full recursive structural AST equivalence (8,857 verified AST nodes) against Stage 0 Rust |
+| **Stage 1 / M3 (this PR)** | Self-hosted **Type Checker, Ownership Checker & CFG MIR Lowering** (`compiler/types.gr`, `compiler/check.gr`, `compiler/ownership.gr`, `compiler/mir.gr`) | Compiles all 9 `compiler/*.gr` modules end-to-end into `grapheme-artifact` CFG MIR JSON directly accepted by `mir_verify::verify_function` |
 | **Stage 1.5 (Backend)** | Executable Statement-Body CFG MIR Backend (Cranelift native or WASM codegen + COW runtime ABI) | Compiles verified CFG MIR + `LayoutEngine` directly to executable binary/WASM (`stage1` compiler binary) |
 | **Stage 2 (Bootstrap)** | Fixed-Point Self-Compilation | `stage1` compiles `compiler/*.gr` -> `stage2`; `stage2` compiles `compiler/*.gr` -> `stage3`; `stage2 == stage3` |
 

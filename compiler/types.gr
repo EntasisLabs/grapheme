@@ -1,0 +1,610 @@
+// Self-Hosted Grapheme Compiler (RFC-0013 / Milestone 3) — Semantic Types & Symbol Tables
+
+import { Span } from "./span.gr"
+import { TypeExpr, ReceiverMode } from "./ast.gr"
+
+// ── Diagnostics ───────────────────────────────────────────────
+
+struct Diagnostic {
+    code: String
+    message: String
+    span: Span
+}
+
+// ── Canonical Semantic Types ──────────────────────────────────
+
+enum Ty {
+    Int,
+    Float,
+    Bool,
+    Char,
+    String,
+    Bytes,
+    NoneTy,
+    Any,
+    Json,
+    Void,
+    Named(String),
+    Generic { name: String, args: [Ty] },
+    List(Ty),
+    Map { key: Ty, val: Ty },
+    Set(Ty),
+    Tuple([Ty]),
+    Optional(Ty),
+    Ref(Ty),
+    Unknown,
+    ErrorTy
+}
+
+// ── Symbol Table Records ──────────────────────────────────────
+
+struct FieldSym {
+    name: String
+    ty: Ty
+}
+
+struct StructSym {
+    name: String
+    is_ref: Bool
+    type_params: [String]
+    fields: [FieldSym]
+}
+
+enum VariantPayloadSym {
+    Unit,
+    Tuple([Ty]),
+    Record([FieldSym])
+}
+
+struct EnumVariantSym {
+    name: String
+    payload: VariantPayloadSym
+}
+
+struct EnumSym {
+    name: String
+    type_params: [String]
+    variants: [EnumVariantSym]
+}
+
+struct ErrorSym {
+    name: String
+    fields: [FieldSym]
+}
+
+struct ParamSym {
+    name: String
+    is_mut: Bool
+    ty: Ty
+}
+
+struct FnSym {
+    name: String
+    kind: String
+    type_params: [String]
+    params: [ParamSym]
+    receiver_mode: ReceiverMode
+    receiver_ty: Ty?
+    throws: [Ty]
+    return_ty: Ty
+    return_on: [String]
+}
+
+struct ContractSym {
+    name: String
+    type_params: [String]
+    super_contracts: [String]
+    methods: [FnSym]
+}
+
+struct ProgramSymbols {
+    structs: Map<String, StructSym>
+    enums: Map<String, EnumSym>
+    errors: Map<String, ErrorSym>
+    contracts: Map<String, ContractSym>
+    fns: Map<String, FnSym>
+    // Keyed by "TypeName::MethodName"
+    methods: Map<String, FnSym>
+    consts: Map<String, Ty>
+    ref_structs: Set<String>
+    borrowed_fields: Set<String>
+    // Imported symbol names from external modules (for single-file checking)
+    imported_names: Set<String>
+}
+
+query EmptySymbols() -> ProgramSymbols {
+    return ProgramSymbols {
+        structs: Map {},
+        enums: Map {},
+        errors: Map {},
+        contracts: Map {},
+        fns: Map {},
+        methods: Map {},
+        consts: Map {},
+        ref_structs: Set [],
+        borrowed_fields: Set [],
+        imported_names: Set []
+    }
+}
+
+// ── Lowering AST TypeExpr -> Semantic Ty ──────────────────────
+
+query LowerTypeExpr(te: TypeExpr) -> Ty {
+    match te {
+        TypeExpr::Named(name) => {
+            match name {
+                "Int" => { return Ty::Int },
+                "Float" => { return Ty::Float },
+                "Bool" => { return Ty::Bool },
+                "Char" => { return Ty::Char },
+                "String" => { return Ty::String },
+                "Bytes" => { return Ty::Bytes },
+                "None" => { return Ty::NoneTy },
+                "Any" => { return Ty::Any },
+                "Json" => { return Ty::Json },
+                _ => { return Ty::Named(name) }
+            }
+        },
+        TypeExpr::Generic { name, args } => {
+            let mut lowered: [Ty] = []
+            for a in args {
+                lowered = lowered.push(LowerTypeExpr(te: a))
+            }
+            return Ty::Generic { name: name, args: lowered }
+        },
+        TypeExpr::List(inner) => {
+            return Ty::List(LowerTypeExpr(te: inner))
+        },
+        TypeExpr::Map { key, val } => {
+            return Ty::Map {
+                key: LowerTypeExpr(te: key),
+                val: LowerTypeExpr(te: val)
+            }
+        },
+        TypeExpr::Set(inner) => {
+            return Ty::Set(LowerTypeExpr(te: inner))
+        },
+        TypeExpr::Tuple(elems) => {
+            let mut lowered: [Ty] = []
+            for e in elems {
+                lowered = lowered.push(LowerTypeExpr(te: e))
+            }
+            return Ty::Tuple(lowered)
+        },
+        TypeExpr::Optional(inner) => {
+            return Ty::Optional(LowerTypeExpr(te: inner))
+        },
+        TypeExpr::Ref(inner) => {
+            return Ty::Ref(LowerTypeExpr(te: inner))
+        }
+    }
+}
+
+// ── Formatting Semantic Types ─────────────────────────────────
+
+query TyToString(ty: Ty) -> String {
+    match ty {
+        Ty::Int => { return "Int" },
+        Ty::Float => { return "Float" },
+        Ty::Bool => { return "Bool" },
+        Ty::Char => { return "Char" },
+        Ty::String => { return "String" },
+        Ty::Bytes => { return "Bytes" },
+        Ty::NoneTy => { return "None" },
+        Ty::Any => { return "Any" },
+        Ty::Json => { return "Json" },
+        Ty::Void => { return "Void" },
+        Ty::Unknown => { return "Unknown" },
+        Ty::ErrorTy => { return "<error>" },
+        Ty::Named(n) => { return n },
+        Ty::Generic { name, args } => {
+            let mut out = name + "<"
+            let mut idx = 0
+            for a in args {
+                if idx > 0 {
+                    out = out + ", "
+                }
+                out = out + TyToString(ty: a)
+                idx += 1
+            }
+            return out + ">"
+        },
+        Ty::List(inner) => {
+            return "[" + TyToString(ty: inner) + "]"
+        },
+        Ty::Map { key, val } => {
+            return "Map<" + TyToString(ty: key) + ", " + TyToString(ty: val) + ">"
+        },
+        Ty::Set(inner) => {
+            return "Set<" + TyToString(ty: inner) + ">"
+        },
+        Ty::Tuple(elems) => {
+            let mut out = "("
+            let mut idx = 0
+            for e in elems {
+                if idx > 0 {
+                    out = out + ", "
+                }
+                out = out + TyToString(ty: e)
+                idx += 1
+            }
+            return out + ")"
+        },
+        Ty::Optional(inner) => {
+            return TyToString(ty: inner) + "?"
+        },
+        Ty::Ref(inner) => {
+            return "ref " + TyToString(ty: inner)
+        }
+    }
+}
+
+// ── Type Properties & Compatibility ───────────────────────────
+
+query StripRef(ty: Ty) -> Ty {
+    match ty {
+        Ty::Ref(inner) => { return inner },
+        _ => { return ty }
+    }
+}
+
+query IsRefTy(ty: Ty) -> Bool {
+    match ty {
+        Ty::Ref(_) => { return true },
+        _ => { return false }
+    }
+}
+
+query TyIsBorrowed(ty: Ty, ref_structs: Set<String>) -> Bool {
+    match ty {
+        Ty::Ref(_) => { return true },
+        Ty::Named(n) => { return ref_structs.has(n) },
+        Ty::Generic { name, args } => {
+            if ref_structs.has(name) {
+                return true
+            }
+            for a in args {
+                if TyIsBorrowed(ty: a, ref_structs: ref_structs) {
+                    return true
+                }
+            }
+            return false
+        },
+        Ty::Optional(inner) => { return TyIsBorrowed(ty: inner, ref_structs: ref_structs) },
+        Ty::Tuple(elems) => {
+            for e in elems {
+                if TyIsBorrowed(ty: e, ref_structs: ref_structs) {
+                    return true
+                }
+            }
+            return false
+        },
+        _ => { return false }
+    }
+}
+
+query TyContainsRef(ty: Ty, ref_structs: Set<String>) -> Bool {
+    match ty {
+        Ty::Ref(_) => { return true },
+        Ty::Named(n) => { return ref_structs.has(n) },
+        Ty::Generic { name, args } => {
+            if ref_structs.has(name) {
+                return true
+            }
+            for a in args {
+                if TyContainsRef(ty: a, ref_structs: ref_structs) {
+                    return true
+                }
+            }
+            return false
+        },
+        Ty::List(inner) => { return TyContainsRef(ty: inner, ref_structs: ref_structs) },
+        Ty::Set(inner) => { return TyContainsRef(ty: inner, ref_structs: ref_structs) },
+        Ty::Optional(inner) => { return TyContainsRef(ty: inner, ref_structs: ref_structs) },
+        Ty::Map { key, val } => {
+            return TyContainsRef(ty: key, ref_structs: ref_structs) || TyContainsRef(ty: val, ref_structs: ref_structs)
+        },
+        Ty::Tuple(elems) => {
+            for e in elems {
+                if TyContainsRef(ty: e, ref_structs: ref_structs) {
+                    return true
+                }
+            }
+            return false
+        },
+        _ => { return false }
+    }
+}
+
+query TyBaseName(ty: Ty) -> String? {
+    match ty {
+        Ty::Ref(inner) => { return TyBaseName(ty: inner) },
+        Ty::Named(n) => { return n },
+        Ty::Generic { name, args } => { return name },
+        _ => { return None }
+    }
+}
+
+query TyIsNumeric(ty: Ty) -> Bool {
+    match StripRef(ty: ty) {
+        Ty::Int | Ty::Float => { return true },
+        _ => { return false }
+    }
+}
+
+query TyIsWildcard(ty: Ty) -> Bool {
+    match ty {
+        Ty::Any | Ty::Unknown | Ty::ErrorTy => { return true },
+        _ => { return false }
+    }
+}
+
+query TyEquals(a: Ty, b: Ty) -> Bool {
+    if TyIsWildcard(ty: a) || TyIsWildcard(ty: b) {
+        return true
+    }
+    return TyToString(ty: a) == TyToString(ty: b)
+}
+
+query TyAssignable(expected: Ty, actual: Ty) -> Bool {
+    if TyIsWildcard(ty: expected) || TyIsWildcard(ty: actual) {
+        return true
+    }
+    if TyEquals(a: expected, b: actual) {
+        return true
+    }
+    // Reading a `ref T` into a value slot of type `T` (COW borrow-to-value)
+    match actual {
+        Ty::Ref(inner) => {
+            if TyAssignable(expected: expected, actual: inner) {
+                return true
+            }
+        },
+        _ => {}
+    }
+    // Passing/returning `T` where `ref T` is expected (scoped borrow)
+    match expected {
+        Ty::Ref(inner) => {
+            if TyAssignable(expected: inner, actual: actual) {
+                return true
+            }
+        },
+        _ => {}
+    }
+    // Optional lifting: `None` -> `T?` and `T` -> `T?`
+    match expected {
+        Ty::Optional(inner) => {
+            match actual {
+                Ty::NoneTy => { return true },
+                Ty::Optional(a_inner) => {
+                    return TyAssignable(expected: inner, actual: a_inner)
+                },
+                _ => {
+                    return TyAssignable(expected: inner, actual: actual)
+                }
+            }
+        },
+        _ => {}
+    }
+    // Empty collection literals (`[]`, `Map {}`, `Set []`) have Unknown element types
+    match expected {
+        Ty::List(e_elem) => {
+            match actual {
+                Ty::List(a_elem) => { return TyAssignable(expected: e_elem, actual: a_elem) },
+                _ => {}
+            }
+        },
+        Ty::Set(e_elem) => {
+            match actual {
+                Ty::Set(a_elem) => { return TyAssignable(expected: e_elem, actual: a_elem) },
+                _ => {}
+            }
+        },
+        Ty::Map { key, val } => {
+            match actual {
+                Ty::Map { key: ak, val: av } => {
+                    return TyAssignable(expected: key, actual: ak) && TyAssignable(expected: val, actual: av)
+                },
+                _ => {}
+            }
+        },
+        Ty::Tuple(e_elems) => {
+            match actual {
+                Ty::Tuple(a_elems) => {
+                    if e_elems.len() != a_elems.len() {
+                        return false
+                    }
+                    let mut i = 0
+                    let n = e_elems.len()
+                    @max(n + 1)
+                    while i < n {
+                        let ea = e_elems.get(i) ?? Ty::Unknown
+                        let aa = a_elems.get(i) ?? Ty::Unknown
+                        if !TyAssignable(expected: ea, actual: aa) {
+                            return false
+                        }
+                        i += 1
+                    }
+                    return true
+                },
+                _ => {}
+            }
+        },
+        Ty::Generic { name, args } => {
+            match actual {
+                Ty::Generic { name: an, args: aargs } => {
+                    if name != an || args.len() != aargs.len() {
+                        return false
+                    }
+                    let mut i = 0
+                    let n = args.len()
+                    @max(n + 1)
+                    while i < n {
+                        let ea = args.get(i) ?? Ty::Unknown
+                        let aa = aargs.get(i) ?? Ty::Unknown
+                        if !TyAssignable(expected: ea, actual: aa) {
+                            return false
+                        }
+                        i += 1
+                    }
+                    return true
+                },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    // Generic type parameter name (single uppercase letter or generic param in scope)
+    match expected {
+        Ty::Named(n) => {
+            if n == "Self" {
+                return true
+            }
+        },
+        _ => {}
+    }
+    match actual {
+        Ty::Named(n) => {
+            if n == "Self" {
+                return true
+            }
+        },
+        _ => {}
+    }
+    return false
+}
+
+// ── Type Substitution (Generic Instantiation) ─────────────────
+
+query SubstituteTy(ty: Ty, subst: Map<String, Ty>) -> Ty {
+    match ty {
+        Ty::Named(n) => {
+            let mapped = subst.get(n)
+            if mapped is None {
+                return ty
+            }
+            return mapped
+        },
+        Ty::Generic { name, args } => {
+            let mut new_args: [Ty] = []
+            for a in args {
+                new_args = new_args.push(SubstituteTy(ty: a, subst: subst))
+            }
+            return Ty::Generic { name: name, args: new_args }
+        },
+        Ty::List(inner) => {
+            return Ty::List(SubstituteTy(ty: inner, subst: subst))
+        },
+        Ty::Set(inner) => {
+            return Ty::Set(SubstituteTy(ty: inner, subst: subst))
+        },
+        Ty::Optional(inner) => {
+            return Ty::Optional(SubstituteTy(ty: inner, subst: subst))
+        },
+        Ty::Ref(inner) => {
+            return Ty::Ref(SubstituteTy(ty: inner, subst: subst))
+        },
+        Ty::Map { key, val } => {
+            return Ty::Map {
+                key: SubstituteTy(ty: key, subst: subst),
+                val: SubstituteTy(ty: val, subst: subst)
+            }
+        },
+        Ty::Tuple(elems) => {
+            let mut new_elems: [Ty] = []
+            for e in elems {
+                new_elems = new_elems.push(SubstituteTy(ty: e, subst: subst))
+            }
+            return Ty::Tuple(new_elems)
+        },
+        _ => { return ty }
+    }
+}
+
+// ── Builtin Method Return Types ───────────────────────────────
+
+query LookupBuiltinMethod(recv_ty: Ty, method: String) -> Ty? {
+    if method == "to_owned" {
+        return StripRef(ty: recv_ty)
+    }
+    if method == "to_string" {
+        return Ty::String
+    }
+    let base = StripRef(ty: recv_ty)
+    match base {
+        Ty::String => {
+            match method {
+                "len" | "char_len" | "byte_len" => { return Ty::Int },
+                "is_empty" | "contains" | "starts_with" | "ends_with" => { return Ty::Bool },
+                "char_at" => { return Ty::Optional(Ty::Char) },
+                "slice_bytes" => { return Ty::Optional(Ty::String) },
+                "slice_chars" | "trim" | "to_lower" | "to_upper" | "replace" => { return Ty::String },
+                "slice_ref" => { return Ty::Ref(Ty::String) },
+                "chars" => { return Ty::List(Ty::Char) },
+                "split" | "lines" => { return Ty::List(Ty::String) },
+                "as_bytes" | "to_bytes" => { return Ty::Bytes },
+                _ => { return None }
+            }
+        },
+        Ty::Char => {
+            match method {
+                "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace" | "is_alphabetic" | "is_numeric" | "is_alphanumeric" => { return Ty::Bool },
+                "as_int" | "to_int" => { return Ty::Int },
+                _ => { return None }
+            }
+        },
+        Ty::Bytes => {
+            match method {
+                "len" => { return Ty::Int },
+                "is_empty" => { return Ty::Bool },
+                "get" => { return Ty::Optional(Ty::Int) },
+                "slice_ref" => { return Ty::Ref(Ty::Bytes) },
+                "to_string" => { return Ty::String },
+                _ => { return None }
+            }
+        },
+        Ty::List(elem) => {
+            match method {
+                "len" => { return Ty::Int },
+                "is_empty" | "contains" => { return Ty::Bool },
+                "get" | "first" | "last" => { return Ty::Optional(elem) },
+                "push" | "set" | "slice" | "reverse" | "concat" => { return Ty::List(elem) },
+                "join" => { return Ty::String },
+                _ => { return None }
+            }
+        },
+        Ty::Map { key, val } => {
+            match method {
+                "len" => { return Ty::Int },
+                "is_empty" | "has" | "contains_key" => { return Ty::Bool },
+                "get" => { return Ty::Optional(val) },
+                "set" | "insert" | "remove" => { return Ty::Map { key: key, val: val } },
+                "keys" => { return Ty::List(key) },
+                "values" => { return Ty::List(val) },
+                _ => { return None }
+            }
+        },
+        Ty::Set(elem) => {
+            match method {
+                "len" => { return Ty::Int },
+                "is_empty" | "has" | "contains" => { return Ty::Bool },
+                "insert" | "remove" | "union" | "intersect" | "diff" => { return Ty::Set(elem) },
+                "to_list" => { return Ty::List(elem) },
+                _ => { return None }
+            }
+        },
+        _ => { return None }
+    }
+}
+
+test SelfHostedTypesSmoke {
+    let t_list = run LowerTypeExpr(te: TypeExpr::List(TypeExpr::Named("Int")))
+    let s = run TyToString(ty: t_list)
+    assert s == "[Int]"
+    let ok_none = run TyAssignable(expected: Ty::Optional(Ty::String), actual: Ty::NoneTy)
+    assert ok_none
+    let ok_lift = run TyAssignable(expected: Ty::Optional(Ty::String), actual: Ty::String)
+    assert ok_lift
+    let bad = run TyAssignable(expected: Ty::Int, actual: Ty::String)
+    assert !bad
+}
