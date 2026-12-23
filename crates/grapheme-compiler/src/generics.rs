@@ -460,13 +460,13 @@ fn reject_generic_in_test_stmts(stmts: &[TestStmt]) -> Result<(), GraphemeError>
                 run_call: Some(call),
                 ..
             }
-            | TestStmt::Run { call, .. } => {
-                if !call.type_args.is_empty() {
-                    return Err(GraphemeError::type_error(format!(
-                        "error[wrong_type_arity]: '{}' is not generic and takes 0 type arguments",
-                        call.target.as_deref().unwrap_or("<target>")
-                    )));
-                }
+            | TestStmt::Run { call, .. }
+                if !call.type_args.is_empty() =>
+            {
+                return Err(GraphemeError::type_error(format!(
+                    "error[wrong_type_arity]: '{}' is not generic and takes 0 type arguments",
+                    call.target.as_deref().unwrap_or("<target>")
+                )));
             }
             TestStmt::Forall { body, .. } | TestStmt::Fuzz { body, .. } => {
                 reject_generic_in_test_stmts(body)?;
