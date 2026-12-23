@@ -267,7 +267,7 @@ pub fn eval_json_method(receiver: &JsonValue, method: &str, args: &[JsonValue]) 
             }
             "values" => {
                 let mut entries: Vec<(&String, &JsonValue)> = map.iter().collect();
-                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                entries.sort_by_key(|(a, _)| *a);
                 JsonValue::Array(entries.into_iter().map(|(_, v)| v.clone()).collect())
             }
             "len" => JsonValue::from(map.len()),
