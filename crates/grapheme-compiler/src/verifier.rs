@@ -1840,7 +1840,14 @@ fn type_ref_to_arg_type(
             | crate::ast::ScalarKind::None,
         )
         | TypeRef::Optional(_) => None,
-        TypeRef::List(_) => Some(ArgType::Array),
+        TypeRef::List(_) | TypeRef::Set(_) => Some(ArgType::Array),
+        TypeRef::Map(k, _) => {
+            if matches!(k.as_ref(), TypeRef::Scalar(crate::ast::ScalarKind::String)) {
+                Some(ArgType::Object)
+            } else {
+                Some(ArgType::Array)
+            }
+        }
         TypeRef::Named(name) => {
             if name.contains("::") || struct_fields_by_name.contains_key(name) {
                 Some(ArgType::Object)
