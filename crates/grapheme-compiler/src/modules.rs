@@ -1396,6 +1396,17 @@ fn rewrite_type_ref(
             let resolved = scope.resolve_name_if_present(&name, module_id)?;
             TypeRef::Named(resolved)
         }
+        TypeRef::Generic { name, args } => {
+            let resolved = scope.resolve_name_if_present(&name, module_id)?;
+            let args = args
+                .into_iter()
+                .map(|a| rewrite_type_ref(a, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?;
+            TypeRef::Generic {
+                name: resolved,
+                args,
+            }
+        }
         TypeRef::List(inner) => TypeRef::List(Box::new(rewrite_type_ref(*inner, scope, module_id)?)),
         TypeRef::Map(k, v) => TypeRef::Map(
             Box::new(rewrite_type_ref(*k, scope, module_id)?),
@@ -1940,6 +1951,11 @@ fn rewrite_test_run_call(
         .target
         .map(|t| scope.resolve_name_if_present(&t, module_id))
         .transpose()?;
+    call.type_args = call
+        .type_args
+        .into_iter()
+        .map(|t| rewrite_type_ref(t, scope, module_id))
+        .collect::<Result<Vec<_>, GraphemeError>>()?;
     call.args = call
         .args
         .into_iter()
@@ -2267,6 +2283,7 @@ fn rewrite_sexpr(
         SExpr::Call {
             mut module,
             mut name,
+            type_args,
             args,
         } => {
             if let Some(ns) = module.clone() {
@@ -2284,24 +2301,45 @@ fn rewrite_sexpr(
             {
                 name = entry.canonical_name;
             }
+            let type_args = type_args
+                .into_iter()
+                .map(|t| rewrite_type_ref(t, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?;
             let args = args
                 .into_iter()
                 .map(|(k, e)| Ok((k, rewrite_sexpr(e, scope, shadowed, module_id)?)))
                 .collect::<Result<Vec<_>, GraphemeError>>()?;
-            SExpr::Call { module, name, args }
+            SExpr::Call {
+                module,
+                name,
+                type_args,
+                args,
+            }
         }
-        SExpr::Struct { name, fields } => {
+        SExpr::Struct {
+            name,
+            type_args,
+            fields,
+        } => {
             let name = if let Some((enum_name, variant)) = name.split_once("::") {
                 let resolved = scope.resolve_name_if_present(enum_name, module_id)?;
                 format!("{resolved}::{variant}")
             } else {
                 scope.resolve_name_if_present(&name, module_id)?
             };
+            let type_args = type_args
+                .into_iter()
+                .map(|t| rewrite_type_ref(t, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?;
             let fields = fields
                 .into_iter()
                 .map(|(k, e)| Ok((k, rewrite_sexpr(e, scope, shadowed, module_id)?)))
                 .collect::<Result<Vec<_>, GraphemeError>>()?;
-            SExpr::Struct { name, fields }
+            SExpr::Struct {
+                name,
+                type_args,
+                fields,
+            }
         }
         SExpr::Match { scrutinee, arms } => SExpr::Match {
             scrutinee: Box::new(rewrite_sexpr(*scrutinee, scope, shadowed, module_id)?),
@@ -2347,12 +2385,29 @@ fn rewrite_sexpr(
             tuple: Box::new(rewrite_sexpr(*tuple, scope, shadowed, module_id)?),
             index,
         },
+        SExpr::VariantUnit {
+            enum_name,
+            type_args,
+            variant,
+        } => SExpr::VariantUnit {
+            enum_name: scope.resolve_name_if_present(&enum_name, module_id)?,
+            type_args: type_args
+                .into_iter()
+                .map(|t| rewrite_type_ref(t, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+            variant,
+        },
         SExpr::VariantTuple {
             enum_name,
+            type_args,
             variant,
             args,
         } => SExpr::VariantTuple {
             enum_name: scope.resolve_name_if_present(&enum_name, module_id)?,
+            type_args: type_args
+                .into_iter()
+                .map(|t| rewrite_type_ref(t, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
             variant,
             args: args
                 .into_iter()

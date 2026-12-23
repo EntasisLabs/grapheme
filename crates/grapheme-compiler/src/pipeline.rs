@@ -58,8 +58,27 @@ pub fn compile_program(
     ast: Program,
     options: CompileOptions,
 ) -> Result<CompilationArtifact, GraphemeError> {
-    let ast = modules::link_program(ast, &options)?;
-    let hir = hir::lower_from_ast_with_catalog(&ast, &options.element_catalog)?;
+    let mut ast = modules::link_program(ast, &options)?;
+    let mut hir = hir::lower_from_ast_with_catalog(&ast, &options.element_catalog)?;
+    let had_generics = crate::generics::check_and_monomorphize(&mut ast, &mut hir)?;
+    if had_generics && hir.executable_defs.is_empty() {
+        return Ok(CompilationArtifact {
+            ast,
+            hir,
+            mir: MirProgram {
+                functions: Vec::new(),
+                capabilities: Vec::new(),
+                stores: Vec::new(),
+                views: Vec::new(),
+                ui_glyphs: Vec::new(),
+                errors: Vec::new(),
+                consts: Vec::new(),
+                themes: Vec::new(),
+                named_styles: Vec::new(),
+            },
+            lint_warnings: Vec::new(),
+        });
+    }
     let lint_warnings = verifier::verify_hir_with_lints_mode_catalogs(
         &hir,
         options.executable_kind_policy_mode,

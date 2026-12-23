@@ -242,6 +242,12 @@ impl<'a> Check<'a> {
     fn known_type(&self, type_ref: &TypeRef) -> Result<(), GraphemeError> {
         match type_ref {
             TypeRef::Scalar(_) => Ok(()),
+            TypeRef::Generic { args, .. } => {
+                for arg in args {
+                    self.known_type(arg)?;
+                }
+                Ok(())
+            }
             TypeRef::Ref(inner) => self.known_type(inner),
             TypeRef::Optional(inner) => self.known_type(inner),
             TypeRef::List(inner) => {
@@ -1282,8 +1288,10 @@ impl FnCheck<'_> {
                 let ty = self.eval(base, Use::Value)?;
                 self.field_type(&ty, field)
             }
-            SExpr::Call { module, name, args } => self.eval_call(module.as_deref(), name, args),
-            SExpr::Struct { name, fields } => {
+            SExpr::Call {
+                module, name, args, ..
+            } => self.eval_call(module.as_deref(), name, args),
+            SExpr::Struct { name, fields, .. } => {
                 if let Some((enum_name, variant)) = name.split_once("::")
                     && let Some(variants) = self.cx.enum_variants.get(enum_name)
                 {
@@ -1320,10 +1328,31 @@ impl FnCheck<'_> {
                 self.check_record(name, fields, false)?;
                 Ok(Ty::named(name))
             }
+            SExpr::VariantUnit {
+                enum_name, variant, ..
+            } => {
+                let Some(variants) = self.cx.enum_variants.get(enum_name) else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unknown_type]: '{enum_name}' is not an enum"
+                    )));
+                };
+                let Some(vdef) = variants.iter().find(|v| v.name == *variant) else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unknown_variant]: enum '{enum_name}' has no variant '{variant}'"
+                    )));
+                };
+                if !matches!(vdef.kind, EnumVariantKind::Unit) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: variant '{enum_name}::{variant}' requires payload arguments"
+                    )));
+                }
+                Ok(Ty::named(enum_name))
+            }
             SExpr::VariantTuple {
                 enum_name,
                 variant,
                 args,
+                ..
             } => {
                 let Some(variants) = self.cx.enum_variants.get(enum_name) else {
                     return Err(GraphemeError::type_error(format!(

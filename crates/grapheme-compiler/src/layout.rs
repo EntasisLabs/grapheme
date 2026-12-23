@@ -510,6 +510,13 @@ impl<'a> LayoutEngine<'a> {
                     any_boxed,
                 ))
             }
+            TypeRef::Generic { name, args } => {
+                let label = crate::types::type_ref_label(&TypeRef::Generic {
+                    name: name.clone(),
+                    args: args.clone(),
+                });
+                Ok((self.cow_handle(label), false))
+            }
             TypeRef::Named(name) => {
                 // Break recursive ADT cycles by boxing the recursive edge behind a 1-word RC CowHandle.
                 if stack.iter().any(|active| active == name) {

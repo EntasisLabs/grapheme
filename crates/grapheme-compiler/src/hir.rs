@@ -77,6 +77,8 @@ pub struct HirStoreField {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HirStructDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<crate::ast::TypeParam>,
     pub fields: Vec<HirStructField>,
     /// True for `ref struct Name { ... }` (RFC-0009 scoped zero-copy view).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -93,6 +95,8 @@ pub struct HirStructField {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HirEnumDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<crate::ast::TypeParam>,
     pub members: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<crate::ast::EnumVariantDef>,
@@ -150,6 +154,8 @@ pub struct HirParam {
 pub struct HirExecutable {
     pub kind: HirExecutableKind,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<crate::ast::TypeParam>,
     pub params: Vec<HirParam>,
     pub input_type: Option<TypeRef>,
     pub output_type: Option<TypeRef>,
@@ -268,6 +274,7 @@ pub(crate) fn lower_from_ast_with_catalog(
         .filter_map(|def| match def {
             Definition::Enum(enum_def) => Some(HirEnumDef {
                 name: enum_def.name.clone(),
+                type_params: enum_def.type_params.clone(),
                 members: enum_def.members.clone(),
                 variants: enum_def.variants.clone(),
             }),
@@ -320,6 +327,7 @@ pub(crate) fn lower_from_ast_with_catalog(
             Definition::Glyph(g) if g.store.is_none() => executable_defs.push(HirExecutable {
                 kind: HirExecutableKind::Query,
                 name: g.name.clone(),
+                type_params: Vec::new(),
                 params: Vec::new(),
                 input_type: None,
                 output_type: None,
@@ -354,6 +362,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Query,
                     name: q.name.clone(),
+                    type_params: q.type_params.clone(),
                     params: lower_params(&q.variables, &unit_enums),
                     input_type: q.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: q.signature.as_ref().and_then(|sig| sig.output.clone()),
@@ -394,6 +403,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Mutation,
                     name: m.name.clone(),
+                    type_params: m.type_params.clone(),
                     params: lower_params(&m.variables, &unit_enums),
                     input_type: m.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: m.signature.as_ref().and_then(|sig| sig.output.clone()),
@@ -434,6 +444,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Task,
                     name: t.name.clone(),
+                    type_params: t.type_params.clone(),
                     params: lower_params(&t.variables, &unit_enums),
                     input_type: t.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: t.signature.as_ref().and_then(|sig| sig.output.clone()),
@@ -474,6 +485,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Subscription,
                     name: s.name.clone(),
+                    type_params: s.type_params.clone(),
                     params: lower_params(&s.variables, &unit_enums),
                     input_type: s.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: s.signature.as_ref().and_then(|sig| sig.output.clone()),
@@ -514,6 +526,7 @@ pub(crate) fn lower_from_ast_with_catalog(
                 executable_defs.push(HirExecutable {
                     kind: HirExecutableKind::Fragment,
                     name: f.name.clone(),
+                    type_params: f.type_params.clone(),
                     params: lower_params(&f.variables, &unit_enums),
                     input_type: f.signature.as_ref().map(|sig| sig.input.clone()),
                     output_type: f.signature.as_ref().and_then(|sig| sig.output.clone()),
@@ -680,6 +693,7 @@ pub(crate) fn lower_from_ast_with_catalog(
 fn lower_struct_def(struct_def: &StructDef) -> HirStructDef {
     HirStructDef {
         name: struct_def.name.clone(),
+        type_params: struct_def.type_params.clone(),
         fields: struct_def
             .fields
             .iter()

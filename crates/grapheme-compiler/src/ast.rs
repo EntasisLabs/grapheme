@@ -200,9 +200,52 @@ pub struct Directive {
 
 // ── Type System ───────────────────────────────────────────────
 
+/// Built-in structural type bounds for RFC-0010 Generics v1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TypeBound {
+    /// Structural equality (`==`, `!=`).
+    Eq,
+    /// Total ordering (`<`, `<=`, `>`, `>=`; implies `Eq`).
+    Ord,
+    /// Deterministic map key / set element keyability (implies `Eq` and `Ord`).
+    Key,
+}
+
+impl TypeBound {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Eq" => Some(Self::Eq),
+            "Ord" => Some(Self::Ord),
+            "Key" => Some(Self::Key),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "Eq",
+            Self::Ord => "Ord",
+            Self::Key => "Key",
+        }
+    }
+}
+
+/// Generic type parameter declaration: `T` or `T: Eq + Ord` (RFC-0010).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeParam {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounds: Vec<TypeBound>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypeRef {
     Named(String),
+    /// Parameterized user generic type application: `Spanned<Expr>`, `Result<Int, String>` (RFC-0010).
+    Generic {
+        name: String,
+        args: Vec<TypeRef>,
+    },
     List(Box<TypeRef>),
     Tuple(Vec<TypeRef>),
     Map(Box<TypeRef>, Box<TypeRef>),
@@ -254,6 +297,8 @@ pub struct StructFieldDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StructDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
     pub fields: Vec<StructFieldDef>,
     /// True for `ref struct Name { ... }` (RFC-0009 scoped zero-copy view).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -463,6 +508,8 @@ pub struct EnumVariantDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EnumDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
     pub members: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<EnumVariantDef>,
@@ -697,10 +744,14 @@ pub enum SExpr {
     Call {
         module: Option<String>,
         name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        type_args: Vec<TypeRef>,
         args: Vec<(String, SExpr)>,
     },
     Struct {
         name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        type_args: Vec<TypeRef>,
         fields: Vec<(String, SExpr)>,
     },
     Match {
@@ -722,8 +773,16 @@ pub enum SExpr {
         tuple: Box<SExpr>,
         index: usize,
     },
+    VariantUnit {
+        enum_name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        type_args: Vec<TypeRef>,
+        variant: String,
+    },
     VariantTuple {
         enum_name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        type_args: Vec<TypeRef>,
         variant: String,
         args: Vec<SExpr>,
     },
@@ -904,6 +963,8 @@ pub struct TestRunCall {
     /// Target executable/action name. When `None`, runs the test's `on Target`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_args: Vec<TypeRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<(String, TestExpr)>,
 }
@@ -1180,6 +1241,8 @@ pub struct ProofDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
     pub variables: Vec<VariableDef>,
     pub signature: Option<ExecutableSignature>,
     /// `throws E` or `throws A | B`. Empty when the op does not declare `throws`.
@@ -1213,6 +1276,8 @@ pub struct GlyphDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MutationDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
     pub variables: Vec<VariableDef>,
     pub signature: Option<ExecutableSignature>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1227,6 +1292,8 @@ pub struct MutationDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
     pub variables: Vec<VariableDef>,
     pub signature: Option<ExecutableSignature>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1241,6 +1308,8 @@ pub struct TaskDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IteratorDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
     pub variables: Vec<VariableDef>,
     /// Required for a pipeline body. A statement body may omit it (`Any`).
     pub signature: Option<ExecutableSignature>,
@@ -1267,6 +1336,8 @@ pub struct FragmentDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubscriptionDef {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<TypeParam>,
     pub variables: Vec<VariableDef>,
     pub signature: Option<ExecutableSignature>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

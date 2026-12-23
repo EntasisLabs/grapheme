@@ -557,7 +557,9 @@ fn collect_sexpr_calls<'a>(
     out: &mut Vec<CallObservation>,
 ) {
     match expr {
-        SExpr::Call { module, name, args } => {
+        SExpr::Call {
+            module, name, args, ..
+        } => {
             for (_, a) in args {
                 collect_sexpr_calls(a, hir_by_name, chain, stack, out);
             }
@@ -662,7 +664,7 @@ fn collect_sexpr_calls<'a>(
                 });
             }
         }
-        SExpr::Value(_) | SExpr::Name(_) => {}
+        SExpr::Value(_) | SExpr::Name(_) | SExpr::VariantUnit { .. } => {}
     }
 }
 
@@ -1150,7 +1152,9 @@ fn collect_sexpr_internal_callees<'a>(
     out: &mut Vec<&'a str>,
 ) {
     match expr {
-        SExpr::Call { module, name, args } => {
+        SExpr::Call {
+            module, name, args, ..
+        } => {
             for (_, a) in args {
                 collect_sexpr_internal_callees(a, hir_by_name, out);
             }
@@ -1216,7 +1220,7 @@ fn collect_sexpr_internal_callees<'a>(
                 collect_sexpr_internal_callees(a, hir_by_name, out);
             }
         }
-        SExpr::Value(_) | SExpr::Name(_) => {}
+        SExpr::Value(_) | SExpr::Name(_) | SExpr::VariantUnit { .. } => {}
     }
 }
 
@@ -3482,7 +3486,9 @@ fn sym_eval_sexpr(
             }
             out
         }
-        SExpr::Call { module, name, args } => {
+        SExpr::Call {
+            module, name, args, ..
+        } => {
             if module.is_none() && contracts.contains_key(name) {
                 let mut arg_vals = HashMap::new();
                 for (k, a_expr) in args {
@@ -4342,7 +4348,7 @@ fn collect_struct_in_sexpr(
     struct_name: &str,
     out: &mut Vec<(String, Vec<(String, Value)>)>,
 ) {
-    if let SExpr::Struct { name, fields } = expr
+    if let SExpr::Struct { name, fields, .. } = expr
         && name == struct_name
     {
         let mut vals = Vec::new();
