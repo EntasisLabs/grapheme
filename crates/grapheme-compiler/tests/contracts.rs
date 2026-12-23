@@ -542,3 +542,41 @@ query Bad() -> Int {
         "expected RFC-0009 aliasing_mut error, got: {err}"
     );
 }
+
+#[test]
+fn named_arg_method_calls_on_self_and_locals_dispatch_cleanly() {
+    let src = r#"
+contract Accumulator {
+    query Add(delta: Int, scale: Int) on mut Self -> Int
+}
+
+struct Counter {
+    total: Int
+}
+
+sign Accumulator for Counter {
+    query Add(delta: Int, scale: Int) on mut Self -> Int {
+        self.total += delta * scale
+        return self.total
+    }
+}
+
+on Counter {
+    query AddTwice(step: Int) on mut Self -> Int {
+        self.Add(delta: step, scale: 1)
+        return self.Add(delta: step, scale: 2)
+    }
+}
+
+query Apply<T: Accumulator>(d: Int) on mut T -> Int {
+    return self.Add(delta: d, scale: 3)
+}
+
+query Demo() -> Int {
+    let mut c = Counter { total: 0 }
+    let _a = c.AddTwice(step: 2)
+    return c.Apply(d: 4)
+}
+"#;
+    compile_ok(src);
+}
