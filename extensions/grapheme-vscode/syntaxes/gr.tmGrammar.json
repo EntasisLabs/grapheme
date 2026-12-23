@@ -186,7 +186,7 @@
         },
         {
           "name": "constant.language.gr",
-          "match": "\\b(true|false|null)\\b"
+          "match": "\\b(true|false|None)\\b"
         }
       ]
     },
@@ -202,7 +202,7 @@
       "patterns": [
         {
           "name": "support.type.builtin.gr",
-          "match": "\\b(String|Float|Int|Bool|Object|List|Any|Json|JsonValue|Void)\\b"
+          "match": "\\b(String|Float|Int|Bool|None|Object|List|Any|Json|JsonValue|Void)\\b"
         },
         {
           "name": "entity.name.type.namespaced.gr",

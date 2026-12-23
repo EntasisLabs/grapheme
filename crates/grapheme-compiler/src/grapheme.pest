@@ -21,7 +21,9 @@ float_lit = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
 
 bool_lit = { "true" | "false" }
 
-null_lit = { "null" }
+none_lit = @{ "None" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+removed_null_lit = @{ "null" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 variable = ${ "$" ~ ident ~ ("." ~ ident)* }
 
@@ -34,8 +36,8 @@ compare_op = { "==" | ">=" | "<=" | ">" | "<" }
 // ── Values ───────────────────────────────────────────────────
 
 // A value is a literal, a reference, or a pure expression over them.
-// Precedence, loosest first: if/then/else, ||, &&, comparison, + -, * / %, unary ! -.
-value = { if_value | or_value }
+// Precedence, loosest first: if/then/else, ??, ||, &&, comparison, + -, * / %, unary ! -.
+value = { if_value | coalesce_value }
 
 kw_if   = @{ "if" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_then = @{ "then" ~ !(ASCII_ALPHANUMERIC | "_") }
@@ -43,13 +45,15 @@ kw_else = @{ "else" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 if_value = { kw_if ~ value ~ kw_then ~ value ~ kw_else ~ value }
 
-or_value  = { and_value ~ (or_op ~ and_value)* }
-and_value = { cmp_value ~ (and_op ~ cmp_value)* }
-cmp_value = { add_value ~ (value_cmp_op ~ add_value)? }
-add_value = { mul_value ~ (add_op ~ mul_value)* }
-mul_value = { unary_value ~ (mul_op ~ unary_value)* }
-unary_value = { unary_op* ~ primary_value }
+coalesce_value = { or_value ~ (coalesce_op ~ or_value)* }
+or_value       = { and_value ~ (or_op ~ and_value)* }
+and_value      = { cmp_value ~ (and_op ~ cmp_value)* }
+cmp_value      = { add_value ~ (value_cmp_op ~ add_value)? }
+add_value      = { mul_value ~ (add_op ~ mul_value)* }
+mul_value      = { unary_value ~ (mul_op ~ unary_value)* }
+unary_value    = { unary_op* ~ primary_value }
 
+coalesce_op  = { "??" }
 or_op        = { "||" }
 and_op       = { "&&" }
 value_cmp_op = { "==" | "!=" | ">=" | "<=" | ">" | "<" }
@@ -62,7 +66,8 @@ primary_value = _{
   | float_lit
   | int_lit
   | bool_lit
-  | null_lit
+  | none_lit
+  | removed_null_lit
   | variable
   | paren_value
   | path_value
@@ -98,11 +103,14 @@ directive = { "@" ~ ident ~ (arg_list | object_value)? }
 
 // ── Type System ───────────────────────────────────────────────
 
-scalar_type = { "String" | "Int" | "Float" | "Bool" | "Any" | "Json" }
+scalar_type = @{ ("String" | "Int" | "Float" | "Bool" | "None" | "Any" | "Json") ~ !(ASCII_ALPHANUMERIC | "_") }
 
 list_type = { "[" ~ type_ref ~ "]" }
 
-type_ref = { (scalar_type | list_type | qualified_ident) ~ "!"? }
+type_opt = { "?" }
+type_removed_bang = { "!" }
+
+type_ref = { (scalar_type | list_type | qualified_ident) ~ (type_opt | type_removed_bang)* }
 
 field_def = { ident ~ ":" ~ type_ref ~ directive* }
 
@@ -224,7 +232,7 @@ view_def = {
 
 // Top-level `const NAME = literal` (adopted 2026-12-17). Scalar literals only.
 kw_const = @{ "const" ~ !(ASCII_ALPHANUMERIC | "_") }
-const_literal = { string_lit | float_lit | int_lit | bool_lit | null_lit }
+const_literal = { string_lit | float_lit | int_lit | bool_lit | none_lit | removed_null_lit }
 const_def = { kw_const ~ ident ~ "=" ~ const_literal }
 
 // `theme Name { key: literal … dark { key: literal … } }`.
@@ -444,28 +452,32 @@ kw_return = @{ "return" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_error  = @{ "error" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_match_stmt = @{ "match" ~ !(ASCII_ALPHANUMERIC | "_") }
 
-stmt_expr = { stmt_if_expr | stmt_match_expr | stmt_or_expr }
+stmt_expr = { stmt_if_expr | stmt_match_expr | stmt_coalesce_expr }
 
-stmt_if_expr = { kw_if ~ stmt_or_expr ~ kw_then ~ stmt_expr ~ kw_else ~ stmt_expr }
+stmt_if_expr = { kw_if ~ stmt_coalesce_expr ~ kw_then ~ stmt_expr ~ kw_else ~ stmt_expr }
 
-stmt_match_expr = { kw_match_stmt ~ stmt_or_expr ~ "{" ~ match_arm+ ~ "}" }
+stmt_match_expr = { kw_match_stmt ~ stmt_coalesce_expr ~ "{" ~ match_arm+ ~ "}" }
 
-stmt_or_expr  = { stmt_and_expr ~ (or_op ~ stmt_and_expr)* }
-stmt_and_expr = { stmt_cmp_expr ~ (and_op ~ stmt_cmp_expr)* }
-stmt_cmp_expr = { stmt_add_expr ~ (value_cmp_op ~ stmt_add_expr)? }
-stmt_add_expr = { stmt_mul_expr ~ (add_op ~ stmt_mul_expr)* }
-stmt_mul_expr = { stmt_unary_expr ~ (mul_op ~ stmt_unary_expr)* }
-stmt_unary_expr = { stmt_unary_op* ~ stmt_postfix }
-stmt_unary_op = { "!" ~ !"=" | "-" }
+stmt_coalesce_expr = { stmt_or_expr ~ (coalesce_op ~ stmt_or_expr)* }
+stmt_or_expr       = { stmt_and_expr ~ (or_op ~ stmt_and_expr)* }
+stmt_and_expr      = { stmt_cmp_expr ~ (and_op ~ stmt_cmp_expr)* }
+stmt_cmp_expr      = { stmt_add_expr ~ (value_cmp_op ~ stmt_add_expr)? }
+stmt_add_expr      = { stmt_mul_expr ~ (add_op ~ stmt_mul_expr)* }
+stmt_mul_expr      = { stmt_unary_expr ~ (mul_op ~ stmt_unary_expr)* }
+stmt_unary_expr    = { stmt_unary_op* ~ stmt_postfix }
+stmt_unary_op      = { "!" ~ !"=" | "-" }
 
-stmt_postfix = { stmt_postfix_atom ~ "?"? }
+stmt_question = @{ "?" ~ !"?" }
+
+stmt_postfix = { stmt_postfix_atom ~ stmt_question? }
 
 stmt_postfix_atom = _{
     string_lit
   | float_lit
   | int_lit
   | bool_lit
-  | null_lit
+  | none_lit
+  | removed_null_lit
   | variable
   | stmt_paren
   | stmt_list_lit
@@ -494,7 +506,7 @@ let_stmt = { kw_let ~ ident ~ (":" ~ type_ref)? ~ "=" ~ stmt_expr }
 
 fail_stmt = { kw_fail ~ qualified_ident ~ stmt_brace }
 
-is_test = { kw_is ~ type_ref ~ "(" ~ ident ~ ")" }
+is_test = { kw_is ~ (none_lit | type_ref ~ "(" ~ ident ~ ")") }
 
 if_stmt = {
     kw_if ~ stmt_expr ~ is_test? ~ stmt_block
@@ -503,7 +515,7 @@ if_stmt = {
 
 stmt_block = { "{" ~ (stmt ~ ";"?)* ~ "}" }
 
-match_pattern = { "_" | type_ref ~ "(" ~ ident ~ ")" }
+match_pattern = { "_" | none_lit | type_ref ~ "(" ~ ident ~ ")" }
 
 match_arm_body = { stmt_block | stmt_expr }
 
@@ -514,7 +526,7 @@ match_stmt = { kw_match_stmt ~ stmt_expr ~ "{" ~ match_arm+ ~ "}" }
 return_stmt = { kw_return ~ stmt_expr? }
 
 // A call, a name, or `expr?`. Literals stay on the query expression-body path.
-expr_stmt = { stmt_path ~ "?"? }
+expr_stmt = { stmt_path ~ stmt_question? }
 
 stmt = { let_stmt | fail_stmt | if_stmt | match_stmt | return_stmt | assert_stmt | expr_stmt }
 
@@ -574,17 +586,17 @@ glyph_def = {
 // A query body is a pipeline, or a single expression whose value is the result (RFC-0007 B.5).
 expr_body = { value }
 
-// `fail Name { ... }` is also two legacy steps (`fail`, then a struct literal).
+// `fail Name { ... }` and `return expr` can look like legacy `field_call` steps.
 // A body that starts that way is the statement form. A bare `fail` step is not.
 query_def = {
     "query" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!fail_stmt ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
+    ~ (!(fail_stmt | return_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
     ~ "}"
 }
 
 mutation_def = {
     "mutation" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!fail_stmt ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
@@ -592,21 +604,21 @@ mutation_def = {
 // may call capabilities. Declared `on Store` (enforced in lowering).
 task_def = {
     "task" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!fail_stmt ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
 // Iterators: reusable named executable pipelines (like functions)
 iterator_def = {
     "iterator" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!fail_stmt ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
 // Node alias: semantic equivalent of iterator
 node_def = {
     "node" ~ ident ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!fail_stmt ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
@@ -686,8 +698,9 @@ test_fails_expr = { kw_fails ~ test_run_call }
 test_throws_expr = { kw_throws ~ (!kw_run ~ qualified_ident)? ~ test_run_call }
 test_struct_lit = { qualified_ident ~ test_object }
 
-test_expr = { test_if_expr | test_or_expr }
+test_expr = { test_if_expr | test_coalesce_expr }
 test_if_expr = { kw_if ~ test_expr ~ kw_then ~ test_expr ~ kw_else ~ test_expr }
+test_coalesce_expr = { test_or_expr ~ (coalesce_op ~ test_or_expr)* }
 test_or_expr = { test_and_expr ~ (or_op ~ test_and_expr)* }
 test_and_expr = { test_cmp_expr ~ (and_op ~ test_cmp_expr)* }
 test_cmp_expr = { test_add_expr ~ (value_cmp_op ~ test_add_expr)? }
@@ -703,7 +716,8 @@ test_primary = _{
   | float_lit
   | int_lit
   | bool_lit
-  | null_lit
+  | none_lit
+  | removed_null_lit
   | variable
   | test_paren
   | test_struct_lit
@@ -768,7 +782,8 @@ test_def = {
 
 implies_op = { "=>" }
 proof_expr = { proof_implies_expr }
-proof_implies_expr = { proof_or_expr ~ (implies_op ~ proof_implies_expr)? }
+proof_implies_expr = { proof_coalesce_expr ~ (implies_op ~ proof_implies_expr)? }
+proof_coalesce_expr = { proof_or_expr ~ (coalesce_op ~ proof_or_expr)* }
 proof_or_expr = { proof_and_expr ~ (or_op ~ proof_and_expr)* }
 proof_and_expr = { proof_cmp_expr ~ (and_op ~ proof_cmp_expr)* }
 proof_cmp_expr = { proof_add_expr ~ (value_cmp_op ~ proof_add_expr)? }
@@ -784,7 +799,8 @@ proof_primary = _{
   | float_lit
   | int_lit
   | bool_lit
-  | null_lit
+  | none_lit
+  | removed_null_lit
   | variable
   | proof_paren
   | path_value

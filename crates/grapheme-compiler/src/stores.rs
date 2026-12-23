@@ -86,7 +86,7 @@ pub(crate) fn is_store_bound(
     program: &Program,
     signature: Option<&crate::ast::ExecutableSignature>,
 ) -> bool {
-    let Some(TypeRef::Named(input, _)) = signature.map(|s| &s.input) else {
+    let Some(TypeRef::Named(input)) = signature.map(|s| &s.input) else {
         return false;
     };
     program
@@ -143,8 +143,19 @@ fn lower_store(
                 store.name, field.name
             )));
         }
+        if field.kind != StoreFieldKind::Derive
+            && value.is_null()
+            && !crate::types::Type::from_type_ref(&field.type_ref).accepts_none()
+        {
+            return Err(type_error(format!(
+                "error[type_mismatch]: state '{}': field '{}' expects {}, cannot default to None",
+                store.name,
+                field.name,
+                crate::types::type_ref_label(&field.type_ref)
+            )));
+        }
         if let (
-            TypeRef::Named(type_name, _),
+            TypeRef::Named(type_name),
             StoreFieldKind::Plain | StoreFieldKind::Const | StoreFieldKind::Transient,
         ) = (&field.type_ref, field.kind)
         {
@@ -164,7 +175,7 @@ fn lower_store(
             }
         }
         let lifecycle = match &field.type_ref {
-            TypeRef::Named(type_name, _) if field.kind != StoreFieldKind::Derive => {
+            TypeRef::Named(type_name) if field.kind != StoreFieldKind::Derive => {
                 let machines = state_machines
                     .iter()
                     .filter(|m| &m.enum_name == type_name)
@@ -290,7 +301,7 @@ fn resolve_derive(
 
 fn store_input_name(exec: &HirExecutable) -> Option<&str> {
     match exec.input_type.as_ref()? {
-        TypeRef::Named(name, _) => Some(name),
+        TypeRef::Named(name) => Some(name),
         _ => None,
     }
 }
@@ -299,7 +310,7 @@ fn is_synthetic(exec: &HirExecutable) -> bool {
     matches!(exec.kind, HirExecutableKind::Fragment)
         && matches!(
             exec.input_type,
-            Some(TypeRef::Scalar(crate::ast::ScalarKind::Any, _))
+            Some(TypeRef::Scalar(crate::ast::ScalarKind::Any))
         )
         && exec.name.starts_with("__")
 }
@@ -350,7 +361,7 @@ fn bind_executables(
             HirExecutableKind::Mutation | HirExecutableKind::Task
         ) && exec.output_type.is_none()
         {
-            exec.output_type = Some(TypeRef::Named(store.name.clone(), true));
+            exec.output_type = Some(TypeRef::Named(store.name.clone()));
         }
         queue.push(idx);
     }

@@ -81,7 +81,7 @@ pub(crate) fn execute(
         policy,
         is_task,
         lane,
-        current: StoreValue::Null,
+        current: StoreValue::None,
         writes: Vec::new(),
         frames: Vec::new(),
         steps: 0,
@@ -411,7 +411,7 @@ fn field_writes(lane: &StoreFields, args: &StoreValue) -> Vec<FieldWrite> {
         let old = lane
             .get(&name)
             .cloned()
-            .unwrap_or(StoreValue::Null)
+            .unwrap_or(StoreValue::None)
             .to_json();
         writes.push((name, old, value.to_json()));
     }

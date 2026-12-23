@@ -513,7 +513,7 @@ fn verify_typed_output_field_population(
         return Ok(());
     }
 
-    let Some(TypeRef::Named(output_type_name, _)) = output_type else {
+    let Some(TypeRef::Named(output_type_name)) = output_type else {
         return Ok(());
     };
 
@@ -573,7 +573,7 @@ fn verify_typed_output_field_population(
     // Literal patches merge into the input, so required fields the input
     // type already declares carry over unchanged.
     let carried_fields = match input_type {
-        Some(TypeRef::Named(input_type_name, _)) => struct_fields_by_name.get(input_type_name),
+        Some(TypeRef::Named(input_type_name)) => struct_fields_by_name.get(input_type_name),
         _ => None,
     };
 
@@ -654,7 +654,7 @@ fn verify_type_ref_known(
     context: &str,
 ) -> Result<(), GraphemeError> {
     match type_ref {
-        TypeRef::Named(name, _) => {
+        TypeRef::Named(name) => {
             if let Some((namespace, _type_name)) = name.split_once("::") {
                 if imported_type_namespaces.contains(namespace) {
                     return Ok(());
@@ -673,10 +673,10 @@ fn verify_type_ref_known(
                 )));
             }
         }
-        TypeRef::List(inner, _) => {
+        TypeRef::List(inner) | TypeRef::Optional(inner) => {
             verify_type_ref_known(inner, known_type_names, imported_type_namespaces, context)?
         }
-        TypeRef::Scalar(_, _) => {}
+        TypeRef::Scalar(_) => {}
     }
 
     Ok(())
@@ -791,7 +791,7 @@ fn verify_state_machine_transitions_in_pipeline(
     enum_members_by_name: &HashMap<String, HashSet<String>>,
     state_machines_by_enum: &HashMap<String, HirStateMachineDef>,
 ) -> Result<(), GraphemeError> {
-    let Some(TypeRef::Named(input_type_name, _)) = input_type else {
+    let Some(TypeRef::Named(input_type_name)) = input_type else {
         return Ok(());
     };
 
@@ -801,7 +801,7 @@ fn verify_state_machine_transitions_in_pipeline(
 
     let mut field_context = HashMap::<String, (&HirStateMachineDef, &HashSet<String>)>::new();
     for (field_name, type_ref) in field_types {
-        let TypeRef::Named(enum_name, _) = type_ref else {
+        let TypeRef::Named(enum_name) = type_ref else {
             continue;
         };
 
@@ -911,7 +911,7 @@ fn verify_typed_current_field_access(
     input_type: Option<&TypeRef>,
     struct_fields_by_name: &HashMap<String, HashSet<String>>,
 ) -> Result<(), GraphemeError> {
-    let Some(TypeRef::Named(input_type_name, _)) = input_type else {
+    let Some(TypeRef::Named(input_type_name)) = input_type else {
         return Ok(());
     };
 
@@ -1404,6 +1404,17 @@ fn verify_executable_params(def: &super::hir::HirExecutable) -> Result<(), Graph
                 param_label(param)
             )));
         }
+        if let Some(default_val) = &param.default
+            && default_val.is_null()
+            && !crate::types::Type::from_type_ref(&param.type_ref).accepts_none()
+        {
+            return Err(GraphemeError::type_error(format!(
+                "error[type_mismatch]: definition '{}': parameter '{}' expects {}, cannot default to None",
+                def.name,
+                param_label(param),
+                crate::types::type_ref_label(&param.type_ref)
+            )));
+        }
     }
     Ok(())
 }
@@ -1786,14 +1797,19 @@ fn type_ref_to_arg_type(
     struct_fields_by_name: &HashMap<String, HashSet<String>>,
 ) -> Option<ArgType> {
     match ty {
-        TypeRef::Scalar(crate::ast::ScalarKind::String, _) => Some(ArgType::String),
-        TypeRef::Scalar(crate::ast::ScalarKind::Int | crate::ast::ScalarKind::Float, _) => {
+        TypeRef::Scalar(crate::ast::ScalarKind::String) => Some(ArgType::String),
+        TypeRef::Scalar(crate::ast::ScalarKind::Int | crate::ast::ScalarKind::Float) => {
             Some(ArgType::Number)
         }
-        TypeRef::Scalar(crate::ast::ScalarKind::Bool, _) => Some(ArgType::Boolean),
-        TypeRef::Scalar(crate::ast::ScalarKind::Any | crate::ast::ScalarKind::Json, _) => None,
-        TypeRef::List(_, _) => Some(ArgType::Array),
-        TypeRef::Named(name, _) => {
+        TypeRef::Scalar(crate::ast::ScalarKind::Bool) => Some(ArgType::Boolean),
+        TypeRef::Scalar(
+            crate::ast::ScalarKind::Any
+            | crate::ast::ScalarKind::Json
+            | crate::ast::ScalarKind::None,
+        )
+        | TypeRef::Optional(_) => None,
+        TypeRef::List(_) => Some(ArgType::Array),
+        TypeRef::Named(name) => {
             if name.contains("::") || struct_fields_by_name.contains_key(name) {
                 Some(ArgType::Object)
             } else {
@@ -2446,14 +2462,14 @@ fn resolve_enum_name_for_when_field(
     struct_field_types_by_name: &HashMap<String, HashMap<String, TypeRef>>,
     enum_members_by_name: &HashMap<String, HashSet<String>>,
 ) -> Option<String> {
-    let TypeRef::Named(input_type_name, _) = input_type? else {
+    let TypeRef::Named(input_type_name) = input_type? else {
         return None;
     };
 
     let field_types = struct_field_types_by_name.get(input_type_name)?;
     let normalized = strip_scope_prefix(field);
     let root_field = normalized.split('.').next().unwrap_or(normalized);
-    let TypeRef::Named(field_type_name, _) = field_types.get(root_field)? else {
+    let TypeRef::Named(field_type_name) = field_types.get(root_field)? else {
         return None;
     };
 

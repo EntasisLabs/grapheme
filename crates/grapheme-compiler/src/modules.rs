@@ -1376,14 +1376,15 @@ fn rewrite_type_ref(
     module_id: &str,
 ) -> Result<TypeRef, GraphemeError> {
     Ok(match ty {
-        TypeRef::Named(name, req) => {
+        TypeRef::Named(name) => {
             let resolved = scope.resolve_name_if_present(&name, module_id)?;
-            TypeRef::Named(resolved, req)
+            TypeRef::Named(resolved)
         }
-        TypeRef::List(inner, req) => {
-            TypeRef::List(Box::new(rewrite_type_ref(*inner, scope, module_id)?), req)
+        TypeRef::List(inner) => TypeRef::List(Box::new(rewrite_type_ref(*inner, scope, module_id)?)),
+        TypeRef::Optional(inner) => {
+            TypeRef::Optional(Box::new(rewrite_type_ref(*inner, scope, module_id)?))
         }
-        TypeRef::Scalar(s, req) => TypeRef::Scalar(s, req),
+        TypeRef::Scalar(s) => TypeRef::Scalar(s),
     })
 }
 
@@ -1660,6 +1661,12 @@ fn rewrite_stmts(
                             inner,
                         )
                     }
+                    Cond::IsNone { expr } => (
+                        Cond::IsNone {
+                            expr: rewrite_sexpr(expr, scope, &shadowed, module_id)?,
+                        },
+                        shadowed.clone(),
+                    ),
                 };
                 let then_body = rewrite_stmts(then_body, scope, &then_shadowed, module_id)?;
                 let else_body = else_body
@@ -2023,6 +2030,7 @@ fn rewrite_match_arm(
     let mut inner_shadowed = shadowed.clone();
     let pattern = match arm.pattern {
         MatchPattern::Wildcard => MatchPattern::Wildcard,
+        MatchPattern::None => MatchPattern::None,
         MatchPattern::Type { name, binding } => {
             let name = scope.resolve_name_if_present(&name, module_id)?;
             inner_shadowed.insert(binding.clone());

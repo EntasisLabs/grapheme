@@ -2024,7 +2024,7 @@ impl StoreSession {
                 .fields
                 .get(&field.name)
                 .cloned()
-                .unwrap_or(StoreValue::Null);
+                .unwrap_or(StoreValue::None);
             let Some(new) = next.get(&field.name) else {
                 continue;
             };
@@ -2153,7 +2153,7 @@ impl TaskCommitSink {
                 .fields
                 .get(&field.name)
                 .cloned()
-                .unwrap_or(StoreValue::Null);
+                .unwrap_or(StoreValue::None);
             let Some(new) = next.get(&field.name) else {
                 continue;
             };
@@ -2665,7 +2665,7 @@ fn interpolate(resolved: &StoreValue, original: &JsonValue, scope: &Scope<'_>) -
 /// Evaluates a lowered store value (default or derive) against `fields`.
 fn eval_store_value(value: &JsonValue, fields: &StoreFields) -> Result<StoreValue, String> {
     let resolved = eval_view(value, &mut |path| {
-        fields.select(path).unwrap_or(StoreValue::Null)
+        fields.select(path).unwrap_or(StoreValue::None)
     });
     match resolved.first_error() {
         Some(message) => Err(message.to_string()),
@@ -2747,13 +2747,13 @@ impl<'a> Scope<'a> {
         let (first, rest) = match path.split_once('.') {
             Some((first, rest)) if !first.is_empty() => (first, Some(rest)),
             None if !path.is_empty() => (path, None),
-            _ => return StoreValue::Null,
+            _ => return StoreValue::None,
         };
         let Some(found) = self.read(first) else {
-            return StoreValue::Null;
+            return StoreValue::None;
         };
         match rest {
-            Some(rest) => found.select(rest).unwrap_or(StoreValue::Null),
+            Some(rest) => found.select(rest).unwrap_or(StoreValue::None),
             None => found.clone(),
         }
     }

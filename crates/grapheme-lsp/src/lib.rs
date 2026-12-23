@@ -1739,7 +1739,7 @@ pub(crate) fn completion_insert_text(spec: &OpSpec, op_only: bool) -> String {
             ArgType::Boolean => format!("${{{}:false}}", idx + 1),
             ArgType::Object => format!("${{{}:{{}}}}", idx + 1),
             ArgType::Array => format!("${{{}:[]}}", idx + 1),
-            ArgType::Any => format!("${{{}:null}}", idx + 1),
+            ArgType::Any => format!("${{{}:None}}", idx + 1),
         };
         parts.push(format!("{}: {}", arg.name, value));
     }
@@ -2626,7 +2626,7 @@ pub(crate) fn is_keyword(value: &str) -> bool {
             | "private"
             | "true"
             | "false"
-            | "null"
+            | "None"
     )
 }
 
@@ -2637,6 +2637,7 @@ pub(crate) fn is_builtin_type(value: &str) -> bool {
             | "Float"
             | "Int"
             | "Bool"
+            | "None"
             | "Object"
             | "List"
             | "Any"

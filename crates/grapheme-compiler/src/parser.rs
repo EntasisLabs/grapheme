@@ -25,8 +25,8 @@ impl ParseState {
             name: name.clone(),
             variables: vec![],
             signature: Some(ExecutableSignature {
-                input: TypeRef::Scalar(ScalarKind::Any, false),
-                output: Some(TypeRef::Scalar(ScalarKind::Any, false)),
+                input: TypeRef::Scalar(ScalarKind::Any),
+                output: Some(TypeRef::Scalar(ScalarKind::Any)),
             }),
             throws: vec![],
             directives: vec![],
@@ -1530,30 +1530,47 @@ fn parse_field_def(pair: Pair<Rule>) -> Result<FieldDef, GraphemeError> {
 // ── Type References ───────────────────────────────────────────
 
 fn parse_type_ref(pair: Pair<Rule>) -> Result<TypeRef, GraphemeError> {
-    let text = pair.as_str();
-    let non_null = text.ends_with('!');
-
-    let inner_pair = pair.into_inner().next().unwrap();
-    match inner_pair.as_rule() {
+    let mut inner = pair.into_inner();
+    let base_pair = inner.next().unwrap();
+    let base_text = base_pair.as_str().to_string();
+    let mut ty = match base_pair.as_rule() {
         Rule::scalar_type => {
-            let kind = match inner_pair.as_str() {
+            let kind = match base_pair.as_str() {
                 "String" => ScalarKind::String,
                 "Int" => ScalarKind::Int,
                 "Float" => ScalarKind::Float,
                 "Bool" => ScalarKind::Bool,
+                "None" => ScalarKind::None,
                 "Any" => ScalarKind::Any,
                 "Json" => ScalarKind::Json,
                 s => return Err(GraphemeError::parse_error(format!("unknown scalar: {s}"))),
             };
-            Ok(TypeRef::Scalar(kind, non_null))
+            TypeRef::Scalar(kind)
         }
         Rule::list_type => {
-            let inner_type = parse_type_ref(inner_pair.into_inner().next().unwrap())?;
-            Ok(TypeRef::List(Box::new(inner_type), non_null))
+            let inner_type = parse_type_ref(base_pair.into_inner().next().unwrap())?;
+            TypeRef::List(Box::new(inner_type))
         }
-        Rule::qualified_ident => Ok(TypeRef::Named(inner_pair.as_str().to_string(), non_null)),
-        r => Err(GraphemeError::UnexpectedRule(format!("{r:?}"))),
+        Rule::qualified_ident => TypeRef::Named(base_pair.as_str().to_string()),
+        r => return Err(GraphemeError::UnexpectedRule(format!("{r:?}"))),
+    };
+    for suffix in inner {
+        match suffix.as_rule() {
+            Rule::type_opt => {
+                ty = match ty {
+                    TypeRef::Optional(_) | TypeRef::Scalar(ScalarKind::None) => ty,
+                    other => TypeRef::Optional(Box::new(other)),
+                };
+            }
+            Rule::type_removed_bang => {
+                return Err(GraphemeError::parse_error(format!(
+                    "error[removed_non_null]: trailing '!' on type '{base_text}!' was removed; types are non-optional by default (use '{base_text}?' for optional)"
+                )));
+            }
+            r => return Err(GraphemeError::UnexpectedRule(format!("{r:?}"))),
+        }
     }
+    Ok(ty)
 }
 
 // ── Module Proposals ──────────────────────────────────────────
@@ -1876,13 +1893,14 @@ fn infer_param_type(name: &str, default: Option<&Value>) -> Result<TypeRef, Grap
         Value::Float(_) => ScalarKind::Float,
         Value::String(_) => ScalarKind::String,
         Value::Bool(_) => ScalarKind::Bool,
+        Value::None => ScalarKind::None,
         _ => {
             return Err(GraphemeError::parse_error(format!(
                 "parameter '{name}' needs a type; only a literal default implies one"
             )));
         }
     };
-    Ok(TypeRef::Scalar(kind, false))
+    Ok(TypeRef::Scalar(kind))
 }
 
 fn parse_variable_def(pair: Pair<Rule>) -> Result<VariableDef, GraphemeError> {
@@ -2700,6 +2718,22 @@ fn parse_value_expr(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
             let otherwise = operands.next().unwrap()?;
             Ok(Value::Expr(Box::new(ValueExpr::If(cond, then, otherwise))))
         }
+        Rule::coalesce_value => {
+            let mut operands: Vec<Value> = pair
+                .into_inner()
+                .filter(|p| p.as_rule() != Rule::coalesce_op)
+                .map(parse_value_expr)
+                .collect::<Result<_, _>>()?;
+            let mut acc = operands.pop().unwrap();
+            while let Some(left) = operands.pop() {
+                acc = Value::Expr(Box::new(ValueExpr::Binary(
+                    BinaryOp::Coalesce,
+                    left,
+                    acc,
+                )));
+            }
+            Ok(acc)
+        }
         Rule::or_value | Rule::and_value | Rule::cmp_value | Rule::add_value | Rule::mul_value => {
             let mut inner = pair.into_inner();
             let mut left = parse_value_expr(inner.next().unwrap())?;
@@ -2754,7 +2788,10 @@ fn parse_value_atom(inner: Pair<Rule>) -> Result<Value, GraphemeError> {
         Rule::int_lit => Ok(Value::Int(inner.as_str().parse().unwrap())),
         Rule::float_lit => Ok(Value::Float(inner.as_str().parse().unwrap())),
         Rule::bool_lit => Ok(Value::Bool(inner.as_str() == "true")),
-        Rule::null_lit => Ok(Value::Null),
+        Rule::none_lit => Ok(Value::None),
+        Rule::removed_null_lit => Err(GraphemeError::parse_error(
+            "error[removed_null]: 'null' was removed in favor of 'None'".to_string(),
+        )),
         Rule::string_lit => Ok(Value::String(parse_string_lit(inner))),
         Rule::variable => {
             // variable includes full token, e.g. "$name" or "$current.value".
@@ -2852,7 +2889,7 @@ fn parse_error_def(pair: Pair<Rule>) -> Result<ErrorDef, GraphemeError> {
         )));
     }
     if let Some(message) = fields.iter().find(|field| field.name == "message") {
-        let is_string = matches!(message.type_ref, TypeRef::Scalar(ScalarKind::String, _));
+        let is_string = matches!(message.type_ref, TypeRef::Scalar(ScalarKind::String));
         if !is_string {
             return Err(GraphemeError::parse_error(format!(
                 "error '{name}' field 'message' must be String"
@@ -2861,7 +2898,7 @@ fn parse_error_def(pair: Pair<Rule>) -> Result<ErrorDef, GraphemeError> {
     } else {
         fields.push(StructFieldDef {
             name: "message".to_string(),
-            type_ref: TypeRef::Scalar(ScalarKind::String, false),
+            type_ref: TypeRef::Scalar(ScalarKind::String),
             optional: false,
         });
     }
@@ -2977,14 +3014,14 @@ fn parse_if_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeErro
     } else {
         blocks.get(1).cloned()
     };
-    let cond = if let Some((ty_name, binding)) = is_test {
-        Cond::Is {
+    let cond = match is_test {
+        Some(ParsedIsTest::None) => Cond::IsNone { expr },
+        Some(ParsedIsTest::Typed(ty_name, binding)) => Cond::Is {
             expr,
             ty_name,
             binding,
-        }
-    } else {
-        Cond::Expr(expr)
+        },
+        None => Cond::Expr(expr),
     };
     Ok(Stmt::If {
         cond,
@@ -2994,17 +3031,23 @@ fn parse_if_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, GraphemeErro
     })
 }
 
-fn parse_is_test(pair: Pair<Rule>) -> Result<(String, String), GraphemeError> {
+enum ParsedIsTest {
+    None,
+    Typed(String, String),
+}
+
+fn parse_is_test(pair: Pair<Rule>) -> Result<ParsedIsTest, GraphemeError> {
     let mut ty = None;
     let mut binding = None;
     for child in pair.into_inner() {
         match child.as_rule() {
+            Rule::none_lit => return Ok(ParsedIsTest::None),
             Rule::type_ref => ty = Some(named_type(parse_type_ref(child)?, "is")?),
             Rule::ident => binding = Some(child.as_str().to_string()),
             _ => {}
         }
     }
-    Ok((
+    Ok(ParsedIsTest::Typed(
         ty.ok_or_else(|| GraphemeError::parse_error("'is' is missing a type"))?,
         binding.ok_or_else(|| GraphemeError::parse_error("'is' is missing a binding"))?,
     ))
@@ -3063,6 +3106,7 @@ fn parse_match_pattern(pair: Pair<Rule>) -> Result<MatchPattern, GraphemeError> 
     let mut binding = None;
     for child in pair.into_inner() {
         match child.as_rule() {
+            Rule::none_lit => return Ok(MatchPattern::None),
             Rule::type_ref => ty = Some(named_type(parse_type_ref(child)?, "match")?),
             Rule::ident => binding = Some(child.as_str().to_string()),
             _ => {}
@@ -3072,7 +3116,7 @@ fn parse_match_pattern(pair: Pair<Rule>) -> Result<MatchPattern, GraphemeError> 
         (None, None) => Ok(MatchPattern::Wildcard),
         (Some(name), Some(binding)) => Ok(MatchPattern::Type { name, binding }),
         _ => Err(GraphemeError::parse_error(
-            "match pattern must be '_' or Type(name)".to_string(),
+            "match pattern must be '_', 'None', or Type(name)".to_string(),
         )),
     }
 }
@@ -3087,10 +3131,16 @@ fn parse_return_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, Grapheme
 }
 
 fn parse_expr_stmt(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
-    let questioned = pair.as_str().trim_end().ends_with('?');
-    let path = pair
-        .into_inner()
-        .find(|child| child.as_rule() == Rule::stmt_path)
+    let mut path = None;
+    let mut questioned = false;
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::stmt_path => path = Some(child),
+            Rule::stmt_question => questioned = true,
+            _ => {}
+        }
+    }
+    let path = path
         .ok_or_else(|| GraphemeError::parse_error("expression statement is empty".to_string()))?;
     let expr = parse_stmt_path(path)?;
     if questioned {
@@ -3139,7 +3189,7 @@ fn parse_stmt_named(pair: Pair<Rule>) -> Result<(String, SExpr), GraphemeError> 
 
 fn named_type(type_ref: TypeRef, what: &str) -> Result<String, GraphemeError> {
     match type_ref {
-        TypeRef::Named(name, _) => Ok(name),
+        TypeRef::Named(name) => Ok(name),
         _ => Err(GraphemeError::parse_error(format!(
             "{what} expects a named type"
         ))),
@@ -3160,9 +3210,12 @@ fn parse_stmt_expr_rule(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
             parse_stmt_expr_rule(pair.into_inner().next().unwrap())
         }
         Rule::stmt_if_expr => {
-            let mut parts = pair
-                .into_inner()
-                .filter(|child| matches!(child.as_rule(), Rule::stmt_or_expr | Rule::stmt_expr));
+            let mut parts = pair.into_inner().filter(|child| {
+                matches!(
+                    child.as_rule(),
+                    Rule::stmt_coalesce_expr | Rule::stmt_or_expr | Rule::stmt_expr
+                )
+            });
             let cond = parse_stmt_expr_rule(parts.next().unwrap())?;
             let then_expr = parse_stmt_expr_rule(parts.next().unwrap())?;
             let else_expr = parse_stmt_expr_rule(parts.next().unwrap())?;
@@ -3177,7 +3230,9 @@ fn parse_stmt_expr_rule(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
             let mut arms = Vec::new();
             for child in pair.into_inner() {
                 match child.as_rule() {
-                    Rule::stmt_or_expr => scrutinee = Some(parse_stmt_expr_rule(child)?),
+                    Rule::stmt_coalesce_expr | Rule::stmt_or_expr => {
+                        scrutinee = Some(parse_stmt_expr_rule(child)?)
+                    }
                     Rule::match_arm => arms.push(parse_match_arm(child)?),
                     _ => {}
                 }
@@ -3188,6 +3243,18 @@ fn parse_stmt_expr_rule(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
                 })?),
                 arms,
             })
+        }
+        Rule::stmt_coalesce_expr => {
+            let mut operands: Vec<SExpr> = pair
+                .into_inner()
+                .filter(|child| child.as_rule() != Rule::coalesce_op)
+                .map(parse_stmt_expr_rule)
+                .collect::<Result<_, _>>()?;
+            let mut acc = operands.pop().unwrap();
+            while let Some(left) = operands.pop() {
+                acc = SExpr::Binary(BinaryOp::Coalesce, Box::new(left), Box::new(acc));
+            }
+            Ok(acc)
         }
         Rule::stmt_or_expr
         | Rule::stmt_and_expr
@@ -3240,8 +3307,9 @@ fn parse_stmt_unary(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
 }
 
 fn parse_stmt_postfix(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
-    let questioned = pair.as_str().trim_end().ends_with('?');
-    let atom = pair.into_inner().next().unwrap();
+    let mut inner = pair.into_inner();
+    let atom = inner.next().unwrap();
+    let questioned = inner.any(|child| child.as_rule() == Rule::stmt_question);
     let expr = parse_stmt_atom(atom)?;
     if questioned {
         Ok(SExpr::Question(Box::new(expr)))
@@ -3260,7 +3328,10 @@ fn parse_stmt_atom(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
             |_| GraphemeError::parse_error(format!("invalid float '{}'", pair.as_str())),
         )?))),
         Rule::bool_lit => Ok(SExpr::Value(Value::Bool(pair.as_str() == "true"))),
-        Rule::null_lit => Ok(SExpr::Value(Value::Null)),
+        Rule::none_lit => Ok(SExpr::Value(Value::None)),
+        Rule::removed_null_lit => Err(GraphemeError::parse_error(
+            "error[removed_null]: 'null' was removed in favor of 'None'".to_string(),
+        )),
         Rule::variable => {
             let name = pair.as_str().trim_start_matches('$').to_string();
             Ok(SExpr::Value(Value::Variable(name)))
@@ -3739,6 +3810,22 @@ fn parse_test_expr(pair: Pair<Rule>) -> Result<TestExpr, GraphemeError> {
                 else_expr: Box::new(else_expr),
             })
         }
+        Rule::test_coalesce_expr => {
+            let mut operands: Vec<TestExpr> = pair
+                .into_inner()
+                .filter(|p| p.as_rule() != Rule::coalesce_op)
+                .map(parse_test_expr)
+                .collect::<Result<_, _>>()?;
+            let mut acc = operands.pop().unwrap();
+            while let Some(left) = operands.pop() {
+                acc = TestExpr::Binary {
+                    op: BinaryOp::Coalesce,
+                    left: Box::new(left),
+                    right: Box::new(acc),
+                };
+            }
+            Ok(acc)
+        }
         Rule::test_or_expr
         | Rule::test_and_expr
         | Rule::test_cmp_expr
@@ -4006,6 +4093,22 @@ fn parse_proof_expr(pair: Pair<Rule>) -> Result<ProofExpr, GraphemeError> {
                 Ok(lhs)
             }
         }
+        Rule::proof_coalesce_expr => {
+            let mut operands: Vec<ProofExpr> = pair
+                .into_inner()
+                .filter(|p| p.as_rule() != Rule::coalesce_op)
+                .map(parse_proof_expr)
+                .collect::<Result<_, _>>()?;
+            let mut acc = operands.pop().unwrap();
+            while let Some(left) = operands.pop() {
+                acc = ProofExpr::Binary {
+                    op: BinaryOp::Coalesce,
+                    left: Box::new(left),
+                    right: Box::new(acc),
+                };
+            }
+            Ok(acc)
+        }
         Rule::proof_or_expr
         | Rule::proof_and_expr
         | Rule::proof_cmp_expr
@@ -4079,6 +4182,7 @@ fn parse_proof_expr(pair: Pair<Rule>) -> Result<ProofExpr, GraphemeError> {
 
 fn binary_op_from_str(op: &str) -> Result<BinaryOp, GraphemeError> {
     match op {
+        "??" => Ok(BinaryOp::Coalesce),
         "||" => Ok(BinaryOp::Or),
         "&&" => Ok(BinaryOp::And),
         "==" => Ok(BinaryOp::Eq),

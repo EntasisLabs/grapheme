@@ -991,6 +991,13 @@ impl TestCtx<'_> {
                 if *op == BinaryOp::Or && l == JsonValue::Bool(true) {
                     return Ok(JsonValue::Bool(true));
                 }
+                if *op == BinaryOp::Coalesce {
+                    return if l.is_null() {
+                        self.eval_expr(right)
+                    } else {
+                        Ok(l)
+                    };
+                }
                 let r = self.eval_expr(right)?;
                 eval_binary_json(*op, &l, &r)
             }
@@ -1048,7 +1055,7 @@ impl TestCtx<'_> {
 
     fn eval_value(&self, val: &Value) -> Result<JsonValue, String> {
         match val {
-            Value::Null => Ok(JsonValue::Null),
+            Value::None => Ok(JsonValue::Null),
             Value::Bool(b) => Ok(JsonValue::Bool(*b)),
             Value::Int(i) => Ok(JsonValue::from(*i)),
             Value::Float(f) => Ok(JsonValue::from(*f)),
@@ -1183,6 +1190,10 @@ fn eval_stmt_block(
                         Ok(v) => v == JsonValue::Bool(true),
                         Err(fail) => return fail,
                     },
+                    Cond::IsNone { expr } => match eval_sexpr(expr, env, compilation, host) {
+                        Ok(v) => v.is_null(),
+                        Err(fail) => return fail,
+                    },
                     Cond::Is {
                         expr,
                         ty_name,
@@ -1225,6 +1236,7 @@ fn eval_stmt_block(
                 for arm in arms {
                     let matched = match (&arm.pattern, &res) {
                         (MatchPattern::Wildcard, _) => true,
+                        (MatchPattern::None, Ok(v)) => v.is_null(),
                         (
                             MatchPattern::Type { name, binding },
                             Err(StmtFlow::Fail {
@@ -1308,6 +1320,19 @@ fn eval_sexpr(
         }
         SExpr::Binary(op, l, r) => {
             let lv = eval_sexpr(l, env, compilation, host)?;
+            if *op == BinaryOp::And && lv == JsonValue::Bool(false) {
+                return Ok(JsonValue::Bool(false));
+            }
+            if *op == BinaryOp::Or && lv == JsonValue::Bool(true) {
+                return Ok(JsonValue::Bool(true));
+            }
+            if *op == BinaryOp::Coalesce {
+                return if lv.is_null() {
+                    eval_sexpr(r, env, compilation, host)
+                } else {
+                    Ok(lv)
+                };
+            }
             let rv = eval_sexpr(r, env, compilation, host)?;
             eval_binary_json(*op, &lv, &rv).map_err(|m| StmtFlow::Fail {
                 error_type: None,
@@ -1380,6 +1405,7 @@ fn eval_sexpr(
             for arm in arms {
                 let matched = match (&arm.pattern, &res) {
                     (MatchPattern::Wildcard, _) => true,
+                    (MatchPattern::None, Ok(v)) => v.is_null(),
                     (
                         MatchPattern::Type { name, binding },
                         Err(StmtFlow::Fail {
@@ -1407,7 +1433,7 @@ fn eval_sexpr(
 
 fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<JsonValue, String> {
     match val {
-        Value::Null => Ok(JsonValue::Null),
+        Value::None => Ok(JsonValue::Null),
         Value::Bool(b) => Ok(JsonValue::Bool(*b)),
         Value::Int(i) => Ok(JsonValue::from(*i)),
         Value::Float(f) => Ok(JsonValue::from(*f)),
@@ -1449,7 +1475,21 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
         Value::Expr(expr) => match expr.as_ref() {
             ValueExpr::Unary(op, inner) => eval_unary_json(*op, &eval_plain_value(inner, env)?),
             ValueExpr::Binary(op, l, r) => {
-                eval_binary_json(*op, &eval_plain_value(l, env)?, &eval_plain_value(r, env)?)
+                let lv = eval_plain_value(l, env)?;
+                if *op == BinaryOp::And && lv == JsonValue::Bool(false) {
+                    return Ok(JsonValue::Bool(false));
+                }
+                if *op == BinaryOp::Or && lv == JsonValue::Bool(true) {
+                    return Ok(JsonValue::Bool(true));
+                }
+                if *op == BinaryOp::Coalesce {
+                    return if lv.is_null() {
+                        eval_plain_value(r, env)
+                    } else {
+                        Ok(lv)
+                    };
+                }
+                eval_binary_json(*op, &lv, &eval_plain_value(r, env)?)
             }
             ValueExpr::If(c, t, e) => {
                 if eval_plain_value(c, env)? == JsonValue::Bool(true) {
@@ -1491,6 +1531,13 @@ fn eval_binary_json(op: BinaryOp, l: &JsonValue, r: &JsonValue) -> Result<JsonVa
             (Some(a), Some(b)) => Ok(JsonValue::Bool(a || b)),
             _ => Err(format!("`||` expects Bool operands, got {l} and {r}")),
         },
+        BinaryOp::Coalesce => {
+            if l.is_null() {
+                Ok(r.clone())
+            } else {
+                Ok(l.clone())
+            }
+        }
         BinaryOp::Add => match (l, r) {
             (JsonValue::Number(a), JsonValue::Number(b)) => {
                 num_binop(a, b, |x, y| x + y, |x, y| x + y)
@@ -1719,7 +1766,15 @@ fn synth_fuzz_value(
     rng: &mut SplitMix64,
 ) -> JsonValue {
     match type_ref {
-        TypeRef::Scalar(ScalarKind::Int, _) => {
+        TypeRef::Optional(inner) => {
+            if rng.gen_usize(4) == 0 {
+                JsonValue::Null
+            } else {
+                synth_fuzz_value(inner, compilation, rng)
+            }
+        }
+        TypeRef::Scalar(ScalarKind::None) => JsonValue::Null,
+        TypeRef::Scalar(ScalarKind::Int) => {
             // Mix edge cases and random small integers so guards and overflow boundaries get hit.
             match rng.gen_usize(10) {
                 0 => JsonValue::from(0i64),
@@ -1731,16 +1786,16 @@ fn synth_fuzz_value(
                 _ => JsonValue::from(rng.gen_range_i64(-25, 125)),
             }
         }
-        TypeRef::Scalar(ScalarKind::Float, _) => {
+        TypeRef::Scalar(ScalarKind::Float) => {
             let choices = [0.0, 1.0, -1.0, 0.5, 10.5, 100.0];
             JsonValue::from(choices[rng.gen_usize(choices.len())])
         }
-        TypeRef::Scalar(ScalarKind::Bool, _) => JsonValue::Bool(rng.gen_usize(2) == 1),
-        TypeRef::Scalar(ScalarKind::String, _) => {
+        TypeRef::Scalar(ScalarKind::Bool) => JsonValue::Bool(rng.gen_usize(2) == 1),
+        TypeRef::Scalar(ScalarKind::String) => {
             let choices = ["", "a", "item", "test-1", "alpha"];
             JsonValue::String(choices[rng.gen_usize(choices.len())].to_string())
         }
-        TypeRef::Named(name, _) => {
+        TypeRef::Named(name) => {
             if let Some(enum_def) = compilation.ast.definitions.iter().find_map(|d| match d {
                 Definition::Enum(e) if e.name == *name => Some(e),
                 _ => None,
@@ -1751,7 +1806,7 @@ fn synth_fuzz_value(
             }
             JsonValue::Null
         }
-        TypeRef::List(inner, _) => {
+        TypeRef::List(inner) => {
             let len = rng.gen_usize(3);
             let mut out = Vec::with_capacity(len);
             for _ in 0..len {

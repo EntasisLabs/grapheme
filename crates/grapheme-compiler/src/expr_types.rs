@@ -21,7 +21,8 @@ enum Ty {
     /// String literals or bare symbols: a `String`, or members of an enum.
     Lit(Vec<String>),
     Bool,
-    Null,
+    None,
+    Optional(Box<Ty>),
     Enum(String),
     Struct(String),
     List(Box<Ty>),
@@ -35,7 +36,8 @@ impl fmt::Display for Ty {
             Ty::Float => f.write_str("Float"),
             Ty::Str | Ty::Lit(_) => f.write_str("String"),
             Ty::Bool => f.write_str("Bool"),
-            Ty::Null => f.write_str("Null"),
+            Ty::None => f.write_str("None"),
+            Ty::Optional(inner) => write!(f, "{inner}?"),
             Ty::Enum(name) | Ty::Struct(name) => f.write_str(name),
             Ty::List(inner) => write!(f, "[{inner}]"),
             Ty::Unknown => f.write_str("Any"),
@@ -44,6 +46,13 @@ impl fmt::Display for Ty {
 }
 
 impl Ty {
+    fn optional(inner: Ty) -> Ty {
+        match inner {
+            Ty::Optional(_) | Ty::None | Ty::Unknown => inner,
+            other => Ty::Optional(Box::new(other)),
+        }
+    }
+
     fn is_numeric(&self) -> bool {
         matches!(self, Ty::Int | Ty::Float)
     }
@@ -64,21 +73,21 @@ pub(crate) struct ExprTypeContext<'a> {
 impl ExprTypeContext<'_> {
     fn ty_of(&self, type_ref: &TypeRef) -> Ty {
         match type_ref {
-            TypeRef::Scalar(kind, _) => match kind {
+            TypeRef::Scalar(kind) => match kind {
                 ScalarKind::String => Ty::Str,
                 ScalarKind::Int => Ty::Int,
                 ScalarKind::Float => Ty::Float,
                 ScalarKind::Bool => Ty::Bool,
+                ScalarKind::None => Ty::None,
                 ScalarKind::Any | ScalarKind::Json => Ty::Unknown,
             },
-            TypeRef::Named(name, _) if self.enum_members.contains_key(name) => {
-                Ty::Enum(name.clone())
-            }
-            TypeRef::Named(name, _) if self.struct_field_types.contains_key(name) => {
+            TypeRef::Named(name) if self.enum_members.contains_key(name) => Ty::Enum(name.clone()),
+            TypeRef::Named(name) if self.struct_field_types.contains_key(name) => {
                 Ty::Struct(name.clone())
             }
             TypeRef::Named(..) => Ty::Unknown,
-            TypeRef::List(inner, _) => Ty::List(Box::new(self.ty_of(inner))),
+            TypeRef::List(inner) => Ty::List(Box::new(self.ty_of(inner))),
+            TypeRef::Optional(inner) => Ty::optional(self.ty_of(inner)),
         }
     }
 
@@ -154,7 +163,7 @@ impl ExprTypeContext<'_> {
 
     fn infer(&self, value: &JsonValue) -> Result<Ty, String> {
         Ok(match value {
-            JsonValue::Null => Ty::Null,
+            JsonValue::Null => Ty::None,
             JsonValue::Bool(_) => Ty::Bool,
             JsonValue::Number(n) if n.is_f64() => Ty::Float,
             JsonValue::Number(_) => Ty::Int,
@@ -188,6 +197,10 @@ impl ExprTypeContext<'_> {
                     return Err(format!("'if' condition must be Bool, found {cond}"));
                 }
                 self.unify_branches(arg(1)?, arg(2)?)
+            }
+            "??" => {
+                let (left, right) = (arg(0)?, arg(1)?);
+                self.coalesce(left, right)
             }
             "&&" | "||" => {
                 expect_bool(&arg(0)?)?;
@@ -232,9 +245,36 @@ impl ExprTypeContext<'_> {
         }
     }
 
+    fn coalesce(&self, left: Ty, right: Ty) -> Result<Ty, String> {
+        match left {
+            Ty::None => Ok(right),
+            Ty::Unknown => {
+                if matches!(right, Ty::None) {
+                    Ok(Ty::Unknown)
+                } else {
+                    Ok(right)
+                }
+            }
+            Ty::Optional(inner) => match right {
+                Ty::None => Ok(Ty::Optional(inner)),
+                Ty::Unknown => Ok(Ty::Unknown),
+                Ty::Optional(r_inner) => Ok(Ty::optional(self.unify_branches(*inner, *r_inner)?)),
+                other => self.unify_branches(*inner, other),
+            },
+            other => Err(format!(
+                "error[non_optional_coalesce]: '??' requires an optional left-hand operand, found {other}"
+            )),
+        }
+    }
+
     fn comparable(&self, left: &Ty, right: &Ty, op: &str) -> Result<(), String> {
         match (left, right) {
-            (Ty::Unknown, _) | (_, Ty::Unknown) | (Ty::Null, _) | (_, Ty::Null) => Ok(()),
+            (Ty::Unknown, _) | (_, Ty::Unknown) => Ok(()),
+            (Ty::None, Ty::None)
+            | (Ty::Optional(_), Ty::None)
+            | (Ty::None, Ty::Optional(_)) => Ok(()),
+            (Ty::Optional(a), Ty::Optional(b)) => self.comparable(a, b, op),
+            (Ty::Optional(a), b) | (b, Ty::Optional(a)) => self.comparable(a, b, op),
             (Ty::Enum(name), Ty::Lit(literal)) | (Ty::Lit(literal), Ty::Enum(name)) => {
                 self.check_member(name, literal)
             }
@@ -249,7 +289,11 @@ impl ExprTypeContext<'_> {
     fn unify_branches(&self, then: Ty, otherwise: Ty) -> Result<Ty, String> {
         Ok(match (then, otherwise) {
             (Ty::Unknown, other) | (other, Ty::Unknown) => other,
-            (Ty::Null, other) | (other, Ty::Null) => other,
+            (Ty::None, other) | (other, Ty::None) => Ty::optional(other),
+            (Ty::Optional(a), Ty::Optional(b)) => Ty::optional(self.unify_branches(*a, *b)?),
+            (Ty::Optional(a), b) | (b, Ty::Optional(a)) => {
+                Ty::optional(self.unify_branches(*a, b)?)
+            }
             (Ty::Lit(mut a), Ty::Lit(b)) => {
                 a.extend(b);
                 Ty::Lit(a)
@@ -259,6 +303,7 @@ impl ExprTypeContext<'_> {
                 self.check_member(&name, &literal)?;
                 Ty::Enum(name)
             }
+            (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => Ty::Float,
             (Ty::List(_), Ty::List(_)) => Ty::List(Box::new(Ty::Unknown)),
             (a, b) if a == b => a,
             (a, b) => {
@@ -271,7 +316,13 @@ impl ExprTypeContext<'_> {
 
     fn assignable(&self, target: &Ty, value: &Ty) -> Result<bool, String> {
         Ok(match (target, value) {
-            (Ty::Unknown, _) | (_, Ty::Unknown) | (_, Ty::Null) => true,
+            (Ty::Unknown, _) | (_, Ty::Unknown) => true,
+            (Ty::None, Ty::None) => true,
+            (Ty::Optional(_), Ty::None) => true,
+            (_, Ty::None) => false,
+            (Ty::Optional(t), Ty::Optional(v)) => self.assignable(t, v)?,
+            (Ty::Optional(t), v) => self.assignable(t, v)?,
+            (_, Ty::Optional(_)) => false,
             (Ty::Float, Ty::Int) => true,
             (Ty::Str, Ty::Lit(_)) => true,
             (Ty::Enum(name), Ty::Lit(literal)) => {

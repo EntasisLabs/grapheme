@@ -19,6 +19,7 @@ pub mod proofs;
 mod statements;
 mod stores;
 mod style;
+pub mod types;
 pub mod verifier;
 mod views;
 

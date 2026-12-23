@@ -79,7 +79,7 @@ impl StoreFields {
 /// [`Clone`] bumps a refcount.
 #[derive(Debug, Clone)]
 pub(crate) enum StoreValue {
-    Null,
+    None,
     Bool(bool),
     Int(i64),
     /// JSON integer that does not fit in `i64`.
@@ -100,7 +100,7 @@ pub(crate) struct StoreRecord {
 impl PartialEq for StoreValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Null, Self::Null) => true,
+            (Self::None, Self::None) => true,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::UInt(a), Self::UInt(b)) => a == b,
@@ -135,7 +135,7 @@ impl StoreValue {
 
     pub(crate) fn from_json(value: &JsonValue) -> Self {
         match value {
-            JsonValue::Null => Self::Null,
+            JsonValue::Null => Self::None,
             JsonValue::Bool(value) => Self::Bool(*value),
             JsonValue::Number(number) => from_number(number),
             JsonValue::String(text) => Self::String(arc(text)),
@@ -152,7 +152,7 @@ impl StoreValue {
 
     pub(crate) fn to_json(&self) -> JsonValue {
         match self {
-            Self::Null => JsonValue::Null,
+            Self::None => JsonValue::Null,
             Self::Bool(value) => JsonValue::from(*value),
             Self::Int(value) => JsonValue::from(*value),
             Self::UInt(value) => JsonValue::from(*value),
@@ -184,7 +184,7 @@ impl StoreValue {
     /// byte-identical. Row text and ids never hit that path.
     pub(crate) fn to_prop(&self, intern: &mut StringInterner) -> PropValue {
         match self {
-            Self::Null => PropValue::Unit,
+            Self::None => PropValue::Unit,
             Self::Bool(value) => PropValue::Bool(*value),
             Self::Int(value) => PropValue::Int(*value),
             Self::UInt(value) => match i64::try_from(*value) {
@@ -357,7 +357,7 @@ fn from_number(number: &Number) -> StoreValue {
     } else if let Some(float) = number.as_f64() {
         StoreValue::Float(float)
     } else {
-        StoreValue::Null
+        StoreValue::None
     }
 }
 
@@ -381,7 +381,7 @@ fn split_once(path: &str) -> Option<(&str, Option<&str>)> {
 
 pub(crate) fn view_type_name(value: &StoreValue) -> &'static str {
     match value {
-        StoreValue::Null => "null",
+        StoreValue::None => "None",
         StoreValue::Bool(_) => "Bool",
         StoreValue::Int(_) | StoreValue::UInt(_) | StoreValue::Float(_) => "Number",
         StoreValue::String(_) => "String",
@@ -392,7 +392,7 @@ pub(crate) fn view_type_name(value: &StoreValue) -> &'static str {
 
 fn expr_type_name(value: &StoreValue) -> &'static str {
     match value {
-        StoreValue::Null => "Null",
+        StoreValue::None => "None",
         StoreValue::Bool(_) => "Bool",
         StoreValue::Float(_) => "Float",
         StoreValue::Int(_) | StoreValue::UInt(_) => "Int",
@@ -491,17 +491,17 @@ fn resolve_reference(reference: &str, scope: &TemplateScope<'_>) -> StoreValue {
         return scope.current.clone();
     }
     if let Some(path) = reference.strip_prefix("state.") {
-        return scope.state.select(path).unwrap_or(StoreValue::Null);
+        return scope.state.select(path).unwrap_or(StoreValue::None);
     }
     if let Some(path) = reference.strip_prefix("current.") {
-        return scope.current.select(path).unwrap_or(StoreValue::Null);
+        return scope.current.select(path).unwrap_or(StoreValue::None);
     }
     if reference == "item"
         || reference == "loop"
         || reference.starts_with("item.")
         || reference.starts_with("loop.")
     {
-        return StoreValue::Null;
+        return StoreValue::None;
     }
     StoreValue::String(arc(&format!("${reference}")))
 }
@@ -523,7 +523,7 @@ fn resolve_local(reference: &str, scope: &TemplateScope<'_>) -> Option<StoreValu
     if let Some((name, path)) = reference.split_once('.')
         && let Some(value) = scope.locals.get(name)
     {
-        return Some(value.select(path).unwrap_or(StoreValue::Null));
+        return Some(value.select(path).unwrap_or(StoreValue::None));
     }
     None
 }
@@ -554,20 +554,20 @@ fn resolve_string_template(template: &str, scope: &TemplateScope<'_>) -> StoreVa
     if let Some(path) = template.strip_prefix("$state.")
         && path.chars().all(is_selector_char)
     {
-        return scope.state.select(path).unwrap_or(StoreValue::Null);
+        return scope.state.select(path).unwrap_or(StoreValue::None);
     }
     if let Some(path) = template.strip_prefix("$current.")
         && path.chars().all(is_selector_char)
     {
-        return scope.current.select(path).unwrap_or(StoreValue::Null);
+        return scope.current.select(path).unwrap_or(StoreValue::None);
     }
     if template == "$item" || template == "$loop" {
-        return StoreValue::Null;
+        return StoreValue::None;
     }
     if (template.starts_with("$item.") || template.starts_with("$loop."))
         && template.chars().skip(1).all(is_selector_char)
     {
-        return StoreValue::Null;
+        return StoreValue::None;
     }
 
     if !template.contains('$') {
@@ -640,20 +640,20 @@ fn dollar_expr_at(
             }
             let path = &template[start..index];
             let value = match prefix {
-                "$state" => scope.state.select(path).unwrap_or(StoreValue::Null),
-                "$current" => scope.current.select(path).unwrap_or(StoreValue::Null),
+                "$state" => scope.state.select(path).unwrap_or(StoreValue::None),
+                "$current" => scope.current.select(path).unwrap_or(StoreValue::None),
                 "$args" => {
-                    resolve_local(&format!("args.{path}"), scope).unwrap_or(StoreValue::Null)
+                    resolve_local(&format!("args.{path}"), scope).unwrap_or(StoreValue::None)
                 }
-                _ => StoreValue::Null,
+                _ => StoreValue::None,
             };
             return Some((index, value));
         }
         let value = match prefix {
             "$state" => record_of_fields(scope.state),
             "$current" => scope.current.clone(),
-            "$args" => resolve_local("args", scope).unwrap_or(StoreValue::Null),
-            _ => StoreValue::Null,
+            "$args" => resolve_local("args", scope).unwrap_or(StoreValue::None),
+            _ => StoreValue::None,
         };
         return Some((index, value));
     }
@@ -698,7 +698,7 @@ pub(crate) fn evaluate(
     let mut arg = |index: usize| {
         args.get(index)
             .map(&mut resolve)
-            .unwrap_or(StoreValue::Null)
+            .unwrap_or(StoreValue::None)
     };
     macro_rules! operand {
         ($index:expr) => {{
@@ -717,6 +717,14 @@ pub(crate) fn evaluate(
                 arg(2)
             }
         }
+        "??" => {
+            let left = operand!(0);
+            if matches!(left, StoreValue::None) {
+                arg(1)
+            } else {
+                left
+            }
+        }
         "&&" => StoreValue::Bool(truthy(&operand!(0)) && truthy(&operand!(1))),
         "||" => StoreValue::Bool(truthy(&operand!(0)) || truthy(&operand!(1))),
         "!" => StoreValue::Bool(!truthy(&operand!(0))),
@@ -730,7 +738,7 @@ pub(crate) fn evaluate(
 }
 
 fn truthy(value: &StoreValue) -> bool {
-    !matches!(value, StoreValue::Null | StoreValue::Bool(false))
+    !matches!(value, StoreValue::None | StoreValue::Bool(false))
 }
 
 fn binary(op: &str, left: &StoreValue, right: &StoreValue) -> StoreValue {

@@ -482,7 +482,7 @@ fn parse_enum_type(
 }
 
 /// A variant is a source `symbol_lit`: an identifier that is not `true`,
-/// `false`, `null`, or `if`, which the value grammar takes first.
+/// `false`, `None`, `null`, or `if`, which the value grammar takes first.
 fn is_bare_variant(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -494,7 +494,7 @@ fn is_bare_variant(name: &str) -> bool {
     if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
         return false;
     }
-    !matches!(name, "true" | "false" | "null" | "if")
+    !matches!(name, "true" | "false" | "None" | "null" | "if")
 }
 
 fn parse_events(
