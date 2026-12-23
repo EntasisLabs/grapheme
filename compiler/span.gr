@@ -1,0 +1,42 @@
+// Self-Hosted Grapheme Compiler (RFC-0013) — Source Spans
+
+struct Span {
+    start: Int
+    end: Int
+    line: Int
+    col: Int
+}
+
+struct Spanned<T> {
+    value: T
+    span: Span
+}
+
+on Span {
+    query New(start: Int, end: Int, line: Int, col: Int) -> Self {
+        return Span { start: start, end: end, line: line, col: col }
+    }
+
+    query Len() on ref Self -> Int {
+        if self.end >= self.start {
+            return self.end - self.start
+        }
+        return 0
+    }
+
+    query Merge(other: Span) on ref Self -> Span {
+        let mut s = self.start
+        let mut ln = self.line
+        let mut c = self.col
+        if other.start < s {
+            s = other.start
+            ln = other.line
+            c = other.col
+        }
+        let mut e = self.end
+        if other.end > e {
+            e = other.end
+        }
+        return Span { start: s, end: e, line: ln, col: c }
+    }
+}

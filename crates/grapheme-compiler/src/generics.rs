@@ -1160,6 +1160,20 @@ impl<'a> Monomorphizer<'a> {
                 type_args,
                 args,
             } => {
+                if let Some(recv_name) = module
+                    && type_args.is_empty()
+                    && env.contains_key(recv_name)
+                {
+                    let synthetic = SExpr::MethodCall {
+                        receiver: Box::new(SExpr::Name(recv_name.clone())),
+                        method: name.clone(),
+                        args: args
+                            .iter()
+                            .map(|(k, v)| (Some(k.clone()), v.clone()))
+                            .collect(),
+                    };
+                    return self.check_sexpr_bounds(&synthetic, env, scope, fn_name);
+                }
                 for ta in type_args {
                     self.validate_type_ref_in_scope(ta, scope, &ctx)?;
                 }
@@ -2015,6 +2029,33 @@ impl<'a> Monomorphizer<'a> {
         expected: Option<&TypeRef>,
         depth: usize,
     ) -> Result<TypeRef, GraphemeError> {
+        // Named-argument method calls on an in-scope variable or `self` (`self.Emit(kind: ...)`)
+        // share surface syntax with capability calls (`http.get(url: ...)`) and parse as
+        // `SExpr::Call { module: Some(recv), .. }`. When `recv` is bound in `env`, normalize it
+        // to `SExpr::MethodCall` so inherent `on` and `sign` contract dispatch applies.
+        if let SExpr::Call {
+            module: Some(recv_name),
+            type_args,
+            ..
+        } = expr
+            && type_args.is_empty()
+            && env.contains_key(recv_name)
+        {
+            let SExpr::Call {
+                module: Some(recv_name),
+                name,
+                args,
+                ..
+            } = std::mem::replace(expr, SExpr::Value(Value::None))
+            else {
+                unreachable!()
+            };
+            *expr = SExpr::MethodCall {
+                receiver: Box::new(SExpr::Name(recv_name)),
+                method: name,
+                args: args.into_iter().map(|(k, v)| (Some(k), v)).collect(),
+            };
+        }
         if matches!(expr, SExpr::MethodCall { .. }) {
             return self.monomorphize_method_call(expr, env, expected, depth);
         }

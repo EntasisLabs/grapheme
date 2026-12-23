@@ -3520,4 +3520,55 @@ impl GraphemeEngine {
             compile_for_check_file(path.as_ref(), self.compiler_options.compile_options.clone())?;
         Ok(run_test_suite(self, &compilation, options))
     }
+
+    /// Compile a `.gr` file on disk (resolving local and `@/` imports) for statement evaluation.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn compile_file_for_eval(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<CompilationArtifact, GraphemeSdkError> {
+        compile_for_check_file(path.as_ref(), self.compiler_options.compile_options.clone())
+    }
+
+    /// Invoke a compiled statement-body executable (`query`/`mutation`/`task`) by name with JSON arguments.
+    pub fn eval_statement_op(
+        &self,
+        compilation: &CompilationArtifact,
+        op_name: &str,
+        args: &JsonValue,
+    ) -> Result<JsonValue, GraphemeSdkError> {
+        let hir_fn = compilation
+            .hir
+            .executable_defs
+            .iter()
+            .find(|def| def.name == op_name)
+            .ok_or_else(|| {
+                GraphemeSdkError::Contract(format!("executable '{op_name}' not found"))
+            })?;
+        let mut ctx = TestCtx {
+            engine: self,
+            compilation,
+            mode: TargetMode::Standalone,
+            locals: HashMap::new(),
+            last_result: JsonValue::Null,
+            given_state: None,
+            store_session: None,
+            mock_rules: Vec::new(),
+            recorded_calls: Arc::new(Mutex::new(Vec::new())),
+            assertions: 0,
+        };
+        match ctx
+            .exec_statement_fn(hir_fn, args)
+            .map_err(GraphemeSdkError::Contract)?
+        {
+            ExecOutcome::Ok(val) => Ok(val),
+            ExecOutcome::Failed {
+                error_type,
+                message,
+            } => Err(GraphemeSdkError::Contract(match error_type {
+                Some(ty) => format!("{ty}: {message}"),
+                None => message,
+            })),
+        }
+    }
 }

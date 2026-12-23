@@ -1,0 +1,208 @@
+// Self-Hosted Grapheme Compiler (RFC-0013) — Token Taxonomy & Lexer Output Types
+
+import { Span } from "./span.gr"
+
+enum TokenKind {
+    // Top-level & definition keywords
+    KwQuery,
+    KwMutation,
+    KwTask,
+    KwIterator,
+    KwNode,
+    KwFragment,
+    KwSubscription,
+    KwGlyph,
+    KwStruct,
+    KwEnum,
+    KwError,
+    KwContract,
+    KwSign,
+    KwOn,
+    KwState,
+    KwStateMachine,
+    KwTag,
+    KwUsing,
+    KwImport,
+    KwFrom,
+    KwAs,
+    KwTypes,
+    KwConst,
+    KwTheme,
+    KwStyle,
+    KwView,
+    KwExpose,
+
+    // Statement & ownership keywords
+    KwLet,
+    KwMut,
+    KwRef,
+    KwMove,
+    KwIf,
+    KwThen,
+    KwElse,
+    KwIs,
+    KwMatch,
+    KwFor,
+    KwIn,
+    KwWhile,
+    KwLoop,
+    KwBreak,
+    KwContinue,
+    KwReturn,
+    KwFail,
+    KwThrows,
+    KwAssert,
+
+    // Test & proof keywords
+    KwTest,
+    KwProof,
+    KwMock,
+    KwDeny,
+    KwGiven,
+    KwRun,
+    KwForall,
+    KwFuzz,
+
+    // Literal & built-in collection keywords
+    KwTrue,
+    KwFalse,
+    KwNone,
+    KwMap,
+    KwSet,
+
+    // Identifiers, directives, variables, literals
+    Ident,
+    Directive,
+    DollarVar,
+    IntLit,
+    FloatLit,
+    StringLit,
+    CharLit,
+
+    // Multi-character operators
+    PipeGt,
+    FatArrow,
+    Arrow,
+    ColonColon,
+    DotDotEq,
+    DotDot,
+    QuestionQuestion,
+    EqEq,
+    BangEq,
+    LtEq,
+    GtEq,
+    AmpAmp,
+    PipePipe,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+
+    // Delimiters & single-character operators
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Lt,
+    Gt,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    Bang,
+    Question,
+    Pipe,
+    At,
+    Hash,
+
+    Eof
+}
+
+struct Token {
+    kind: TokenKind
+    lexeme: String
+    span: Span
+}
+
+struct LexError {
+    message: String
+    span: Span
+}
+
+struct LexOutput {
+    tokens: [Token]
+    errors: [LexError]
+}
+
+query KeywordKind(word: String) -> TokenKind {
+    return match word {
+        "query" => TokenKind::KwQuery,
+        "mutation" => TokenKind::KwMutation,
+        "task" => TokenKind::KwTask,
+        "iterator" => TokenKind::KwIterator,
+        "node" => TokenKind::KwNode,
+        "fragment" => TokenKind::KwFragment,
+        "subscription" => TokenKind::KwSubscription,
+        "glyph" => TokenKind::KwGlyph,
+        "struct" => TokenKind::KwStruct,
+        "enum" => TokenKind::KwEnum,
+        "error" => TokenKind::KwError,
+        "contract" => TokenKind::KwContract,
+        "sign" => TokenKind::KwSign,
+        "on" => TokenKind::KwOn,
+        "state" => TokenKind::KwState,
+        "state_machine" => TokenKind::KwStateMachine,
+        "tag" => TokenKind::KwTag,
+        "using" => TokenKind::KwUsing,
+        "import" => TokenKind::KwImport,
+        "from" => TokenKind::KwFrom,
+        "as" => TokenKind::KwAs,
+        "types" => TokenKind::KwTypes,
+        "const" => TokenKind::KwConst,
+        "theme" => TokenKind::KwTheme,
+        "style" => TokenKind::KwStyle,
+        "view" => TokenKind::KwView,
+        "expose" => TokenKind::KwExpose,
+        "let" => TokenKind::KwLet,
+        "mut" => TokenKind::KwMut,
+        "ref" => TokenKind::KwRef,
+        "move" => TokenKind::KwMove,
+        "if" => TokenKind::KwIf,
+        "then" => TokenKind::KwThen,
+        "else" => TokenKind::KwElse,
+        "is" => TokenKind::KwIs,
+        "match" => TokenKind::KwMatch,
+        "for" => TokenKind::KwFor,
+        "in" => TokenKind::KwIn,
+        "while" => TokenKind::KwWhile,
+        "loop" => TokenKind::KwLoop,
+        "break" => TokenKind::KwBreak,
+        "continue" => TokenKind::KwContinue,
+        "return" => TokenKind::KwReturn,
+        "fail" => TokenKind::KwFail,
+        "throws" => TokenKind::KwThrows,
+        "assert" => TokenKind::KwAssert,
+        "test" => TokenKind::KwTest,
+        "proof" => TokenKind::KwProof,
+        "mock" => TokenKind::KwMock,
+        "deny" => TokenKind::KwDeny,
+        "given" => TokenKind::KwGiven,
+        "run" => TokenKind::KwRun,
+        "forall" => TokenKind::KwForall,
+        "fuzz" => TokenKind::KwFuzz,
+        "true" => TokenKind::KwTrue,
+        "false" => TokenKind::KwFalse,
+        "None" => TokenKind::KwNone,
+        "Map" => TokenKind::KwMap,
+        "Set" => TokenKind::KwSet,
+        _ => TokenKind::Ident
+    }
+}

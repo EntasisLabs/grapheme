@@ -1,0 +1,541 @@
+// Self-Hosted Grapheme Compiler (RFC-0013 / Milestone 1) — Complete Lexer in Grapheme
+
+import { Span } from "./span.gr"
+import { TokenKind, Token, LexError, LexOutput, KeywordKind } from "./token.gr"
+
+contract Cursor {
+    query Peek() on ref Self -> Char?
+    query Advance() on mut Self -> Char?
+
+    proof {
+        pure Peek
+        forbids net, fs
+    }
+}
+
+struct Lexer {
+    source: String
+    len: Int
+    pos: Int
+    line: Int
+    col: Int
+    tokens: [Token]
+    errors: [LexError]
+}
+
+sign Cursor for Lexer {
+    query Peek() on ref Self -> Char? {
+        return self.source.char_at_byte(self.pos)
+    }
+
+    query Advance() on mut Self -> Char? {
+        let ch = self.source.char_at_byte(self.pos)
+        if ch is None {
+            return None
+        }
+        let next = self.source.next_char_offset(self.pos) ?? self.len
+        self.pos = next
+        if ch == '\n' {
+            self.line += 1
+            self.col = 1
+        } else {
+            self.col += 1
+        }
+        return ch
+    }
+}
+
+query IsIdentStart(ch: Char) -> Bool {
+    return ch.is_ascii_alpha() || ch == '_'
+}
+
+query IsIdentContinue(ch: Char) -> Bool {
+    return ch.is_ascii_alnum() || ch == '_'
+}
+
+on Lexer {
+    query New(source: String) -> Self {
+        let total_bytes = source.len_bytes()
+        return Lexer {
+            source: move source,
+            len: total_bytes,
+            pos: 0,
+            line: 1,
+            col: 1,
+            tokens: [],
+            errors: []
+        }
+    }
+
+    query PeekNext() on ref Self -> Char? {
+        let next = self.source.next_char_offset(self.pos)
+        if next is None {
+            return None
+        }
+        return self.source.char_at_byte(next)
+    }
+
+    query Emit(kind: TokenKind, start: Int, line: Int, col: Int) on mut Self -> Int {
+        let text = self.source.slice_bytes(start, self.pos) ?? ""
+        let sp = Span { start: start, end: self.pos, line: line, col: col }
+        let tok = Token { kind: kind, lexeme: text, span: sp }
+        self.tokens = self.tokens.push(tok)
+        return self.tokens.len()
+    }
+
+    query RecordError(message: String, start: Int, line: Int, col: Int) on mut Self -> Int {
+        let sp = Span { start: start, end: self.pos, line: line, col: col }
+        let err = LexError { message: message, span: sp }
+        self.errors = self.errors.push(err)
+        return self.errors.len()
+    }
+
+    query SkipTrivia() on mut Self -> Int {
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        loop {
+            match self.Peek() {
+                None => { break },
+                ' ' | '\t' | '\r' | '\n' => {
+                    self.Advance()
+                },
+                '/' => {
+                    let second = self.PeekNext()
+                    if second is None {
+                        break
+                    }
+                    if second == '/' {
+                        self.Advance()
+                        self.Advance()
+                        let cbound = self.len - self.pos + 1
+                        @max(cbound)
+                        loop {
+                            match self.Peek() {
+                                None | '\n' => { break },
+                                _ => { self.Advance() }
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                },
+                _ => { break }
+            }
+        }
+        return self.pos
+    }
+
+    query ScanIdentOrKeyword(start: Int, line: Int, col: Int) on mut Self -> Int {
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        loop {
+            let next = self.Peek()
+            if next is None {
+                break
+            }
+            if IsIdentContinue(ch: next) {
+                self.Advance()
+            } else {
+                break
+            }
+        }
+        let word = self.source.slice_bytes(start, self.pos) ?? ""
+        let kind = KeywordKind(word: word)
+        return self.Emit(kind: kind, start: start, line: line, col: col)
+    }
+
+    query ScanDirective(start: Int, line: Int, col: Int) on mut Self -> Int {
+        let first = self.Peek()
+        if first is None {
+            return self.Emit(kind: TokenKind::At, start: start, line: line, col: col)
+        }
+        if !IsIdentStart(ch: first) {
+            return self.Emit(kind: TokenKind::At, start: start, line: line, col: col)
+        }
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        loop {
+            let next = self.Peek()
+            if next is None {
+                break
+            }
+            if IsIdentContinue(ch: next) {
+                self.Advance()
+            } else {
+                break
+            }
+        }
+        return self.Emit(kind: TokenKind::Directive, start: start, line: line, col: col)
+    }
+
+    query ScanDollarVar(start: Int, line: Int, col: Int) on mut Self -> Int {
+        let first = self.Peek()
+        if first is None {
+            return self.RecordError(message: "expected identifier after '$'", start: start, line: line, col: col)
+        }
+        if !IsIdentStart(ch: first) {
+            return self.RecordError(message: "expected identifier after '$'", start: start, line: line, col: col)
+        }
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        loop {
+            let next = self.Peek()
+            if next is None {
+                break
+            }
+            if IsIdentContinue(ch: next) {
+                self.Advance()
+            } else {
+                break
+            }
+        }
+        return self.Emit(kind: TokenKind::DollarVar, start: start, line: line, col: col)
+    }
+
+    query ScanNumber(start: Int, line: Int, col: Int) on mut Self -> Int {
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        loop {
+            let next = self.Peek()
+            if next is None {
+                break
+            }
+            if next.is_ascii_digit() {
+                self.Advance()
+            } else {
+                break
+            }
+        }
+        // Only treat '.' as a decimal point when immediately followed by a digit
+        // so ranges (`0..5`, `0..=5`) and method calls (`1.to_string()`) stay intact.
+        let mut is_float = false
+        let dot = self.Peek()
+        if dot is None {
+            return self.Emit(kind: TokenKind::IntLit, start: start, line: line, col: col)
+        }
+        if dot == '.' {
+            let after_dot = self.PeekNext()
+            if after_dot is None {
+                is_float = false
+            } else if after_dot.is_ascii_digit() {
+                is_float = true
+                self.Advance()
+                let fbound = self.len - self.pos + 1
+                @max(fbound)
+                loop {
+                    let d = self.Peek()
+                    if d is None {
+                        break
+                    }
+                    if d.is_ascii_digit() {
+                        self.Advance()
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        if is_float {
+            return self.Emit(kind: TokenKind::FloatLit, start: start, line: line, col: col)
+        }
+        return self.Emit(kind: TokenKind::IntLit, start: start, line: line, col: col)
+    }
+
+    query ScanString(start: Int, line: Int, col: Int) on mut Self -> Int {
+        let bound = self.len - self.pos + 1
+        let mut closed = false
+        @max(bound)
+        loop {
+            match self.Peek() {
+                None => { break },
+                '"' => {
+                    self.Advance()
+                    closed = true
+                    break
+                },
+                '\\' => {
+                    self.Advance()
+                    self.Advance()
+                },
+                _ => {
+                    self.Advance()
+                }
+            }
+        }
+        if !closed {
+            return self.RecordError(message: "unterminated string literal", start: start, line: line, col: col)
+        }
+        return self.Emit(kind: TokenKind::StringLit, start: start, line: line, col: col)
+    }
+
+    query ScanChar(start: Int, line: Int, col: Int) on mut Self -> Int {
+        let bound = self.len - self.pos + 1
+        let mut closed = false
+        @max(bound)
+        loop {
+            match self.Peek() {
+                None | '\n' | '\r' => { break },
+                '\'' => {
+                    self.Advance()
+                    closed = true
+                    break
+                },
+                '\\' => {
+                    self.Advance()
+                    self.Advance()
+                },
+                _ => {
+                    self.Advance()
+                }
+            }
+        }
+        if !closed {
+            return self.RecordError(message: "unterminated char literal", start: start, line: line, col: col)
+        }
+        return self.Emit(kind: TokenKind::CharLit, start: start, line: line, col: col)
+    }
+
+    query ScanPunctOrOp(ch: Char, start: Int, line: Int, col: Int) on mut Self -> Int {
+        match ch {
+            '(' => { return self.Emit(kind: TokenKind::LParen, start: start, line: line, col: col) },
+            ')' => { return self.Emit(kind: TokenKind::RParen, start: start, line: line, col: col) },
+            '{' => { return self.Emit(kind: TokenKind::LBrace, start: start, line: line, col: col) },
+            '}' => { return self.Emit(kind: TokenKind::RBrace, start: start, line: line, col: col) },
+            '[' => { return self.Emit(kind: TokenKind::LBracket, start: start, line: line, col: col) },
+            ']' => { return self.Emit(kind: TokenKind::RBracket, start: start, line: line, col: col) },
+            ',' => { return self.Emit(kind: TokenKind::Comma, start: start, line: line, col: col) },
+            ';' => { return self.Emit(kind: TokenKind::Semi, start: start, line: line, col: col) },
+            '%' => { return self.Emit(kind: TokenKind::Percent, start: start, line: line, col: col) },
+            '#' => { return self.Emit(kind: TokenKind::Hash, start: start, line: line, col: col) },
+            ':' => {
+                match self.Peek() {
+                    ':' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::ColonColon, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Colon, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '.' => {
+                match self.Peek() {
+                    '.' => {
+                        self.Advance()
+                        match self.Peek() {
+                            '=' => {
+                                self.Advance()
+                                return self.Emit(kind: TokenKind::DotDotEq, start: start, line: line, col: col)
+                            },
+                            _ => {
+                                return self.Emit(kind: TokenKind::DotDot, start: start, line: line, col: col)
+                            }
+                        }
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Dot, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '|' => {
+                match self.Peek() {
+                    '>' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::PipeGt, start: start, line: line, col: col)
+                    },
+                    '|' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::PipePipe, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Pipe, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '&' => {
+                match self.Peek() {
+                    '&' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::AmpAmp, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.RecordError(message: "unexpected '&' (expected '&&')", start: start, line: line, col: col)
+                    }
+                }
+            },
+            '=' => {
+                match self.Peek() {
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::EqEq, start: start, line: line, col: col)
+                    },
+                    '>' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::FatArrow, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Eq, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '!' => {
+                match self.Peek() {
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::BangEq, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Bang, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '<' => {
+                match self.Peek() {
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::LtEq, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Lt, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '>' => {
+                match self.Peek() {
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::GtEq, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Gt, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '?' => {
+                match self.Peek() {
+                    '?' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::QuestionQuestion, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Question, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '+' => {
+                match self.Peek() {
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::PlusEq, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Plus, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '-' => {
+                match self.Peek() {
+                    '>' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::Arrow, start: start, line: line, col: col)
+                    },
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::MinusEq, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Minus, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '*' => {
+                match self.Peek() {
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::StarEq, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Star, start: start, line: line, col: col)
+                    }
+                }
+            },
+            '/' => {
+                match self.Peek() {
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::SlashEq, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Slash, start: start, line: line, col: col)
+                    }
+                }
+            },
+            _ => {
+                return self.RecordError(message: "unexpected character: " + ch.to_string(), start: start, line: line, col: col)
+            }
+        }
+        return self.tokens.len()
+    }
+
+    query ScanAll() on mut Self -> Int {
+        let bound = self.len + 2
+        @max(bound)
+        loop {
+            self.SkipTrivia()
+            let start = self.pos
+            let line = self.line
+            let col = self.col
+            let ch = self.Advance()
+            if ch is None {
+                self.Emit(kind: TokenKind::Eof, start: start, line: line, col: col)
+                break
+            }
+            if IsIdentStart(ch: ch) {
+                self.ScanIdentOrKeyword(start: start, line: line, col: col)
+            } else if ch.is_ascii_digit() {
+                self.ScanNumber(start: start, line: line, col: col)
+            } else if ch == '"' {
+                self.ScanString(start: start, line: line, col: col)
+            } else if ch == '\'' {
+                self.ScanChar(start: start, line: line, col: col)
+            } else if ch == '@' {
+                self.ScanDirective(start: start, line: line, col: col)
+            } else if ch == '$' {
+                self.ScanDollarVar(start: start, line: line, col: col)
+            } else {
+                self.ScanPunctOrOp(ch: ch, start: start, line: line, col: col)
+            }
+        }
+        return self.tokens.len()
+    }
+}
+
+query Tokenize(source: String) -> LexOutput {
+    let mut lex = Lexer::New(source: move source)
+    lex.ScanAll()
+    return LexOutput {
+        tokens: lex.tokens,
+        errors: lex.errors
+    }
+}
+
+proof TokenizeTerminates on Tokenize {
+    terminates
+}
+
+query SummarizeKinds(source: String) -> [TokenKind] {
+    let out = Tokenize(source: move source)
+    let mut kinds: [TokenKind] = []
+    for tok in out.tokens {
+        kinds = kinds.push(tok.kind)
+    }
+    return kinds
+}
+
+test SelfHostedLexerSmoke {
+    let out = run Tokenize(source: "@max(10) loop { let x = 0..=5; break }")
+    assert out.errors.len() == 0
+    assert out.tokens.len() == 16
+    let kinds = run SummarizeKinds(source: "@max(10) loop { let x = 0..=5; break }")
+    assert kinds == ["Directive", "LParen", "IntLit", "RParen", "KwLoop", "LBrace", "KwLet", "Ident", "Eq", "IntLit", "DotDotEq", "IntLit", "Semi", "KwBreak", "RBrace", "Eof"]
+}
