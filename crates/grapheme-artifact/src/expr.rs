@@ -188,6 +188,59 @@ pub fn evaluate(
             }
             JsonValue::Array(sorted.into_values().collect())
         }
+        "tuple.from" => {
+            let mut items = Vec::with_capacity(args.len());
+            for i in 0..args.len() {
+                items.push(operand!(i));
+            }
+            JsonValue::Array(items)
+        }
+        "tuple.get" => {
+            let tup = operand!(0);
+            let idx = operand!(1);
+            match (tup.as_array(), idx.as_u64()) {
+                (Some(items), Some(i)) => items
+                    .get(i as usize)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        error(format!(
+                            "tuple index '.{i}' out of bounds (len {})",
+                            items.len()
+                        ))
+                    }),
+                _ => error("tuple.get expects (Tuple, Int)".to_string()),
+            }
+        }
+        "variant.unit" => {
+            let _enum_name = operand!(0);
+            let tag = operand!(1);
+            serde_json::json!({ "$variant": tag })
+        }
+        "variant.tuple" => {
+            let _enum_name = operand!(0);
+            let tag = operand!(1);
+            let mut vals = Vec::with_capacity(args.len().saturating_sub(2));
+            for i in 2..args.len() {
+                vals.push(operand!(i));
+            }
+            serde_json::json!({ "$variant": tag, "$values": vals })
+        }
+        "variant.record" => {
+            let _enum_name = operand!(0);
+            let tag = operand!(1);
+            let mut map = Map::new();
+            map.insert("$variant".to_string(), tag);
+            let mut i = 2;
+            while i + 1 < args.len() {
+                let k = operand!(i);
+                let v = operand!(i + 1);
+                if let Some(ks) = k.as_str() {
+                    map.insert(ks.to_string(), v);
+                }
+                i += 2;
+            }
+            JsonValue::Object(map)
+        }
         "method" => {
             let receiver = operand!(0);
             let method_val = operand!(1);

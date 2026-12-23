@@ -1074,6 +1074,8 @@ fn value_kind(value: &Value) -> &'static str {
         Value::String(_) => "a string",
         Value::Char(_) => "a character",
         Value::List(_) => "a list",
+        Value::Tuple(_) => "a tuple",
+        Value::Variant { .. } => "an enum variant",
         Value::Map { .. } => "a map",
         Value::Set { .. } => "a set",
         Value::Object(_) => "an object",

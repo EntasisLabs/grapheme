@@ -34,6 +34,8 @@ pub enum Type {
     Map(Box<Type>, Box<Type>),
     /// Deterministic ordered set `Set<T>`.
     Set(Box<Type>),
+    /// Fixed-length heterogeneous tuple `(A, B, ...)`.
+    Tuple(Vec<Type>),
     /// Named user or built-in type (struct, enum, error, store).
     Named(String),
 }
@@ -74,6 +76,7 @@ impl Type {
                 Box::new(Type::from_type_ref(v)),
             ),
             TypeRef::Set(elem) => Type::Set(Box::new(Type::from_type_ref(elem))),
+            TypeRef::Tuple(elems) => Type::Tuple(elems.iter().map(Type::from_type_ref).collect()),
             TypeRef::Optional(inner) => Type::optional(Type::from_type_ref(inner)),
         }
     }
@@ -141,49 +144,71 @@ impl fmt::Display for Type {
             Type::List(inner) => write!(f, "[{inner}]"),
             Type::Map(k, v) => write!(f, "Map<{k}, {v}>"),
             Type::Set(elem) => write!(f, "Set<{elem}>"),
+            Type::Tuple(elems) => {
+                f.write_str("(")?;
+                for (i, elem) in elems.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{elem}")?;
+                }
+                f.write_str(")")
+            }
             Type::Named(name) => f.write_str(name),
         }
     }
 }
 
-/// Format an AST [`TypeRef`] using canonical Grapheme type notation (`T?`, `[T]`, `Map<K, V>`, `Set<T>`, `None`, ...).
+/// Format an AST [`TypeRef`] using canonical Grapheme type notation (`T?`, `[T]`, `Map<K, V>`, `Set<T>`, `(A, B)`, `None`, ...).
 pub fn type_ref_label(type_ref: &TypeRef) -> String {
     Type::from_type_ref(type_ref).to_string()
 }
 
 /// True if `ty` has deterministic structural equality and total ordering,
-/// allowing it to be used as a `Map<K, V>` key or `Set<T>` element (RFC-0008 §B.2).
+/// allowing it to be used as a `Map<K, V>` key or `Set<T>` element (RFC-0008 §B.2 & §D.2).
 ///
-/// Keyable types: `String`, `Int`, `Bool`, `Char`, and declared unit `enum`s.
-pub fn is_keyable(ty: &Type, is_enum: impl Fn(&str) -> bool) -> bool {
+/// Keyable types: `String`, `Int`, `Bool`, `Char`, declared unit-only `enum`s,
+/// and tuples whose elements are all keyable.
+pub fn is_keyable(ty: &Type, is_unit_enum: impl Fn(&str) -> bool) -> bool {
+    is_keyable_ref(ty, &is_unit_enum)
+}
+
+fn is_keyable_ref(ty: &Type, is_unit_enum: &impl Fn(&str) -> bool) -> bool {
     match ty {
         Type::String | Type::Int | Type::Bool | Type::Char => true,
-        Type::Named(name) => is_enum(name),
+        Type::Named(name) => is_unit_enum(name),
+        Type::Tuple(elems) => elems.iter().all(|e| is_keyable_ref(e, is_unit_enum)),
         _ => false,
     }
 }
 
 /// Validate that every nested `Map<K, V>` key and `Set<T>` element inside `ty` is keyable.
-pub fn validate_keyability(ty: &Type, is_enum: &impl Fn(&str) -> bool) -> Result<(), String> {
+pub fn validate_keyability(ty: &Type, is_unit_enum: &impl Fn(&str) -> bool) -> Result<(), String> {
     match ty {
         Type::Map(k, v) => {
-            if !is_keyable(k, is_enum) {
+            if !is_keyable_ref(k, is_unit_enum) {
                 return Err(format!(
-                    "error[non_keyable_type]: type '{k}' cannot be used as a Map key; only String, Int, Bool, and unit enums are keyable"
+                    "error[non_keyable_type]: type '{k}' cannot be used as a Map key; only String, Int, Bool, Char, unit enums, and tuples of keyable types are keyable"
                 ));
             }
-            validate_keyability(k, is_enum)?;
-            validate_keyability(v, is_enum)
+            validate_keyability(k, is_unit_enum)?;
+            validate_keyability(v, is_unit_enum)
         }
         Type::Set(elem) => {
-            if !is_keyable(elem, is_enum) {
+            if !is_keyable_ref(elem, is_unit_enum) {
                 return Err(format!(
-                    "error[non_keyable_type]: type '{elem}' cannot be used as a Set element; only String, Int, Bool, and unit enums are keyable"
+                    "error[non_keyable_type]: type '{elem}' cannot be used as a Set element; only String, Int, Bool, Char, unit enums, and tuples of keyable types are keyable"
                 ));
             }
-            validate_keyability(elem, is_enum)
+            validate_keyability(elem, is_unit_enum)
         }
-        Type::List(inner) | Type::Optional(inner) => validate_keyability(inner, is_enum),
+        Type::List(inner) | Type::Optional(inner) => validate_keyability(inner, is_unit_enum),
+        Type::Tuple(elems) => {
+            for elem in elems {
+                validate_keyability(elem, is_unit_enum)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -191,9 +216,9 @@ pub fn validate_keyability(ty: &Type, is_enum: &impl Fn(&str) -> bool) -> Result
 /// Validate keyability for an AST [`TypeRef`].
 pub fn validate_type_ref_keyability(
     type_ref: &TypeRef,
-    is_enum: &impl Fn(&str) -> bool,
+    is_unit_enum: &impl Fn(&str) -> bool,
 ) -> Result<(), String> {
-    validate_keyability(&Type::from_type_ref(type_ref), is_enum)
+    validate_keyability(&Type::from_type_ref(type_ref), is_unit_enum)
 }
 
 /// Fail-closed assignability check:
@@ -215,6 +240,9 @@ pub fn is_assignable(got: &Type, expected: &Type) -> bool {
         (Type::List(g), Type::List(e)) => is_assignable(g, e),
         (Type::Map(gk, gv), Type::Map(ek, ev)) => is_assignable(gk, ek) && is_assignable(gv, ev),
         (Type::Set(g), Type::Set(e)) => is_assignable(g, e),
+        (Type::Tuple(g), Type::Tuple(e)) => {
+            g.len() == e.len() && g.iter().zip(e.iter()).all(|(gi, ei)| is_assignable(gi, ei))
+        }
         (left, right) => left == right,
     }
 }
@@ -240,6 +268,12 @@ pub fn merge_branch_types(left: &Type, right: &Type) -> Type {
             Box::new(merge_branch_types(av, bv)),
         ),
         (Type::Set(a), Type::Set(b)) => Type::Set(Box::new(merge_branch_types(a, b))),
+        (Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() => Type::Tuple(
+            a.iter()
+                .zip(b.iter())
+                .map(|(ai, bi)| merge_branch_types(ai, bi))
+                .collect(),
+        ),
         (a, b) if a == b => a.clone(),
         _ => Type::Any,
     }

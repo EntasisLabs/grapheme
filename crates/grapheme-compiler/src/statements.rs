@@ -7,7 +7,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
-    BinaryOp, Cond, MatchArm, MatchPattern, SExpr, ScalarKind, Stmt, TypeRef, UnaryOp, Value,
+    BinaryOp, Cond, EnumVariantDef, EnumVariantKind, MatchArm, MatchPattern, SExpr, ScalarKind,
+    Stmt, TypeRef, UnaryOp, Value,
 };
 use crate::error::{GraphemeError, SpanGuard};
 use crate::hir::{HirExecutable, HirParam, HirProgram, HirStructField};
@@ -36,6 +37,8 @@ struct Check<'a> {
     hir: &'a HirProgram,
     errors: HashMap<String, Vec<Field>>,
     enums: HashMap<String, HashSet<String>>,
+    enum_variants: HashMap<String, Vec<EnumVariantDef>>,
+    unit_enums: HashSet<String>,
     structs: HashMap<String, Vec<Field>>,
     ops: HashMap<String, &'a HirExecutable>,
 }
@@ -81,6 +84,46 @@ impl<'a> Check<'a> {
             )])
             .collect();
 
+        let mut enum_variants: HashMap<String, Vec<EnumVariantDef>> = hir
+            .enum_defs
+            .iter()
+            .map(|item| {
+                let variants = if !item.variants.is_empty() {
+                    item.variants.clone()
+                } else {
+                    item.members
+                        .iter()
+                        .map(|m| EnumVariantDef {
+                            name: m.clone(),
+                            kind: EnumVariantKind::Unit,
+                        })
+                        .collect()
+                };
+                (item.name.clone(), variants)
+            })
+            .collect();
+        enum_variants.insert(
+            "CapabilityStatus".to_string(),
+            vec![
+                EnumVariantDef {
+                    name: "failed".to_string(),
+                    kind: EnumVariantKind::Unit,
+                },
+                EnumVariantDef {
+                    name: "indeterminate".to_string(),
+                    kind: EnumVariantKind::Unit,
+                },
+            ],
+        );
+
+        let mut unit_enums: HashSet<String> = hir
+            .enum_defs
+            .iter()
+            .filter(|item| item.is_unit_only())
+            .map(|item| item.name.clone())
+            .collect();
+        unit_enums.insert("CapabilityStatus".to_string());
+
         let structs = hir
             .struct_defs
             .iter()
@@ -97,6 +140,8 @@ impl<'a> Check<'a> {
             hir,
             errors,
             enums,
+            enum_variants,
+            unit_enums,
             structs,
             ops,
         })
@@ -115,18 +160,24 @@ impl<'a> Check<'a> {
         match type_ref {
             TypeRef::Scalar(_) => Ok(()),
             TypeRef::List(inner) | TypeRef::Optional(inner) => self.known_type(inner),
+            TypeRef::Tuple(elems) => {
+                for elem in elems {
+                    self.known_type(elem)?;
+                }
+                Ok(())
+            }
             TypeRef::Map(k, v) => {
                 self.known_type(k)?;
                 self.known_type(v)?;
                 crate::types::validate_type_ref_keyability(type_ref, &|name| {
-                    self.enums.contains_key(name)
+                    self.unit_enums.contains(name)
                 })
                 .map_err(GraphemeError::type_error)
             }
             TypeRef::Set(elem) => {
                 self.known_type(elem)?;
                 crate::types::validate_type_ref_keyability(type_ref, &|name| {
-                    self.enums.contains_key(name)
+                    self.unit_enums.contains(name)
                 })
                 .map_err(GraphemeError::type_error)
             }
@@ -336,6 +387,72 @@ impl FnCheck<'_> {
                     depth: self.depth,
                 });
             }
+            Stmt::LetTuple {
+                names,
+                ty,
+                expr,
+                span,
+            } => {
+                let _guard = SpanGuard::for_pos(*span);
+                let mut seen_names = HashSet::new();
+                for name in names {
+                    if name != "_" {
+                        self.shadow(name)?;
+                        if !seen_names.insert(name.as_str()) {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[shadow]: '{name}' is bound more than once in tuple destructuring"
+                            )));
+                        }
+                    }
+                }
+                let expected = if let Some(annotation) = ty {
+                    self.cx.known_type(annotation)?;
+                    Some(Type::from_type_ref(annotation))
+                } else {
+                    None
+                };
+                let mut got = self.eval_expected(expr, Use::Value, expected.as_ref())?;
+                if let Some(annotation) = ty {
+                    got.success = narrow(&got.success, annotation)?;
+                }
+                match &got.success {
+                    Type::Tuple(elems) => {
+                        if elems.len() != names.len() {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[wrong_arity]: tuple destructuring expects {} binding(s) for {}, found {}",
+                                elems.len(),
+                                got.success,
+                                names.len()
+                            )));
+                        }
+                        for (name, elem_ty) in names.iter().zip(elems.iter()) {
+                            if name != "_" {
+                                self.locals.push(Local {
+                                    name: name.clone(),
+                                    ty: Ty::plain(elem_ty.clone()),
+                                    depth: self.depth,
+                                });
+                            }
+                        }
+                    }
+                    Type::Any | Type::Json => {
+                        for name in names {
+                            if name != "_" {
+                                self.locals.push(Local {
+                                    name: name.clone(),
+                                    ty: Ty::any(),
+                                    depth: self.depth,
+                                });
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: cannot destructure non-tuple type {other} into a tuple"
+                        )));
+                    }
+                }
+            }
             Stmt::Fail { name, fields, span } => {
                 let _guard = SpanGuard::for_pos(*span);
                 self.check_record(name, fields, true)?;
@@ -505,9 +622,26 @@ impl FnCheck<'_> {
         expression: bool,
     ) -> Result<Ty, GraphemeError> {
         let mut seen = BTreeSet::new();
+        let mut seen_variants = BTreeSet::new();
         let mut seen_none = false;
         let mut wildcard = false;
+        let scrutinee_enum: Option<&str> = match &ty.success {
+            Type::Named(name) if self.cx.enum_variants.contains_key(name) => Some(name.as_str()),
+            Type::Optional(inner) => match inner.as_ref() {
+                Type::Named(name) if self.cx.enum_variants.contains_key(name) => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         for arm in arms {
+            if wildcard && !matches!(arm.pattern, MatchPattern::Wildcard) {
+                return Err(GraphemeError::type_error(
+                    "error[unreachable_arm]: match arm after '_' wildcard is unreachable"
+                        .to_string(),
+                ));
+            }
             match &arm.pattern {
                 MatchPattern::Wildcard => {
                     if wildcard {
@@ -538,13 +672,132 @@ impl FnCheck<'_> {
                         )));
                     }
                     self.ensure_test(ty, scrutinee, name)?;
-                    self.shadow(binding)?;
+                    if binding != "_" {
+                        self.shadow(binding)?;
+                    }
+                }
+                MatchPattern::VariantUnit { enum_name, variant } => {
+                    let variant_def =
+                        self.validate_enum_match_arm(ty, scrutinee_enum, enum_name, variant, &mut seen_variants)?;
+                    if !matches!(variant_def.kind, EnumVariantKind::Unit) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: variant '{enum_name}::{variant}' carries a payload and cannot be matched as a unit variant"
+                        )));
+                    }
+                }
+                MatchPattern::VariantTuple {
+                    enum_name,
+                    variant,
+                    bindings,
+                } => {
+                    if bindings.len() == 1 && !self.cx.enum_variants.contains_key(enum_name) {
+                        let full = format!("{enum_name}::{variant}");
+                        if !self.cx.errors.contains_key(&full) {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[unknown_type]: '{enum_name}' is not an enum and '{full}' is not an error type"
+                            )));
+                        }
+                        if !seen.insert(full.clone()) {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[duplicate_type]: match tests '{full}' more than once"
+                            )));
+                        }
+                        self.ensure_test(ty, scrutinee, &full)?;
+                        if bindings[0] != "_" {
+                            self.shadow(&bindings[0])?;
+                        }
+                        continue;
+                    }
+                    let variant_def =
+                        self.validate_enum_match_arm(ty, scrutinee_enum, enum_name, variant, &mut seen_variants)?;
+                    let EnumVariantKind::Tuple(elem_types) = &variant_def.kind else {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: variant '{enum_name}::{variant}' is not a tuple variant"
+                        )));
+                    };
+                    if bindings.len() != elem_types.len() {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[wrong_arity]: pattern '{enum_name}::{variant}' expects {} binding(s), found {}",
+                            elem_types.len(),
+                            bindings.len()
+                        )));
+                    }
+                    let mut arm_bindings = HashSet::new();
+                    for b in bindings {
+                        if b != "_" {
+                            self.shadow(b)?;
+                            if !arm_bindings.insert(b.as_str()) {
+                                return Err(GraphemeError::type_error(format!(
+                                    "error[shadow]: '{b}' is bound more than once in pattern '{enum_name}::{variant}'"
+                                )));
+                            }
+                        }
+                    }
+                }
+                MatchPattern::VariantRecord {
+                    enum_name,
+                    variant,
+                    fields,
+                } => {
+                    let variant_def =
+                        self.validate_enum_match_arm(ty, scrutinee_enum, enum_name, variant, &mut seen_variants)?;
+                    let EnumVariantKind::Record(def_fields) = &variant_def.kind else {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: variant '{enum_name}::{variant}' is not a record variant"
+                        )));
+                    };
+                    let mut seen_fields = HashSet::new();
+                    let mut arm_bindings = HashSet::new();
+                    for (field_name, binding) in fields {
+                        if !seen_fields.insert(field_name.as_str()) {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[duplicate_arm]: field '{field_name}' appears more than once in pattern '{enum_name}::{variant}'"
+                            )));
+                        }
+                        if !def_fields.iter().any(|f| &f.name == field_name) {
+                            return Err(GraphemeError::type_error(format!(
+                                "error[unknown_field]: variant '{enum_name}::{variant}' has no field '{field_name}'"
+                            )));
+                        }
+                        if binding != "_" {
+                            self.shadow(binding)?;
+                            if !arm_bindings.insert(binding.as_str()) {
+                                return Err(GraphemeError::type_error(format!(
+                                    "error[shadow]: '{binding}' is bound more than once in pattern '{enum_name}::{variant}'"
+                                )));
+                            }
+                        }
+                    }
                 }
             }
         }
         if !wildcard {
             let rest = self.wildcard_type(ty, &seen, seen_none);
-            if rest.success != Type::Never || !rest.errors.is_empty() {
+            if let Some(en) = scrutinee_enum {
+                let variants = &self.cx.enum_variants[en];
+                let missing: Vec<&str> = variants
+                    .iter()
+                    .filter(|v| !seen_variants.contains(&v.name))
+                    .map(|v| v.name.as_str())
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[non_exhaustive]: match on enum '{en}' does not cover variant(s): {}",
+                        missing.join(", ")
+                    )));
+                }
+                if matches!(ty.success, Type::Optional(_)) && !seen_none {
+                    return Err(GraphemeError::type_error(
+                        "error[non_exhaustive]: match does not cover None".to_string(),
+                    ));
+                }
+                if !rest.errors.is_empty() {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[non_exhaustive]: match does not cover {}",
+                        rest.errors.iter().cloned().collect::<Vec<_>>().join(" | ")
+                    )));
+                }
+            } else if rest.success != Type::Never || !rest.errors.is_empty() {
                 return Err(GraphemeError::type_error(format!(
                     "error[non_exhaustive]: match does not cover {}",
                     rest.render()
@@ -556,6 +809,38 @@ impl FnCheck<'_> {
             arm_types.push(self.eval_arm(scrutinee, ty, &seen, seen_none, arm, expression)?);
         }
         Ok(self.merge_types(&arm_types))
+    }
+
+    fn validate_enum_match_arm<'b>(
+        &'b self,
+        ty: &Ty,
+        scrutinee_enum: Option<&str>,
+        enum_name: &str,
+        variant: &str,
+        seen_variants: &mut BTreeSet<String>,
+    ) -> Result<&'b EnumVariantDef, GraphemeError> {
+        let Some(variants) = self.cx.enum_variants.get(enum_name) else {
+            return Err(GraphemeError::type_error(format!(
+                "error[unknown_type]: '{enum_name}' is not an enum"
+            )));
+        };
+        if !matches!(ty.success, Type::Any | Type::Json) && scrutinee_enum != Some(enum_name) {
+            return Err(GraphemeError::type_error(format!(
+                "error[type_mismatch]: cannot match variant '{enum_name}::{variant}' against value of type {}",
+                ty.render()
+            )));
+        }
+        let Some(variant_def) = variants.iter().find(|v| v.name == variant) else {
+            return Err(GraphemeError::type_error(format!(
+                "error[unknown_variant]: enum '{enum_name}' has no variant '{variant}'"
+            )));
+        };
+        if !seen_variants.insert(variant.to_string()) {
+            return Err(GraphemeError::type_error(format!(
+                "error[duplicate_arm]: variant '{enum_name}::{variant}' is already matched in an earlier arm"
+            )));
+        }
+        Ok(variant_def)
     }
 
     fn wildcard_type(&self, ty: &Ty, matched: &BTreeSet<String>, matched_none: bool) -> Ty {
@@ -589,21 +874,74 @@ impl FnCheck<'_> {
                 "error[match_arm]: a match expression needs an expression after '=>'".to_string(),
             ));
         }
-        let extra = match &arm.pattern {
-            MatchPattern::Wildcard => match scrutinee {
-                SExpr::Name(name) => {
-                    Some((name.clone(), self.wildcard_type(ty, matched, matched_none)))
+        let mut extras: Vec<(String, Ty)> = Vec::new();
+        match &arm.pattern {
+            MatchPattern::Wildcard => {
+                if let SExpr::Name(name) = scrutinee {
+                    extras.push((name.clone(), self.wildcard_type(ty, matched, matched_none)));
                 }
-                _ => None,
-            },
-            MatchPattern::None => match scrutinee {
-                SExpr::Name(name) => Some((name.clone(), Ty::plain(Type::None))),
-                _ => None,
-            },
-            MatchPattern::Type { name, binding } => Some((binding.clone(), Ty::error_value(name))),
-        };
+            }
+            MatchPattern::None => {
+                if let SExpr::Name(name) = scrutinee {
+                    extras.push((name.clone(), Ty::plain(Type::None)));
+                }
+            }
+            MatchPattern::Type { name, binding } => {
+                if binding != "_" {
+                    extras.push((binding.clone(), Ty::error_value(name)));
+                }
+            }
+            MatchPattern::VariantUnit { .. } => {}
+            MatchPattern::VariantTuple {
+                enum_name,
+                variant,
+                bindings,
+            } => {
+                if bindings.len() == 1 && !self.cx.enum_variants.contains_key(enum_name) {
+                    if bindings[0] != "_" {
+                        let full = format!("{enum_name}::{variant}");
+                        extras.push((bindings[0].clone(), Ty::error_value(&full)));
+                    }
+                } else if let Some(variants) = self.cx.enum_variants.get(enum_name)
+                    && let Some(variant_def) = variants.iter().find(|v| &v.name == variant)
+                    && let EnumVariantKind::Tuple(elem_types) = &variant_def.kind
+                {
+                    for (binding, elem_ref) in bindings.iter().zip(elem_types.iter()) {
+                        if binding != "_" {
+                            extras.push((
+                                binding.clone(),
+                                Ty::plain(Type::from_type_ref(elem_ref)),
+                            ));
+                        }
+                    }
+                }
+            }
+            MatchPattern::VariantRecord {
+                enum_name,
+                variant,
+                fields,
+            } => {
+                if let Some(variants) = self.cx.enum_variants.get(enum_name)
+                    && let Some(variant_def) = variants.iter().find(|v| &v.name == variant)
+                    && let EnumVariantKind::Record(def_fields) = &variant_def.kind
+                {
+                    for (field_name, binding) in fields {
+                        if binding != "_"
+                            && let Some(def_field) =
+                                def_fields.iter().find(|f| &f.name == field_name)
+                        {
+                            let mut field_ty = Type::from_type_ref(&def_field.type_ref);
+                            if def_field.optional {
+                                field_ty = Type::optional(field_ty);
+                            }
+                            extras.push((binding.clone(), Ty::plain(field_ty)));
+                        }
+                    }
+                }
+            }
+        }
         self.depth += 1;
-        if let Some((name, extra_ty)) = extra {
+        for (name, extra_ty) in extras {
             self.locals.push(Local {
                 name,
                 ty: extra_ty,
@@ -706,26 +1044,149 @@ impl FnCheck<'_> {
     fn eval_ty(&mut self, expr: &SExpr) -> Result<Ty, GraphemeError> {
         match expr {
             SExpr::Value(value) => self.eval_value(value),
-            SExpr::Name(name) => self.lookup(name, None),
+            SExpr::Name(name) => {
+                if let Some((enum_name, variant)) = name.split_once("::")
+                    && let Some(variants) = self.cx.enum_variants.get(enum_name)
+                {
+                    let Some(vdef) = variants.iter().find(|v| v.name == variant) else {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[unknown_variant]: enum '{enum_name}' has no variant '{variant}'"
+                        )));
+                    };
+                    return match &vdef.kind {
+                        EnumVariantKind::Unit => Ok(Ty::named(enum_name)),
+                        EnumVariantKind::Tuple(elems) => Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: variant '{enum_name}::{variant}' requires {} positional argument(s)",
+                            elems.len()
+                        ))),
+                        EnumVariantKind::Record(_) => Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: variant '{enum_name}::{variant}' requires record fields '{{ ... }}'"
+                        ))),
+                    };
+                }
+                self.lookup(name, None)
+            }
             SExpr::Field { base, field } => {
                 if let SExpr::Name(enum_name) = base.as_ref()
                     && self.lookup_raw(enum_name).is_none()
-                    && let Some(members) = self.cx.enums.get(enum_name)
+                    && let Some(variants) = self.cx.enum_variants.get(enum_name)
                 {
-                    if members.contains(field) {
-                        return Ok(Ty::named(enum_name));
+                    let Some(vdef) = variants.iter().find(|v| v.name == *field) else {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[unknown_variant]: enum '{enum_name}' has no variant '{field}'"
+                        )));
+                    };
+                    if !matches!(vdef.kind, EnumVariantKind::Unit) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: variant '{enum_name}::{field}' carries a payload and cannot be used as a unit variant"
+                        )));
                     }
-                    return Err(GraphemeError::type_error(format!(
-                        "error[unknown_variant]: enum '{enum_name}' has no variant '{field}'"
-                    )));
+                    return Ok(Ty::named(enum_name));
                 }
                 let ty = self.eval(base, Use::Value)?;
                 self.field_type(&ty, field)
             }
             SExpr::Call { module, name, args } => self.eval_call(module.as_deref(), name, args),
             SExpr::Struct { name, fields } => {
+                if let Some((enum_name, variant)) = name.split_once("::")
+                    && let Some(variants) = self.cx.enum_variants.get(enum_name)
+                {
+                    let Some(vdef) = variants.iter().find(|v| v.name == variant) else {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[unknown_variant]: enum '{enum_name}' has no variant '{variant}'"
+                        )));
+                    };
+                    let EnumVariantKind::Record(def_fields) = &vdef.kind else {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: variant '{enum_name}::{variant}' is not a record variant"
+                        )));
+                    };
+                    let record_fields: Vec<Field> = def_fields
+                        .iter()
+                        .map(|f| Field {
+                            name: f.name.clone(),
+                            type_ref: if f.optional {
+                                match &f.type_ref {
+                                    TypeRef::Optional(_) | TypeRef::Scalar(ScalarKind::None) => {
+                                        f.type_ref.clone()
+                                    }
+                                    other => TypeRef::Optional(Box::new(other.clone())),
+                                }
+                            } else {
+                                f.type_ref.clone()
+                            },
+                            optional: f.optional,
+                        })
+                        .collect();
+                    self.check_fields_against(name, &record_fields, fields)?;
+                    return Ok(Ty::named(enum_name));
+                }
                 self.check_record(name, fields, false)?;
                 Ok(Ty::named(name))
+            }
+            SExpr::VariantTuple {
+                enum_name,
+                variant,
+                args,
+            } => {
+                let Some(variants) = self.cx.enum_variants.get(enum_name) else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unknown_type]: '{enum_name}' is not an enum"
+                    )));
+                };
+                let Some(vdef) = variants.iter().find(|v| v.name == *variant) else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unknown_variant]: enum '{enum_name}' has no variant '{variant}'"
+                    )));
+                };
+                let EnumVariantKind::Tuple(elem_types) = &vdef.kind else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: variant '{enum_name}::{variant}' is not a tuple variant"
+                    )));
+                };
+                if args.len() != elem_types.len() {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[wrong_arity]: variant '{enum_name}::{variant}' expects {} argument(s), found {}",
+                        elem_types.len(),
+                        args.len()
+                    )));
+                }
+                for (idx, (arg, expected_ref)) in args.iter().zip(elem_types.iter()).enumerate() {
+                    let expected = Type::from_type_ref(expected_ref);
+                    let got = self.eval_expected(arg, Use::Value, Some(&expected))?;
+                    if !is_assignable(&got.success, &expected) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: '{enum_name}::{variant}' argument {idx} expects {expected}, found {}",
+                            got.render()
+                        )));
+                    }
+                }
+                Ok(Ty::named(enum_name))
+            }
+            SExpr::Tuple(elems) => self.eval_tuple(elems, None),
+            SExpr::TupleIndex { tuple, index } => {
+                let ty = self.eval(tuple, Use::Value)?;
+                match &ty.success {
+                    Type::Optional(_) => Err(GraphemeError::type_error(format!(
+                        "error[optional_access]: cannot index optional type {}; narrow with 'is None' or coalesce with '??' first",
+                        ty.render()
+                    ))),
+                    Type::Tuple(elems) => {
+                        if let Some(elem_ty) = elems.get(*index) {
+                            Ok(Ty::plain(elem_ty.clone()))
+                        } else {
+                            Err(GraphemeError::type_error(format!(
+                                "error[tuple_index_out_of_bounds]: tuple index '.{index}' out of bounds for {} (length {})",
+                                ty.success,
+                                elems.len()
+                            )))
+                        }
+                    }
+                    Type::Any | Type::Json => Ok(Ty::any()),
+                    other => Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: tuple index '.{index}' requires a tuple, found {other}"
+                    ))),
+                }
             }
             SExpr::Question(inner) => self.eval_question(inner),
             SExpr::Unary(op, inner) => {
@@ -788,6 +1249,20 @@ impl FnCheck<'_> {
                 self.check_match(scrutinee, &ty, arms, true)
             }
         }
+    }
+
+    fn eval_tuple(
+        &mut self,
+        elems: &[SExpr],
+        expected: Option<&[Type]>,
+    ) -> Result<Ty, GraphemeError> {
+        let mut elem_tys = Vec::with_capacity(elems.len());
+        for (idx, elem) in elems.iter().enumerate() {
+            let exp = expected.and_then(|e| e.get(idx));
+            let ty = self.eval_expected(elem, Use::Value, exp)?;
+            elem_tys.push(ty.success);
+        }
+        Ok(Ty::plain(Type::Tuple(elem_tys)))
     }
 
     fn eval_question(&mut self, inner: &SExpr) -> Result<Ty, GraphemeError> {
@@ -932,6 +1407,15 @@ impl FnCheck<'_> {
                 if is_error { "error type" } else { "type" }
             )));
         };
+        self.check_fields_against(name, record, fields)
+    }
+
+    fn check_fields_against(
+        &mut self,
+        name: &str,
+        record: &[Field],
+        fields: &[(String, SExpr)],
+    ) -> Result<(), GraphemeError> {
         let mut seen = HashSet::new();
         for (field_name, expr) in fields {
             if !seen.insert(field_name.clone()) {
@@ -993,6 +1477,9 @@ impl FnCheck<'_> {
             }
             (SExpr::Set { elem_ty, items }, Some(Type::Set(ee))) => {
                 return self.eval_set(elem_ty.as_ref(), items, Some(ee.as_ref()));
+            }
+            (SExpr::Tuple(elems), Some(Type::Tuple(expected_elems))) => {
+                return self.eval_tuple(elems, Some(expected_elems));
             }
             _ => {}
         }
@@ -1075,7 +1562,7 @@ impl FnCheck<'_> {
         };
 
         let map_ty = Type::Map(Box::new(k_ty), Box::new(v_ty));
-        crate::types::validate_keyability(&map_ty, &|name| self.cx.enums.contains_key(name))
+        crate::types::validate_keyability(&map_ty, &|name| self.cx.unit_enums.contains(name))
             .map_err(GraphemeError::type_error)?;
         Ok(Ty::plain(map_ty))
     }
@@ -1119,7 +1606,7 @@ impl FnCheck<'_> {
         };
 
         let set_ty = Type::Set(Box::new(elem_ty));
-        crate::types::validate_keyability(&set_ty, &|name| self.cx.enums.contains_key(name))
+        crate::types::validate_keyability(&set_ty, &|name| self.cx.unit_enums.contains(name))
             .map_err(GraphemeError::type_error)?;
         Ok(Ty::plain(set_ty))
     }
@@ -1686,6 +2173,8 @@ impl FnCheck<'_> {
             Value::Variable(path) => self.tag(path),
             Value::Symbol(name) => self.lookup(name, None),
             Value::List(_)
+            | Value::Tuple(_)
+            | Value::Variant { .. }
             | Value::Map { .. }
             | Value::Set { .. }
             | Value::Object(_)

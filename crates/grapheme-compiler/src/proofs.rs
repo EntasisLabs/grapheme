@@ -486,7 +486,7 @@ fn collect_stmt_calls<'a>(
 ) {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { expr, .. } | Stmt::Expr { expr, .. } => {
+            Stmt::Let { expr, .. } | Stmt::LetTuple { expr, .. } | Stmt::Expr { expr, .. } => {
                 collect_sexpr_calls(expr, hir_by_name, chain, stack, out);
             }
             Stmt::Assert { cond, .. } => {
@@ -558,7 +558,10 @@ fn collect_sexpr_calls<'a>(
                 stack.push((name.as_str(), next));
             }
         }
-        SExpr::Field { base, .. } | SExpr::Question(base) | SExpr::Unary(_, base) => {
+        SExpr::Field { base, .. }
+        | SExpr::TupleIndex { tuple: base, .. }
+        | SExpr::Question(base)
+        | SExpr::Unary(_, base) => {
             collect_sexpr_calls(base, hir_by_name, chain, stack, out);
         }
         SExpr::Binary(_, l, r) => {
@@ -590,7 +593,10 @@ fn collect_sexpr_calls<'a>(
                 collect_sexpr_calls(e, hir_by_name, chain, stack, out);
             }
         }
-        SExpr::List(items) | SExpr::Set { items, .. } => {
+        SExpr::List(items)
+        | SExpr::Tuple(items)
+        | SExpr::VariantTuple { args: items, .. }
+        | SExpr::Set { items, .. } => {
             for e in items {
                 collect_sexpr_calls(e, hir_by_name, chain, stack, out);
             }
@@ -1067,7 +1073,7 @@ fn collect_stmt_internal_callees<'a>(
 ) {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { expr, .. } | Stmt::Expr { expr, .. } => {
+            Stmt::Let { expr, .. } | Stmt::LetTuple { expr, .. } | Stmt::Expr { expr, .. } => {
                 collect_sexpr_internal_callees(expr, hir_by_name, out);
             }
             Stmt::Assert { cond, .. } => collect_sexpr_internal_callees(cond, hir_by_name, out),
@@ -1127,7 +1133,10 @@ fn collect_sexpr_internal_callees<'a>(
                 out.push(name.as_str());
             }
         }
-        SExpr::Field { base, .. } | SExpr::Question(base) | SExpr::Unary(_, base) => {
+        SExpr::Field { base, .. }
+        | SExpr::TupleIndex { tuple: base, .. }
+        | SExpr::Question(base)
+        | SExpr::Unary(_, base) => {
             collect_sexpr_internal_callees(base, hir_by_name, out);
         }
         SExpr::Binary(_, l, r) => {
@@ -1159,7 +1168,10 @@ fn collect_sexpr_internal_callees<'a>(
                 collect_sexpr_internal_callees(e, hir_by_name, out);
             }
         }
-        SExpr::List(items) | SExpr::Set { items, .. } => {
+        SExpr::List(items)
+        | SExpr::Tuple(items)
+        | SExpr::VariantTuple { args: items, .. }
+        | SExpr::Set { items, .. } => {
             for e in items {
                 collect_sexpr_internal_callees(e, hir_by_name, out);
             }
@@ -2222,6 +2234,10 @@ fn rewrite_value_to_old(val: &Value, enums: &HashSet<String>) -> Value {
                 rewrite_value_to_old(t, enums),
                 rewrite_value_to_old(e, enums),
             ),
+            ValueExpr::TupleIndex { tuple, index } => ValueExpr::TupleIndex {
+                tuple: Box::new(rewrite_value_to_old(tuple, enums)),
+                index: *index,
+            },
             ValueExpr::MethodCall {
                 receiver,
                 method,
@@ -2322,6 +2338,10 @@ fn substitute_value(
                 substitute_value(t, subst, enums),
                 substitute_value(e, subst, enums),
             ),
+            ValueExpr::TupleIndex { tuple, index } => ValueExpr::TupleIndex {
+                tuple: Box::new(substitute_value(tuple, subst, enums)),
+                index: *index,
+            },
             ValueExpr::MethodCall {
                 receiver,
                 method,
@@ -2540,6 +2560,7 @@ fn eval_sym_value_expr(env: &SymEnv, expr: &ValueExpr, enums: &HashSet<String>) 
                 }
             }
         }
+        ValueExpr::TupleIndex { index, .. } => SymVal::Unknown(format!("tuple index '.{index}'")),
         ValueExpr::MethodCall { method, .. } => {
             SymVal::Unknown(format!("method call '.{method}(...)'"))
         }
@@ -3152,6 +3173,21 @@ fn sym_exec_stmts(
                         if let Some(src) = rel_var {
                             p_env.add_diff(name, &src, 0);
                             p_env.add_diff(&src, name, 0);
+                        }
+                        next_active.push(p_env);
+                    }
+                }
+                Stmt::LetTuple { names, expr, .. } => {
+                    let paths = sym_eval_sexpr(artifact, expr, cur, enums, contracts);
+                    for (mut p_env, _val, _rel_var, _lin) in paths {
+                        for name in names {
+                            if name != "_" {
+                                p_env.set_with_linear(
+                                    name.clone(),
+                                    SymVal::Unknown("tuple destructuring".to_string()),
+                                    None,
+                                );
+                            }
                         }
                         next_active.push(p_env);
                     }
