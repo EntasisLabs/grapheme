@@ -1080,6 +1080,30 @@ pub(crate) fn value_to_json(value: &Value) -> JsonValue {
             JsonValue::Object(object)
         }
         Value::List(items) => JsonValue::Array(items.iter().map(value_to_json).collect()),
+        Value::Map { entries, .. } => {
+            let mut args = Vec::with_capacity(entries.len() * 2);
+            for (k, v) in entries {
+                args.push(match k {
+                    Value::Symbol(name) => JsonValue::from(name.clone()),
+                    other => value_to_json(other),
+                });
+                args.push(match v {
+                    Value::Symbol(name) => JsonValue::from(name.clone()),
+                    other => value_to_json(other),
+                });
+            }
+            serde_json::json!({ "$expr": { "op": "map.from", "args": args } })
+        }
+        Value::Set { items, .. } => {
+            let args: Vec<JsonValue> = items
+                .iter()
+                .map(|item| match item {
+                    Value::Symbol(name) => JsonValue::from(name.clone()),
+                    other => value_to_json(other),
+                })
+                .collect();
+            serde_json::json!({ "$expr": { "op": "set.from", "args": args } })
+        }
         Value::Object(fields) => {
             let mut object = Map::new();
             for (k, v) in fields {
@@ -1107,6 +1131,19 @@ fn expr_to_json(expr: &crate::ast::ValueExpr) -> JsonValue {
         }
         crate::ast::ValueExpr::If(cond, then, otherwise) => {
             ("if", vec![operand(cond), operand(then), operand(otherwise)])
+        }
+        crate::ast::ValueExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            let mut lowered = Vec::with_capacity(args.len() + 2);
+            lowered.push(operand(receiver));
+            lowered.push(JsonValue::from(method.clone()));
+            for arg in args {
+                lowered.push(operand(arg));
+            }
+            ("method", lowered)
         }
     };
     serde_json::json!({ "$expr": { "op": op, "args": args } })

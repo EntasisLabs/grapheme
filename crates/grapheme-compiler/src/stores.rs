@@ -143,6 +143,10 @@ fn lower_store(
                 store.name, field.name
             )));
         }
+        crate::types::validate_type_ref_keyability(&field.type_ref, &|name| {
+            enum_defs.iter().any(|e| e.name == name)
+        })
+        .map_err(type_error)?;
         if field.kind != StoreFieldKind::Derive
             && value.is_null()
             && !crate::types::Type::from_type_ref(&field.type_ref).accepts_none()

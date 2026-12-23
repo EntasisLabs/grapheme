@@ -452,6 +452,12 @@ fn lower_slot(
         Value::Bool(flag) => accept_bool(prop, slot, *flag),
         Value::String(text) => accept_string(prop, slot, text),
         Value::List(items) => lower_list(prop, slot, items, lower_value, static_type),
+        Value::Map { .. } | Value::Set { .. } => {
+            Err(StyleError::Style(format!(
+                "style '{prop}' cannot use {}",
+                value_kind(value)
+            )))
+        }
         Value::Object(fields) => lower_object(prop, slot, fields, lower_value, static_type),
         Value::Path(_) => accept_dynamic(prop, slot, &lower_raw(value, lower_value)?, static_type),
         Value::Expr(expr) => match expr.as_ref() {
@@ -1067,6 +1073,8 @@ fn value_kind(value: &Value) -> &'static str {
         Value::None => "None",
         Value::String(_) => "a string",
         Value::List(_) => "a list",
+        Value::Map { .. } => "a map",
+        Value::Set { .. } => "a set",
         Value::Object(_) => "an object",
         Value::Variable(_) => "a variable",
         Value::Symbol(_) => "an identifier",

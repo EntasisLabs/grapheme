@@ -141,11 +141,276 @@ pub fn evaluate(
         "||" => JsonValue::Bool(truthy(&operand!(0)) || truthy(&operand!(1))),
         "!" => JsonValue::Bool(!truthy(&operand!(0))),
         "neg" => negate(&operand!(0)),
+        "map.from" => {
+            let mut pairs = Vec::with_capacity(args.len() / 2);
+            let mut all_strings = true;
+            let mut i = 0;
+            while i + 1 < args.len() {
+                let k = operand!(i);
+                let v = operand!(i + 1);
+                if !k.is_string() {
+                    all_strings = false;
+                }
+                pairs.push((k, v));
+                i += 2;
+            }
+            if all_strings {
+                let mut sorted: std::collections::BTreeMap<String, JsonValue> =
+                    std::collections::BTreeMap::new();
+                for (k, v) in pairs {
+                    sorted.insert(k.as_str().unwrap_or_default().to_string(), v);
+                }
+                let mut map = Map::new();
+                for (k, v) in sorted {
+                    map.insert(k, v);
+                }
+                JsonValue::Object(map)
+            } else {
+                let mut sorted: std::collections::BTreeMap<String, (JsonValue, JsonValue)> =
+                    std::collections::BTreeMap::new();
+                for (k, v) in pairs {
+                    sorted.insert(json_key_sort(&k), (k, v));
+                }
+                JsonValue::Array(
+                    sorted
+                        .into_values()
+                        .map(|(k, v)| JsonValue::Array(vec![k, v]))
+                        .collect(),
+                )
+            }
+        }
+        "set.from" => {
+            let mut sorted: std::collections::BTreeMap<String, JsonValue> =
+                std::collections::BTreeMap::new();
+            for i in 0..args.len() {
+                let item = operand!(i);
+                sorted.insert(json_key_sort(&item), item);
+            }
+            JsonValue::Array(sorted.into_values().collect())
+        }
+        "method" => {
+            let receiver = operand!(0);
+            let method_val = operand!(1);
+            let Some(method) = method_val.as_str() else {
+                return error("method name must be a string".to_string());
+            };
+            let mut method_args = Vec::with_capacity(args.len().saturating_sub(2));
+            for i in 2..args.len() {
+                method_args.push(operand!(i));
+            }
+            eval_json_method(&receiver, method, &method_args)
+        }
         _ => {
             let left = operand!(0);
             let right = operand!(1);
             binary(op, &left, &right)
         }
+    }
+}
+
+fn json_key_sort(value: &JsonValue) -> String {
+    match value {
+        JsonValue::Bool(b) => format!("0:{}", u8::from(*b)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                format!("1:{:020}", (i as i128) - (i64::MIN as i128))
+            } else {
+                format!("1:{n}")
+            }
+        }
+        JsonValue::String(s) => format!("2:{s}"),
+        other => format!("3:{other}"),
+    }
+}
+
+pub fn eval_json_method(receiver: &JsonValue, method: &str, args: &[JsonValue]) -> JsonValue {
+    match receiver {
+        JsonValue::Object(map) => match method {
+            "get" => match args.first().and_then(JsonValue::as_str) {
+                Some(k) => map.get(k).cloned().unwrap_or(JsonValue::Null),
+                None => JsonValue::Null,
+            },
+            "has" => match args.first().and_then(JsonValue::as_str) {
+                Some(k) => JsonValue::Bool(map.contains_key(k)),
+                None => JsonValue::Bool(false),
+            },
+            "set" => {
+                let Some(k) = args.first().and_then(JsonValue::as_str) else {
+                    return error("Map.set requires a key".to_string());
+                };
+                let Some(v) = args.get(1) else {
+                    return error("Map.set requires a value".to_string());
+                };
+                let mut sorted: std::collections::BTreeMap<String, JsonValue> = map
+                    .iter()
+                    .map(|(mk, mv)| (mk.clone(), mv.clone()))
+                    .collect();
+                sorted.insert(k.to_string(), v.clone());
+                let mut out = Map::new();
+                for (mk, mv) in sorted {
+                    out.insert(mk, mv);
+                }
+                JsonValue::Object(out)
+            }
+            "remove" => {
+                let Some(k) = args.first().and_then(JsonValue::as_str) else {
+                    return error("Map.remove requires a key".to_string());
+                };
+                let mut out = map.clone();
+                out.remove(k);
+                JsonValue::Object(out)
+            }
+            "keys" => {
+                let mut keys: Vec<String> = map.keys().cloned().collect();
+                keys.sort();
+                JsonValue::Array(keys.into_iter().map(JsonValue::String).collect())
+            }
+            "values" => {
+                let mut entries: Vec<(&String, &JsonValue)> = map.iter().collect();
+                entries.sort_by_key(|(a, _)| *a);
+                JsonValue::Array(entries.into_iter().map(|(_, v)| v.clone()).collect())
+            }
+            "len" => JsonValue::from(map.len()),
+            "is_empty" => JsonValue::Bool(map.is_empty()),
+            _ => error(format!("Map has no method '{method}'")),
+        },
+        JsonValue::Array(items) => match method {
+            // Works for both List and Set (and non-string-keyed Map pair arrays where applicable)
+            "get" => {
+                let Some(idx) = args.first().and_then(JsonValue::as_i64) else {
+                    // Non-string-keyed Map stored as [[k, v], ...]
+                    if let Some(k) = args.first() {
+                        for item in items {
+                            if let Some(pair) = item.as_array()
+                                && pair.len() == 2
+                                && values_equal(&pair[0], k)
+                            {
+                                return pair[1].clone();
+                            }
+                        }
+                    }
+                    return JsonValue::Null;
+                };
+                // Check if this is an Int-keyed map pair array (`[[k, v], ...]`) vs plain List
+                if !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|it| it.as_array().is_some_and(|p| p.len() == 2))
+                    && let Some(k) = args.first()
+                {
+                    // Plain List of 2-element arrays vs Int-keyed map: for List.get(idx)
+                    // we index directly when `0 <= idx < items.len()` UNLESS pair lookup matches
+                    // when idx is out of bounds? Better: plain List uses direct indexing!
+                    let _ = k;
+                }
+                if idx < 0 {
+                    JsonValue::Null
+                } else {
+                    items
+                        .get(idx as usize)
+                        .cloned()
+                        .unwrap_or(JsonValue::Null)
+                }
+            }
+            "first" => items.first().cloned().unwrap_or(JsonValue::Null),
+            "last" => items.last().cloned().unwrap_or(JsonValue::Null),
+            "push" => {
+                let Some(v) = args.first() else {
+                    return error("List.push requires an item".to_string());
+                };
+                let mut next = items.clone();
+                next.push(v.clone());
+                JsonValue::Array(next)
+            }
+            "set" => {
+                let Some(idx) = args.first().and_then(JsonValue::as_i64) else {
+                    return error("List.set requires an Int index".to_string());
+                };
+                let Some(v) = args.get(1) else {
+                    return error("List.set requires a value".to_string());
+                };
+                if idx < 0 || (idx as usize) >= items.len() {
+                    return error(format!("List.set index {idx} out of bounds (len {})", items.len()));
+                }
+                let mut next = items.clone();
+                next[idx as usize] = v.clone();
+                JsonValue::Array(next)
+            }
+            "has" => {
+                let Some(x) = args.first() else {
+                    return JsonValue::Bool(false);
+                };
+                JsonValue::Bool(items.iter().any(|it| values_equal(it, x)))
+            }
+            "insert" => {
+                let Some(x) = args.first() else {
+                    return error("Set.insert requires an item".to_string());
+                };
+                let mut sorted: std::collections::BTreeMap<String, JsonValue> =
+                    std::collections::BTreeMap::new();
+                for it in items {
+                    sorted.insert(json_key_sort(it), it.clone());
+                }
+                sorted.insert(json_key_sort(x), x.clone());
+                JsonValue::Array(sorted.into_values().collect())
+            }
+            "remove" => {
+                let Some(x) = args.first() else {
+                    return error("Set.remove requires an item".to_string());
+                };
+                let next: Vec<JsonValue> = items
+                    .iter()
+                    .filter(|it| !values_equal(it, x))
+                    .cloned()
+                    .collect();
+                JsonValue::Array(next)
+            }
+            "union" => {
+                let Some(other) = args.first().and_then(JsonValue::as_array) else {
+                    return error("Set.union requires a Set".to_string());
+                };
+                let mut sorted: std::collections::BTreeMap<String, JsonValue> =
+                    std::collections::BTreeMap::new();
+                for it in items.iter().chain(other.iter()) {
+                    sorted.insert(json_key_sort(it), it.clone());
+                }
+                JsonValue::Array(sorted.into_values().collect())
+            }
+            "intersect" => {
+                let Some(other) = args.first().and_then(JsonValue::as_array) else {
+                    return error("Set.intersect requires a Set".to_string());
+                };
+                let mut sorted: std::collections::BTreeMap<String, JsonValue> =
+                    std::collections::BTreeMap::new();
+                for it in items {
+                    if other.iter().any(|o| values_equal(it, o)) {
+                        sorted.insert(json_key_sort(it), it.clone());
+                    }
+                }
+                JsonValue::Array(sorted.into_values().collect())
+            }
+            "diff" => {
+                let Some(other) = args.first().and_then(JsonValue::as_array) else {
+                    return error("Set.diff requires a Set".to_string());
+                };
+                let mut sorted: std::collections::BTreeMap<String, JsonValue> =
+                    std::collections::BTreeMap::new();
+                for it in items {
+                    if !other.iter().any(|o| values_equal(it, o)) {
+                        sorted.insert(json_key_sort(it), it.clone());
+                    }
+                }
+                JsonValue::Array(sorted.into_values().collect())
+            }
+            "to_list" => JsonValue::Array(items.clone()),
+            "len" => JsonValue::from(items.len()),
+            "is_empty" => JsonValue::Bool(items.is_empty()),
+            _ => error(format!("List/Set has no method '{method}'")),
+        },
+        other => error(format!(
+            "cannot call '.{method}(...)' on {}",
+            type_name(other)
+        )),
     }
 }
 

@@ -26,6 +26,8 @@ enum Ty {
     Enum(String),
     Struct(String),
     List(Box<Ty>),
+    Map(Box<Ty>, Box<Ty>),
+    Set(Box<Ty>),
     Unknown,
 }
 
@@ -40,6 +42,8 @@ impl fmt::Display for Ty {
             Ty::Optional(inner) => write!(f, "{inner}?"),
             Ty::Enum(name) | Ty::Struct(name) => f.write_str(name),
             Ty::List(inner) => write!(f, "[{inner}]"),
+            Ty::Map(k, v) => write!(f, "Map<{k}, {v}>"),
+            Ty::Set(elem) => write!(f, "Set<{elem}>"),
             Ty::Unknown => f.write_str("Any"),
         }
     }
@@ -87,6 +91,8 @@ impl ExprTypeContext<'_> {
             }
             TypeRef::Named(..) => Ty::Unknown,
             TypeRef::List(inner) => Ty::List(Box::new(self.ty_of(inner))),
+            TypeRef::Map(k, v) => Ty::Map(Box::new(self.ty_of(k)), Box::new(self.ty_of(v))),
+            TypeRef::Set(elem) => Ty::Set(Box::new(self.ty_of(elem))),
             TypeRef::Optional(inner) => Ty::optional(self.ty_of(inner)),
         }
     }
@@ -99,7 +105,9 @@ impl ExprTypeContext<'_> {
                 .and_then(|fields| fields.get(field))
                 .map(|type_ref| self.ty_of(type_ref))
                 .unwrap_or(Ty::Unknown),
-            Ty::List(_) | Ty::Str if field == "count" && last => Ty::Int,
+            Ty::List(_) | Ty::Map(_, _) | Ty::Set(_) | Ty::Str if field == "count" && last => {
+                Ty::Int
+            }
             _ => Ty::Unknown,
         }
     }
@@ -241,6 +249,66 @@ impl ExprTypeContext<'_> {
                     _ => Err(format!("cannot apply '{op}' to {left} and {right}")),
                 }
             }
+            "map.from" => {
+                let mut key_ty = Ty::Unknown;
+                let mut val_ty = Ty::Unknown;
+                for pair in args.chunks(2) {
+                    if let [k, v] = pair {
+                        let kt = self.infer(k)?;
+                        let vt = self.infer(v)?;
+                        key_ty = if key_ty == Ty::Unknown {
+                            kt
+                        } else {
+                            self.unify_branches(key_ty, kt)?
+                        };
+                        val_ty = if val_ty == Ty::Unknown {
+                            vt
+                        } else {
+                            self.unify_branches(val_ty, vt)?
+                        };
+                    }
+                }
+                Ok(Ty::Map(Box::new(key_ty), Box::new(val_ty)))
+            }
+            "set.from" => {
+                let mut elem_ty = Ty::Unknown;
+                for item in args {
+                    let it = self.infer(item)?;
+                    elem_ty = if elem_ty == Ty::Unknown {
+                        it
+                    } else {
+                        self.unify_branches(elem_ty, it)?
+                    };
+                }
+                Ok(Ty::Set(Box::new(elem_ty)))
+            }
+            "method" => {
+                let recv = arg(0)?;
+                let method = args.get(1).and_then(JsonValue::as_str).unwrap_or("");
+                let method_args = if args.len() > 2 { &args[2..] } else { &[] };
+                for a in method_args {
+                    self.infer(a)?;
+                }
+                match (&recv, method) {
+                    (Ty::Map(_, v), "get") => Ok(Ty::optional((**v).clone())),
+                    (Ty::Map(_, _), "has" | "is_empty") => Ok(Ty::Bool),
+                    (Ty::Map(k, v), "set" | "remove") => Ok(Ty::Map(k.clone(), v.clone())),
+                    (Ty::Map(k, _), "keys") => Ok(Ty::List(k.clone())),
+                    (Ty::Map(_, v), "values") => Ok(Ty::List(v.clone())),
+                    (Ty::Map(_, _), "len") => Ok(Ty::Int),
+                    (Ty::Set(_), "has" | "is_empty") => Ok(Ty::Bool),
+                    (Ty::Set(e), "insert" | "remove" | "union" | "intersect" | "diff") => {
+                        Ok(Ty::Set(e.clone()))
+                    }
+                    (Ty::Set(_), "len") => Ok(Ty::Int),
+                    (Ty::Set(e), "to_list") => Ok(Ty::List(e.clone())),
+                    (Ty::List(e), "get" | "first" | "last") => Ok(Ty::optional((**e).clone())),
+                    (Ty::List(e), "push" | "set") => Ok(Ty::List(e.clone())),
+                    (Ty::List(_), "len") => Ok(Ty::Int),
+                    (Ty::List(_), "is_empty") => Ok(Ty::Bool),
+                    _ => Ok(Ty::Unknown),
+                }
+            }
             _ => Ok(Ty::Unknown),
         }
     }
@@ -280,7 +348,9 @@ impl ExprTypeContext<'_> {
             }
             (a, b) if a.is_numeric() && b.is_numeric() => Ok(()),
             (a, b) if a.is_stringy() && b.is_stringy() => Ok(()),
-            (Ty::List(_), Ty::List(_)) => Ok(()),
+            (Ty::List(_), Ty::List(_))
+            | (Ty::Map(_, _), Ty::Map(_, _))
+            | (Ty::Set(_), Ty::Set(_)) => Ok(()),
             (a, b) if a == b => Ok(()),
             _ => Err(format!("cannot apply '{op}' to {left} and {right}")),
         }
@@ -305,6 +375,11 @@ impl ExprTypeContext<'_> {
             }
             (Ty::Int, Ty::Float) | (Ty::Float, Ty::Int) => Ty::Float,
             (Ty::List(_), Ty::List(_)) => Ty::List(Box::new(Ty::Unknown)),
+            (Ty::Map(ak, av), Ty::Map(bk, bv)) => Ty::Map(
+                Box::new(self.unify_branches(*ak, *bk)?),
+                Box::new(self.unify_branches(*av, *bv)?),
+            ),
+            (Ty::Set(a), Ty::Set(b)) => Ty::Set(Box::new(self.unify_branches(*a, *b)?)),
             (a, b) if a == b => a,
             (a, b) => {
                 return Err(format!(
@@ -330,6 +405,10 @@ impl ExprTypeContext<'_> {
                 true
             }
             (Ty::List(_), Ty::List(_)) => true,
+            (Ty::Map(tk, tv), Ty::Map(vk, vv)) => {
+                self.assignable(tk, vk)? && self.assignable(tv, vv)?
+            }
+            (Ty::Set(te), Ty::Set(ve)) => self.assignable(te, ve)?,
             (a, b) => a == b,
         })
     }

@@ -1381,6 +1381,11 @@ fn rewrite_type_ref(
             TypeRef::Named(resolved)
         }
         TypeRef::List(inner) => TypeRef::List(Box::new(rewrite_type_ref(*inner, scope, module_id)?)),
+        TypeRef::Map(k, v) => TypeRef::Map(
+            Box::new(rewrite_type_ref(*k, scope, module_id)?),
+            Box::new(rewrite_type_ref(*v, scope, module_id)?),
+        ),
+        TypeRef::Set(elem) => TypeRef::Set(Box::new(rewrite_type_ref(*elem, scope, module_id)?)),
         TypeRef::Optional(inner) => {
             TypeRef::Optional(Box::new(rewrite_type_ref(*inner, scope, module_id)?))
         }
@@ -1917,6 +1922,35 @@ fn rewrite_test_expr(
                 .map(|e| rewrite_test_expr(e, scope, module_id))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
+        TestExpr::Map(entries) => Ok(TestExpr::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| {
+                    Ok((
+                        rewrite_test_expr(k, scope, module_id)?,
+                        rewrite_test_expr(v, scope, module_id)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, GraphemeError>>()?,
+        )),
+        TestExpr::Set(items) => Ok(TestExpr::Set(
+            items
+                .into_iter()
+                .map(|e| rewrite_test_expr(e, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        )),
+        TestExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => Ok(TestExpr::MethodCall {
+            receiver: Box::new(rewrite_test_expr(*receiver, scope, module_id)?),
+            method,
+            args: args
+                .into_iter()
+                .map(|e| rewrite_test_expr(e, scope, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        }),
         TestExpr::Object(fields) => Ok(TestExpr::Object(
             fields
                 .into_iter()
@@ -2153,6 +2187,48 @@ fn rewrite_sexpr(
                 .map(|e| rewrite_sexpr(e, scope, shadowed, module_id))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
+        SExpr::Map {
+            key_ty,
+            val_ty,
+            entries,
+        } => SExpr::Map {
+            key_ty: key_ty
+                .map(|t| rewrite_type_ref(t, scope, module_id))
+                .transpose()?,
+            val_ty: val_ty
+                .map(|t| rewrite_type_ref(t, scope, module_id))
+                .transpose()?,
+            entries: entries
+                .into_iter()
+                .map(|(k, v)| {
+                    Ok((
+                        rewrite_sexpr(k, scope, shadowed, module_id)?,
+                        rewrite_sexpr(v, scope, shadowed, module_id)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, GraphemeError>>()?,
+        },
+        SExpr::Set { elem_ty, items } => SExpr::Set {
+            elem_ty: elem_ty
+                .map(|t| rewrite_type_ref(t, scope, module_id))
+                .transpose()?,
+            items: items
+                .into_iter()
+                .map(|e| rewrite_sexpr(e, scope, shadowed, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
+        SExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => SExpr::MethodCall {
+            receiver: Box::new(rewrite_sexpr(*receiver, scope, shadowed, module_id)?),
+            method,
+            args: args
+                .into_iter()
+                .map(|(n, e)| Ok((n, rewrite_sexpr(e, scope, shadowed, module_id)?)))
+                .collect::<Result<Vec<_>, GraphemeError>>()?,
+        },
         SExpr::Object(fields) => SExpr::Object(
             fields
                 .into_iter()
@@ -2225,6 +2301,36 @@ fn rewrite_value(
                 .map(|v| rewrite_value(v, scope, shadowed, module_id))
                 .collect::<Result<Vec<_>, _>>()?,
         ),
+        Value::Map {
+            key_ty,
+            val_ty,
+            entries,
+        } => Value::Map {
+            key_ty: key_ty
+                .map(|t| rewrite_type_ref(*t, scope, module_id).map(Box::new))
+                .transpose()?,
+            val_ty: val_ty
+                .map(|t| rewrite_type_ref(*t, scope, module_id).map(Box::new))
+                .transpose()?,
+            entries: entries
+                .into_iter()
+                .map(|(k, v)| {
+                    Ok((
+                        rewrite_value(k, scope, shadowed, module_id)?,
+                        rewrite_value(v, scope, shadowed, module_id)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, GraphemeError>>()?,
+        },
+        Value::Set { elem_ty, items } => Value::Set {
+            elem_ty: elem_ty
+                .map(|t| rewrite_type_ref(*t, scope, module_id).map(Box::new))
+                .transpose()?,
+            items: items
+                .into_iter()
+                .map(|v| rewrite_value(v, scope, shadowed, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        },
         Value::Object(fields) => {
             Value::Object(rewrite_named_values(fields, scope, shadowed, module_id)?)
         }
@@ -2243,6 +2349,18 @@ fn rewrite_value(
                     rewrite_value(t, scope, shadowed, module_id)?,
                     rewrite_value(e, scope, shadowed, module_id)?,
                 ),
+                ValueExpr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                } => ValueExpr::MethodCall {
+                    receiver: Box::new(rewrite_value(*receiver, scope, shadowed, module_id)?),
+                    method,
+                    args: args
+                        .into_iter()
+                        .map(|a| rewrite_value(a, scope, shadowed, module_id))
+                        .collect::<Result<Vec<_>, _>>()?,
+                },
             };
             Value::Expr(Box::new(rewritten))
         }
