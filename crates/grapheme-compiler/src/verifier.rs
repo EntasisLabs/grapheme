@@ -1797,14 +1797,19 @@ fn type_ref_to_arg_type(
     struct_fields_by_name: &HashMap<String, HashSet<String>>,
 ) -> Option<ArgType> {
     match ty {
-        TypeRef::Scalar(crate::ast::ScalarKind::String, _) => Some(ArgType::String),
-        TypeRef::Scalar(crate::ast::ScalarKind::Int | crate::ast::ScalarKind::Float, _) => {
+        TypeRef::Scalar(crate::ast::ScalarKind::String) => Some(ArgType::String),
+        TypeRef::Scalar(crate::ast::ScalarKind::Int | crate::ast::ScalarKind::Float) => {
             Some(ArgType::Number)
         }
-        TypeRef::Scalar(crate::ast::ScalarKind::Bool, _) => Some(ArgType::Boolean),
-        TypeRef::Scalar(crate::ast::ScalarKind::Any | crate::ast::ScalarKind::Json, _) => None,
-        TypeRef::List(_, _) => Some(ArgType::Array),
-        TypeRef::Named(name, _) => {
+        TypeRef::Scalar(crate::ast::ScalarKind::Bool) => Some(ArgType::Boolean),
+        TypeRef::Scalar(
+            crate::ast::ScalarKind::Any
+            | crate::ast::ScalarKind::Json
+            | crate::ast::ScalarKind::None,
+        )
+        | TypeRef::Optional(_) => None,
+        TypeRef::List(_) => Some(ArgType::Array),
+        TypeRef::Named(name) => {
             if name.contains("::") || struct_fields_by_name.contains_key(name) {
                 Some(ArgType::Object)
             } else {
