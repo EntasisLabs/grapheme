@@ -1275,6 +1275,21 @@ impl Ctx<'_> {
                     .map(|entry| self.lower_value_raw(key, entry, items))
                     .collect::<Result<_, _>>()?,
             ),
+            Value::Map { entries, .. } => {
+                let mut args = Vec::with_capacity(entries.len() * 2);
+                for (k, v) in entries {
+                    args.push(self.lower_value_raw(key, k, items)?);
+                    args.push(self.lower_value_raw(key, v, items)?);
+                }
+                serde_json::json!({ "$expr": { "op": "map.from", "args": args } })
+            }
+            Value::Set { items: set_items, .. } => {
+                let mut args = Vec::with_capacity(set_items.len());
+                for item in set_items {
+                    args.push(self.lower_value_raw(key, item, items)?);
+                }
+                serde_json::json!({ "$expr": { "op": "set.from", "args": args } })
+            }
             Value::Object(fields) => {
                 let mut object = Map::new();
                 for (name, entry) in fields {
@@ -1624,7 +1639,7 @@ impl Ctx<'_> {
                     element.unwrap_or(TypeRef::Scalar(ScalarKind::Any)),
                 ))))
             }
-            Value::Object(_) | Value::Expr(_) | Value::Length(_) => Ok(None),
+            Value::Map { .. } | Value::Set { .. } | Value::Object(_) | Value::Expr(_) | Value::Length(_) => Ok(None),
         }
     }
 
@@ -1928,6 +1943,19 @@ impl Ctx<'_> {
                 "if",
                 vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
             ),
+            ValueExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let mut lowered = Vec::with_capacity(args.len() + 2);
+                lowered.push(operand(receiver)?);
+                lowered.push(JsonValue::from(method.clone()));
+                for arg in args {
+                    lowered.push(operand(arg)?);
+                }
+                ("method", lowered)
+            }
         };
         Ok(serde_json::json!({ "$expr": { "op": op, "args": args } }))
     }
@@ -1937,6 +1965,21 @@ impl Ctx<'_> {
             TypeRef::Scalar(_) => Ok(()),
             TypeRef::List(inner) | TypeRef::Optional(inner) => {
                 self.require_known_type(inner, what)
+            }
+            TypeRef::Map(k, v) => {
+                self.require_known_type(k, what)?;
+                self.require_known_type(v, what)?;
+                crate::types::validate_type_ref_keyability(ty, &|name| {
+                    self.enums.iter().any(|e| e.name == name)
+                })
+                .map_err(|msg| self.decl(msg))
+            }
+            TypeRef::Set(elem) => {
+                self.require_known_type(elem, what)?;
+                crate::types::validate_type_ref_keyability(ty, &|name| {
+                    self.enums.iter().any(|e| e.name == name)
+                })
+                .map_err(|msg| self.decl(msg))
             }
             TypeRef::Named(name) => {
                 if self.structs.iter().any(|item| &item.name == name)
@@ -2247,6 +2290,21 @@ fn closed_value(
                 .map(|entry| closed_value(entry, consts, themes))
                 .collect::<Result<_, _>>()?,
         )),
+        Value::Map { entries, .. } => {
+            let mut args = Vec::with_capacity(entries.len() * 2);
+            for (k, v) in entries {
+                args.push(closed_value(k, consts, themes)?);
+                args.push(closed_value(v, consts, themes)?);
+            }
+            Ok(serde_json::json!({ "$expr": { "op": "map.from", "args": args } }))
+        }
+        Value::Set { items, .. } => {
+            let mut args = Vec::with_capacity(items.len());
+            for item in items {
+                args.push(closed_value(item, consts, themes)?);
+            }
+            Ok(serde_json::json!({ "$expr": { "op": "set.from", "args": args } }))
+        }
         Value::Object(fields) => {
             let mut object = Map::new();
             for (name, entry) in fields {
@@ -2322,6 +2380,19 @@ fn closed_value(
                     "if",
                     vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
                 ),
+                ValueExpr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                } => {
+                    let mut lowered = Vec::with_capacity(args.len() + 2);
+                    lowered.push(operand(receiver)?);
+                    lowered.push(JsonValue::from(method.clone()));
+                    for arg in args {
+                        lowered.push(operand(arg)?);
+                    }
+                    ("method", lowered)
+                }
             };
             Ok(serde_json::json!({ "$expr": { "op": op, "args": args } }))
         }
@@ -2370,6 +2441,8 @@ fn describe_value(value: &Value) -> String {
         Value::Symbol(name) => format!("'{name}'"),
         Value::Path(path) => format!("'{path}'"),
         Value::List(_) => "List".to_string(),
+        Value::Map { .. } => "Map".to_string(),
+        Value::Set { .. } => "Set".to_string(),
         Value::Object(_) => "an object".to_string(),
         Value::Expr(_) => "an expression".to_string(),
         Value::Length(_) => "a length".to_string(),

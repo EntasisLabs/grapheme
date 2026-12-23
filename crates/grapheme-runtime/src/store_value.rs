@@ -9,7 +9,7 @@
 //! [`grapheme_artifact::expr::evaluate`] does.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use grapheme_artifact::expr::{EXPR_ERROR_KEY, expr_parts};
@@ -72,11 +72,52 @@ impl StoreFields {
     }
 }
 
+/// Key type for deterministic ordered [`StoreValue::Map`] and [`StoreValue::Set`] (RFC-0008 §B.2).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum MapKey {
+    Bool(bool),
+    Int(i64),
+    String(Arc<str>),
+}
+
+impl MapKey {
+    pub(crate) fn from_store_value(value: &StoreValue) -> Result<Self, String> {
+        match value {
+            StoreValue::Bool(b) => Ok(Self::Bool(*b)),
+            StoreValue::Int(i) => Ok(Self::Int(*i)),
+            StoreValue::UInt(u) => i64::try_from(*u)
+                .map(Self::Int)
+                .map_err(|_| format!("integer key {u} exceeds i64 range")),
+            StoreValue::String(s) => Ok(Self::String(Arc::clone(s))),
+            other => Err(format!(
+                "type '{}' is not keyable for Map/Set; expected String, Int, or Bool",
+                expr_type_name(other)
+            )),
+        }
+    }
+
+    pub(crate) fn to_store_value(&self) -> StoreValue {
+        match self {
+            Self::Bool(b) => StoreValue::Bool(*b),
+            Self::Int(i) => StoreValue::Int(*i),
+            Self::String(s) => StoreValue::String(Arc::clone(s)),
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> JsonValue {
+        match self {
+            Self::Bool(b) => JsonValue::Bool(*b),
+            Self::Int(i) => JsonValue::from(*i),
+            Self::String(s) => JsonValue::from(s.as_ref()),
+        }
+    }
+}
+
 /// One store or expression value.
 ///
 /// Strings, record field names and error messages are owned, so a value
-/// never depends on a string table. Strings, lists and records are shared:
-/// [`Clone`] bumps a refcount.
+/// never depends on a string table. Strings, lists, maps, sets and records are
+/// shared: [`Clone`] bumps a refcount.
 #[derive(Debug, Clone)]
 pub(crate) enum StoreValue {
     None,
@@ -87,6 +128,8 @@ pub(crate) enum StoreValue {
     Float(f64),
     String(Arc<str>),
     List(Arc<[StoreValue]>),
+    Map(Arc<BTreeMap<MapKey, StoreValue>>),
+    Set(Arc<BTreeSet<MapKey>>),
     Record(Arc<StoreRecord>),
     /// `{"$expr_error": message}`.
     Error(Arc<str>),
@@ -107,6 +150,8 @@ impl PartialEq for StoreValue {
             (Self::Float(a), Self::Float(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
             (Self::List(a), Self::List(b)) => a.as_ref() == b.as_ref(),
+            (Self::Map(a), Self::Map(b)) => a.as_ref() == b.as_ref(),
+            (Self::Set(a), Self::Set(b)) => a.as_ref() == b.as_ref(),
             (Self::Record(a), Self::Record(b)) => a.fields == b.fields,
             (Self::Error(a), Self::Error(b)) => a == b,
             _ => false,
@@ -123,11 +168,21 @@ impl StoreValue {
         Self::List(Arc::from(items))
     }
 
+    pub(crate) fn map(entries: BTreeMap<MapKey, StoreValue>) -> Self {
+        Self::Map(Arc::new(entries))
+    }
+
+    pub(crate) fn set(items: BTreeSet<MapKey>) -> Self {
+        Self::Set(Arc::new(items))
+    }
+
     /// Same bits as `serde_json` equality, with a pointer check so an unchanged
-    /// row list compares in constant time.
+    /// collection compares in constant time.
     pub(crate) fn json_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::List(a), Self::List(b)) if Arc::ptr_eq(a, b) => true,
+            (Self::Map(a), Self::Map(b)) if Arc::ptr_eq(a, b) => true,
+            (Self::Set(a), Self::Set(b)) if Arc::ptr_eq(a, b) => true,
             (Self::Record(a), Self::Record(b)) if Arc::ptr_eq(a, b) => true,
             _ => self == other,
         }
@@ -161,6 +216,30 @@ impl StoreValue {
             Self::List(items) => {
                 JsonValue::Array(items.iter().map(|item| item.to_json()).collect())
             }
+            Self::Map(entries) => {
+                // RFC-0008 §B.4: String-keyed (or empty) maps serialize as sorted JSON objects;
+                // non-string-keyed maps serialize as sorted `[key, value]` pair arrays.
+                let all_string_keys = entries
+                    .keys()
+                    .all(|key| matches!(key, MapKey::String(_)));
+                if all_string_keys {
+                    let mut map = Map::new();
+                    for (k, v) in entries.iter() {
+                        if let MapKey::String(s) = k {
+                            map.insert(s.as_ref().to_string(), v.to_json());
+                        }
+                    }
+                    JsonValue::Object(map)
+                } else {
+                    JsonValue::Array(
+                        entries
+                            .iter()
+                            .map(|(k, v)| JsonValue::Array(vec![k.to_json(), v.to_json()]))
+                            .collect(),
+                    )
+                }
+            }
+            Self::Set(items) => JsonValue::Array(items.iter().map(MapKey::to_json).collect()),
             Self::Record(record) => {
                 let mut map = Map::new();
                 for (name, value) in &record.fields {
@@ -196,10 +275,16 @@ impl StoreValue {
             Self::List(items) => {
                 PropValue::List(items.iter().map(|item| item.to_prop(intern)).collect())
             }
+            Self::Set(items) => PropValue::List(
+                items
+                    .iter()
+                    .map(|item| item.to_store_value().to_prop(intern))
+                    .collect(),
+            ),
             Self::Error(message) => {
                 PropValue::Enum(intern.intern(EXPR_ERROR_KEY), intern.intern(message))
             }
-            Self::Record(_) => classify_value(&self.to_json(), intern),
+            Self::Record(_) | Self::Map(_) => classify_value(&self.to_json(), intern),
         }
     }
 
@@ -273,6 +358,7 @@ impl StoreValue {
         match self {
             Self::Error(message) => Some(message.as_ref()),
             Self::List(items) => items.iter().find_map(|item| item.first_error()),
+            Self::Map(entries) => entries.values().find_map(|value| value.first_error()),
             Self::Record(record) => {
                 if record.fields.len() == 1 {
                     let (name, value) = &record.fields[0];
@@ -303,7 +389,7 @@ impl StoreValue {
     }
 
     /// Dotted path. A final `count` that is not a field is the length of a
-    /// list or string. The result shares list and record storage.
+    /// list, map, set or string. The result shares collection storage.
     pub(crate) fn select(&self, path: &str) -> Option<Self> {
         let mut current = self;
         let mut segments = path.split('.').peekable();
@@ -339,6 +425,8 @@ impl StoreValue {
     fn count(&self) -> Option<Self> {
         match self {
             Self::List(items) => Some(int_len(items.len())),
+            Self::Map(entries) => Some(int_len(entries.len())),
+            Self::Set(items) => Some(int_len(items.len())),
             Self::String(id) => Some(int_len(id.as_ref().chars().count())),
             _ => None,
         }
@@ -386,6 +474,8 @@ pub(crate) fn view_type_name(value: &StoreValue) -> &'static str {
         StoreValue::Int(_) | StoreValue::UInt(_) | StoreValue::Float(_) => "Number",
         StoreValue::String(_) => "String",
         StoreValue::List(_) => "List",
+        StoreValue::Map(_) => "Map",
+        StoreValue::Set(_) => "Set",
         StoreValue::Record(_) | StoreValue::Error(_) => "Object",
     }
 }
@@ -398,6 +488,8 @@ fn expr_type_name(value: &StoreValue) -> &'static str {
         StoreValue::Int(_) | StoreValue::UInt(_) => "Int",
         StoreValue::String(_) => "String",
         StoreValue::List(_) => "List",
+        StoreValue::Map(_) => "Map",
+        StoreValue::Set(_) => "Set",
         StoreValue::Record(_) | StoreValue::Error(_) => "Object",
     }
 }
@@ -729,11 +821,236 @@ pub(crate) fn evaluate(
         "||" => StoreValue::Bool(truthy(&operand!(0)) || truthy(&operand!(1))),
         "!" => StoreValue::Bool(!truthy(&operand!(0))),
         "neg" => negate(&operand!(0)),
+        "map.from" => {
+            let mut entries = BTreeMap::new();
+            let mut i = 0;
+            while i + 1 < args.len() {
+                let k = operand!(i);
+                let v = operand!(i + 1);
+                match MapKey::from_store_value(&k) {
+                    Ok(key) => {
+                        entries.insert(key, v);
+                    }
+                    Err(msg) => return StoreValue::Error(arc(&msg)),
+                }
+                i += 2;
+            }
+            StoreValue::map(entries)
+        }
+        "set.from" => {
+            let mut items = BTreeSet::new();
+            for i in 0..args.len() {
+                let item = operand!(i);
+                match MapKey::from_store_value(&item) {
+                    Ok(key) => {
+                        items.insert(key);
+                    }
+                    Err(msg) => return StoreValue::Error(arc(&msg)),
+                }
+            }
+            StoreValue::set(items)
+        }
+        "method" => {
+            let receiver = operand!(0);
+            let method_val = operand!(1);
+            let Some(method) = method_val.as_str() else {
+                return StoreValue::Error(arc("method name must be a string"));
+            };
+            let mut method_args = Vec::with_capacity(args.len().saturating_sub(2));
+            for i in 2..args.len() {
+                method_args.push(operand!(i));
+            }
+            eval_store_method(receiver, method, &method_args)
+        }
         _ => {
             let left = operand!(0);
             let right = operand!(1);
             binary(op, &left, &right)
         }
+    }
+}
+
+fn eval_store_method(receiver: StoreValue, method: &str, args: &[StoreValue]) -> StoreValue {
+    match receiver {
+        StoreValue::Map(mut entries) => match method {
+            "get" => match args.first().map(MapKey::from_store_value) {
+                Some(Ok(key)) => entries.get(&key).cloned().unwrap_or(StoreValue::None),
+                Some(Err(msg)) => StoreValue::Error(arc(&msg)),
+                None => StoreValue::Error(arc("Map.get requires 1 argument")),
+            },
+            "has" => match args.first().map(MapKey::from_store_value) {
+                Some(Ok(key)) => StoreValue::Bool(entries.contains_key(&key)),
+                Some(Err(msg)) => StoreValue::Error(arc(&msg)),
+                None => StoreValue::Error(arc("Map.has requires 1 argument")),
+            },
+            "set" => {
+                let Some(raw_k) = args.first() else {
+                    return StoreValue::Error(arc("Map.set requires 2 arguments"));
+                };
+                let Some(val) = args.get(1) else {
+                    return StoreValue::Error(arc("Map.set requires 2 arguments"));
+                };
+                match MapKey::from_store_value(raw_k) {
+                    Ok(key) => {
+                        Arc::make_mut(&mut entries).insert(key, val.clone());
+                        StoreValue::Map(entries)
+                    }
+                    Err(msg) => StoreValue::Error(arc(&msg)),
+                }
+            }
+            "remove" => match args.first().map(MapKey::from_store_value) {
+                Some(Ok(key)) => {
+                    Arc::make_mut(&mut entries).remove(&key);
+                    StoreValue::Map(entries)
+                }
+                Some(Err(msg)) => StoreValue::Error(arc(&msg)),
+                None => StoreValue::Error(arc("Map.remove requires 1 argument")),
+            },
+            "keys" => StoreValue::list(entries.keys().map(MapKey::to_store_value).collect()),
+            "values" => StoreValue::list(entries.values().cloned().collect()),
+            "len" => int_len(entries.len()),
+            "is_empty" => StoreValue::Bool(entries.is_empty()),
+            _ => StoreValue::Error(arc(&format!("Map has no method '{method}'"))),
+        },
+        StoreValue::Set(mut items) => match method {
+            "has" => match args.first().map(MapKey::from_store_value) {
+                Some(Ok(key)) => StoreValue::Bool(items.contains(&key)),
+                Some(Err(msg)) => StoreValue::Error(arc(&msg)),
+                None => StoreValue::Error(arc("Set.has requires 1 argument")),
+            },
+            "insert" => match args.first().map(MapKey::from_store_value) {
+                Some(Ok(key)) => {
+                    Arc::make_mut(&mut items).insert(key);
+                    StoreValue::Set(items)
+                }
+                Some(Err(msg)) => StoreValue::Error(arc(&msg)),
+                None => StoreValue::Error(arc("Set.insert requires 1 argument")),
+            },
+            "remove" => match args.first().map(MapKey::from_store_value) {
+                Some(Ok(key)) => {
+                    Arc::make_mut(&mut items).remove(&key);
+                    StoreValue::Set(items)
+                }
+                Some(Err(msg)) => StoreValue::Error(arc(&msg)),
+                None => StoreValue::Error(arc("Set.remove requires 1 argument")),
+            },
+            "union" => match args.first() {
+                Some(StoreValue::Set(other)) => {
+                    let out = items.union(other).cloned().collect();
+                    StoreValue::set(out)
+                }
+                Some(StoreValue::List(other)) => {
+                    let mut out = (*items).clone();
+                    for item in other.iter() {
+                        match MapKey::from_store_value(item) {
+                            Ok(k) => {
+                                out.insert(k);
+                            }
+                            Err(msg) => return StoreValue::Error(arc(&msg)),
+                        }
+                    }
+                    StoreValue::set(out)
+                }
+                _ => StoreValue::Error(arc("Set.union requires a Set argument")),
+            },
+            "intersect" => match args.first() {
+                Some(StoreValue::Set(other)) => {
+                    let out = items.intersection(other).cloned().collect();
+                    StoreValue::set(out)
+                }
+                Some(StoreValue::List(other)) => {
+                    let mut other_set = BTreeSet::new();
+                    for item in other.iter() {
+                        match MapKey::from_store_value(item) {
+                            Ok(k) => {
+                                other_set.insert(k);
+                            }
+                            Err(msg) => return StoreValue::Error(arc(&msg)),
+                        }
+                    }
+                    let out = items.intersection(&other_set).cloned().collect();
+                    StoreValue::set(out)
+                }
+                _ => StoreValue::Error(arc("Set.intersect requires a Set argument")),
+            },
+            "diff" => match args.first() {
+                Some(StoreValue::Set(other)) => {
+                    let out = items.difference(other).cloned().collect();
+                    StoreValue::set(out)
+                }
+                Some(StoreValue::List(other)) => {
+                    let mut other_set = BTreeSet::new();
+                    for item in other.iter() {
+                        match MapKey::from_store_value(item) {
+                            Ok(k) => {
+                                other_set.insert(k);
+                            }
+                            Err(msg) => return StoreValue::Error(arc(&msg)),
+                        }
+                    }
+                    let out = items.difference(&other_set).cloned().collect();
+                    StoreValue::set(out)
+                }
+                _ => StoreValue::Error(arc("Set.diff requires a Set argument")),
+            },
+            "len" => int_len(items.len()),
+            "is_empty" => StoreValue::Bool(items.is_empty()),
+            "to_list" => StoreValue::list(items.iter().map(MapKey::to_store_value).collect()),
+            _ => StoreValue::Error(arc(&format!("Set has no method '{method}'"))),
+        },
+        StoreValue::List(items) => match method {
+            "get" => match args.first().and_then(StoreValue::as_i64) {
+                Some(idx) if idx >= 0 => items
+                    .get(idx as usize)
+                    .cloned()
+                    .unwrap_or(StoreValue::None),
+                Some(_) => StoreValue::None,
+                None => StoreValue::Error(arc("List.get requires an Int index")),
+            },
+            "first" => items.first().cloned().unwrap_or(StoreValue::None),
+            "last" => items.last().cloned().unwrap_or(StoreValue::None),
+            "push" => {
+                let Some(val) = args.first() else {
+                    return StoreValue::Error(arc("List.push requires 1 argument"));
+                };
+                let mut next = Vec::with_capacity(items.len() + 1);
+                next.extend(items.iter().cloned());
+                next.push(val.clone());
+                StoreValue::list(next)
+            }
+            "set" => {
+                let Some(idx) = args.first().and_then(StoreValue::as_i64) else {
+                    return StoreValue::Error(arc("List.set requires an Int index"));
+                };
+                let Some(val) = args.get(1) else {
+                    return StoreValue::Error(arc("List.set requires a value"));
+                };
+                if idx < 0 || (idx as usize) >= items.len() {
+                    return StoreValue::Error(arc(&format!(
+                        "List.set index {idx} out of bounds (len {})",
+                        items.len()
+                    )));
+                }
+                let mut next = items.to_vec();
+                next[idx as usize] = val.clone();
+                StoreValue::list(next)
+            }
+            "len" => int_len(items.len()),
+            "is_empty" => StoreValue::Bool(items.is_empty()),
+            _ => StoreValue::Error(arc(&format!("List has no method '{method}'"))),
+        },
+        StoreValue::Record(record) => {
+            // JSON object boundary compatibility: coerce string-keyed record into a Map when called with Map methods.
+            let mut entries = BTreeMap::new();
+            for (k, v) in &record.fields {
+                entries.insert(MapKey::String(Arc::clone(k)), v.clone());
+            }
+            eval_store_method(StoreValue::map(entries), method, args)
+        }
+        other => StoreValue::Error(arc(&format!(
+            "cannot call '.{method}(...)' on {}",
+            expr_type_name(&other)
+        ))),
     }
 }
 

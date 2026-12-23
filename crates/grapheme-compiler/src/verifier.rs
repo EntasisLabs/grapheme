@@ -171,6 +171,34 @@ pub(crate) fn verify_hir_with_lints_mode_catalogs(
         })
         .collect::<HashMap<_, _>>();
 
+    let is_enum = |name: &str| enum_members_by_name.contains_key(name);
+    for struct_def in &hir.struct_defs {
+        for field in &struct_def.fields {
+            crate::types::validate_type_ref_keyability(&field.type_ref, &is_enum)
+                .map_err(GraphemeError::type_error)?;
+        }
+    }
+    for error_def in &hir.error_defs {
+        for field in &error_def.fields {
+            crate::types::validate_type_ref_keyability(&field.type_ref, &is_enum)
+                .map_err(GraphemeError::type_error)?;
+        }
+    }
+    for def in &hir.executable_defs {
+        for param in &def.params {
+            crate::types::validate_type_ref_keyability(&param.type_ref, &is_enum)
+                .map_err(GraphemeError::type_error)?;
+        }
+        if let Some(input) = &def.input_type {
+            crate::types::validate_type_ref_keyability(input, &is_enum)
+                .map_err(GraphemeError::type_error)?;
+        }
+        if let Some(output) = &def.output_type {
+            crate::types::validate_type_ref_keyability(output, &is_enum)
+                .map_err(GraphemeError::type_error)?;
+        }
+    }
+
     let state_machines_by_enum = index_state_machines_by_enum(&hir.state_machines)?;
 
     let required_struct_fields_by_name = hir
@@ -652,8 +680,12 @@ fn verify_type_ref_known(
                 )));
             }
         }
-        TypeRef::List(inner) | TypeRef::Optional(inner) => {
+        TypeRef::List(inner) | TypeRef::Optional(inner) | TypeRef::Set(inner) => {
             verify_type_ref_known(inner, known_type_names, imported_type_namespaces, context)?
+        }
+        TypeRef::Map(k, v) => {
+            verify_type_ref_known(k, known_type_names, imported_type_namespaces, context)?;
+            verify_type_ref_known(v, known_type_names, imported_type_namespaces, context)?;
         }
         TypeRef::Scalar(_) => {}
     }

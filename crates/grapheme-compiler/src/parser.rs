@@ -1547,6 +1547,22 @@ fn parse_type_ref(pair: Pair<Rule>) -> Result<TypeRef, GraphemeError> {
             };
             TypeRef::Scalar(kind)
         }
+        Rule::map_type => {
+            let mut type_args = base_pair
+                .into_inner()
+                .filter(|p| p.as_rule() == Rule::type_ref);
+            let key_ty = parse_type_ref(type_args.next().unwrap())?;
+            let val_ty = parse_type_ref(type_args.next().unwrap())?;
+            TypeRef::Map(Box::new(key_ty), Box::new(val_ty))
+        }
+        Rule::set_type => {
+            let elem_pair = base_pair
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::type_ref)
+                .unwrap();
+            let elem_ty = parse_type_ref(elem_pair)?;
+            TypeRef::Set(Box::new(elem_ty))
+        }
         Rule::list_type => {
             let inner_type = parse_type_ref(base_pair.into_inner().next().unwrap())?;
             TypeRef::List(Box::new(inner_type))
@@ -2757,7 +2773,7 @@ fn parse_value_expr(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
                         UnaryOp::Neg
                     });
                 } else {
-                    operand = Some(parse_value_atom(p)?);
+                    operand = Some(parse_value_expr(p)?);
                 }
             }
             let mut value = operand.unwrap();
@@ -2767,6 +2783,29 @@ fn parse_value_expr(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
                     (UnaryOp::Neg, Value::Float(v)) => Value::Float(-v),
                     (op, operand) => Value::Expr(Box::new(ValueExpr::Unary(op, operand))),
                 };
+            }
+            Ok(value)
+        }
+        Rule::postfix_value => {
+            let mut inner = pair.into_inner();
+            let mut value = parse_value_atom(inner.next().unwrap())?;
+            for call in inner {
+                if call.as_rule() == Rule::value_method_call {
+                    let mut ci = call.into_inner();
+                    let method = ci.next().unwrap().as_str().to_string();
+                    let args = match ci.next() {
+                        Some(arg_pair) => arg_pair
+                            .into_inner()
+                            .map(parse_value)
+                            .collect::<Result<Vec<_>, _>>()?,
+                        None => Vec::new(),
+                    };
+                    value = Value::Expr(Box::new(ValueExpr::MethodCall {
+                        receiver: Box::new(value),
+                        method,
+                        args,
+                    }));
+                }
             }
             Ok(value)
         }
@@ -2806,6 +2845,45 @@ fn parse_value_atom(inner: Pair<Rule>) -> Result<Value, GraphemeError> {
                 .map(parse_value)
                 .collect::<Result<_, _>>()?;
             Ok(Value::List(items))
+        }
+        Rule::map_value => {
+            let mut types = Vec::new();
+            let mut entries = Vec::new();
+            for p in inner.into_inner() {
+                match p.as_rule() {
+                    Rule::type_ref => types.push(parse_type_ref(p)?),
+                    Rule::map_value_entry => {
+                        let mut ei = p.into_inner();
+                        let k = parse_value(ei.next().unwrap())?;
+                        let v = parse_value(ei.next().unwrap())?;
+                        entries.push((k, v));
+                    }
+                    _ => {}
+                }
+            }
+            let (key_ty, val_ty) = if types.len() == 2 {
+                let mut it = types.into_iter();
+                (Some(Box::new(it.next().unwrap())), Some(Box::new(it.next().unwrap())))
+            } else {
+                (None, None)
+            };
+            Ok(Value::Map {
+                key_ty,
+                val_ty,
+                entries,
+            })
+        }
+        Rule::set_value => {
+            let mut elem_ty = None;
+            let mut items = Vec::new();
+            for p in inner.into_inner() {
+                match p.as_rule() {
+                    Rule::type_ref => elem_ty = Some(Box::new(parse_type_ref(p)?)),
+                    Rule::value => items.push(parse_value(p)?),
+                    _ => {}
+                }
+            }
+            Ok(Value::Set { elem_ty, items })
         }
         Rule::object_value => {
             let fields = inner
@@ -3131,23 +3209,12 @@ fn parse_return_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, Grapheme
 }
 
 fn parse_expr_stmt(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
-    let mut path = None;
-    let mut questioned = false;
-    for child in pair.into_inner() {
-        match child.as_rule() {
-            Rule::stmt_path => path = Some(child),
-            Rule::stmt_question => questioned = true,
-            _ => {}
-        }
-    }
-    let path = path
+    let mut inner = pair.into_inner();
+    let path = inner
+        .next()
         .ok_or_else(|| GraphemeError::parse_error("expression statement is empty".to_string()))?;
     let expr = parse_stmt_path(path)?;
-    if questioned {
-        Ok(SExpr::Question(Box::new(expr)))
-    } else {
-        Ok(expr)
-    }
+    apply_stmt_postfix(expr, inner)
 }
 
 fn parse_stmt_block(pair: Pair<Rule>) -> Result<Vec<Stmt>, GraphemeError> {
@@ -3309,13 +3376,77 @@ fn parse_stmt_unary(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
 fn parse_stmt_postfix(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
     let mut inner = pair.into_inner();
     let atom = inner.next().unwrap();
-    let questioned = inner.any(|child| child.as_rule() == Rule::stmt_question);
     let expr = parse_stmt_atom(atom)?;
-    if questioned {
-        Ok(SExpr::Question(Box::new(expr)))
-    } else {
-        Ok(expr)
+    apply_stmt_postfix(expr, inner)
+}
+
+fn apply_stmt_postfix<'a>(
+    mut expr: SExpr,
+    ops: impl Iterator<Item = Pair<'a, Rule>>,
+) -> Result<SExpr, GraphemeError> {
+    for op in ops {
+        match op.as_rule() {
+            Rule::stmt_question => {
+                expr = SExpr::Question(Box::new(expr));
+            }
+            Rule::stmt_postfix_field => {
+                let field = op.into_inner().next().unwrap().as_str().to_string();
+                expr = SExpr::Field {
+                    base: Box::new(expr),
+                    field,
+                };
+            }
+            Rule::stmt_postfix_method => {
+                let mut mi = op.into_inner();
+                let method = mi.next().unwrap().as_str().to_string();
+                let args = match mi.next() {
+                    Some(args_pair) => parse_stmt_call_args(args_pair)?,
+                    None => Vec::new(),
+                };
+                if let SExpr::Name(mod_name) = &expr
+                    && !args.is_empty()
+                    && args.iter().all(|(n, _)| n.is_some())
+                {
+                    let named = args
+                        .into_iter()
+                        .map(|(n, e)| (n.unwrap(), e))
+                        .collect();
+                    expr = SExpr::Call {
+                        module: Some(mod_name.clone()),
+                        name: method,
+                        args: named,
+                    };
+                } else {
+                    expr = SExpr::MethodCall {
+                        receiver: Box::new(expr),
+                        method,
+                        args,
+                    };
+                }
+            }
+            _ => {}
+        }
     }
+    Ok(expr)
+}
+
+fn parse_stmt_call_args(pair: Pair<Rule>) -> Result<Vec<(Option<String>, SExpr)>, GraphemeError> {
+    let mut out = Vec::new();
+    for item in pair.into_inner() {
+        if item.as_rule() == Rule::stmt_arg_item {
+            let mut it = item.into_inner();
+            let first = it.next().unwrap();
+            if first.as_rule() == Rule::ident {
+                let name = first.as_str().to_string();
+                let value = parse_stmt_expr(it.next().unwrap())?;
+                out.push((Some(name), value));
+            } else {
+                let value = parse_stmt_expr(first)?;
+                out.push((None, value));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn parse_stmt_atom(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
@@ -3344,6 +3475,45 @@ fn parse_stmt_atom(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(SExpr::List(items))
         }
+        Rule::stmt_map_lit => {
+            let mut types = Vec::new();
+            let mut entries = Vec::new();
+            for child in pair.into_inner() {
+                match child.as_rule() {
+                    Rule::type_ref => types.push(parse_type_ref(child)?),
+                    Rule::stmt_map_entry => {
+                        let mut ei = child.into_inner();
+                        let k = parse_stmt_expr(ei.next().unwrap())?;
+                        let v = parse_stmt_expr(ei.next().unwrap())?;
+                        entries.push((k, v));
+                    }
+                    _ => {}
+                }
+            }
+            let (key_ty, val_ty) = if types.len() == 2 {
+                let mut it = types.into_iter();
+                (it.next(), it.next())
+            } else {
+                (None, None)
+            };
+            Ok(SExpr::Map {
+                key_ty,
+                val_ty,
+                entries,
+            })
+        }
+        Rule::stmt_set_lit => {
+            let mut elem_ty = None;
+            let mut items = Vec::new();
+            for child in pair.into_inner() {
+                match child.as_rule() {
+                    Rule::type_ref => elem_ty = Some(parse_type_ref(child)?),
+                    Rule::stmt_expr => items.push(parse_stmt_expr(child)?),
+                    _ => {}
+                }
+            }
+            Ok(SExpr::Set { elem_ty, items })
+        }
         Rule::stmt_object => Ok(SExpr::Object(parse_stmt_fields(pair)?)),
         Rule::stmt_path => parse_stmt_path(pair),
         other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
@@ -3351,55 +3521,34 @@ fn parse_stmt_atom(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
 }
 
 fn parse_stmt_path(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
-    let mut idents = Vec::new();
+    let mut name = None;
     let mut args = None;
     let mut fields = None;
     for child in pair.into_inner() {
         match child.as_rule() {
-            Rule::ident | Rule::qualified_ident => idents.push(child.as_str().to_string()),
+            Rule::ident | Rule::qualified_ident => name = Some(child.as_str().to_string()),
             Rule::stmt_args => args = Some(parse_stmt_fields(child)?),
             Rule::stmt_brace => fields = Some(parse_stmt_fields(child)?),
             _ => {}
         }
     }
-    if idents.is_empty() {
+    let Some(name) = name else {
         return Err(GraphemeError::parse_error("expression is missing a name"));
-    }
+    };
     if args.is_some() && fields.is_some() {
         return Err(GraphemeError::parse_error(
             "a call cannot also be a struct literal".to_string(),
         ));
     }
-    match (idents.len(), args, fields) {
-        (1, None, None) => Ok(SExpr::Name(idents.pop().unwrap())),
-        (1, Some(args), None) => Ok(SExpr::Call {
+    match (args, fields) {
+        (None, None) => Ok(SExpr::Name(name)),
+        (Some(args), None) => Ok(SExpr::Call {
             module: None,
-            name: idents.pop().unwrap(),
+            name,
             args,
         }),
-        (1, None, Some(fields)) => Ok(SExpr::Struct {
-            name: idents.pop().unwrap(),
-            fields,
-        }),
-        (2, Some(args), None) => Ok(SExpr::Call {
-            module: Some(idents[0].clone()),
-            name: idents[1].clone(),
-            args,
-        }),
-        (_, None, None) => {
-            let mut expr = SExpr::Name(idents[0].clone());
-            for field in idents.iter().skip(1) {
-                expr = SExpr::Field {
-                    base: Box::new(expr),
-                    field: field.clone(),
-                };
-            }
-            Ok(expr)
-        }
-        _ => Err(GraphemeError::parse_error(format!(
-            "cannot call or build '{}'",
-            idents.join(".")
-        ))),
+        (None, Some(fields)) => Ok(SExpr::Struct { name, fields }),
+        _ => unreachable!(),
     }
 }
 
@@ -3937,6 +4086,30 @@ fn parse_test_expr(pair: Pair<Rule>) -> Result<TestExpr, GraphemeError> {
                 fields,
             })
         }
+        Rule::test_postfix => {
+            let mut inner = pair.into_inner();
+            let mut acc = parse_test_expr(inner.next().unwrap())?;
+            for call in inner {
+                if call.as_rule() == Rule::test_method_call {
+                    let mut ci = call.into_inner();
+                    let method = ci.next().unwrap().as_str().to_string();
+                    let args = match ci.next() {
+                        Some(args_pair) => args_pair
+                            .into_inner()
+                            .filter(|p| p.as_rule() == Rule::test_expr)
+                            .map(parse_test_expr)
+                            .collect::<Result<Vec<_>, _>>()?,
+                        None => Vec::new(),
+                    };
+                    acc = TestExpr::MethodCall {
+                        receiver: Box::new(acc),
+                        method,
+                        args,
+                    };
+                }
+            }
+            Ok(acc)
+        }
         Rule::test_paren => parse_test_expr(pair.into_inner().next().unwrap()),
         Rule::test_list => {
             let mut out = Vec::new();
@@ -3946,6 +4119,27 @@ fn parse_test_expr(pair: Pair<Rule>) -> Result<TestExpr, GraphemeError> {
                 }
             }
             Ok(TestExpr::List(out))
+        }
+        Rule::test_map_lit => {
+            let mut entries = Vec::new();
+            for child in pair.into_inner() {
+                if child.as_rule() == Rule::test_map_entry {
+                    let mut ei = child.into_inner();
+                    let k = parse_test_expr(ei.next().unwrap())?;
+                    let v = parse_test_expr(ei.next().unwrap())?;
+                    entries.push((k, v));
+                }
+            }
+            Ok(TestExpr::Map(entries))
+        }
+        Rule::test_set_lit => {
+            let mut items = Vec::new();
+            for child in pair.into_inner() {
+                if child.as_rule() == Rule::test_expr {
+                    items.push(parse_test_expr(child)?);
+                }
+            }
+            Ok(TestExpr::Set(items))
         }
         Rule::test_object => Ok(TestExpr::Object(parse_test_object_fields(pair)?)),
         _ => Ok(TestExpr::Value(parse_value_expr(pair)?)),

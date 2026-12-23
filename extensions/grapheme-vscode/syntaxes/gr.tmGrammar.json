@@ -202,7 +202,7 @@
       "patterns": [
         {
           "name": "support.type.builtin.gr",
-          "match": "\\b(String|Float|Int|Bool|None|Object|List|Any|Json|JsonValue|Void)\\b"
+          "match": "\\b(String|Float|Int|Bool|None|Map|Set|Object|List|Any|Json|JsonValue|Void)\\b"
         },
         {
           "name": "entity.name.type.namespaced.gr",
