@@ -53,6 +53,17 @@
               "match": "\\\\."
             }
           ]
+        },
+        {
+          "name": "string.quoted.single.char.gr",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.gr",
+              "match": "\\\\(?:u\\{[0-9A-Fa-f]{1,6}\\}|.)"
+            }
+          ]
         }
       ]
     },
@@ -202,7 +213,7 @@
       "patterns": [
         {
           "name": "support.type.builtin.gr",
-          "match": "\\b(String|Float|Int|Bool|None|Object|List|Any|Json|JsonValue|Void)\\b"
+          "match": "\\b(String|Float|Int|Bool|Char|Bytes|None|Map|Set|Object|List|Any|Json|JsonValue|Void)\\b"
         },
         {
           "name": "entity.name.type.namespaced.gr",

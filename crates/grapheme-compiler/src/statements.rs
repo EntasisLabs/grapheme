@@ -115,6 +115,21 @@ impl<'a> Check<'a> {
         match type_ref {
             TypeRef::Scalar(_) => Ok(()),
             TypeRef::List(inner) | TypeRef::Optional(inner) => self.known_type(inner),
+            TypeRef::Map(k, v) => {
+                self.known_type(k)?;
+                self.known_type(v)?;
+                crate::types::validate_type_ref_keyability(type_ref, &|name| {
+                    self.enums.contains_key(name)
+                })
+                .map_err(GraphemeError::type_error)
+            }
+            TypeRef::Set(elem) => {
+                self.known_type(elem)?;
+                crate::types::validate_type_ref_keyability(type_ref, &|name| {
+                    self.enums.contains_key(name)
+                })
+                .map_err(GraphemeError::type_error)
+            }
             TypeRef::Named(name) => {
                 if self.errors.contains_key(name)
                     || self.enums.contains_key(name)
@@ -305,9 +320,14 @@ impl FnCheck<'_> {
             } => {
                 let _guard = SpanGuard::for_pos(*span);
                 self.shadow(name)?;
-                let mut got = self.eval(expr, Use::Bind)?;
-                if let Some(annotation) = ty {
+                let expected = if let Some(annotation) = ty {
                     self.cx.known_type(annotation)?;
+                    Some(Type::from_type_ref(annotation))
+                } else {
+                    None
+                };
+                let mut got = self.eval_expected(expr, Use::Bind, expected.as_ref())?;
+                if let Some(annotation) = ty {
                     got.success = narrow(&got.success, annotation)?;
                 }
                 self.locals.push(Local {
@@ -342,7 +362,8 @@ impl FnCheck<'_> {
             Stmt::Return { expr, span } => {
                 let _guard = SpanGuard::for_pos(*span);
                 if let Some(expr) = expr {
-                    let ty = self.eval(expr, Use::Value)?;
+                    let expected = self.def.output_type.as_ref().map(Type::from_type_ref);
+                    let ty = self.eval_expected(expr, Use::Value, expected.as_ref())?;
                     self.expect_output(&ty)?;
                 }
             }
@@ -687,6 +708,17 @@ impl FnCheck<'_> {
             SExpr::Value(value) => self.eval_value(value),
             SExpr::Name(name) => self.lookup(name, None),
             SExpr::Field { base, field } => {
+                if let SExpr::Name(enum_name) = base.as_ref()
+                    && self.lookup_raw(enum_name).is_none()
+                    && let Some(members) = self.cx.enums.get(enum_name)
+                {
+                    if members.contains(field) {
+                        return Ok(Ty::named(enum_name));
+                    }
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unknown_variant]: enum '{enum_name}' has no variant '{field}'"
+                    )));
+                }
                 let ty = self.eval(base, Use::Value)?;
                 self.field_type(&ty, field)
             }
@@ -718,6 +750,17 @@ impl FnCheck<'_> {
                     element.unwrap_or(Type::Any),
                 ))))
             }
+            SExpr::Map {
+                key_ty,
+                val_ty,
+                entries,
+            } => self.eval_map(key_ty.as_ref(), val_ty.as_ref(), entries, None),
+            SExpr::Set { elem_ty, items } => self.eval_set(elem_ty.as_ref(), items, None),
+            SExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => self.eval_method_call(receiver, method, args),
             SExpr::Object(fields) => {
                 for (_, value) in fields {
                     self.eval(value, Use::Value)?;
@@ -792,6 +835,13 @@ impl FnCheck<'_> {
         args: &[(String, SExpr)],
     ) -> Result<Ty, GraphemeError> {
         match module {
+            Some(ns @ ("char" | "bytes" | "str")) => {
+                let wrapped: Vec<(Option<String>, SExpr)> = args
+                    .iter()
+                    .map(|(k, v)| (Some(k.clone()), v.clone()))
+                    .collect();
+                self.eval_builtin_namespace(ns, name, &wrapped)
+            }
             Some("core") => {
                 for (_, arg) in args {
                     self.eval(arg, Use::Value)?;
@@ -842,8 +892,8 @@ impl FnCheck<'_> {
                     "error[unknown_arg]: '{name}' has no parameter '{arg_name}'"
                 )));
             };
-            let ty = self.eval(expr, Use::Value)?;
             let expected = Type::from_type_ref(&param.type_ref);
+            let ty = self.eval_expected(expr, Use::Value, Some(&expected))?;
             if !is_assignable(&ty.success, &expected) {
                 return Err(GraphemeError::type_error(format!(
                     "error[type_mismatch]: '{name}' parameter '{arg_name}' is {}, found {}",
@@ -921,12 +971,33 @@ impl FnCheck<'_> {
         use_: Use,
         expected: Option<&Type>,
     ) -> Result<Ty, GraphemeError> {
-        let enum_target = expected.and_then(|ty| match ty {
+        let unwrapped_expected = expected.map(|ty| match ty {
+            Type::Optional(inner) => inner.as_ref(),
+            other => other,
+        });
+        match (expr, unwrapped_expected) {
+            (
+                SExpr::Map {
+                    key_ty,
+                    val_ty,
+                    entries,
+                },
+                Some(Type::Map(ek, ev)),
+            ) => {
+                return self.eval_map(
+                    key_ty.as_ref(),
+                    val_ty.as_ref(),
+                    entries,
+                    Some((ek.as_ref(), ev.as_ref())),
+                );
+            }
+            (SExpr::Set { elem_ty, items }, Some(Type::Set(ee))) => {
+                return self.eval_set(elem_ty.as_ref(), items, Some(ee.as_ref()));
+            }
+            _ => {}
+        }
+        let enum_target = unwrapped_expected.and_then(|ty| match ty {
             Type::Named(name) => Some(name),
-            Type::Optional(inner) => match inner.as_ref() {
-                Type::Named(name) => Some(name),
-                _ => None,
-            },
             _ => None,
         });
         if let (SExpr::Name(name), Some(enum_name)) = (expr, enum_target)
@@ -940,6 +1011,623 @@ impl FnCheck<'_> {
             return Ok(Ty::plain(Type::Named(enum_name.clone())));
         }
         self.eval(expr, use_)
+    }
+
+    fn eval_map(
+        &mut self,
+        key_ty_ref: Option<&TypeRef>,
+        val_ty_ref: Option<&TypeRef>,
+        entries: &[(SExpr, SExpr)],
+        expected: Option<(&Type, &Type)>,
+    ) -> Result<Ty, GraphemeError> {
+        let declared_k = if let Some(kr) = key_ty_ref {
+            self.cx.known_type(kr)?;
+            Some(Type::from_type_ref(kr))
+        } else {
+            expected.map(|(k, _)| k.clone())
+        };
+        let declared_v = if let Some(vr) = val_ty_ref {
+            self.cx.known_type(vr)?;
+            Some(Type::from_type_ref(vr))
+        } else {
+            expected.map(|(_, v)| v.clone())
+        };
+
+        let mut inferred_k = declared_k.clone();
+        let mut inferred_v = declared_v.clone();
+
+        for (k_expr, v_expr) in entries {
+            let kt = self.eval_expected(k_expr, Use::Value, declared_k.as_ref())?;
+            let vt = self.eval_expected(v_expr, Use::Value, declared_v.as_ref())?;
+            if let Some(ref dk) = declared_k {
+                if !is_assignable(&kt.success, dk) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: Map key expects {dk}, found {}",
+                        kt.render()
+                    )));
+                }
+            } else {
+                inferred_k = Some(match inferred_k {
+                    None => kt.success,
+                    Some(current) => unify_collection_elem(&current, &kt.success, "Map key")?,
+                });
+            }
+            if let Some(ref dv) = declared_v {
+                if !is_assignable(&vt.success, dv) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: Map value expects {dv}, found {}",
+                        vt.render()
+                    )));
+                }
+            } else {
+                inferred_v = Some(match inferred_v {
+                    None => vt.success,
+                    Some(current) => unify_collection_elem(&current, &vt.success, "Map value")?,
+                });
+            }
+        }
+
+        let (Some(k_ty), Some(v_ty)) = (inferred_k, inferred_v) else {
+            return Err(GraphemeError::type_error(
+                "error[type_annotation_required]: empty Map literal requires type parameters (e.g. Map<String, Int> {}) or a type annotation"
+                    .to_string(),
+            ));
+        };
+
+        let map_ty = Type::Map(Box::new(k_ty), Box::new(v_ty));
+        crate::types::validate_keyability(&map_ty, &|name| self.cx.enums.contains_key(name))
+            .map_err(GraphemeError::type_error)?;
+        Ok(Ty::plain(map_ty))
+    }
+
+    fn eval_set(
+        &mut self,
+        elem_ty_ref: Option<&TypeRef>,
+        items: &[SExpr],
+        expected: Option<&Type>,
+    ) -> Result<Ty, GraphemeError> {
+        let declared_e = if let Some(er) = elem_ty_ref {
+            self.cx.known_type(er)?;
+            Some(Type::from_type_ref(er))
+        } else {
+            expected.cloned()
+        };
+
+        let mut inferred_e = declared_e.clone();
+        for item in items {
+            let it = self.eval_expected(item, Use::Value, declared_e.as_ref())?;
+            if let Some(ref de) = declared_e {
+                if !is_assignable(&it.success, de) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: Set element expects {de}, found {}",
+                        it.render()
+                    )));
+                }
+            } else {
+                inferred_e = Some(match inferred_e {
+                    None => it.success,
+                    Some(current) => unify_collection_elem(&current, &it.success, "Set element")?,
+                });
+            }
+        }
+
+        let Some(elem_ty) = inferred_e else {
+            return Err(GraphemeError::type_error(
+                "error[type_annotation_required]: empty Set literal requires a type parameter (e.g. Set<String> []) or a type annotation"
+                    .to_string(),
+            ));
+        };
+
+        let set_ty = Type::Set(Box::new(elem_ty));
+        crate::types::validate_keyability(&set_ty, &|name| self.cx.enums.contains_key(name))
+            .map_err(GraphemeError::type_error)?;
+        Ok(Ty::plain(set_ty))
+    }
+
+    fn eval_method_call(
+        &mut self,
+        receiver: &SExpr,
+        method: &str,
+        args: &[(Option<String>, SExpr)],
+    ) -> Result<Ty, GraphemeError> {
+        // Pure builtin namespaces (`char.*`, `bytes.*`, `str.*`) when not shadowed by a local/param/field.
+        if let SExpr::Name(mod_name) = receiver
+            && self.lookup_raw(mod_name).is_none()
+            && matches!(mod_name.as_str(), "char" | "bytes" | "str")
+        {
+            return self.eval_builtin_namespace(mod_name, method, args);
+        }
+
+        // Backward compatibility: `module.op(arg: val)` when `module` is not a local/param/field.
+        if let SExpr::Name(mod_name) = receiver
+            && self.lookup_raw(mod_name).is_none()
+        {
+            let mut named_args = Vec::with_capacity(args.len());
+            for (name, expr) in args {
+                let Some(name) = name else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unresolved_name]: '{mod_name}' is not in scope (module calls require named arguments)"
+                    )));
+                };
+                named_args.push((name.clone(), expr.clone()));
+            }
+            return self.eval_call(Some(mod_name), method, &named_args);
+        }
+
+        let recv = self.eval(receiver, Use::Value)?;
+        if let Type::Optional(_) = &recv.success {
+            return Err(GraphemeError::type_error(format!(
+                "error[optional_access]: cannot call '.{method}(...)' on optional type {}; narrow with 'is None' or coalesce with '??' first",
+                recv.render()
+            )));
+        }
+
+        let arg_exprs: Vec<&SExpr> = args.iter().map(|(_, e)| e).collect();
+        let check_arity = |expected: usize| -> Result<(), GraphemeError> {
+            if arg_exprs.len() != expected {
+                return Err(GraphemeError::type_error(format!(
+                    "error[wrong_arity]: method '{method}' expects {expected} argument(s), found {}",
+                    arg_exprs.len()
+                )));
+            }
+            Ok(())
+        };
+
+        match &recv.success {
+            Type::Map(k, v) => match method {
+                "get" => {
+                    check_arity(1)?;
+                    let kt = self.eval_expected(arg_exprs[0], Use::Value, Some(k))?;
+                    if !is_assignable(&kt.success, k) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Map.get expects key of type {k}, found {}",
+                            kt.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional((**v).clone())))
+                }
+                "has" => {
+                    check_arity(1)?;
+                    let kt = self.eval_expected(arg_exprs[0], Use::Value, Some(k))?;
+                    if !is_assignable(&kt.success, k) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Map.has expects key of type {k}, found {}",
+                            kt.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Bool))
+                }
+                "set" => {
+                    check_arity(2)?;
+                    let kt = self.eval_expected(arg_exprs[0], Use::Value, Some(k))?;
+                    if !is_assignable(&kt.success, k) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Map.set expects key of type {k}, found {}",
+                            kt.render()
+                        )));
+                    }
+                    let vt = self.eval_expected(arg_exprs[1], Use::Value, Some(v))?;
+                    if !is_assignable(&vt.success, v) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Map.set expects value of type {v}, found {}",
+                            vt.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Map(k.clone(), v.clone())))
+                }
+                "remove" => {
+                    check_arity(1)?;
+                    let kt = self.eval_expected(arg_exprs[0], Use::Value, Some(k))?;
+                    if !is_assignable(&kt.success, k) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Map.remove expects key of type {k}, found {}",
+                            kt.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Map(k.clone(), v.clone())))
+                }
+                "keys" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::List(k.clone())))
+                }
+                "values" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::List(v.clone())))
+                }
+                "len" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "is_empty" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Bool))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            Type::Set(elem) => match method {
+                "has" => {
+                    check_arity(1)?;
+                    let et = self.eval_expected(arg_exprs[0], Use::Value, Some(elem))?;
+                    if !is_assignable(&et.success, elem) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Set.has expects element of type {elem}, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Bool))
+                }
+                "insert" | "remove" => {
+                    check_arity(1)?;
+                    let et = self.eval_expected(arg_exprs[0], Use::Value, Some(elem))?;
+                    if !is_assignable(&et.success, elem) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Set.{method} expects element of type {elem}, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Set(elem.clone())))
+                }
+                "union" | "intersect" | "diff" => {
+                    check_arity(1)?;
+                    let expected_other = Type::Set(elem.clone());
+                    let ot = self.eval_expected(arg_exprs[0], Use::Value, Some(&expected_other))?;
+                    if !is_assignable(&ot.success, &expected_other) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Set.{method} expects {expected_other}, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(expected_other))
+                }
+                "len" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "is_empty" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Bool))
+                }
+                "to_list" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::List(elem.clone())))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            Type::List(elem) => match method {
+                "get" => {
+                    check_arity(1)?;
+                    let it = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&it.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: List.get expects Int index, found {}",
+                            it.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional((**elem).clone())))
+                }
+                "first" | "last" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::optional((**elem).clone())))
+                }
+                "push" => {
+                    check_arity(1)?;
+                    let et = self.eval_expected(arg_exprs[0], Use::Value, Some(elem))?;
+                    if !is_assignable(&et.success, elem) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: List.push expects element of type {elem}, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::List(elem.clone())))
+                }
+                "set" => {
+                    check_arity(2)?;
+                    let it = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&it.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: List.set expects Int index, found {}",
+                            it.render()
+                        )));
+                    }
+                    let et = self.eval_expected(arg_exprs[1], Use::Value, Some(elem))?;
+                    if !is_assignable(&et.success, elem) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: List.set expects element of type {elem}, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::List(elem.clone())))
+                }
+                "len" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "is_empty" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Bool))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            Type::Char => match method {
+                "to_int" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Bool))
+                }
+                "to_string" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::String))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            Type::Bytes => match method {
+                "len" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "is_empty" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Bool))
+                }
+                "to_utf8" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::optional(Type::String)))
+                }
+                "get" => {
+                    check_arity(1)?;
+                    let it = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&it.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Bytes.get expects Int index, found {}",
+                            it.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Int)))
+                }
+                "slice" => {
+                    check_arity(2)?;
+                    let st = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&st.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Bytes.slice expects Int start, found {}",
+                            st.render()
+                        )));
+                    }
+                    let et = self.eval(arg_exprs[1], Use::Value)?;
+                    if !is_assignable(&et.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Bytes.slice expects Int end, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Bytes))
+                }
+                "concat" => {
+                    check_arity(1)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Bytes) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: Bytes.concat expects Bytes, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Bytes))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            Type::String => match method {
+                "len_bytes" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::Int))
+                }
+                "byte_at" => {
+                    check_arity(1)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.byte_at expects Int offset, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Int)))
+                }
+                "char_at_byte" => {
+                    check_arity(1)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.char_at_byte expects Int offset, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Char)))
+                }
+                "next_char_offset" => {
+                    check_arity(1)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.next_char_offset expects Int offset, found {}",
+                            ot.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::Int)))
+                }
+                "slice_bytes" => {
+                    check_arity(2)?;
+                    let st = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&st.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.slice_bytes expects Int start, found {}",
+                            st.render()
+                        )));
+                    }
+                    let et = self.eval(arg_exprs[1], Use::Value)?;
+                    if !is_assignable(&et.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.slice_bytes expects Int end, found {}",
+                            et.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(Type::String)))
+                }
+                "starts_with_at" => {
+                    check_arity(2)?;
+                    let ot = self.eval(arg_exprs[0], Use::Value)?;
+                    if !is_assignable(&ot.success, &Type::Int) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.starts_with_at expects Int offset, found {}",
+                            ot.render()
+                        )));
+                    }
+                    let pt = self.eval(arg_exprs[1], Use::Value)?;
+                    if !is_assignable(&pt.success, &Type::String) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: String.starts_with_at expects String prefix, found {}",
+                            pt.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::Bool))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            Type::Any | Type::Json => {
+                for expr in arg_exprs {
+                    self.eval(expr, Use::Value)?;
+                }
+                Ok(Ty::any())
+            }
+            _ => Err(GraphemeError::type_error(format!(
+                "error[unknown_method]: type '{}' has no method '{method}'",
+                recv.render()
+            ))),
+        }
+    }
+
+    fn eval_builtin_namespace(
+        &mut self,
+        ns: &str,
+        method: &str,
+        args: &[(Option<String>, SExpr)],
+    ) -> Result<Ty, GraphemeError> {
+        let param_spec: (&[(&str, Type)], Type) = match (ns, method) {
+            ("char", "to_int") => (&[("c", Type::Char)], Type::Int),
+            ("char", "from_int") => (&[("n", Type::Int)], Type::optional(Type::Char)),
+            (
+                "char",
+                "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace",
+            ) => (&[("c", Type::Char)], Type::Bool),
+            ("char", "to_string") => (&[("c", Type::Char)], Type::String),
+            ("bytes", "empty") => (&[], Type::Bytes),
+            ("bytes", "from_utf8") => (&[("s", Type::String)], Type::Bytes),
+            ("bytes", "to_utf8") => (&[("b", Type::Bytes)], Type::optional(Type::String)),
+            ("bytes", "from_list") => (
+                &[("xs", Type::List(Box::new(Type::Int)))],
+                Type::optional(Type::Bytes),
+            ),
+            ("bytes", "len") => (&[("b", Type::Bytes)], Type::Int),
+            ("bytes", "is_empty") => (&[("b", Type::Bytes)], Type::Bool),
+            ("bytes", "get") => (&[("b", Type::Bytes), ("index", Type::Int)], Type::optional(Type::Int)),
+            ("bytes", "slice") => (
+                &[("b", Type::Bytes), ("start", Type::Int), ("end", Type::Int)],
+                Type::Bytes,
+            ),
+            ("bytes", "concat") => (&[("a", Type::Bytes), ("b", Type::Bytes)], Type::Bytes),
+            ("str", "len_bytes") => (&[("s", Type::String)], Type::Int),
+            ("str", "byte_at") => (
+                &[("s", Type::String), ("offset", Type::Int)],
+                Type::optional(Type::Int),
+            ),
+            ("str", "char_at_byte") => (
+                &[("s", Type::String), ("offset", Type::Int)],
+                Type::optional(Type::Char),
+            ),
+            ("str", "next_char_offset") => (
+                &[("s", Type::String), ("offset", Type::Int)],
+                Type::optional(Type::Int),
+            ),
+            ("str", "slice_bytes") => (
+                &[("s", Type::String), ("start", Type::Int), ("end", Type::Int)],
+                Type::optional(Type::String),
+            ),
+            ("str", "starts_with_at") => (
+                &[("s", Type::String), ("offset", Type::Int), ("prefix", Type::String)],
+                Type::Bool,
+            ),
+            _ => {
+                return Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: '{ns}' has no operation '{method}'"
+                )));
+            }
+        };
+
+        let (expected_params, ret_ty) = param_spec;
+        if args.len() != expected_params.len() {
+            return Err(GraphemeError::type_error(format!(
+                "error[wrong_arity]: '{ns}.{method}' expects {} argument(s), found {}",
+                expected_params.len(),
+                args.len()
+            )));
+        }
+
+        let all_named = !args.is_empty() && args.iter().all(|(name, _)| name.is_some());
+        if all_named {
+            let mut seen = HashSet::new();
+            for (name_opt, expr) in args {
+                let arg_name = name_opt.as_deref().unwrap();
+                if !seen.insert(arg_name.to_string()) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[duplicate_arg]: '{ns}.{method}' parameter '{arg_name}' passed more than once"
+                    )));
+                }
+                let Some((_, expected_ty)) = expected_params.iter().find(|(p, _)| *p == arg_name)
+                else {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[unknown_arg]: '{ns}.{method}' has no parameter '{arg_name}'"
+                    )));
+                };
+                let got = self.eval_expected(expr, Use::Value, Some(expected_ty))?;
+                if !is_assignable(&got.success, expected_ty) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: '{ns}.{method}' parameter '{arg_name}' expects {expected_ty}, found {}",
+                        got.render()
+                    )));
+                }
+            }
+        } else {
+            for ((param_name, expected_ty), (_, expr)) in expected_params.iter().zip(args.iter()) {
+                let got = self.eval_expected(expr, Use::Value, Some(expected_ty))?;
+                if !is_assignable(&got.success, expected_ty) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: '{ns}.{method}' parameter '{param_name}' expects {expected_ty}, found {}",
+                        got.render()
+                    )));
+                }
+            }
+        }
+
+        Ok(Ty::plain(ret_ty))
     }
 
     fn field_type(&self, ty: &Ty, field: &str) -> Result<Ty, GraphemeError> {
@@ -993,10 +1681,13 @@ impl FnCheck<'_> {
             Value::Float(_) => Ok(Ty::plain(Type::Float)),
             Value::Bool(_) => Ok(Ty::plain(Type::Bool)),
             Value::String(_) => Ok(Ty::plain(Type::String)),
+            Value::Char(_) => Ok(Ty::plain(Type::Char)),
             Value::None => Ok(Ty::plain(Type::None)),
             Value::Variable(path) => self.tag(path),
             Value::Symbol(name) => self.lookup(name, None),
             Value::List(_)
+            | Value::Map { .. }
+            | Value::Set { .. }
             | Value::Object(_)
             | Value::Expr(_)
             | Value::Path(_)
@@ -1324,3 +2015,18 @@ fn builtins() -> HashMap<String, Vec<Field>> {
         ),
     ])
 }
+
+fn unify_collection_elem(current: &Type, next: &Type, label: &str) -> Result<Type, GraphemeError> {
+    if current == next {
+        return Ok(current.clone());
+    }
+    match (current, next) {
+        (Type::None, other) | (other, Type::None) => Ok(Type::optional(other.clone())),
+        _ if is_assignable(next, current) => Ok(current.clone()),
+        _ if is_assignable(current, next) => Ok(next.clone()),
+        _ => Err(GraphemeError::type_error(format!(
+            "error[type_mismatch]: {label} expects {current}, found {next}"
+        ))),
+    }
+}
+

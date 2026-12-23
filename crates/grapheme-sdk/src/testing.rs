@@ -979,6 +979,38 @@ impl TestCtx<'_> {
                 }
                 Ok(JsonValue::Array(out))
             }
+            TestExpr::Map(entries) => {
+                let mut pairs = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    pairs.push((self.eval_expr(k)?, self.eval_expr(v)?));
+                }
+                Ok(build_test_map(pairs))
+            }
+            TestExpr::Set(items) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(self.eval_expr(item)?);
+                }
+                Ok(build_test_set(vals))
+            }
+            TestExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(self.eval_expr(a)?);
+                }
+                if let TestExpr::Value(Value::Symbol(ns)) = receiver.as_ref()
+                    && self.lookup_name(ns).is_none()
+                    && matches!(ns.as_str(), "char" | "bytes" | "str")
+                {
+                    return eval_test_builtin(ns, method, &arg_vals);
+                }
+                let recv = self.eval_expr(receiver)?;
+                eval_test_method(&recv, method, &arg_vals)
+            }
             TestExpr::Unary { op, expr } => {
                 let v = self.eval_expr(expr)?;
                 eval_unary_json(*op, &v)
@@ -1060,6 +1092,7 @@ impl TestCtx<'_> {
             Value::Int(i) => Ok(JsonValue::from(*i)),
             Value::Float(f) => Ok(JsonValue::from(*f)),
             Value::String(s) => Ok(JsonValue::String(s.clone())),
+            Value::Char(c) => Ok(JsonValue::String(c.to_string())),
             Value::Variable(name) => self
                 .lookup_path(name)
                 .ok_or_else(|| format!("undefined variable '${name}' in test")),
@@ -1075,6 +1108,20 @@ impl TestCtx<'_> {
                     out.push(self.eval_value(item)?);
                 }
                 Ok(JsonValue::Array(out))
+            }
+            Value::Map { entries, .. } => {
+                let mut pairs = Vec::with_capacity(entries.len());
+                for (k, v) in entries {
+                    pairs.push((self.eval_value(k)?, self.eval_value(v)?));
+                }
+                Ok(build_test_map(pairs))
+            }
+            Value::Set { items, .. } => {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(self.eval_value(item)?);
+                }
+                Ok(build_test_set(vals))
             }
             Value::Object(fields) => {
                 let mut map = Map::new();
@@ -1099,6 +1146,24 @@ impl TestCtx<'_> {
                     } else {
                         self.eval_value(e)
                     }
+                }
+                ValueExpr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                } => {
+                    let mut arg_vals = Vec::with_capacity(args.len());
+                    for a in args {
+                        arg_vals.push(self.eval_value(a)?);
+                    }
+                    if let Value::Symbol(ns) = receiver.as_ref()
+                        && self.lookup_name(ns).is_none()
+                        && matches!(ns.as_str(), "char" | "bytes" | "str")
+                    {
+                        return eval_test_builtin(ns, method, &arg_vals);
+                    }
+                    let recv = self.eval_value(receiver)?;
+                    eval_test_method(&recv, method, &arg_vals)
                 }
             },
             Value::Length(_) => Err("style length is not a runtime test value".to_string()),
@@ -1294,6 +1359,16 @@ fn eval_sexpr(
             .cloned()
             .unwrap_or_else(|| JsonValue::String(name.clone()))),
         SExpr::Field { base, field } => {
+            if let SExpr::Name(enum_name) = base.as_ref()
+                && !env.contains_key(enum_name)
+                && compilation
+                    .hir
+                    .enum_defs
+                    .iter()
+                    .any(|e| e.name == *enum_name && e.members.iter().any(|v| v == field))
+            {
+                return Ok(JsonValue::String(field.clone()));
+            }
             let bv = eval_sexpr(base, env, compilation, host)?;
             Ok(bv.get(field).cloned().unwrap_or(JsonValue::Null))
         }
@@ -1310,6 +1385,79 @@ fn eval_sexpr(
                 out.push(eval_sexpr(item, env, compilation, host)?);
             }
             Ok(JsonValue::Array(out))
+        }
+        SExpr::Map { entries, .. } => {
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                pairs.push((
+                    eval_sexpr(k, env, compilation, host)?,
+                    eval_sexpr(v, env, compilation, host)?,
+                ));
+            }
+            Ok(build_test_map(pairs))
+        }
+        SExpr::Set { items, .. } => {
+            let mut vals = Vec::with_capacity(items.len());
+            for item in items {
+                vals.push(eval_sexpr(item, env, compilation, host)?);
+            }
+            Ok(build_test_set(vals))
+        }
+        SExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            if let SExpr::Name(mod_name) = receiver.as_ref()
+                && !env.contains_key(mod_name)
+                && matches!(mod_name.as_str(), "char" | "bytes" | "str")
+            {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for (name_opt, e) in args {
+                    evaluated.push((name_opt.clone(), eval_sexpr(e, env, compilation, host)?));
+                }
+                let ordered = order_builtin_args(mod_name, method, &evaluated);
+                return eval_test_builtin(mod_name, method, &ordered).map_err(|m| StmtFlow::Fail {
+                    error_type: None,
+                    message: m,
+                });
+            }
+            if let SExpr::Name(mod_name) = receiver.as_ref()
+                && !env.contains_key(mod_name)
+                && args.iter().all(|(n, _)| n.is_some())
+            {
+                let mut arg_map = Map::new();
+                for (k, e) in args {
+                    arg_map.insert(
+                        k.clone().unwrap_or_default(),
+                        eval_sexpr(e, env, compilation, host)?,
+                    );
+                }
+                let cap = format!("{mod_name}.{method}");
+                let call = CapabilityCall {
+                    module: Some(mod_name.clone()),
+                    op: method.clone(),
+                    capability: cap,
+                    arg_count: arg_map.len() as u16,
+                    args: JsonValue::Object(arg_map),
+                    step_index: 0,
+                };
+                return host.call(&call).map_err(|e| match e {
+                    HostCallError::Retryable(msg) | HostCallError::Fatal(msg) => StmtFlow::Fail {
+                        error_type: None,
+                        message: msg,
+                    },
+                });
+            }
+            let recv = eval_sexpr(receiver, env, compilation, host)?;
+            let mut arg_vals = Vec::with_capacity(args.len());
+            for (_, e) in args {
+                arg_vals.push(eval_sexpr(e, env, compilation, host)?);
+            }
+            eval_test_method(&recv, method, &arg_vals).map_err(|m| StmtFlow::Fail {
+                error_type: None,
+                message: m,
+            })
         }
         SExpr::Unary(op, inner) => {
             let v = eval_sexpr(inner, env, compilation, host)?;
@@ -1352,6 +1500,19 @@ fn eval_sexpr(
         }
         SExpr::Question(inner) => eval_sexpr(inner, env, compilation, host),
         SExpr::Call { module, name, args } => {
+            if let Some(m) = module
+                && matches!(m.as_str(), "char" | "bytes" | "str")
+            {
+                let mut evaluated = Vec::with_capacity(args.len());
+                for (k, e) in args {
+                    evaluated.push((Some(k.clone()), eval_sexpr(e, env, compilation, host)?));
+                }
+                let ordered = order_builtin_args(m, name, &evaluated);
+                return eval_test_builtin(m, name, &ordered).map_err(|msg| StmtFlow::Fail {
+                    error_type: None,
+                    message: msg,
+                });
+            }
             let mut arg_map = Map::new();
             for (k, e) in args {
                 arg_map.insert(k.clone(), eval_sexpr(e, env, compilation, host)?);
@@ -1438,6 +1599,7 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
         Value::Int(i) => Ok(JsonValue::from(*i)),
         Value::Float(f) => Ok(JsonValue::from(*f)),
         Value::String(s) => Ok(JsonValue::String(s.clone())),
+        Value::Char(c) => Ok(JsonValue::String(c.to_string())),
         Value::Variable(v) => env
             .get(v)
             .cloned()
@@ -1464,6 +1626,20 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
                 out.push(eval_plain_value(item, env)?);
             }
             Ok(JsonValue::Array(out))
+        }
+        Value::Map { entries, .. } => {
+            let mut pairs = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                pairs.push((eval_plain_value(k, env)?, eval_plain_value(v, env)?));
+            }
+            Ok(build_test_map(pairs))
+        }
+        Value::Set { items, .. } => {
+            let mut vals = Vec::with_capacity(items.len());
+            for item in items {
+                vals.push(eval_plain_value(item, env)?);
+            }
+            Ok(build_test_set(vals))
         }
         Value::Object(fields) => {
             let mut map = Map::new();
@@ -1498,9 +1674,239 @@ fn eval_plain_value(val: &Value, env: &HashMap<String, JsonValue>) -> Result<Jso
                     eval_plain_value(e, env)
                 }
             }
+            ValueExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(eval_plain_value(a, env)?);
+                }
+                if let Value::Symbol(ns) = receiver.as_ref()
+                    && !env.contains_key(ns)
+                    && matches!(ns.as_str(), "char" | "bytes" | "str")
+                {
+                    return eval_test_builtin(ns, method, &arg_vals);
+                }
+                let recv = eval_plain_value(receiver, env)?;
+                eval_test_method(&recv, method, &arg_vals)
+            }
         },
         Value::Length(_) => Err("style length cannot be evaluated at runtime".to_string()),
     }
+}
+
+fn order_builtin_args(
+    ns: &str,
+    method: &str,
+    args: &[(Option<String>, JsonValue)],
+) -> Vec<JsonValue> {
+    let all_named = !args.is_empty() && args.iter().all(|(n, _)| n.is_some());
+    if !all_named {
+        return args.iter().map(|(_, v)| v.clone()).collect();
+    }
+    let names: &[&str] = match (ns, method) {
+        ("char", "from_int") => &["n"],
+        ("char", _) => &["c"],
+        ("bytes", "empty") => &[],
+        ("bytes", "from_utf8") => &["s"],
+        ("bytes", "from_list") => &["xs"],
+        ("bytes", "get") => &["b", "index"],
+        ("bytes", "slice") => &["b", "start", "end"],
+        ("bytes", "concat") => &["a", "b"],
+        ("bytes", _) => &["b"],
+        ("str", "len_bytes") => &["s"],
+        ("str", "byte_at" | "char_at_byte" | "next_char_offset") => &["s", "offset"],
+        ("str", "slice_bytes") => &["s", "start", "end"],
+        ("str", "starts_with_at") => &["s", "offset", "prefix"],
+        _ => return args.iter().map(|(_, v)| v.clone()).collect(),
+    };
+    names
+        .iter()
+        .filter_map(|param| {
+            args.iter()
+                .find(|(n, _)| n.as_deref() == Some(*param))
+                .map(|(_, v)| v.clone())
+        })
+        .collect()
+}
+
+fn eval_test_builtin(ns: &str, method: &str, args: &[JsonValue]) -> Result<JsonValue, String> {
+    let op = format!("{ns}.{method}");
+    let Some(out) = grapheme_artifact::expr::eval_builtin_op(&op, args) else {
+        return Err(format!("unknown builtin '{op}'"));
+    };
+    if let Some(err) = grapheme_artifact::expr::first_error(&out) {
+        return Err(err.to_string());
+    }
+    Ok(out)
+}
+
+fn test_key_sort(value: &JsonValue) -> String {
+    match value {
+        JsonValue::Bool(b) => format!("0:{}", u8::from(*b)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                format!("1:{:020}", (i as i128) - (i64::MIN as i128))
+            } else {
+                format!("1:{n}")
+            }
+        }
+        JsonValue::String(s) => format!("2:{s}"),
+        other => format!("3:{other}"),
+    }
+}
+
+fn build_test_map(pairs: Vec<(JsonValue, JsonValue)>) -> JsonValue {
+    let all_strings = pairs.iter().all(|(k, _)| k.is_string());
+    if all_strings {
+        let mut sorted: std::collections::BTreeMap<String, JsonValue> =
+            std::collections::BTreeMap::new();
+        for (k, v) in pairs {
+            sorted.insert(k.as_str().unwrap_or_default().to_string(), v);
+        }
+        let mut map = Map::new();
+        for (k, v) in sorted {
+            map.insert(k, v);
+        }
+        JsonValue::Object(map)
+    } else {
+        let mut sorted: std::collections::BTreeMap<String, (JsonValue, JsonValue)> =
+            std::collections::BTreeMap::new();
+        for (k, v) in pairs {
+            sorted.insert(test_key_sort(&k), (k, v));
+        }
+        let arr: Vec<JsonValue> = sorted
+            .into_values()
+            .map(|(k, v)| JsonValue::Array(vec![k, v]))
+            .collect();
+        let mut tagged = Map::new();
+        tagged.insert("$map".to_string(), JsonValue::Array(arr));
+        JsonValue::Object(tagged)
+    }
+}
+
+fn build_test_set(vals: Vec<JsonValue>) -> JsonValue {
+    let mut sorted: std::collections::BTreeMap<String, JsonValue> =
+        std::collections::BTreeMap::new();
+    for v in vals {
+        sorted.insert(test_key_sort(&v), v);
+    }
+    JsonValue::Array(sorted.into_values().collect())
+}
+
+fn eval_test_method(
+    receiver: &JsonValue,
+    method: &str,
+    args: &[JsonValue],
+) -> Result<JsonValue, String> {
+    // Handle non-string-keyed Map stored internally as `{"$map": [[k, v], ...]}`.
+    if let Some(map_obj) = receiver.as_object()
+        && map_obj.len() == 1
+        && let Some(entries) = map_obj.get("$map").and_then(JsonValue::as_array)
+    {
+        return match method {
+            "get" => {
+                let Some(k) = args.first() else {
+                    return Err("Map.get requires 1 argument".to_string());
+                };
+                for entry in entries {
+                    if let Some(pair) = entry.as_array()
+                        && pair.len() == 2
+                        && json_eq(&pair[0], k)
+                    {
+                        return Ok(pair[1].clone());
+                    }
+                }
+                Ok(JsonValue::Null)
+            }
+            "has" => {
+                let Some(k) = args.first() else {
+                    return Err("Map.has requires 1 argument".to_string());
+                };
+                Ok(JsonValue::Bool(entries.iter().any(|entry| {
+                    entry
+                        .as_array()
+                        .is_some_and(|pair| pair.len() == 2 && json_eq(&pair[0], k))
+                })))
+            }
+            "set" => {
+                let (Some(k), Some(v)) = (args.first(), args.get(1)) else {
+                    return Err("Map.set requires 2 arguments".to_string());
+                };
+                let mut pairs: Vec<(JsonValue, JsonValue)> = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let p = e.as_array()?;
+                        if p.len() == 2 {
+                            Some((p[0].clone(), p[1].clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                pairs.push((k.clone(), v.clone()));
+                Ok(build_test_map(pairs))
+            }
+            "remove" => {
+                let Some(k) = args.first() else {
+                    return Err("Map.remove requires 1 argument".to_string());
+                };
+                let pairs: Vec<(JsonValue, JsonValue)> = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let p = e.as_array()?;
+                        if p.len() == 2 && !json_eq(&p[0], k) {
+                            Some((p[0].clone(), p[1].clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                Ok(build_test_map(pairs))
+            }
+            "keys" => Ok(JsonValue::Array(
+                entries
+                    .iter()
+                    .filter_map(|e| e.as_array().and_then(|p| p.first()).cloned())
+                    .collect(),
+            )),
+            "values" => Ok(JsonValue::Array(
+                entries
+                    .iter()
+                    .filter_map(|e| e.as_array().and_then(|p| p.get(1)).cloned())
+                    .collect(),
+            )),
+            "len" => Ok(JsonValue::from(entries.len())),
+            "is_empty" => Ok(JsonValue::Bool(entries.is_empty())),
+            _ => Err(format!("Map has no method '{method}'")),
+        };
+    }
+
+    // Handle empty Map (`{}`) receiving a non-string key via `.get(1)`, `.has(1)`, `.remove(1)`, `.set(1, v)`.
+    if let Some(obj) = receiver.as_object()
+        && obj.is_empty()
+        && args.first().is_some_and(|k| !k.is_string())
+    {
+        match method {
+            "get" => return Ok(JsonValue::Null),
+            "has" => return Ok(JsonValue::Bool(false)),
+            "remove" => return Ok(JsonValue::Object(Map::new())),
+            "set" => {
+                if let (Some(k), Some(v)) = (args.first(), args.get(1)) {
+                    return Ok(build_test_map(vec![(k.clone(), v.clone())]));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let out = grapheme_artifact::expr::eval_json_method(receiver, method, args);
+    if let Some(err) = grapheme_artifact::expr::first_error(&out) {
+        return Err(err.to_string());
+    }
+    Ok(out)
 }
 
 fn eval_unary_json(op: UnaryOp, v: &JsonValue) -> Result<JsonValue, String> {
@@ -1574,15 +1980,26 @@ fn eval_binary_json(op: BinaryOp, l: &JsonValue, r: &JsonValue) -> Result<JsonVa
             _ => Err(format!("`%` expects numbers, got {l} and {r}")),
         },
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            match (l.as_f64(), r.as_f64()) {
-                (Some(a), Some(b)) => Ok(JsonValue::Bool(match op {
+            if let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) {
+                Ok(JsonValue::Bool(match op {
                     BinaryOp::Lt => a < b,
                     BinaryOp::Le => a <= b,
                     BinaryOp::Gt => a > b,
                     BinaryOp::Ge => a >= b,
                     _ => unreachable!(),
-                })),
-                _ => Err(format!("comparison expects numbers, got {l} and {r}")),
+                }))
+            } else if let (Some(a), Some(b)) = (l.as_str(), r.as_str()) {
+                Ok(JsonValue::Bool(match op {
+                    BinaryOp::Lt => a < b,
+                    BinaryOp::Le => a <= b,
+                    BinaryOp::Gt => a > b,
+                    BinaryOp::Ge => a >= b,
+                    _ => unreachable!(),
+                }))
+            } else {
+                Err(format!(
+                    "comparison expects numbers or strings/chars, got {l} and {r}"
+                ))
             }
         }
     }
@@ -1795,6 +2212,14 @@ fn synth_fuzz_value(
             let choices = ["", "a", "item", "test-1", "alpha"];
             JsonValue::String(choices[rng.gen_usize(choices.len())].to_string())
         }
+        TypeRef::Scalar(ScalarKind::Char) => {
+            let choices = ['a', 'z', '0', '9', ' ', '\n'];
+            JsonValue::String(choices[rng.gen_usize(choices.len())].to_string())
+        }
+        TypeRef::Scalar(ScalarKind::Bytes) => {
+            let choices: [&[u8]; 3] = [b"", b"hi", &[0u8, 1, 255]];
+            grapheme_artifact::expr::bytes_to_json(choices[rng.gen_usize(choices.len())])
+        }
         TypeRef::Named(name) => {
             if let Some(enum_def) = compilation.ast.definitions.iter().find_map(|d| match d {
                 Definition::Enum(e) if e.name == *name => Some(e),
@@ -1813,6 +2238,25 @@ fn synth_fuzz_value(
                 out.push(synth_fuzz_value(inner, compilation, rng));
             }
             JsonValue::Array(out)
+        }
+        TypeRef::Map(k, v) => {
+            let len = rng.gen_usize(3);
+            let mut pairs = Vec::with_capacity(len);
+            for _ in 0..len {
+                pairs.push((
+                    synth_fuzz_value(k, compilation, rng),
+                    synth_fuzz_value(v, compilation, rng),
+                ));
+            }
+            build_test_map(pairs)
+        }
+        TypeRef::Set(elem) => {
+            let len = rng.gen_usize(3);
+            let mut items = Vec::with_capacity(len);
+            for _ in 0..len {
+                items.push(synth_fuzz_value(elem, compilation, rng));
+            }
+            build_test_set(items)
         }
         _ => JsonValue::Null,
     }

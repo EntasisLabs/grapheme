@@ -1266,15 +1266,33 @@ impl Ctx<'_> {
         items: &[Bind],
     ) -> Result<JsonValue, GraphemeError> {
         let mut json = match value {
-            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None | Value::String(_) => {
-                value_to_json(value)
-            }
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::None
+            | Value::String(_)
+            | Value::Char(_) => value_to_json(value),
             Value::List(entries) => JsonValue::Array(
                 entries
                     .iter()
                     .map(|entry| self.lower_value_raw(key, entry, items))
                     .collect::<Result<_, _>>()?,
             ),
+            Value::Map { entries, .. } => {
+                let mut args = Vec::with_capacity(entries.len() * 2);
+                for (k, v) in entries {
+                    args.push(self.lower_value_raw(key, k, items)?);
+                    args.push(self.lower_value_raw(key, v, items)?);
+                }
+                serde_json::json!({ "$expr": { "op": "map.from", "args": args } })
+            }
+            Value::Set { items: set_items, .. } => {
+                let mut args = Vec::with_capacity(set_items.len());
+                for item in set_items {
+                    args.push(self.lower_value_raw(key, item, items)?);
+                }
+                serde_json::json!({ "$expr": { "op": "set.from", "args": args } })
+            }
             Value::Object(fields) => {
                 let mut object = Map::new();
                 for (name, entry) in fields {
@@ -1605,6 +1623,7 @@ impl Ctx<'_> {
             Value::Float(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Float))),
             Value::Bool(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Bool))),
             Value::String(_) => Ok(Some(TypeRef::Scalar(ScalarKind::String))),
+            Value::Char(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Char))),
             Value::None => Ok(Some(TypeRef::Scalar(ScalarKind::None))),
             Value::Symbol(name) => self.bare_type(name, items),
             Value::Path(path) => self.path_type(path, items),
@@ -1624,7 +1643,7 @@ impl Ctx<'_> {
                     element.unwrap_or(TypeRef::Scalar(ScalarKind::Any)),
                 ))))
             }
-            Value::Object(_) | Value::Expr(_) | Value::Length(_) => Ok(None),
+            Value::Map { .. } | Value::Set { .. } | Value::Object(_) | Value::Expr(_) | Value::Length(_) => Ok(None),
         }
     }
 
@@ -1928,6 +1947,33 @@ impl Ctx<'_> {
                 "if",
                 vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
             ),
+            ValueExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                if let Value::Symbol(ns) = receiver.as_ref()
+                    && matches!(ns.as_str(), "char" | "bytes" | "str")
+                    && self.bare_type(ns, items)?.is_none()
+                    && !item_in_scope(items, ns)
+                    && self.view.params.iter().all(|param| param.name != *ns)
+                {
+                    let mut lowered = Vec::with_capacity(args.len());
+                    for arg in args {
+                        lowered.push(operand(arg)?);
+                    }
+                    return Ok(serde_json::json!({
+                        "$expr": { "op": format!("{ns}.{method}"), "args": lowered }
+                    }));
+                }
+                let mut lowered = Vec::with_capacity(args.len() + 2);
+                lowered.push(operand(receiver)?);
+                lowered.push(JsonValue::from(method.clone()));
+                for arg in args {
+                    lowered.push(operand(arg)?);
+                }
+                ("method", lowered)
+            }
         };
         Ok(serde_json::json!({ "$expr": { "op": op, "args": args } }))
     }
@@ -1937,6 +1983,21 @@ impl Ctx<'_> {
             TypeRef::Scalar(_) => Ok(()),
             TypeRef::List(inner) | TypeRef::Optional(inner) => {
                 self.require_known_type(inner, what)
+            }
+            TypeRef::Map(k, v) => {
+                self.require_known_type(k, what)?;
+                self.require_known_type(v, what)?;
+                crate::types::validate_type_ref_keyability(ty, &|name| {
+                    self.enums.iter().any(|e| e.name == name)
+                })
+                .map_err(|msg| self.decl(msg))
+            }
+            TypeRef::Set(elem) => {
+                self.require_known_type(elem, what)?;
+                crate::types::validate_type_ref_keyability(ty, &|name| {
+                    self.enums.iter().any(|e| e.name == name)
+                })
+                .map_err(|msg| self.decl(msg))
             }
             TypeRef::Named(name) => {
                 if self.structs.iter().any(|item| &item.name == name)
@@ -2052,6 +2113,7 @@ fn literal_type(value: &Value) -> Option<TypeRef> {
         Value::Int(_) => Some(TypeRef::Scalar(ScalarKind::Int)),
         Value::Float(_) => Some(TypeRef::Scalar(ScalarKind::Float)),
         Value::String(_) => Some(TypeRef::Scalar(ScalarKind::String)),
+        Value::Char(_) => Some(TypeRef::Scalar(ScalarKind::Char)),
         Value::Bool(_) => Some(TypeRef::Scalar(ScalarKind::Bool)),
         Value::None => Some(TypeRef::Scalar(ScalarKind::None)),
         _ => None,
@@ -2063,6 +2125,7 @@ fn literal_type_name(value: &Value) -> Option<&'static str> {
         Value::Int(_) => Some("Int"),
         Value::Float(_) => Some("Float"),
         Value::String(_) => Some("String"),
+        Value::Char(_) => Some("Char"),
         Value::Bool(_) => Some("Bool"),
         Value::None => Some("None"),
         _ => None,
@@ -2238,15 +2301,33 @@ fn closed_value(
     themes: &[ThemeDef],
 ) -> Result<JsonValue, GraphemeError> {
     match value {
-        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::None | Value::String(_) => {
-            Ok(value_to_json(value))
-        }
+        Value::Int(_)
+        | Value::Float(_)
+        | Value::Bool(_)
+        | Value::None
+        | Value::String(_)
+        | Value::Char(_) => Ok(value_to_json(value)),
         Value::List(entries) => Ok(JsonValue::Array(
             entries
                 .iter()
                 .map(|entry| closed_value(entry, consts, themes))
                 .collect::<Result<_, _>>()?,
         )),
+        Value::Map { entries, .. } => {
+            let mut args = Vec::with_capacity(entries.len() * 2);
+            for (k, v) in entries {
+                args.push(closed_value(k, consts, themes)?);
+                args.push(closed_value(v, consts, themes)?);
+            }
+            Ok(serde_json::json!({ "$expr": { "op": "map.from", "args": args } }))
+        }
+        Value::Set { items, .. } => {
+            let mut args = Vec::with_capacity(items.len());
+            for item in items {
+                args.push(closed_value(item, consts, themes)?);
+            }
+            Ok(serde_json::json!({ "$expr": { "op": "set.from", "args": args } }))
+        }
         Value::Object(fields) => {
             let mut object = Map::new();
             for (name, entry) in fields {
@@ -2322,6 +2403,19 @@ fn closed_value(
                     "if",
                     vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
                 ),
+                ValueExpr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                } => {
+                    let mut lowered = Vec::with_capacity(args.len() + 2);
+                    lowered.push(operand(receiver)?);
+                    lowered.push(JsonValue::from(method.clone()));
+                    for arg in args {
+                        lowered.push(operand(arg)?);
+                    }
+                    ("method", lowered)
+                }
             };
             Ok(serde_json::json!({ "$expr": { "op": op, "args": args } }))
         }
@@ -2366,10 +2460,13 @@ fn describe_value(value: &Value) -> String {
         Value::Bool(_) => "Bool".to_string(),
         Value::None => "None".to_string(),
         Value::String(_) => "String".to_string(),
+        Value::Char(_) => "Char".to_string(),
         Value::Variable(path) => format!("a field '${path}'"),
         Value::Symbol(name) => format!("'{name}'"),
         Value::Path(path) => format!("'{path}'"),
         Value::List(_) => "List".to_string(),
+        Value::Map { .. } => "Map".to_string(),
+        Value::Set { .. } => "Set".to_string(),
         Value::Object(_) => "an object".to_string(),
         Value::Expr(_) => "an expression".to_string(),
         Value::Length(_) => "a length".to_string(),

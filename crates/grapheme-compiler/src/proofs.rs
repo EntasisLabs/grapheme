@@ -590,9 +590,52 @@ fn collect_sexpr_calls<'a>(
                 collect_sexpr_calls(e, hir_by_name, chain, stack, out);
             }
         }
-        SExpr::List(items) => {
+        SExpr::List(items) | SExpr::Set { items, .. } => {
             for e in items {
                 collect_sexpr_calls(e, hir_by_name, chain, stack, out);
+            }
+        }
+        SExpr::Map { entries, .. } => {
+            for (k, v) in entries {
+                collect_sexpr_calls(k, hir_by_name, chain, stack, out);
+                collect_sexpr_calls(v, hir_by_name, chain, stack, out);
+            }
+        }
+        SExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            collect_sexpr_calls(receiver, hir_by_name, chain, stack, out);
+            for (_, a) in args {
+                collect_sexpr_calls(a, hir_by_name, chain, stack, out);
+            }
+            if let SExpr::Name(m) = receiver.as_ref()
+                && !matches!(
+                    method.as_str(),
+                    "get"
+                        | "has"
+                        | "set"
+                        | "remove"
+                        | "keys"
+                        | "values"
+                        | "len"
+                        | "is_empty"
+                        | "insert"
+                        | "union"
+                        | "intersect"
+                        | "diff"
+                        | "to_list"
+                        | "first"
+                        | "last"
+                        | "push"
+                )
+            {
+                out.push(CallObservation {
+                    module: m.clone(),
+                    op: method.clone(),
+                    chain: chain.to_vec(),
+                });
             }
         }
         SExpr::Value(_) | SExpr::Name(_) => {}
@@ -1116,9 +1159,21 @@ fn collect_sexpr_internal_callees<'a>(
                 collect_sexpr_internal_callees(e, hir_by_name, out);
             }
         }
-        SExpr::List(items) => {
+        SExpr::List(items) | SExpr::Set { items, .. } => {
             for e in items {
                 collect_sexpr_internal_callees(e, hir_by_name, out);
+            }
+        }
+        SExpr::Map { entries, .. } => {
+            for (k, v) in entries {
+                collect_sexpr_internal_callees(k, hir_by_name, out);
+                collect_sexpr_internal_callees(v, hir_by_name, out);
+            }
+        }
+        SExpr::MethodCall { receiver, args, .. } => {
+            collect_sexpr_internal_callees(receiver, hir_by_name, out);
+            for (_, a) in args {
+                collect_sexpr_internal_callees(a, hir_by_name, out);
             }
         }
         SExpr::Value(_) | SExpr::Name(_) => {}
@@ -2167,6 +2222,18 @@ fn rewrite_value_to_old(val: &Value, enums: &HashSet<String>) -> Value {
                 rewrite_value_to_old(t, enums),
                 rewrite_value_to_old(e, enums),
             ),
+            ValueExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => ValueExpr::MethodCall {
+                receiver: Box::new(rewrite_value_to_old(receiver, enums)),
+                method: method.clone(),
+                args: args
+                    .iter()
+                    .map(|a| rewrite_value_to_old(a, enums))
+                    .collect(),
+            },
         })),
         other => other.clone(),
     }
@@ -2255,6 +2322,18 @@ fn substitute_value(
                 substitute_value(t, subst, enums),
                 substitute_value(e, subst, enums),
             ),
+            ValueExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => ValueExpr::MethodCall {
+                receiver: Box::new(substitute_value(receiver, subst, enums)),
+                method: method.clone(),
+                args: args
+                    .iter()
+                    .map(|a| substitute_value(a, subst, enums))
+                    .collect(),
+            },
         })),
         other => other.clone(),
     }
@@ -2460,6 +2539,9 @@ fn eval_sym_value_expr(env: &SymEnv, expr: &ValueExpr, enums: &HashSet<String>) 
                     join_sym_val(&tv, &ev)
                 }
             }
+        }
+        ValueExpr::MethodCall { method, .. } => {
+            SymVal::Unknown(format!("method call '.{method}(...)'"))
         }
     }
 }

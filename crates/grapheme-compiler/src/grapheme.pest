@@ -15,6 +15,9 @@ ident = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 
 string_lit = @{ "\"" ~ (("\\" ~ ANY) | (!("\"" | "\\") ~ ANY))* ~ "\"" }
 
+char_escape = _{ "\\" ~ ("u{" ~ ASCII_HEX_DIGIT{1, 6} ~ "}" | ANY) }
+char_lit = @{ "'" ~ (char_escape | (!("'" | "\\" | "\n" | "\r") ~ ANY))* ~ "'" }
+
 int_lit = @{ "-"? ~ ASCII_DIGIT+ }
 
 float_lit = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
@@ -25,7 +28,10 @@ none_lit = @{ "None" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 removed_null_lit = @{ "null" ~ !(ASCII_ALPHANUMERIC | "_") }
 
-variable = ${ "$" ~ ident ~ ("." ~ ident)* }
+kw_map = @{ "Map" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_set = @{ "Set" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+variable = ${ "$" ~ ident ~ ("." ~ ident ~ !"(")* }
 
 symbol_lit = { qualified_ident }
 
@@ -36,7 +42,7 @@ compare_op = { "==" | ">=" | "<=" | ">" | "<" }
 // ── Values ───────────────────────────────────────────────────
 
 // A value is a literal, a reference, or a pure expression over them.
-// Precedence, loosest first: if/then/else, ??, ||, &&, comparison, + -, * / %, unary ! -.
+// Precedence, loosest first: if/then/else, ??, ||, &&, comparison, + -, * / %, unary ! -, postfix .method().
 value = { if_value | coalesce_value }
 
 kw_if   = @{ "if" ~ !(ASCII_ALPHANUMERIC | "_") }
@@ -51,7 +57,11 @@ and_value      = { cmp_value ~ (and_op ~ cmp_value)* }
 cmp_value      = { add_value ~ (value_cmp_op ~ add_value)? }
 add_value      = { mul_value ~ (add_op ~ mul_value)* }
 mul_value      = { unary_value ~ (mul_op ~ unary_value)* }
-unary_value    = { unary_op* ~ primary_value }
+unary_value    = { unary_op* ~ postfix_value }
+
+value_method_args = { "(" ~ (value ~ ("," ~ value)* ~ ","?)? ~ ")" }
+value_method_call = { "." ~ ident ~ value_method_args }
+postfix_value     = { primary_value ~ value_method_call* }
 
 coalesce_op  = { "??" }
 or_op        = { "||" }
@@ -63,11 +73,14 @@ unary_op     = { "!" ~ !"=" | "-" }
 
 primary_value = _{
     string_lit
+  | char_lit
   | float_lit
   | int_lit
   | bool_lit
   | none_lit
   | removed_null_lit
+  | map_value
+  | set_value
   | variable
   | paren_value
   | path_value
@@ -77,11 +90,20 @@ primary_value = _{
 }
 
 // `SiteTheme.ink`, `ui::SiteTheme.ink`, `item.label`. At least one dot, so a bare ident stays a symbol.
-path_value = { qualified_ident ~ ("." ~ ident)+ }
+path_value = { qualified_ident ~ ("." ~ ident ~ !"(")+ }
 
 paren_value = { "(" ~ value ~ ")" }
 
-list_value = { "[" ~ (value ~ ("," ~ value)*)? ~ "]" }
+list_value = { "[" ~ (value ~ ("," ~ value)* ~ ","?)? ~ "]" }
+
+map_value_entry = { value ~ ":" ~ value }
+map_value = {
+    kw_map ~ ("<" ~ type_ref ~ "," ~ type_ref ~ ">")? ~ "{" ~ (map_value_entry ~ ("," ~ map_value_entry)* ~ ","?)? ~ "}"
+}
+
+set_value = {
+    kw_set ~ ("<" ~ type_ref ~ ">")? ~ "[" ~ (value ~ ("," ~ value)* ~ ","?)? ~ "]"
+}
 
 object_value = { "{" ~ (object_field ~ ("," ~ object_field)*)? ~ "}" }
 
@@ -103,14 +125,18 @@ directive = { "@" ~ ident ~ (arg_list | object_value)? }
 
 // ── Type System ───────────────────────────────────────────────
 
-scalar_type = @{ ("String" | "Int" | "Float" | "Bool" | "None" | "Any" | "Json") ~ !(ASCII_ALPHANUMERIC | "_") }
+scalar_type = @{ ("String" | "Int" | "Float" | "Bool" | "Char" | "Bytes" | "None" | "Any" | "Json") ~ !(ASCII_ALPHANUMERIC | "_") }
+
+map_type = { kw_map ~ "<" ~ type_ref ~ "," ~ type_ref ~ ">" }
+
+set_type = { kw_set ~ "<" ~ type_ref ~ ">" }
 
 list_type = { "[" ~ type_ref ~ "]" }
 
 type_opt = { "?" }
 type_removed_bang = { "!" }
 
-type_ref = { (scalar_type | list_type | qualified_ident) ~ (type_opt | type_removed_bang)* }
+type_ref = { (scalar_type | map_type | set_type | list_type | qualified_ident) ~ (type_opt | type_removed_bang)* }
 
 field_def = { ident ~ ":" ~ type_ref ~ directive* }
 
@@ -232,7 +258,7 @@ view_def = {
 
 // Top-level `const NAME = literal` (adopted 2026-12-17). Scalar literals only.
 kw_const = @{ "const" ~ !(ASCII_ALPHANUMERIC | "_") }
-const_literal = { string_lit | float_lit | int_lit | bool_lit | none_lit | removed_null_lit }
+const_literal = { string_lit | char_lit | float_lit | int_lit | bool_lit | none_lit | removed_null_lit }
 const_def = { kw_const ~ ident ~ "=" ~ const_literal }
 
 // `theme Name { key: literal … dark { key: literal … } }`.
@@ -469,15 +495,30 @@ stmt_unary_op      = { "!" ~ !"=" | "-" }
 
 stmt_question = @{ "?" ~ !"?" }
 
-stmt_postfix = { stmt_postfix_atom ~ stmt_question? }
+stmt_arg_item  = { (ident ~ ":" ~ stmt_expr) | stmt_expr }
+stmt_call_args = { "(" ~ (stmt_arg_item ~ ("," ~ stmt_arg_item)* ~ ","?)? ~ ")" }
+
+stmt_postfix_method = { "." ~ ident ~ stmt_call_args }
+stmt_postfix_field  = { "." ~ ident }
+
+stmt_postfix_op = _{
+    stmt_postfix_method
+  | stmt_postfix_field
+  | stmt_question
+}
+
+stmt_postfix = { stmt_postfix_atom ~ stmt_postfix_op* }
 
 stmt_postfix_atom = _{
     string_lit
+  | char_lit
   | float_lit
   | int_lit
   | bool_lit
   | none_lit
   | removed_null_lit
+  | stmt_map_lit
+  | stmt_set_lit
   | variable
   | stmt_paren
   | stmt_list_lit
@@ -487,7 +528,16 @@ stmt_postfix_atom = _{
 
 stmt_paren = { "(" ~ stmt_expr ~ ")" }
 
-stmt_list_lit = { "[" ~ (stmt_expr ~ ("," ~ stmt_expr)*)? ~ "]" }
+stmt_list_lit = { "[" ~ (stmt_expr ~ ("," ~ stmt_expr)* ~ ","?)? ~ "]" }
+
+stmt_map_entry = { stmt_expr ~ ":" ~ stmt_expr }
+stmt_map_lit = {
+    kw_map ~ ("<" ~ type_ref ~ "," ~ type_ref ~ ">")? ~ "{" ~ (stmt_map_entry ~ ("," ~ stmt_map_entry)* ~ ","?)? ~ "}"
+}
+
+stmt_set_lit = {
+    kw_set ~ ("<" ~ type_ref ~ ">")? ~ "[" ~ (stmt_expr ~ ("," ~ stmt_expr)* ~ ","?)? ~ "]"
+}
 
 stmt_object = { "{" ~ stmt_field_list ~ "}" }
 
@@ -495,8 +545,8 @@ stmt_field_list = { (stmt_named ~ ("," ~ stmt_named)*)? ~ ","? }
 
 stmt_named = { ident ~ ":" ~ stmt_expr }
 
-// `Name`, `Name(args)`, `module.op(args)`, `ns::Name(args)`, `Domain::User { fields }`, `a.b.c`.
-stmt_path = { qualified_ident ~ ("." ~ ident)* ~ stmt_args? ~ stmt_brace? }
+// Head of a name/call/struct literal; trailing `.field`, `.method(...)`, and `?` are parsed by `stmt_postfix`.
+stmt_path = { qualified_ident ~ (stmt_args | stmt_brace)? }
 
 stmt_args = { "(" ~ stmt_field_list ~ ")" }
 
@@ -525,8 +575,8 @@ match_stmt = { kw_match_stmt ~ stmt_expr ~ "{" ~ match_arm+ ~ "}" }
 
 return_stmt = { kw_return ~ stmt_expr? }
 
-// A call, a name, or `expr?`. Literals stay on the query expression-body path.
-expr_stmt = { stmt_path ~ stmt_question? }
+// A call, a name, or chained postfix ops (`a.b(x)?`). Literals stay on the query expression-body path.
+expr_stmt = { stmt_path ~ stmt_postfix_op* }
 
 stmt = { let_stmt | fail_stmt | if_stmt | match_stmt | return_stmt | assert_stmt | expr_stmt }
 
@@ -706,18 +756,24 @@ test_and_expr = { test_cmp_expr ~ (and_op ~ test_cmp_expr)* }
 test_cmp_expr = { test_add_expr ~ (value_cmp_op ~ test_add_expr)? }
 test_add_expr = { test_mul_expr ~ (add_op ~ test_mul_expr)* }
 test_mul_expr = { test_unary_expr ~ (mul_op ~ test_unary_expr)* }
-test_unary_expr = { unary_op* ~ test_primary }
+test_unary_expr = { unary_op* ~ test_postfix }
+test_method_args = { "(" ~ (test_expr ~ ("," ~ test_expr)* ~ ","?)? ~ ")" }
+test_method_call = { "." ~ ident ~ test_method_args }
+test_postfix = { test_primary ~ test_method_call* }
 test_primary = _{
     test_called_expr
   | test_refused_expr
   | test_fails_expr
   | test_throws_expr
   | string_lit
+  | char_lit
   | float_lit
   | int_lit
   | bool_lit
   | none_lit
   | removed_null_lit
+  | test_map_lit
+  | test_set_lit
   | variable
   | test_paren
   | test_struct_lit
@@ -728,6 +784,13 @@ test_primary = _{
 }
 test_paren = { "(" ~ test_expr ~ ")" }
 test_list = { "[" ~ (test_expr ~ ("," ~ test_expr)* ~ ","?)? ~ "]" }
+test_map_entry = { test_expr ~ ":" ~ test_expr }
+test_map_lit = {
+    kw_map ~ ("<" ~ type_ref ~ "," ~ type_ref ~ ">")? ~ "{" ~ (test_map_entry ~ ("," ~ test_map_entry)* ~ ","?)? ~ "}"
+}
+test_set_lit = {
+    kw_set ~ ("<" ~ type_ref ~ ">")? ~ "[" ~ (test_expr ~ ("," ~ test_expr)* ~ ","?)? ~ "]"
+}
 test_object = { "{" ~ (test_object_field ~ ("," ~ test_object_field)* ~ ","?)? ~ "}" }
 test_object_field = { ident ~ ":" ~ test_expr }
 

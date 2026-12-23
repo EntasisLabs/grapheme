@@ -16,11 +16,24 @@ pub enum Value {
     #[serde(alias = "Null")]
     None,
     String(String),
+    Char(char),
     Variable(String), // $name or $name.field
     Symbol(String),   // unquoted symbol target
     /// `Name.key` or `item.field` — a bare path with at least one dot. `$` is not part of it.
     Path(String),
     List(Vec<Value>),
+    Map {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ty: Option<Box<TypeRef>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        val_ty: Option<Box<TypeRef>>,
+        entries: Vec<(Value, Value)>,
+    },
+    Set {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elem_ty: Option<Box<TypeRef>>,
+        items: Vec<Value>,
+    },
     Object(Vec<(String, Value)>),
     Expr(Box<ValueExpr>), // pure expression over values
     /// A style length: `16px`, `4vw`, `60ch`, `1rem`, `1em`, `clamp` / `min` / `max`,
@@ -79,6 +92,11 @@ pub enum ValueExpr {
     Unary(UnaryOp, Value),
     Binary(BinaryOp, Value, Value),
     If(Value, Value, Value),
+    MethodCall {
+        receiver: Box<Value>,
+        method: String,
+        args: Vec<Value>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +186,8 @@ pub struct Directive {
 pub enum TypeRef {
     Named(String),
     List(Box<TypeRef>),
+    Map(Box<TypeRef>, Box<TypeRef>),
+    Set(Box<TypeRef>),
     Optional(Box<TypeRef>),
     Scalar(ScalarKind),
 }
@@ -178,6 +198,8 @@ pub enum ScalarKind {
     Int,
     Float,
     Bool,
+    Char,
+    Bytes,
     None,
     Any,
     Json,
@@ -640,6 +662,23 @@ pub enum SExpr {
     Unary(UnaryOp, Box<SExpr>),
     Binary(BinaryOp, Box<SExpr>, Box<SExpr>),
     List(Vec<SExpr>),
+    Map {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ty: Option<TypeRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        val_ty: Option<TypeRef>,
+        entries: Vec<(SExpr, SExpr)>,
+    },
+    Set {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elem_ty: Option<TypeRef>,
+        items: Vec<SExpr>,
+    },
+    MethodCall {
+        receiver: Box<SExpr>,
+        method: String,
+        args: Vec<(Option<String>, SExpr)>,
+    },
     Object(Vec<(String, SExpr)>),
 }
 
@@ -777,6 +816,13 @@ pub enum TestExpr {
         fields: Vec<(String, TestExpr)>,
     },
     List(Vec<TestExpr>),
+    Map(Vec<(TestExpr, TestExpr)>),
+    Set(Vec<TestExpr>),
+    MethodCall {
+        receiver: Box<TestExpr>,
+        method: String,
+        args: Vec<TestExpr>,
+    },
     Object(Vec<(String, TestExpr)>),
     Unary {
         op: UnaryOp,

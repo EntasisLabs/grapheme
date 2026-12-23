@@ -18,6 +18,8 @@ pub enum Type {
     Float,
     Bool,
     String,
+    Char,
+    Bytes,
     /// Unit/singleton absence type (`None`).
     None,
     /// Diverging / uninhabited type (e.g., `return` / `fail` branch).
@@ -28,6 +30,10 @@ pub enum Type {
     Optional(Box<Type>),
     /// Homogeneous list `[T]`.
     List(Box<Type>),
+    /// Deterministic ordered map `Map<K, V>`.
+    Map(Box<Type>, Box<Type>),
+    /// Deterministic ordered set `Set<T>`.
+    Set(Box<Type>),
     /// Named user or built-in type (struct, enum, error, store).
     Named(String),
 }
@@ -55,12 +61,19 @@ impl Type {
                 ScalarKind::Int => Type::Int,
                 ScalarKind::Float => Type::Float,
                 ScalarKind::Bool => Type::Bool,
+                ScalarKind::Char => Type::Char,
+                ScalarKind::Bytes => Type::Bytes,
                 ScalarKind::None => Type::None,
                 ScalarKind::Any => Type::Any,
                 ScalarKind::Json => Type::Json,
             },
             TypeRef::Named(name) => Type::Named(name.clone()),
             TypeRef::List(inner) => Type::List(Box::new(Type::from_type_ref(inner))),
+            TypeRef::Map(k, v) => Type::Map(
+                Box::new(Type::from_type_ref(k)),
+                Box::new(Type::from_type_ref(v)),
+            ),
+            TypeRef::Set(elem) => Type::Set(Box::new(Type::from_type_ref(elem))),
             TypeRef::Optional(inner) => Type::optional(Type::from_type_ref(inner)),
         }
     }
@@ -74,6 +87,7 @@ impl Type {
             JsonValue::Number(_) => Type::Int,
             JsonValue::String(_) => Type::String,
             JsonValue::Array(_) => Type::List(Box::new(Type::Any)),
+            JsonValue::Object(map) if map.len() == 1 && map.contains_key("$bytes") => Type::Bytes,
             JsonValue::Object(_) => Type::Any,
         }
     }
@@ -117,20 +131,69 @@ impl fmt::Display for Type {
             Type::Float => f.write_str("Float"),
             Type::Bool => f.write_str("Bool"),
             Type::String => f.write_str("String"),
+            Type::Char => f.write_str("Char"),
+            Type::Bytes => f.write_str("Bytes"),
             Type::None => f.write_str("None"),
             Type::Never => f.write_str("nothing"),
             Type::Any => f.write_str("Any"),
             Type::Json => f.write_str("Json"),
             Type::Optional(inner) => write!(f, "{inner}?"),
             Type::List(inner) => write!(f, "[{inner}]"),
+            Type::Map(k, v) => write!(f, "Map<{k}, {v}>"),
+            Type::Set(elem) => write!(f, "Set<{elem}>"),
             Type::Named(name) => f.write_str(name),
         }
     }
 }
 
-/// Format an AST [`TypeRef`] using canonical Grapheme type notation (`T?`, `[T]`, `None`, ...).
+/// Format an AST [`TypeRef`] using canonical Grapheme type notation (`T?`, `[T]`, `Map<K, V>`, `Set<T>`, `None`, ...).
 pub fn type_ref_label(type_ref: &TypeRef) -> String {
     Type::from_type_ref(type_ref).to_string()
+}
+
+/// True if `ty` has deterministic structural equality and total ordering,
+/// allowing it to be used as a `Map<K, V>` key or `Set<T>` element (RFC-0008 §B.2).
+///
+/// Keyable types: `String`, `Int`, `Bool`, `Char`, and declared unit `enum`s.
+pub fn is_keyable(ty: &Type, is_enum: impl Fn(&str) -> bool) -> bool {
+    match ty {
+        Type::String | Type::Int | Type::Bool | Type::Char => true,
+        Type::Named(name) => is_enum(name),
+        _ => false,
+    }
+}
+
+/// Validate that every nested `Map<K, V>` key and `Set<T>` element inside `ty` is keyable.
+pub fn validate_keyability(ty: &Type, is_enum: &impl Fn(&str) -> bool) -> Result<(), String> {
+    match ty {
+        Type::Map(k, v) => {
+            if !is_keyable(k, is_enum) {
+                return Err(format!(
+                    "error[non_keyable_type]: type '{k}' cannot be used as a Map key; only String, Int, Bool, and unit enums are keyable"
+                ));
+            }
+            validate_keyability(k, is_enum)?;
+            validate_keyability(v, is_enum)
+        }
+        Type::Set(elem) => {
+            if !is_keyable(elem, is_enum) {
+                return Err(format!(
+                    "error[non_keyable_type]: type '{elem}' cannot be used as a Set element; only String, Int, Bool, and unit enums are keyable"
+                ));
+            }
+            validate_keyability(elem, is_enum)
+        }
+        Type::List(inner) | Type::Optional(inner) => validate_keyability(inner, is_enum),
+        _ => Ok(()),
+    }
+}
+
+/// Validate keyability for an AST [`TypeRef`].
+pub fn validate_type_ref_keyability(
+    type_ref: &TypeRef,
+    is_enum: &impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    validate_keyability(&Type::from_type_ref(type_ref), is_enum)
 }
 
 /// Fail-closed assignability check:
@@ -150,6 +213,8 @@ pub fn is_assignable(got: &Type, expected: &Type) -> bool {
         (g, Type::Optional(e)) => is_assignable(g, e),
         (Type::Int, Type::Float) => true,
         (Type::List(g), Type::List(e)) => is_assignable(g, e),
+        (Type::Map(gk, gv), Type::Map(ek, ev)) => is_assignable(gk, ek) && is_assignable(gv, ev),
+        (Type::Set(g), Type::Set(e)) => is_assignable(g, e),
         (left, right) => left == right,
     }
 }
@@ -170,6 +235,11 @@ pub fn merge_branch_types(left: &Type, right: &Type) -> Type {
         (Type::Optional(a), b) | (b, Type::Optional(a)) => Type::optional(merge_branch_types(a, b)),
         (Type::Int, Type::Float) | (Type::Float, Type::Int) => Type::Float,
         (Type::List(a), Type::List(b)) => Type::List(Box::new(merge_branch_types(a, b))),
+        (Type::Map(ak, av), Type::Map(bk, bv)) => Type::Map(
+            Box::new(merge_branch_types(ak, bk)),
+            Box::new(merge_branch_types(av, bv)),
+        ),
+        (Type::Set(a), Type::Set(b)) => Type::Set(Box::new(merge_branch_types(a, b))),
         (a, b) if a == b => a.clone(),
         _ => Type::Any,
     }
