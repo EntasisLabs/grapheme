@@ -422,3 +422,75 @@ mutation Rename(id: Id<Patient>, name: String) on Billing -> Patient {
         "expected type_mismatch, got: {err}"
     );
 }
+
+#[test]
+fn accepts_defaulted_int_param_in_take_and_preserves_signed_sized_int_literals() {
+    let src = r#"
+struct Sample {
+    id: Id<Sample>
+    delta: i8
+}
+
+database Metrics {
+    samples: Table<Sample> key id
+}
+
+query NegSamples(limit: Int = 20) on Metrics -> [Sample] {
+    from s in samples
+    where s.delta == -1i8
+    take $limit
+    select s
+}
+"#;
+    let compilation = compile(src).expect("defaulted take param and -1i8 literal should compile");
+    let fn_def = compilation
+        .mir
+        .functions
+        .iter()
+        .find(|f| f.name == "NegSamples")
+        .expect("NegSamples MIR function");
+    let plan = fn_def
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .find_map(|inst| match inst {
+            MirInst::DataQuery { plan } => Some(plan),
+            _ => None,
+        })
+        .expect("DataQuery plan");
+    let filter_json = serde_json::to_string(&plan.filter).expect("serialize filter");
+    assert!(
+        filter_json.contains("-1"),
+        "expected signed literal -1 in filter JSON, got: {filter_json}"
+    );
+    assert!(
+        !filter_json.contains("255"),
+        "signed -1i8 must not serialize as unsigned 255: {filter_json}"
+    );
+}
+
+#[test]
+fn rejects_relation_targeting_non_key_column() {
+    let src = r#"
+struct Patient {
+    id: Id<Patient>
+    name: String
+}
+
+struct Note {
+    id: Id<Note>
+    author: String
+}
+
+database Billing {
+    patients: Table<Patient> key id
+    notes: Table<Note> key id
+    relation notes.author -> patients.name
+}
+"#;
+    let err = compile(src).expect_err("relation targeting non-key column must fail");
+    assert!(
+        err.to_string().contains("relation_target_not_key"),
+        "expected relation_target_not_key, got: {err}"
+    );
+}
