@@ -382,7 +382,11 @@ impl<'a> ExprScope<'a> {
             )),
             Value::SizedInt { bits, kind } => Ok((
                 MirDataExpr::Literal {
-                    value: JsonValue::from(*bits),
+                    value: if kind.is_signed_int() {
+                        JsonValue::from(*bits as i64)
+                    } else {
+                        JsonValue::from(*bits)
+                    },
                 },
                 Type::Sized(*kind),
             )),
