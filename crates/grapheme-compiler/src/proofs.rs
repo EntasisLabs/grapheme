@@ -431,6 +431,13 @@ fn collect_transitive_calls(
                             }
                             collect_match_target_names(default_target, &chain, &mut stack);
                         }
+                        MirInst::DataMutation { plan } => {
+                            out.push(CallObservation {
+                                module: "db".to_string(),
+                                op: format!("{}.{}", plan.database, plan.table),
+                                chain: chain.clone(),
+                            });
+                        }
                         MirInst::UsingEnter { .. }
                         | MirInst::UsingExit { .. }
                         | MirInst::SlotInit { .. }
@@ -440,8 +447,7 @@ fn collect_transitive_calls(
                         | MirInst::AggregateBorrow { .. }
                         | MirInst::ReleaseBorrow { .. }
                         | MirInst::Drop { .. }
-                        | MirInst::DataQuery { .. }
-                        | MirInst::DataMutation { .. } => {}
+                        | MirInst::DataQuery { .. } => {}
                     }
                 }
             }
