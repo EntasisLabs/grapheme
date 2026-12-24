@@ -17,7 +17,7 @@ Grapheme today has **no standard library written in Grapheme**. What programs ca
 
 This RFC proposes a **Grapheme-authored library of `.gr` modules** that sits **beside** those surfaces. It does not remove existing execution targets, the Rust crate, capability modules, or host policy. Pure algorithms that the language can already express (`compiler/*.gr` already reimplements many of them ad hoc) become importable Grapheme code. Operations that need clocks, entropy, files, sockets, TLS, databases, secrets, or process execution stay **host capabilities**.
 
-The library is a design proposal only. **Grapheme syntax decisions belong to Donato.** Any import spelling, prelude, export marker, or new keyword this document mentions is an **open question**, not a decision.
+The library is a design proposal only. **Grapheme syntax decisions belong to Tom.** Any import spelling, prelude, export marker, or new keyword this document mentions is an **open question**, not a decision.
 
 ## 1. Motivation
 
@@ -30,7 +30,7 @@ That split has four costs:
 3. **Native and Wasm paths do not share one stdlib story.** Stage B and `grapheme-wasm` execute a Wasm-safe subset of the Rust crate. C99 and LLVM execute language methods plus the C runtimes. A `.gr` library can compile on every path that already compiles Grapheme, provided host calls remain explicit capabilities.
 4. **Bootstrap risk if this is done carelessly.** `compiler/*.gr`, `runtime/grapheme_rt.h`, `runtime/grapheme_rt.c`, and `runtime/grapheme_llvm_rt.c` are part of the byte-for-byte 3-stage fixed point. Pulling a new library into that closure changes the bootstrap inputs.
 
-Donato wants to start looking at a Grapheme stdlib **without** dropping the Rust crate, capability modules, or any current execution path.
+Tom wants to start looking at a Grapheme stdlib **without** dropping the Rust crate, capability modules, or any current execution path.
 
 ## 2. Non-Goals
 
@@ -204,7 +204,7 @@ A Grapheme module **may** wrap a host op in a typed `query` that still lowers to
 
 ### 4.4 What `compiler/*.gr` should do
 
-Until Donato decides otherwise, **the bootstrap compiler stays on language built-ins only**. After a pure Grapheme stdlib exists and is in the native module graph, compiler files **may** import it — that is a later bootstrap expansion, not a prerequisite for user programs.
+Until Tom decides otherwise, **the bootstrap compiler stays on language built-ins only**. After a pure Grapheme stdlib exists and is in the native module graph, compiler files **may** import it — that is a later bootstrap expansion, not a prerequisite for user programs.
 
 ## 5. Where a `.gr` Library Would Live
 
@@ -256,7 +256,7 @@ What already works without new grammar:
 
 - Named imports, aliases, namespace imports, `@/` project imports, diamond linking, cycle detection.
 
-What does **not** work today and would need a **resolver / driver** change, which is still a Donato decision:
+What does **not** work today and would need a **resolver / driver** change, which is still a Tom decision:
 
 - Locating first-party library files from an installed CLI, Wasm playground, or native bootstrap, rather than from the user’s directory.
 - Named imports from a non-file `grapheme/...` specifier (currently an error).
@@ -300,7 +300,7 @@ The self-hosted compiler does not read files. Tests and the CLI supply source st
 
 ### 8.2 Rules if a stdlib is added
 
-1. **Do not add `stdlib/*.gr` to the bootstrap closure until Donato decides the compiler may import it.** User programs can use the library while `compiler/*.gr` stays built-in-only. That keeps the current fixed point intact.
+1. **Do not add `stdlib/*.gr` to the bootstrap closure until Tom decides the compiler may import it.** User programs can use the library while `compiler/*.gr` stays built-in-only. That keeps the current fixed point intact.
 2. If the compiler later imports the library, **every imported stdlib file becomes a bootstrap input**. Stage 0, Stage 1, and Stage 2 must compile the same bytes. Native drivers must load those files without consulting a user project tree.
 3. **C runtime files stay bootstrap inputs.** A Grapheme stdlib does not replace `grapheme_rt.c` or `grapheme_llvm_rt.c`. Allocator, ARC, and panic stay in C unless a separate RFC changes that.
 4. Changing a stdlib file that the compiler imports is a **bootstrap-affecting change**, same class as editing `compiler/parser.gr`. Changing a stdlib file the compiler does not import is not.
@@ -320,7 +320,7 @@ Docs and decisions first. No compiler change in this RFC.
 
 | Stage | Deliverable | Bootstrap impact | Paths |
 | --- | --- | --- | --- |
-| **0 — Decisions** | Donato answers §10. This RFC updated or accepted. | None | All unchanged |
+| **0 — Decisions** | Tom answers §10. This RFC updated or accepted. | None | All unchanged |
 | **1 — Empty tree + load path** | `stdlib/` (or chosen dir) with a README and one trivial pure module; resolver/driver design notes; still no requirement that `compiler/*.gr` import it | None if compiler does not import | Rust compile of a user file that imports the module; document Wasm/native driver gaps |
 | **2 — Pure core library** | Strings + lists + maps written in Grapheme; tests; `compiler/*.gr` still built-in-only | None | Interpreter +, once drivers load multi-file sources, C99/LLVM |
 | **3 — Differential pure ports** | Optional Grapheme `json` / `url` / `encode` hex+base64 vs Rust crate | None unless compiler imports them | Interpreter + Wasm-safe paths |
@@ -330,7 +330,7 @@ Docs and decisions first. No compiler change in this RFC.
 
 Each implementation stage is a separate change after this RFC. Stages 2+ need the multi-file native driver work called out in §7.
 
-## 10. Open Questions for Donato
+## 10. Open Questions for Tom
 
 Syntax and product choices. Nothing below is decided by this RFC.
 
@@ -338,7 +338,7 @@ Syntax and product choices. Nothing below is decided by this RFC.
 
 - **A.** `stdlib/` at repo root (recommended starting point).
 - **B.** `std/` or `lib/`.
-- **C.** Another layout Donato prefers.
+- **C.** Another layout Tom prefers.
 
 ### Q2. Import specifier (existing grammar only)
 
@@ -348,7 +348,7 @@ How should a user name a first-party library module?
 - **B.** Specifier ending in `.gr` under `grapheme/…` (today this is treated as a relative file import — would need `is_file_import_path` / resolver changes, still not new grammar).
 - **C.** Capability-style `import strings from "grapheme/strings"` with the compiler linking `.gr` behind that id (collides with today’s host-module meaning of `grapheme/`).
 - **D.** Relative imports only in v1 (`./` / `@/` after the user copies or the project vendors the library).
-- **E.** Another spelling Donato wants.
+- **E.** Another spelling Tom wants.
 
 ### Q3. Named imports from library modules
 
@@ -399,7 +399,7 @@ Which pure modules are in the first implementation slice?
 - **A.** Strings + lists only.
 - **B.** Strings + lists + maps + option helpers.
 - **C.** Include `json.parse` / `stringify` in the first slice.
-- **D.** A different cut Donato names.
+- **D.** A different cut Tom names.
 
 ### Q11. Unicode
 
@@ -420,9 +420,9 @@ Which pure modules are in the first implementation slice?
 4. It proposes a repo location and import approach **without locking syntax**.
 5. It covers Rust runtime/SDK, C99, LLVM, Wasm, and AOT without dropping a path.
 6. It records bootstrap constraints for `compiler/*.gr` and the C runtimes.
-7. It lists open decisions for Donato.
+7. It lists open decisions for Tom.
 8. This change is documentation only.
 
 ## 12. Decision
 
-Pending Donato’s answers to §10. Until then: keep `grapheme-stdlib` and all current execution paths; do not add a `.gr` library to the bootstrap closure; do not add syntax.
+Pending Tom’s answers to §10. Until then: keep `grapheme-stdlib` and all current execution paths; do not add a `.gr` library to the bootstrap closure; do not add syntax.
