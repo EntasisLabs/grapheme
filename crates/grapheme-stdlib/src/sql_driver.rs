@@ -157,42 +157,70 @@ impl SqlxDataDriver {
         let compiled = compile_mutation(self.dialect, db, plan, params)?;
         let pool = self.pool()?;
         self.runtime.block_on(async {
-            match plan.returning {
-                MirReturning::None => {
-                    let query = bind_any_query(&compiled.sql, &compiled.params)?;
-                    query
-                        .execute(&pool)
+            // One mutation is one transaction so a post-write trap (returning
+            // one matching more than one row, a decode error, insert returning
+            // no row) cannot leave the statement's writes committed.
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| format!("mutation begin failed: {e}"))?;
+            let result = run_mutation_in_tx(&mut tx, db, plan, &compiled).await;
+            match result {
+                Ok(value) => {
+                    tx.commit()
                         .await
-                        .map_err(|e| format!("mutation failed: {e}"))?;
-                    Ok(JsonValue::Null)
+                        .map_err(|e| format!("mutation commit failed: {e}"))?;
+                    Ok(value)
                 }
-                MirReturning::Count => {
-                    let query = bind_any_query(&compiled.sql, &compiled.params)?;
-                    let outcome = query
-                        .execute(&pool)
-                        .await
-                        .map_err(|e| format!("mutation failed: {e}"))?;
-                    Ok(JsonValue::from(outcome.rows_affected() as i64))
-                }
-                MirReturning::One | MirReturning::Many => {
-                    let query = bind_any_query(&compiled.sql, &compiled.params)?;
-                    let rows = query
-                        .fetch_all(&pool)
-                        .await
-                        .map_err(|e| format!("mutation failed: {e}"))?;
-                    let table = db
-                        .tables
-                        .iter()
-                        .find(|table| table.name == plan.table)
-                        .ok_or_else(|| format!("unknown table '{}'", plan.table))?;
-                    let mapped = rows
-                        .into_iter()
-                        .map(|row| row_to_object(&row, table))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    returning_rows(plan, mapped)
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    Err(err)
                 }
             }
         })
+    }
+}
+
+async fn run_mutation_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    db: &MirDatabase,
+    plan: &MirMutationPlan,
+    compiled: &crate::sql_plan::CompiledSql,
+) -> Result<JsonValue, String> {
+    match plan.returning {
+        MirReturning::None => {
+            let query = bind_any_query(&compiled.sql, &compiled.params)?;
+            query
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| format!("mutation failed: {e}"))?;
+            Ok(JsonValue::Null)
+        }
+        MirReturning::Count => {
+            let query = bind_any_query(&compiled.sql, &compiled.params)?;
+            let outcome = query
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| format!("mutation failed: {e}"))?;
+            Ok(JsonValue::from(outcome.rows_affected() as i64))
+        }
+        MirReturning::One | MirReturning::Many => {
+            let query = bind_any_query(&compiled.sql, &compiled.params)?;
+            let rows = query
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(|e| format!("mutation failed: {e}"))?;
+            let table = db
+                .tables
+                .iter()
+                .find(|table| table.name == plan.table)
+                .ok_or_else(|| format!("unknown table '{}'", plan.table))?;
+            let mapped = rows
+                .into_iter()
+                .map(|row| row_to_object(&row, table))
+                .collect::<Result<Vec<_>, _>>()?;
+            returning_rows(plan, mapped)
+        }
     }
 }
 
@@ -689,5 +717,88 @@ mod tests {
             err.contains("returning one matched"),
             "returning one must trap when multiple rows match"
         );
+        assert_eq!(
+            patient_names(&driver, &db),
+            vec!["Ada".to_string(), "Grace".to_string()],
+            "returning one trap must roll back the update"
+        );
+    }
+
+    #[test]
+    fn sqlite_delete_returning_one_trap_rolls_back() {
+        let (driver, db) = seeded();
+        let trap = MirMutationPlan {
+            database: "Billing".to_string(),
+            kind: MirMutationKind::Delete,
+            table: "claims".to_string(),
+            filter: Some(MirDataExpr::Literal { value: json!(true) }),
+            assignments: vec![],
+            returning: MirReturning::One,
+            return_type: "Claim?".to_string(),
+        };
+        let err = driver
+            .execute_mutation(&db, &trap, &BTreeMap::new())
+            .expect_err("returning one must trap");
+        assert!(
+            err.contains("returning one matched"),
+            "returning one must trap when multiple rows match"
+        );
+        assert_eq!(
+            claim_ids(&driver, &db),
+            vec!["c1".to_string(), "c2".to_string(), "c3".to_string()],
+            "returning one trap must roll back the delete"
+        );
+        assert_eq!(
+            patient_names(&driver, &db),
+            vec!["Ada".to_string(), "Grace".to_string()]
+        );
+    }
+
+    fn patient_names(driver: &SqlxDataDriver, db: &MirDatabase) -> Vec<String> {
+        table_field(driver, db, "patients", "patient", "name")
+    }
+
+    fn claim_ids(driver: &SqlxDataDriver, db: &MirDatabase) -> Vec<String> {
+        table_field(driver, db, "claims", "claim", "id")
+    }
+
+    fn table_field(
+        driver: &SqlxDataDriver,
+        db: &MirDatabase,
+        table: &str,
+        alias: &str,
+        field: &str,
+    ) -> Vec<String> {
+        let plan = MirQueryPlan {
+            database: "Billing".to_string(),
+            table: table.to_string(),
+            alias: alias.to_string(),
+            joins: vec![],
+            filter: None,
+            order_by: vec![MirOrderBy {
+                expr: MirDataExpr::Column {
+                    alias: Some(alias.to_string()),
+                    field: "id".to_string(),
+                },
+                dir: MirSortDir::Asc,
+            }],
+            skip: None,
+            take: None,
+            select: MirSelect::Expr {
+                expr: MirDataExpr::Column {
+                    alias: Some(alias.to_string()),
+                    field: field.to_string(),
+                },
+            },
+            return_type: "[String]".to_string(),
+        };
+        driver
+            .execute_query(db, &plan, &BTreeMap::new())
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect()
     }
 }
