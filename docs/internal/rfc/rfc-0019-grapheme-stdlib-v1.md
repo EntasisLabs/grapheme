@@ -208,7 +208,7 @@ Until Tom decides otherwise, **the bootstrap compiler stays on language built-in
 
 ## 5. Where a `.gr` Library Would Live
 
-Recommendation for discussion (not a locked path):
+**Decided by Tom on 2026-12-24:** the first-party Grapheme library lives in `stdlib/` at the repo root. `crates/grapheme-stdlib` stays unchanged.
 
 ```text
 stdlib/                 # first-party Grapheme library sources
@@ -229,25 +229,31 @@ Reasons:
 - Not inside `crates/grapheme-stdlib`, so the Rust crate and the `.gr` library cannot be confused.
 - Easy to embed or ship next to `compiler/*.gr` (`GRAPHEME_ROOT` already locates `compiler/llvm.gr` and `runtime/grapheme_llvm_rt.c`).
 
-Alternatives (open): `lib/`, `std/`, or a future crate that only packages `.gr` files. Do not put the library under `compiler/` — that directory is the bootstrap compiler closure.
+Do not put the library under `compiler/` — that directory is the bootstrap compiler closure.
 
 The Rust crate **stays**. Over time, pure ops may be **reimplemented** in `stdlib/*.gr` and differentially tested against the crate; the crate remains the interpreter/Wasm implementation until each path compiles the `.gr` library.
 
 ## 6. How Programs Would Import It
 
-**No new syntax is proposed as decided.** Existing forms that could work, once a resolver knows where the library lives:
+**Decided by Tom on 2026-12-24:**
 
-Illustrative only — specifier strings are an open question:
+- Use only the existing named and namespace **file** imports. No new import syntax.
+- No prelude. Every library use is an explicit `import`.
+- Resolve first-party library modules through a **reserved toolchain prefix**, distinct from `@/`, pointing at the library root, so a user directory cannot shadow it.
+- Do **not** use `"grapheme/std/strings.gr"` (today that is a relative file import) or capability-style `"grapheme/strings"`.
+- The **exact spelling of the reserved prefix is not locked**. Tom approved the reserved-prefix approach and did not name a spelling. Examples in this section are placeholders only.
+
+Illustrative only — the reserved prefix spelling remains open for Tom:
 
 ```gr
-// A. Treat library files as ordinary .gr modules (needs a resolver root, not a relative path)
-import { Split, Join } from "<stdlib-specifier>/strings.gr"
+// Named import of a library module (existing file-import form)
+import { Split, Join } from "<reserved-prefix>/strings.gr"
 
-// B. Namespace import of a library file (already legal for .gr paths)
-import strings from "<stdlib-specifier>/strings.gr"
+// Namespace import of a library module (existing file-import form)
+import strings from "<reserved-prefix>/strings.gr"
 // strings.Split(...)  or  strings::Split(...)
 
-// C. Keep today's capability style for host modules (unchanged)
+// Capability imports stay unchanged
 import http from "grapheme/http"
 import core from "grapheme/core"
 ```
@@ -256,13 +262,13 @@ What already works without new grammar:
 
 - Named imports, aliases, namespace imports, `@/` project imports, diamond linking, cycle detection.
 
-What does **not** work today and would need a **resolver / driver** change, which is still a Tom decision:
+What does **not** work today and still needs a **resolver / driver** change:
 
-- Locating first-party library files from an installed CLI, Wasm playground, or native bootstrap, rather than from the user’s directory.
-- Named imports from a non-file `grapheme/...` specifier (currently an error).
-- Implicit prelude (no such feature exists).
+- Locating first-party library files from an installed CLI, Wasm playground, or native bootstrap, rather than from the user’s directory. The reserved prefix must resolve to the toolchain library root and must not be shadowable by a user directory.
+- Multi-file load on native LLVM/C99 emit and `grapheme-wasm`. Those paths must load more than one source file before native or browser users can import the library.
+- Self-hosted linking: the self-hosted path uses one flat namespace, so it must apply the Rust linker’s renaming or check for name collisions.
 
-Capability imports (`import http from "grapheme/http"`) stay as they are. A Grapheme stdlib must not steal the `grapheme/` prefix without an explicit decision, because that prefix currently means **host module id**.
+Capability imports (`import http from "grapheme/http"`) stay as they are. The `grapheme/` prefix currently means **host module id** and is not the stdlib specifier.
 
 Native C99/LLVM and Wasm playgrounds need the same resolved source set the Rust compiler sees. That is a **driver** responsibility: load library modules, pass them into `CheckModules` / link, and keep capability imports as capability imports.
 
@@ -330,87 +336,65 @@ Docs and decisions first. No compiler change in this RFC.
 
 Each implementation stage is a separate change after this RFC. Stages 2+ need the multi-file native driver work called out in §7.
 
-## 10. Open Questions for Tom
+## 10. Decisions (Tom, 2026-12-24)
 
-Syntax and product choices. Nothing below is decided by this RFC.
+Tom approved the RFC-0019 recommendations and locked the following on 2026-12-24. One item remains open: the exact spelling of the reserved import prefix.
 
-### Q1. Library location
+### Q1. Library location — decided
 
-- **A.** `stdlib/` at repo root (recommended starting point).
-- **B.** `std/` or `lib/`.
-- **C.** Another layout Tom prefers.
+`stdlib/` at the repo root. `crates/grapheme-stdlib` stays unchanged.
 
-### Q2. Import specifier (existing grammar only)
+### Q2. Import specifier — approach decided; spelling open
 
-How should a user name a first-party library module?
+Use a **reserved toolchain prefix**, distinct from `@/`, resolved to the library root, so a user directory cannot shadow it.
 
-- **A.** File-like path with a reserved prefix, e.g. a toolchain root distinct from `@/` (needs resolver rules; `@/` is the **user** project today).
-- **B.** Specifier ending in `.gr` under `grapheme/…` (today this is treated as a relative file import — would need `is_file_import_path` / resolver changes, still not new grammar).
-- **C.** Capability-style `import strings from "grapheme/strings"` with the compiler linking `.gr` behind that id (collides with today’s host-module meaning of `grapheme/`).
-- **D.** Relative imports only in v1 (`./` / `@/` after the user copies or the project vendors the library).
-- **E.** Another spelling Tom wants.
+Do **not** use `"grapheme/std/strings.gr"` (relative today) or capability-style `"grapheme/strings"`.
 
-### Q3. Named imports from library modules
+The exact spelling is **not locked**. Tom approved the reserved-prefix approach. An example such as `std:strings` was offered only as an example; he did not name a spelling. The spelling remains explicitly open for Tom. This RFC does **not** present `std:strings` as decided.
 
-Named imports already work for `.gr` files. Should the first-party library use **only** existing named/namespace file imports, or also allow named imports from a non-file `grapheme/…` specifier (currently rejected)?
+### Q3. Named imports from library modules — decided
 
-### Q4. Prelude
+Use only the existing named and namespace file imports. No new import syntax.
 
-- **A.** No prelude; every library use is an explicit `import` (matches `compiler/*.gr` and fail-closed style).
-- **B.** A small implicit prelude of names (would be new language behavior).
-- **C.** Prelude only for the interpreter workflow surface, not for statement-body programs.
+### Q4. Prelude — decided
 
-### Q5. Export control
+No prelude.
 
-Today every top-level definition in a file module is importable.
+### Q5. Export control — decided
 
-- **A.** Keep that rule for the stdlib.
-- **B.** Add an export marker later (new syntax — not proposed as decided).
+Keep the rule that every top-level definition is importable. No export marker in v1.
 
-### Q6. Dual surface with `grapheme/core`
+### Q6. Dual surface with `grapheme/core` — decided
 
-- **A.** Keep `core.split` forever as the pipeline op; Grapheme `Split` is a separate typed API.
-- **B.** Eventually implement `core.split` by calling the Grapheme library on the interpreter (behavior must stay compatible).
-- **C.** Deprecate selected `core.*` pure ops after the Grapheme library exists.
+Keep `grapheme/core` as it is. The Grapheme library is a separate typed API and does not replace `core.*` pipeline ops.
 
-### Q7. May `compiler/*.gr` import the stdlib?
+### Q7. May `compiler/*.gr` import the stdlib? — decided
 
-- **A.** Not until a dedicated bootstrap stage (recommended).
-- **B.** Yes, as soon as the library exists (expands the fixed-point closure immediately).
+`compiler/*.gr` stays on built-ins until a dedicated bootstrap stage.
 
-### Q8. Versioning
+### Q8. Versioning — decided
 
-- **A.** Library version equals the Grapheme CLI / language train.
-- **B.** Independent semver for `stdlib/`.
-- **C.** No separate version in v1; sources ship with the compiler.
+No separate version in v1. The library ships with the compiler. Embed the stdlib sources in the CLI binary. Released CLIs currently find `compiler/llvm.gr` only on disk, so embedding is the self-contained choice.
 
-### Q9. Native capability story
+### Q9. Native capability story — decided
 
-C99 and LLVM do not currently dispatch `http` / `sql` / `io`.
+Pure library code only on native in v1. Native capabilities wait for RFC-0020.
 
-- **A.** Grapheme stdlib v1 is **pure only** on native; effectful programs stay on the Rust runtime paths.
-- **B.** A later native capability ABI is in scope for the stdlib project.
-- **C.** Native emit is out of scope for stdlib until the separate runtime-hosting RFC lands.
+### Q10. First modules — decided
 
-### Q10. First modules
+First modules: strings and lists, then maps. Before relying on generic helpers across files, test whether a generic definition can be imported from another file.
 
-Which pure modules are in the first implementation slice?
+### Q11. Unicode — decided
 
-- **A.** Strings + lists only.
-- **B.** Strings + lists + maps + option helpers.
-- **C.** Include `json.parse` / `stringify` in the first slice.
-- **D.** A different cut Tom names.
+v1 is ASCII-only and documented as such. A Grapheme `Trim` should not be built on `Char.is_whitespace` until that built-in behaves the same on the Rust runtime and the C runtimes.
 
-### Q11. Unicode
+### Q12. Relationship to RFC-0005 Wasm profiles — decided
 
-- **A.** v1 string case/trim is ASCII-only, documented as such.
-- **B.** v1 requires Unicode case mapping (much larger; likely stays host or a later phase).
+Keep the Rust `csv`, `yaml`, and `html` Wasm transforms for now. Decide per module after differential tests.
 
-### Q12. Relationship to RFC-0005 Wasm profiles
+### Prerequisite
 
-- **A.** Grapheme ports of `csv` / `yaml` / `html` may eventually replace the Wasm-safe Rust transforms.
-- **B.** Rust transforms remain the Wasm implementation; Grapheme versions are optional extras.
-- **C.** Decide per module after differential tests.
+Native LLVM/C99 emit and `grapheme-wasm` must load more than one source file before native or browser users can import the library. The self-hosted path must apply the Rust linker’s renaming or check for name collisions because it uses one flat namespace.
 
 ## 11. Acceptance Criteria for This RFC
 
@@ -425,4 +409,21 @@ Which pure modules are in the first implementation slice?
 
 ## 12. Decision
 
-Pending Tom’s answers to §10. Until then: keep `grapheme-stdlib` and all current execution paths; do not add a `.gr` library to the bootstrap closure; do not add syntax.
+**Decided by Tom on 2026-12-24.** The locked v1 choices are:
+
+1. Library location is `stdlib/` at the repo root. `crates/grapheme-stdlib` stays unchanged.
+2. Imports use a reserved toolchain prefix, distinct from `@/`, resolved to the library root so a user directory cannot shadow it. `"grapheme/std/strings.gr"` and capability-style `"grapheme/strings"` are rejected. The exact spelling is **not locked** and remains open for Tom. `std:strings` is not a decided spelling.
+3. Use only the existing named and namespace file imports. No new import syntax.
+4. No prelude.
+5. Every top-level definition stays importable. No export marker in v1.
+6. Keep `grapheme/core` as it is. The Grapheme library is a separate typed API and does not replace `core.*` pipeline ops.
+7. `compiler/*.gr` stays on built-ins until a dedicated bootstrap stage.
+8. No separate version in v1. The library ships with the compiler. Embed the stdlib sources in the CLI binary; released CLIs currently find `compiler/llvm.gr` only on disk, so embedding is the self-contained choice.
+9. Pure library code only on native in v1. Native capabilities wait for RFC-0020.
+10. First modules: strings and lists, then maps. Before relying on generic helpers across files, test whether a generic definition can be imported from another file.
+11. v1 is ASCII-only and documented as such. A Grapheme `Trim` should not be built on `Char.is_whitespace` until that built-in behaves the same on the Rust runtime and the C runtimes.
+12. Keep the Rust `csv`, `yaml`, and `html` Wasm transforms for now. Decide per module after differential tests.
+
+**Prerequisite:** native LLVM/C99 emit and `grapheme-wasm` must load more than one source file before native or browser users can import the library, and the self-hosted path must apply the Rust linker’s renaming or check for name collisions because it uses one flat namespace.
+
+Until implementation: keep `grapheme-stdlib` and all current execution paths; do not add a `.gr` library to the bootstrap closure; do not add syntax.
