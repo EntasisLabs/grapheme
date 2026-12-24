@@ -398,3 +398,545 @@ fn llvm_backend_traps_deterministically_on_overflow_div_zero_shift_oob_and_max_l
         .join()
         .expect("llvm-trap-tests thread panicked");
 }
+
+#[test]
+fn llvm_backend_executes_unboxed_enums_recursive_adts_and_match() {
+    std::thread::Builder::new()
+        .name("llvm-enums-test".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let root = repo_root();
+            let llvm_path = root.join("compiler/llvm.gr");
+            let codegen_path = root.join("compiler/codegen.gr");
+            let engine = GraphemeEngine::builder().build();
+            let llvm_comp = engine
+                .compile_file_for_eval(&llvm_path)
+                .expect("compiler/llvm.gr compiles");
+            let c99_comp = engine
+                .compile_file_for_eval(&codegen_path)
+                .expect("compiler/codegen.gr compiles");
+
+            let program_src = r#"
+enum Op {
+    Add,
+    Sub,
+    Mul
+}
+
+enum Token {
+    Num(u32),
+    Tag { code: u8, active: Bool },
+    Eof
+}
+
+enum Expr {
+    Num(Int),
+    Add { left: Expr, right: Expr },
+    Mul(Expr, Expr)
+}
+
+query ApplyOp(op: Op, a: Int, b: Int) -> Int {
+    return match op {
+        Op::Add => a + b,
+        Op::Sub => a - b,
+        Op::Mul => a * b
+    }
+}
+
+query ScoreToken(tok: Token) -> u32 {
+    match tok {
+        Token::Num(v) => {
+            return v * 2u32
+        },
+        Token::Tag { code, active } => {
+            if active {
+                return (code as u32) + 100u32
+            }
+            return code as u32
+        },
+        Token::Eof => {
+            return 7u32
+        }
+    }
+}
+
+query Eval(e: Expr) -> Int {
+    return match e {
+        Expr::Num(n) => n,
+        Expr::Add { left, right } => Eval(e: left) + Eval(e: right),
+        Expr::Mul(a, b) => Eval(e: a) * Eval(e: b)
+    }
+}
+
+query Main() -> Int {
+    let op_sum = ApplyOp(op: Op::Add, a: 10, b: 5)
+        + ApplyOp(op: Op::Sub, a: 10, b: 3)
+        + ApplyOp(op: Op::Mul, a: 4, b: 6)
+
+    let t1 = ScoreToken(tok: Token::Num(21u32))
+    let t2 = ScoreToken(tok: Token::Tag { code: 15u8, active: true })
+    let t3 = ScoreToken(tok: Token::Tag { code: 9u8, active: false })
+    let t4 = ScoreToken(tok: Token::Eof)
+
+    let tree = Expr::Mul(
+        Expr::Add { left: Expr::Num(2), right: Expr::Num(3) },
+        Expr::Add { left: Expr::Num(4), right: Expr::Num(5) }
+    )
+    let eval_res = Eval(e: tree)
+
+    return op_sum + ((t1 + t2 + t3 + t4) as Int) + eval_res
+}
+"#;
+
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("grapheme_llvm_enums_test_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+            let gr_path = tmp_dir.join("enums.gr");
+            std::fs::write(&gr_path, program_src).expect("write enums.gr");
+            let stage0_comp = engine
+                .compile_file_for_eval(&gr_path)
+                .expect("Stage 0 compiles enums.gr");
+            let expected = engine
+                .eval_statement_op(&stage0_comp, "Main", &json!({}))
+                .expect("Stage 0 evaluates Main")
+                .as_i64()
+                .expect("Stage 0 Main returns Int");
+
+            let llvm_out = engine
+                .eval_statement_op(
+                    &llvm_comp,
+                    "CompileSourceToLlvm",
+                    &json!({ "source": program_src, "main_mode": "run:Main" }),
+                )
+                .expect("CompileSourceToLlvm succeeds");
+            assert!(
+                llvm_out["parse_errors"].as_array().unwrap().is_empty(),
+                "LLVM parse errors: {:#?}",
+                llvm_out["parse_errors"]
+            );
+            assert!(
+                llvm_out["type_errors"].as_array().unwrap().is_empty(),
+                "LLVM type errors: {:#?}",
+                llvm_out["type_errors"]
+            );
+            let ir = llvm_out["llvm_ir"].as_str().expect("llvm_ir string");
+
+            // Structural assertions: unit-only Op is bare i32, payload Token is unboxed tagged union,
+            // recursive Expr uses ptr-boxed payload fields via @gr_rt_box_alloc.
+            assert!(
+                !ir.contains("%enum.Op = type"),
+                "Unit-only enum Op must be bare i32"
+            );
+            assert!(ir.contains("%enum.Token = type { i32,"));
+            assert!(ir.contains("%enum.Token.Tag = type { i8, i1 }"));
+            assert!(ir.contains("%enum.Expr.Add = type { ptr, ptr }"));
+            assert!(ir.contains("call ptr @gr_rt_box_alloc("));
+            assert!(!ir.contains("GrVal"));
+
+            let ll_path = tmp_dir.join("enums.ll");
+            let llvm_bin = tmp_dir.join("enums_llvm");
+            std::fs::write(&ll_path, ir).expect("write enums.ll");
+            compile_llvm_binary(&root, &ll_path, &llvm_bin);
+
+            let llvm_run = Command::new(&llvm_bin).output().expect("run enums_llvm");
+            assert!(
+                llvm_run.status.success(),
+                "enums_llvm failed: {}",
+                String::from_utf8_lossy(&llvm_run.stderr)
+            );
+            let llvm_stdout = String::from_utf8_lossy(&llvm_run.stdout).trim().to_string();
+
+            // 3-way check against Stage 1 C99
+            let c99_out = engine
+                .eval_statement_op(
+                    &c99_comp,
+                    "CompileSourceToC",
+                    &json!({ "source": program_src, "main_mode": "run:Main" }),
+                )
+                .expect("CompileSourceToC succeeds");
+            let c_path = tmp_dir.join("enums.c");
+            let c_bin = tmp_dir.join("enums_c99");
+            std::fs::write(&c_path, c99_out["c_source"].as_str().unwrap()).expect("write enums.c");
+            let c_build = Command::new("cc")
+                .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
+                .arg(root.join("runtime"))
+                .arg(&c_path)
+                .arg(root.join("runtime/grapheme_rt.c"))
+                .arg("-o")
+                .arg(&c_bin)
+                .output()
+                .expect("compile enums_c99");
+            assert!(c_build.status.success());
+            let c_run = Command::new(&c_bin).output().expect("run enums_c99");
+            assert!(c_run.status.success());
+            let c99_stdout = String::from_utf8_lossy(&c_run.stdout).trim().to_string();
+
+            assert_eq!(llvm_stdout, expected.to_string());
+            assert_eq!(c99_stdout, expected.to_string());
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        })
+        .expect("spawn llvm-enums-test thread")
+        .join()
+        .expect("llvm-enums-test thread panicked");
+}
+
+#[test]
+fn llvm_backend_executes_cow_string_list_map_set_and_collection_loops() {
+    std::thread::Builder::new()
+        .name("llvm-collections-test".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let root = repo_root();
+            let llvm_path = root.join("compiler/llvm.gr");
+            let codegen_path = root.join("compiler/codegen.gr");
+            let engine = GraphemeEngine::builder().build();
+            let llvm_comp = engine
+                .compile_file_for_eval(&llvm_path)
+                .expect("compiler/llvm.gr compiles");
+            let c99_comp = engine
+                .compile_file_for_eval(&codegen_path)
+                .expect("compiler/codegen.gr compiles");
+
+            let program_src = r#"
+struct Rgb {
+    r: u8
+    g: u8
+    b: u8
+}
+
+query Main() -> String {
+    // 1. String ops & methods (UTF-8 char/byte slicing, comparison, concat, to_string)
+    let raw = "hello,grapheme"
+    let first = raw.slice_chars(0, 5)
+    let second = raw.slice_bytes(6, 14) ?? ""
+    let ch0 = raw.char_at(0) ?? '?'
+    let b0 = raw.byte_at(0) ?? 0
+    let cmp_ok = (first == "hello") && (first < second) && (second != "world")
+
+    // 2. Unboxed List<u8> + COW isolation check
+    let a: [u8] = [1u8, 2u8, 3u8]
+    let mut b = a
+    b = b.push(99u8)
+    b = b.set(0, 10u8)
+    let mut sum_a: u32 = 0
+    for x in a {
+        sum_a += x as u32
+    }
+    let mut sum_b: u32 = 0
+    for x in b {
+        sum_b += x as u32
+    }
+
+    // 3. Unboxed List<Rgb> of struct values
+    let mut colors: [Rgb] = []
+    colors = colors.push(Rgb { r: 10u8, g: 20u8, b: 30u8 })
+    colors = colors.push(Rgb { r: 40u8, g: 50u8, b: 60u8 })
+    let mut rgb_sum: u32 = 0
+    for c in colors {
+        rgb_sum += (c.r as u32) + (c.g as u32) + (c.b as u32)
+    }
+
+    // 4. COW Map<String, u32> + iteration
+    let m1: Map<String, u32> = Map { "alpha": 10u32, "beta": 20u32 }
+    let mut m2 = m1
+    m2 = m2.set("gamma", 30u32)
+    m2 = m2.remove("alpha")
+    let mut map_total: u32 = 0
+    for (k, v) in m2 {
+        map_total += (k.len() as u32) + v
+    }
+
+    // 5. COW Set<u8> + set algebra + iteration
+    let s1: Set<u8> = Set [1u8, 2u8, 3u8]
+    let s2: Set<u8> = Set [3u8, 4u8]
+    let su = s1.union(s2)
+    let si = s1.intersect(s2)
+    let sd = s1.diff(s2)
+    let mut set_sum: u32 = 0
+    for elem in su {
+        set_sum += elem as u32
+    }
+
+    return first
+        + ":" + second
+        + ":" + ch0.to_string()
+        + ":" + b0.to_string()
+        + ":" + cmp_ok.to_string()
+        + ":" + a.len().to_string()
+        + ":" + sum_a.to_string()
+        + ":" + b.len().to_string()
+        + ":" + sum_b.to_string()
+        + ":" + rgb_sum.to_string()
+        + ":" + m1.len().to_string()
+        + ":" + m2.len().to_string()
+        + ":" + map_total.to_string()
+        + ":" + si.len().to_string()
+        + ":" + sd.len().to_string()
+        + ":" + set_sum.to_string()
+}
+"#;
+
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "grapheme_llvm_collections_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+            let gr_path = tmp_dir.join("collections.gr");
+            std::fs::write(&gr_path, program_src).expect("write collections.gr");
+            let stage0_comp = engine
+                .compile_file_for_eval(&gr_path)
+                .expect("Stage 0 compiles collections.gr");
+            let expected = engine
+                .eval_statement_op(&stage0_comp, "Main", &json!({}))
+                .expect("Stage 0 evaluates Main")
+                .as_str()
+                .expect("Stage 0 Main returns String")
+                .to_string();
+
+            let llvm_out = engine
+                .eval_statement_op(
+                    &llvm_comp,
+                    "CompileSourceToLlvm",
+                    &json!({ "source": program_src, "main_mode": "run:Main" }),
+                )
+                .expect("CompileSourceToLlvm succeeds");
+            assert!(
+                llvm_out["parse_errors"].as_array().unwrap().is_empty(),
+                "LLVM parse errors: {:#?}",
+                llvm_out["parse_errors"]
+            );
+            assert!(
+                llvm_out["type_errors"].as_array().unwrap().is_empty(),
+                "LLVM type errors: {:#?}",
+                llvm_out["type_errors"]
+            );
+            let ir = llvm_out["llvm_ir"].as_str().expect("llvm_ir string");
+            assert!(ir.contains("%struct.Rgb = type { i8, i8, i8 }"));
+            assert!(ir.contains("@gr_rt_list_push"));
+            assert!(ir.contains("@gr_rt_map_set"));
+            assert!(ir.contains("@gr_rt_set_union"));
+            assert!(!ir.contains("GrVal"));
+
+            let ll_path = tmp_dir.join("collections.ll");
+            let llvm_bin = tmp_dir.join("collections_llvm");
+            std::fs::write(&ll_path, ir).expect("write collections.ll");
+            compile_llvm_binary(&root, &ll_path, &llvm_bin);
+
+            let llvm_run = Command::new(&llvm_bin)
+                .output()
+                .expect("run collections_llvm");
+            assert!(
+                llvm_run.status.success(),
+                "collections_llvm failed: {}",
+                String::from_utf8_lossy(&llvm_run.stderr)
+            );
+            let llvm_stdout = String::from_utf8_lossy(&llvm_run.stdout).trim().to_string();
+
+            // 3-way parity with Stage 1 C99
+            let c99_out = engine
+                .eval_statement_op(
+                    &c99_comp,
+                    "CompileSourceToC",
+                    &json!({ "source": program_src, "main_mode": "run:Main" }),
+                )
+                .expect("CompileSourceToC succeeds");
+            let c_path = tmp_dir.join("collections.c");
+            let c_bin = tmp_dir.join("collections_c99");
+            std::fs::write(&c_path, c99_out["c_source"].as_str().unwrap())
+                .expect("write collections.c");
+            let c_build = Command::new("cc")
+                .args(["-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-I"])
+                .arg(root.join("runtime"))
+                .arg(&c_path)
+                .arg(root.join("runtime/grapheme_rt.c"))
+                .arg("-o")
+                .arg(&c_bin)
+                .output()
+                .expect("compile collections_c99");
+            assert!(c_build.status.success());
+            let c_run = Command::new(&c_bin).output().expect("run collections_c99");
+            assert!(c_run.status.success());
+            let c99_stdout = String::from_utf8_lossy(&c_run.stdout).trim().to_string();
+
+            assert_eq!(llvm_stdout, expected);
+            assert_eq!(c99_stdout, expected);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        })
+        .expect("spawn llvm-collections-test thread")
+        .join()
+        .expect("llvm-collections-test thread panicked");
+}
+
+#[test]
+fn llvm_backend_monomorphizes_generic_functions_structs_and_methods() {
+    std::thread::Builder::new()
+        .name("llvm-generics-test".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let root = repo_root();
+            let llvm_path = root.join("compiler/llvm.gr");
+            let engine = GraphemeEngine::builder().build();
+            let llvm_comp = engine
+                .compile_file_for_eval(&llvm_path)
+                .expect("compiler/llvm.gr compiles");
+
+            // Part A: Generic free functions + generic structs (Stage 0 == Stage 1 LLVM parity)
+            let program_src = r#"
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+query Identity<T>(x: T) -> T {
+    return x
+}
+
+query Swap<A, B>(a: A, b: B) -> (B, A) {
+    return (b, a)
+}
+
+query GetFirst<A, B>(p: Pair<A, B>) -> A {
+    return p.first
+}
+
+query GetSecond<A, B>(p: Pair<A, B>) -> B {
+    return p.second
+}
+
+query Main() -> u64 {
+    let a = Identity<u8>(x: 7u8)
+    let b = Identity(x: 42u32)
+    let (s0, s1) = Swap(a: 10u16, b: 200u32)
+
+    let p: Pair<u8, u32> = Pair<u8, u32> { first: 5u8, second: 250u32 }
+    let pf = GetFirst(p: p)
+    let ps = GetSecond(p: p)
+
+    let p2 = Pair { first: 1000u64, second: true }
+    let p2f = GetFirst(p: p2)
+
+    return (a as u64) + (b as u64) + (s0 as u64) + (s1 as u64) + (pf as u64) + (ps as u64) + p2f
+}
+"#;
+
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "grapheme_llvm_generics_test_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+            let gr_path = tmp_dir.join("generics.gr");
+            std::fs::write(&gr_path, program_src).expect("write generics.gr");
+            let stage0_comp = engine
+                .compile_file_for_eval(&gr_path)
+                .expect("Stage 0 compiles generics.gr");
+            let expected = engine
+                .eval_statement_op(&stage0_comp, "Main", &json!({}))
+                .expect("Stage 0 evaluates Main")
+                .as_u64()
+                .expect("Stage 0 Main returns u64");
+
+            let llvm_out = engine
+                .eval_statement_op(
+                    &llvm_comp,
+                    "CompileSourceToLlvm",
+                    &json!({ "source": program_src, "main_mode": "run:Main" }),
+                )
+                .expect("CompileSourceToLlvm succeeds");
+            assert!(
+                llvm_out["parse_errors"].as_array().unwrap().is_empty(),
+                "LLVM parse errors: {:#?}",
+                llvm_out["parse_errors"]
+            );
+            assert!(
+                llvm_out["type_errors"].as_array().unwrap().is_empty(),
+                "LLVM type errors: {:#?}",
+                llvm_out["type_errors"]
+            );
+            let ir = llvm_out["llvm_ir"].as_str().expect("llvm_ir string");
+
+            assert!(ir.contains("%struct.Pair__u8__u32 = type { i8, i32 }"));
+            assert!(ir.contains("%struct.Pair__u64__Bool = type { i64, i1 }"));
+            assert!(ir.contains("define internal i8 @gr_fn_Identity__u8("));
+            assert!(ir.contains("define internal i32 @gr_fn_Identity__u32("));
+            assert!(!ir.contains("GrVal"));
+
+            let ll_path = tmp_dir.join("generics.ll");
+            let llvm_bin = tmp_dir.join("generics_llvm");
+            std::fs::write(&ll_path, ir).expect("write generics.ll");
+            compile_llvm_binary(&root, &ll_path, &llvm_bin);
+
+            let llvm_run = Command::new(&llvm_bin).output().expect("run generics_llvm");
+            assert!(
+                llvm_run.status.success(),
+                "generics_llvm failed: {}",
+                String::from_utf8_lossy(&llvm_run.stderr)
+            );
+            let llvm_stdout = String::from_utf8_lossy(&llvm_run.stdout).trim().to_string();
+            assert_eq!(llvm_stdout, expected.to_string());
+
+            // Part B: Generic struct `on Pair<A, B>` methods (monomorphized directly by Stage 1 LLVM)
+            let method_src = r#"
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+on Pair<A, B> {
+    query First() on ref Self -> A {
+        return self.first
+    }
+
+    query SetSecond(v: B) on mut Self {
+        self.second = v
+    }
+
+    query Second() on ref Self -> B {
+        return self.second
+    }
+}
+
+query Main() -> u64 {
+    let mut p: Pair<u8, u32> = Pair<u8, u32> { first: 5u8, second: 100u32 }
+    p.SetSecond(v: 250u32)
+    let p2 = Pair<u64, Bool> { first: 1000u64, second: true }
+    return (p.First() as u64) + (p.Second() as u64) + p2.First()
+}
+"#;
+            let method_out = engine
+                .eval_statement_op(
+                    &llvm_comp,
+                    "CompileSourceToLlvm",
+                    &json!({ "source": method_src, "main_mode": "run:Main" }),
+                )
+                .expect("CompileSourceToLlvm succeeds on generic methods");
+            let method_ir = method_out["llvm_ir"].as_str().expect("method llvm_ir");
+            assert!(method_ir.contains("%struct.Pair__u8__u32 = type { i8, i32 }"));
+            assert!(method_ir.contains("@gr_m_Pair__u8__u32__SetSecond("));
+            assert!(method_ir.contains("@gr_m_Pair__u64__Bool__First("));
+
+            let m_ll = tmp_dir.join("generic_methods.ll");
+            let m_bin = tmp_dir.join("generic_methods_llvm");
+            std::fs::write(&m_ll, method_ir).expect("write generic_methods.ll");
+            compile_llvm_binary(&root, &m_ll, &m_bin);
+            let m_run = Command::new(&m_bin)
+                .output()
+                .expect("run generic_methods_llvm");
+            assert!(
+                m_run.status.success(),
+                "generic_methods_llvm failed: {}",
+                String::from_utf8_lossy(&m_run.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&m_run.stdout).trim(), "1255");
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        })
+        .expect("spawn llvm-generics-test thread")
+        .join()
+        .expect("llvm-generics-test thread panicked");
+}

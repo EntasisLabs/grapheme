@@ -1,19 +1,27 @@
-// Self-Hosted Grapheme Compiler (RFC-0015 / Slice 1) — Unboxed Native LLVM 18+ IR Backend
+// Self-Hosted Grapheme Compiler (RFC-0015 / Slices 1 & 2) — Unboxed Native LLVM 18+ IR Backend
+//
+// Supports:
+//   - Slice 1: Unboxed primitives (u8..f64, Int, Float, Bool, Char, Void), value structs,
+//     unboxed Optionals ({ i1, T }), tuples, RFC-0014 checked/wrapping/saturating arithmetic,
+//     bitwise/shifts, as casts, and structured CFG.
+//   - Slice 2: Unboxed tagged enums (i32 for unit-only, { i32, [N x i64] } for payloads with
+//     automatic RFC-0009 ptr-boxing of recursive ADT edges), typed unboxed COW String/List/Map/Set,
+//     collection for-loops, and monomorphization of generic functions, structs, and methods.
 
 import { Span } from "./span.gr"
 import {
-    TypeExpr, Param, NamedArg, FieldInit, Expr, MatchPattern, MatchArm,
+    TypeExpr, Param, NamedArg, FieldInit, MapEntry, Expr, MatchPattern, MatchArm,
     ForBinding, ForIterable, IfCond, Stmt, ReceiverMode, FnDef, StructDef,
-    SignDef, OnBlockDef, ConstDef, TopDecl, Program
+    EnumDef, SignDef, OnBlockDef, ConstDef, TopDecl, Program
 } from "./ast.gr"
 import { Parse } from "./parser.gr"
 import {
-    Diagnostic, Ty, FieldSym, StructSym, ParamSym, FnSym, ProgramSymbols,
-    EmptySymbols, LowerTypeExpr, StripRef, TyBaseName, TyIsUnsignedInt,
-    TyIsSignedInt, TyIsInteger, TyIsFloat, TyIsNumeric, TyEquals,
-    InferIntLitTy, IntLitHasSuffix, InferFloatLitTy, StrEndsWith
+    Diagnostic, Ty, FieldSym, StructSym, VariantPayloadSym, EnumVariantSym, EnumSym,
+    ParamSym, FnSym, ProgramSymbols, EmptySymbols, LowerTypeExpr, StripRef, TyBaseName,
+    TyIsUnsignedInt, TyIsSignedInt, TyIsInteger, TyIsFloat, TyIsNumeric, TyEquals,
+    SubstituteTy, InferIntLitTy, IntLitHasSuffix, InferFloatLitTy, StrEndsWith
 } from "./types.gr"
-import { BuildTargetTy, LowerFnSig, CheckModules } from "./check.gr"
+import { BuildTargetTy, BuildSubstMap, LowerFnSig, CheckModules } from "./check.gr"
 import { CheckOwnershipModules } from "./ownership.gr"
 import { LowerModulesToMir } from "./mir.gr"
 import { JoinChunks, StripUnderscores, SplitIntLitSuffix, ParseIntSimple, StrAfterPrefix } from "./codegen.gr"
@@ -39,8 +47,17 @@ struct LlvmVar {
     is_ptr_param: Bool
 }
 
+struct MonoFnTask {
+    ll_name: String
+    fn_def: FnDef
+    owner_ty: Ty?
+    subst: Map<String, Ty>
+}
+
 struct LlvmCodegen {
     symbols: ProgramSymbols
+    header_chunks: [String]
+    mono_type_chunks: [String]
     module_chunks: [String]
     str_globals: [String]
     str_pool: Map<String, String>
@@ -53,11 +70,18 @@ struct LlvmCodegen {
     scopes: [Map<String, LlvmVar>]
     current_return_ty: Ty
     self_ty: Ty?
+    current_subst: Map<String, Ty>
     loop_break_labels: [String]
     loop_continue_labels: [String]
+    generic_fns: Map<String, FnDef>
+    generic_structs: Map<String, StructDef>
+    generic_methods: Map<String, FnDef>
+    mono_structs_emitted: Set<String>
+    mono_fns_queued: Set<String>
+    mono_fn_queue: [MonoFnTask]
 }
 
-// ── Pure LLVM Type & Literal Helpers ──────────────────────────
+// ── Pure LLVM Type, Layout & Mangling Helpers ─────────────────
 
 query TyBitWidth(ty: Ty) -> Int {
     match StripRef(ty: ty) {
@@ -98,11 +122,228 @@ query TyUnsignedMaxStr(ty: Ty) -> String {
     }
 }
 
-query TyIsStruct(ty: Ty, symbols: ProgramSymbols) -> Bool {
+query MangleTyPart(ty: Ty) -> String {
     match StripRef(ty: ty) {
-        Ty::Named(n) => { return symbols.structs.has(n) },
+        Ty::Int => { return "Int" },
+        Ty::Float => { return "Float" },
+        Ty::U8 => { return "u8" },
+        Ty::U16 => { return "u16" },
+        Ty::U32 => { return "u32" },
+        Ty::U64 => { return "u64" },
+        Ty::USize => { return "usize" },
+        Ty::I8 => { return "i8" },
+        Ty::I16 => { return "i16" },
+        Ty::I32 => { return "i32" },
+        Ty::I64 => { return "i64" },
+        Ty::ISize => { return "isize" },
+        Ty::F32 => { return "f32" },
+        Ty::F64 => { return "f64" },
+        Ty::Bool => { return "Bool" },
+        Ty::Char => { return "Char" },
+        Ty::String => { return "String" },
+        Ty::Void => { return "Void" },
+        Ty::Named(n) => { return n },
+        Ty::List(e) => { return "List_" + MangleTyPart(ty: e) },
+        Ty::Set(e) => { return "Set_" + MangleTyPart(ty: e) },
+        Ty::Map { key, val } => { return "Map_" + MangleTyPart(ty: key) + "_" + MangleTyPart(ty: val) },
+        Ty::Optional(inner) => { return "Opt_" + MangleTyPart(ty: inner) },
+        Ty::Tuple(elems) => {
+            let mut out = "Tup"
+            for e in elems {
+                out = out + "_" + MangleTyPart(ty: e)
+            }
+            return out
+        },
+        Ty::Generic { name, args } => {
+            let mut out = name
+            for a in args {
+                out = out + "__" + MangleTyPart(ty: a)
+            }
+            return out
+        },
+        _ => { return "Any" }
+    }
+}
+
+query MangleGenericStructName(base: String, type_args: [Ty]) -> String {
+    let mut out = base
+    for a in type_args {
+        out = out + "__" + MangleTyPart(ty: a)
+    }
+    return out
+}
+
+query EnumIsUnitOnly(enum_name: String, symbols: ProgramSymbols) -> Bool {
+    let e_opt = symbols.enums.get(enum_name)
+    if e_opt is None {
+        return true
+    }
+    for v in e_opt.variants {
+        match v.payload {
+            VariantPayloadSym::Unit => {},
+            _ => { return false }
+        }
+    }
+    return true
+}
+
+query TyReachesEnum(ty: Ty, target_enum: String, symbols: ProgramSymbols, visited: Set<String>) -> Bool {
+    match StripRef(ty: ty) {
+        Ty::Named(n) => {
+            if n == target_enum {
+                return true
+            }
+            if visited.has(n) {
+                return false
+            }
+            let next_vis = visited.insert(n)
+            let s_opt = symbols.structs.get(n)
+            if s_opt is None {
+                let e_opt = symbols.enums.get(n)
+                if e_opt is None {
+                    return false
+                }
+                for v in e_opt.variants {
+                    match v.payload {
+                        VariantPayloadSym::Unit => {},
+                        VariantPayloadSym::Tuple(ts) => {
+                            for t in ts {
+                                if TyReachesEnum(ty: t, target_enum: target_enum, symbols: symbols, visited: next_vis) {
+                                    return true
+                                }
+                            }
+                        },
+                        VariantPayloadSym::Record(fs) => {
+                            for f in fs {
+                                if TyReachesEnum(ty: f.ty, target_enum: target_enum, symbols: symbols, visited: next_vis) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+            for sf in s_opt.fields {
+                if TyReachesEnum(ty: sf.ty, target_enum: target_enum, symbols: symbols, visited: next_vis) {
+                    return true
+                }
+            }
+            return false
+        },
+        Ty::Optional(inner) => {
+            return TyReachesEnum(ty: inner, target_enum: target_enum, symbols: symbols, visited: visited)
+        },
+        Ty::Tuple(elems) => {
+            for e in elems {
+                if TyReachesEnum(ty: e, target_enum: target_enum, symbols: symbols, visited: visited) {
+                    return true
+                }
+            }
+            return false
+        },
+        Ty::Generic { name, args } => {
+            if name == target_enum {
+                return true
+            }
+            for a in args {
+                if TyReachesEnum(ty: a, target_enum: target_enum, symbols: symbols, visited: visited) {
+                    return true
+                }
+            }
+            return false
+        },
+        // List, Map, Set, String are already heap pointers -> break recursion naturally
         _ => { return false }
     }
+}
+
+query Align8(n: Int) -> Int {
+    if n <= 0 {
+        return 8
+    }
+    return ((n + 7) / 8) * 8
+}
+
+query EstimateTyBytes(ty: Ty, symbols: ProgramSymbols, visited: Set<String>) -> Int {
+    match StripRef(ty: ty) {
+        Ty::U8 | Ty::I8 | Ty::Bool => { return 1 },
+        Ty::U16 | Ty::I16 => { return 2 },
+        Ty::U32 | Ty::I32 | Ty::F32 | Ty::Char => { return 4 },
+        Ty::U64 | Ty::I64 | Ty::Int | Ty::USize | Ty::ISize | Ty::F64 | Ty::Float => { return 8 },
+        Ty::String | Ty::Bytes | Ty::List(_) | Ty::Map { key: _, val: _ } | Ty::Set(_) => { return 8 },
+        Ty::Optional(inner) => {
+            return 8 + Align8(n: EstimateTyBytes(ty: inner, symbols: symbols, visited: visited))
+        },
+        Ty::Tuple(elems) => {
+            let mut sum = 0
+            for e in elems {
+                sum += Align8(n: EstimateTyBytes(ty: e, symbols: symbols, visited: visited))
+            }
+            return if sum == 0 then 8 else sum
+        },
+        Ty::Named(n) => {
+            if visited.has(n) {
+                return 8
+            }
+            let next_vis = visited.insert(n)
+            let s_opt = symbols.structs.get(n)
+            if s_opt is None {
+                let e_opt = symbols.enums.get(n)
+                if e_opt is None {
+                    return 8
+                }
+                if EnumIsUnitOnly(enum_name: n, symbols: symbols) {
+                    return 4
+                }
+                let words = EnumMaxPayloadWords(enum_name: n, symbols: symbols, visited: next_vis)
+                return 8 + words * 8
+            }
+            let mut sum = 0
+            for sf in s_opt.fields {
+                sum += Align8(n: EstimateTyBytes(ty: sf.ty, symbols: symbols, visited: next_vis))
+            }
+            return if sum == 0 then 8 else sum
+        },
+        _ => { return 8 }
+    }
+}
+
+query EnumMaxPayloadWords(enum_name: String, symbols: ProgramSymbols, visited: Set<String>) -> Int {
+    let e_opt = symbols.enums.get(enum_name)
+    if e_opt is None {
+        return 1
+    }
+    let next_vis = visited.insert(enum_name)
+    let mut max_bytes = 8
+    for v in e_opt.variants {
+        let mut cur = 0
+        match v.payload {
+            VariantPayloadSym::Unit => { cur = 0 },
+            VariantPayloadSym::Tuple(ts) => {
+                for t in ts {
+                    if TyReachesEnum(ty: t, target_enum: enum_name, symbols: symbols, visited: Set []) {
+                        cur += 8
+                    } else {
+                        cur += Align8(n: EstimateTyBytes(ty: t, symbols: symbols, visited: next_vis))
+                    }
+                }
+            },
+            VariantPayloadSym::Record(fs) => {
+                for f in fs {
+                    if TyReachesEnum(ty: f.ty, target_enum: enum_name, symbols: symbols, visited: Set []) {
+                        cur += 8
+                    } else {
+                        cur += Align8(n: EstimateTyBytes(ty: f.ty, symbols: symbols, visited: next_vis))
+                    }
+                }
+            }
+        }
+        if cur > max_bytes {
+            max_bytes = cur
+        }
+    }
+    return (max_bytes + 7) / 8
 }
 
 query TyToLlvm(ty: Ty, symbols: ProgramSymbols) -> String {
@@ -116,6 +357,7 @@ query TyToLlvm(ty: Ty, symbols: ProgramSymbols) -> String {
         Ty::Bool => { return "i1" },
         Ty::Char => { return "i32" },
         Ty::Void => { return "void" },
+        Ty::String | Ty::Bytes | Ty::List(_) | Ty::Map { key: _, val: _ } | Ty::Set(_) => { return "ptr" },
         Ty::Optional(inner) => {
             return "{ i1, " + TyToLlvm(ty: inner, symbols: symbols) + " }"
         },
@@ -131,9 +373,22 @@ query TyToLlvm(ty: Ty, symbols: ProgramSymbols) -> String {
             }
             return out + " }"
         },
+        Ty::Generic { name, args } => {
+            let mname = MangleGenericStructName(base: name, type_args: args)
+            if symbols.structs.has(mname) {
+                return "%struct." + mname
+            }
+            return "%struct." + mname
+        },
         Ty::Named(n) => {
             if symbols.structs.has(n) {
                 return "%struct." + n
+            }
+            if symbols.enums.has(n) {
+                if EnumIsUnitOnly(enum_name: n, symbols: symbols) {
+                    return "i32"
+                }
+                return "%enum." + n
             }
             return "i64"
         },
@@ -164,8 +419,6 @@ query DigitVal(ch: Char) -> Int {
 }
 
 query ParseU64HiLo(body: String) -> (Int, Int) {
-    // Parse dec / 0x hex / 0b binary integer into two 32-bit halves (hi, lo) in [0, 2^32 - 1]
-    // so arbitrary 64-bit unsigned literals (including u64::MAX) never overflow signed i64!
     let mut base = 10
     let mut start = 0
     let n = body.len()
@@ -173,9 +426,9 @@ query ParseU64HiLo(body: String) -> (Int, Int) {
         let c0 = body.char_at(0)
         let c1 = body.char_at(1)
         if c0 is None {
-            // keep decimal
+            // decimal
         } else if c1 is None {
-            // keep decimal
+            // decimal
         } else if c0 == '0' && (c1 == 'x' || c1 == 'X') {
             base = 16
             start = 2
@@ -217,7 +470,6 @@ query IntLitToLlvmConst(raw: String, negated: Bool, target_ty: Ty) -> String {
         if val_hi == 0 && val_lo == 0 {
             return "0"
         }
-        // Two's complement 64-bit negation: (2^64 - val)
         if val_lo == 0 {
             val_hi = (two32 - val_hi) % two32
         } else {
@@ -247,7 +499,6 @@ query IntLitToLlvmConst(raw: String, negated: Bool, target_ty: Ty) -> String {
         }
         return val_lo.to_string()
     }
-    // 64-bit (LLVM i64 accepts signed two's-complement decimal for any 64-bit bit pattern)
     if val_hi == two31 && val_lo == 0 {
         return "-9223372036854775808"
     }
@@ -300,7 +551,6 @@ query CharLitToCodepoint(raw: String) -> Int {
             _ => { return 63 }
         }
     }
-    // ASCII fast-path lookup (covers all printable ASCII chars cleanly in pure Grapheme)
     return AsciiCharCode(ch: ch)
 }
 
@@ -323,7 +573,6 @@ query AsciiCharCode(ch: Char) -> Int {
 }
 
 query EscapeLlvmCString(s: String) -> (String, Int) {
-    // Returns (escaped_llvm_c_string_body_with_nul, byte_len_including_nul)
     let mut out = ""
     let mut bytes = 0
     let mut i = 0
@@ -415,12 +664,153 @@ query MangleLlvmCallee(callee: String) -> String {
     return "@gr_fn_" + callee
 }
 
+query SplitCalleeOwnerMethod(callee: String) -> (String, String)? {
+    let n = callee.len()
+    let mut i = 0
+    @max(n + 1)
+    while i + 1 < n {
+        let c0 = callee.char_at(i)
+        let c1 = callee.char_at(i + 1)
+        if c0 is None {
+            break
+        }
+        if c1 is None {
+            break
+        }
+        if c0 == ':' && c1 == ':' {
+            return (callee.slice_chars(0, i), callee.slice_chars(i + 2, n))
+        }
+        i += 1
+    }
+    return None
+}
+
+query InferTypeParamBindings(param_ty: Ty, actual_ty: Ty, param_names: Set<String>, acc: Map<String, Ty>, symbols: ProgramSymbols) -> Map<String, Ty> {
+    let mut out = acc
+    let p = StripRef(ty: param_ty)
+    let a = StripRef(ty: actual_ty)
+    match p {
+        Ty::Named(n) => {
+            if param_names.has(n) && !out.has(n) {
+                return out.set(n, a)
+            }
+            return out
+        },
+        Ty::List(pe) => {
+            match a {
+                Ty::List(ae) => { return InferTypeParamBindings(param_ty: pe, actual_ty: ae, param_names: param_names, acc: out, symbols: symbols) },
+                _ => { return out }
+            }
+        },
+        Ty::Set(pe) => {
+            match a {
+                Ty::Set(ae) => { return InferTypeParamBindings(param_ty: pe, actual_ty: ae, param_names: param_names, acc: out, symbols: symbols) },
+                _ => { return out }
+            }
+        },
+        Ty::Optional(pe) => {
+            match a {
+                Ty::Optional(ae) => { return InferTypeParamBindings(param_ty: pe, actual_ty: ae, param_names: param_names, acc: out, symbols: symbols) },
+                _ => { return out }
+            }
+        },
+        Ty::Map { key: pk, val: pv } => {
+            match a {
+                Ty::Map { key: ak, val: av } => {
+                    out = InferTypeParamBindings(param_ty: pk, actual_ty: ak, param_names: param_names, acc: out, symbols: symbols)
+                    return InferTypeParamBindings(param_ty: pv, actual_ty: av, param_names: param_names, acc: out, symbols: symbols)
+                },
+                _ => { return out }
+            }
+        },
+        Ty::Generic { name: pn, args: pa } => {
+            match a {
+                Ty::Generic { name: an, args: aa } => {
+                    if pn == an {
+                        let mut i = 0
+                        let n = pa.len()
+                        @max(n + 1)
+                        while i < n {
+                            let pe = pa.get(i)
+                            let ae = aa.get(i)
+                            if pe is None {
+                                break
+                            }
+                            if ae is None {
+                                break
+                            }
+                            out = InferTypeParamBindings(param_ty: pe, actual_ty: ae, param_names: param_names, acc: out, symbols: symbols)
+                            i += 1
+                        }
+                    }
+                    return out
+                },
+                Ty::Named(an) => {
+                    let base_s = symbols.structs.get(pn)
+                    let mono_s = symbols.structs.get(an)
+                    if base_s is None {
+                        return out
+                    }
+                    if mono_s is None {
+                        return out
+                    }
+                    let mut base_tp_set: Set<String> = Set []
+                    for btp in base_s.type_params {
+                        base_tp_set = base_tp_set.insert(btp)
+                    }
+                    let mut base_subst: Map<String, Ty> = Map {}
+                    let mut fi = 0
+                    let fn_n = base_s.fields.len()
+                    @max(fn_n + 1)
+                    while fi < fn_n && fi < mono_s.fields.len() {
+                        let bf = base_s.fields.get(fi)
+                        let mf = mono_s.fields.get(fi)
+                        if bf is None {
+                            break
+                        }
+                        if mf is None {
+                            break
+                        }
+                        base_subst = InferTypeParamBindings(param_ty: bf.ty, actual_ty: mf.ty, param_names: base_tp_set, acc: base_subst, symbols: symbols)
+                        fi += 1
+                    }
+                    let mut i = 0
+                    let n = pa.len()
+                    @max(n + 1)
+                    while i < n && i < base_s.type_params.len() {
+                        let pe = pa.get(i)
+                        let btp = base_s.type_params.get(i)
+                        if pe is None {
+                            break
+                        }
+                        if btp is None {
+                            break
+                        }
+                        let concrete_arg = base_subst.get(btp)
+                        if concrete_arg is None {
+                            // unresolved
+                        } else {
+                            out = InferTypeParamBindings(param_ty: pe, actual_ty: concrete_arg, param_names: param_names, acc: out, symbols: symbols)
+                        }
+                        i += 1
+                    }
+                    return out
+                },
+                _ => { return out }
+            }
+        },
+        _ => { return out }
+    }
+}
+
 // ── LlvmCodegen Implementation ────────────────────────────────
 
 on LlvmCodegen {
     query New(symbols: ProgramSymbols) -> LlvmCodegen {
         return LlvmCodegen {
             symbols: symbols,
+            header_chunks: [],
+            mono_type_chunks: [],
             module_chunks: [],
             str_globals: [],
             str_pool: Map {},
@@ -433,9 +823,20 @@ on LlvmCodegen {
             scopes: [],
             current_return_ty: Ty::Void,
             self_ty: None,
+            current_subst: Map {},
             loop_break_labels: [],
-            loop_continue_labels: []
+            loop_continue_labels: [],
+            generic_fns: Map {},
+            generic_structs: Map {},
+            generic_methods: Map {},
+            mono_structs_emitted: Set [],
+            mono_fns_queued: Set [],
+            mono_fn_queue: []
         }
+    }
+
+    query EmitHeader(s: String) on mut Self {
+        self.header_chunks = self.header_chunks.push(s + "\n")
     }
 
     query EmitMod(s: String) on mut Self {
@@ -490,6 +891,106 @@ on LlvmCodegen {
             return name
         }
         return existing
+    }
+
+    query ResolveTy(ty: Ty) on mut Self -> Ty {
+        let sub = SubstituteTy(ty: ty, subst: self.current_subst)
+        return self.MaterializeConcreteTy(ty: sub)
+    }
+
+    query MaterializeConcreteTy(ty: Ty) on mut Self -> Ty {
+        match ty {
+            Ty::Generic { name, args } => {
+                let mut concrete_args: [Ty] = []
+                for a in args {
+                    concrete_args = concrete_args.push(self.MaterializeConcreteTy(ty: a))
+                }
+                let mname = self.EnsureMonoStruct(base_name: name, type_args: concrete_args)
+                return Ty::Named(mname)
+            },
+            Ty::List(e) => { return Ty::List(self.MaterializeConcreteTy(ty: e)) },
+            Ty::Set(e) => { return Ty::Set(self.MaterializeConcreteTy(ty: e)) },
+            Ty::Map { key, val } => {
+                return Ty::Map {
+                    key: self.MaterializeConcreteTy(ty: key),
+                    val: self.MaterializeConcreteTy(ty: val)
+                }
+            },
+            Ty::Optional(inner) => { return Ty::Optional(self.MaterializeConcreteTy(ty: inner)) },
+            Ty::Ref(inner) => { return Ty::Ref(self.MaterializeConcreteTy(ty: inner)) },
+            Ty::Tuple(elems) => {
+                let mut out: [Ty] = []
+                for e in elems {
+                    out = out.push(self.MaterializeConcreteTy(ty: e))
+                }
+                return Ty::Tuple(out)
+            },
+            _ => { return ty }
+        }
+    }
+
+    query EnsureMonoStruct(base_name: String, type_args: [Ty]) on mut Self -> String {
+        let mname = MangleGenericStructName(base: base_name, type_args: type_args)
+        if self.mono_structs_emitted.has(mname) {
+            return mname
+        }
+        self.mono_structs_emitted = self.mono_structs_emitted.insert(mname)
+        let s_opt = self.symbols.structs.get(base_name)
+        if s_opt is None {
+            return mname
+        }
+        let subst = BuildSubstMap(param_names: s_opt.type_params, arg_tys: type_args)
+        let mut concrete_fields: [FieldSym] = []
+        let mut body = "{ "
+        let mut i = 0
+        for sf in s_opt.fields {
+            let sub_ty = SubstituteTy(ty: sf.ty, subst: subst)
+            let mat_ty = self.MaterializeConcreteTy(ty: sub_ty)
+            concrete_fields = concrete_fields.push(FieldSym { name: sf.name, ty: mat_ty })
+            if i > 0 {
+                body = body + ", "
+            }
+            body = body + TyToLlvm(ty: mat_ty, symbols: self.symbols)
+            i += 1
+        }
+        body = body + " }"
+        self.mono_type_chunks = self.mono_type_chunks.push("%struct." + mname + " = type " + body + "\n")
+        let sym = StructSym {
+            name: mname,
+            is_ref: s_opt.is_ref,
+            type_params: [],
+            fields: concrete_fields
+        }
+        self.symbols.structs = self.symbols.structs.set(mname, sym)
+        return mname
+    }
+
+    query EmitLlvmSizeOf(ty: Ty) on mut Self -> String {
+        // Exact target ABI sizeof(T) via LLVM GEP-from-null idiom (constant-folded by LLVM).
+        let ll = TyToLlvm(ty: ty, symbols: self.symbols)
+        let gep = self.FreshReg()
+        let sz = self.FreshReg()
+        self.EmitInst(s: gep + " = getelementptr " + ll + ", ptr null, i32 1")
+        self.EmitInst(s: sz + " = ptrtoint ptr " + gep + " to i64")
+        return sz
+    }
+
+    query RetainIfCow(val: LlvmVal) on mut Self {
+        match StripRef(ty: val.ty) {
+            Ty::List(_) => {
+                let _r = self.FreshReg()
+                self.EmitInst(s: _r + " = call ptr @gr_rt_list_retain(ptr " + val.reg + ")")
+            },
+            Ty::Map { key: _, val: _ } => {
+                let _r = self.FreshReg()
+                self.EmitInst(s: _r + " = call ptr @gr_rt_map_retain(ptr " + val.reg + ")")
+            },
+            Ty::Set(_) => {
+                let _r = self.FreshReg()
+                self.EmitInst(s: _r + " = call ptr @gr_rt_map_retain(ptr " + val.reg + ")")
+            },
+            _ => {}
+        }
     }
 
     query PushScope() on mut Self {
@@ -594,8 +1095,35 @@ on LlvmCodegen {
         return (0, Ty::Int)
     }
 
+    query LookupEnumVariantIndex(enum_name: String, variant: String) on ref Self -> Int {
+        let e_opt = self.symbols.enums.get(enum_name)
+        if e_opt is None {
+            return 0
+        }
+        let mut i = 0
+        for v in e_opt.variants {
+            if v.name == variant {
+                return i
+            }
+            i += 1
+        }
+        return 0
+    }
+
+    query LookupEnumVariantSym(enum_name: String, variant: String) on ref Self -> EnumVariantSym? {
+        let e_opt = self.symbols.enums.get(enum_name)
+        if e_opt is None {
+            return None
+        }
+        for v in e_opt.variants {
+            if v.name == variant {
+                return v
+            }
+        }
+        return None
+    }
+
     query EmitPanicBranch(cond_i1: String, msg: String) on mut Self {
-        // Traps if `cond_i1` is true; otherwise continues in a fresh basic block.
         let trap_lbl = self.FreshLbl(prefix: "trap")
         let cont_lbl = self.FreshLbl(prefix: "ok")
         let msg_ptr = self.InternCString(s: msg)
@@ -624,7 +1152,6 @@ on LlvmCodegen {
         if TyEquals(a: val.ty, b: exp) {
             return val
         }
-        // Wrap T into T? when binding/returning a non-optional value into an Optional target
         match exp {
             Ty::Optional(inner) => {
                 match val.ty {
@@ -645,70 +1172,243 @@ on LlvmCodegen {
         return val
     }
 
-    // ── Module Header & Struct Type Definitions ───────────────
+    // ── Generic Template Collection & Module Header ───────────
 
-    query EmitModuleHeader(programs: [Program]) on mut Self {
-        self.EmitMod(s: "; Generated by the Self-Hosted Grapheme LLVM Backend (RFC-0015 / Slice 1)")
-        self.EmitMod(s: "")
-        // Emit all named struct type definitions
+    query CollectGenericTemplates(programs: [Program]) on mut Self {
         for prog in programs {
             for d in prog.decls {
                 match d {
                     TopDecl::StructDecl(sd) => {
-                        let s_opt = self.symbols.structs.get(sd.name)
+                        if sd.type_params.len() > 0 {
+                            self.generic_structs = self.generic_structs.set(sd.name, sd)
+                        }
+                    },
+                    TopDecl::FnDecl(f) => {
+                        if f.type_params.len() > 0 && f.has_body {
+                            self.generic_fns = self.generic_fns.set(f.name, f)
+                        }
+                    },
+                    TopDecl::OnBlockDecl(o) => {
+                        let s_opt = self.symbols.structs.get(o.target_name)
+                        let mut owner_generic = false
                         if s_opt is None {
-                            // skip
+                            owner_generic = false
                         } else {
-                            let mut body = "{ "
-                            let mut i = 0
-                            for f in s_opt.fields {
-                                if i > 0 {
-                                    body = body + ", "
-                                }
-                                body = body + TyToLlvm(ty: f.ty, symbols: self.symbols)
-                                i += 1
+                            owner_generic = s_opt.type_params.len() > 0
+                        }
+                        for m in o.methods {
+                            if m.has_body && (owner_generic || m.type_params.len() > 0) {
+                                self.generic_methods = self.generic_methods.set(o.target_name + "::" + m.name, m)
                             }
-                            body = body + " }"
-                            self.EmitMod(s: "%struct." + sd.name + " = type " + body)
+                        }
+                    },
+                    TopDecl::SignDecl(s) => {
+                        let s_opt = self.symbols.structs.get(s.target_name)
+                        let mut owner_generic = false
+                        if s_opt is None {
+                            owner_generic = false
+                        } else {
+                            owner_generic = s_opt.type_params.len() > 0
+                        }
+                        for m in s.methods {
+                            if m.has_body && (owner_generic || m.type_params.len() > 0) {
+                                self.generic_methods = self.generic_methods.set(s.target_name + "::" + m.name, m)
+                            }
                         }
                     },
                     _ => {}
                 }
             }
         }
-        self.EmitMod(s: "")
-        // Runtime shim declarations
-        self.EmitMod(s: "declare void @gr_rt_panic(ptr) noreturn")
-        self.EmitMod(s: "declare void @gr_rt_trap_max_loop(i64) noreturn")
-        self.EmitMod(s: "declare void @gr_rt_assert_cond(i1, ptr)")
-        self.EmitMod(s: "declare void @gr_rt_print_i64(i64)")
-        self.EmitMod(s: "declare void @gr_rt_print_u64(i64)")
-        self.EmitMod(s: "declare void @gr_rt_print_f64(double)")
-        self.EmitMod(s: "declare void @gr_rt_print_bool(i1)")
-        self.EmitMod(s: "declare void @gr_rt_print_char(i32)")
-        self.EmitMod(s: "declare void @gr_rt_print_none()")
-        self.EmitMod(s: "declare void @gr_rt_print_void()")
-        self.EmitMod(s: "declare i64 @gr_rt_f64_to_u64_sat(double, i32)")
-        self.EmitMod(s: "declare i64 @gr_rt_f64_to_i64_sat(double, i32)")
-        self.EmitMod(s: "")
-        // Standard LLVM overflow & saturating arithmetic intrinsics
-        let widths = ["i8", "i16", "i32", "i64"]
-        for w in widths {
-            self.EmitMod(s: "declare { " + w + ", i1 } @llvm.sadd.with.overflow." + w + "(" + w + ", " + w + ")")
-            self.EmitMod(s: "declare { " + w + ", i1 } @llvm.uadd.with.overflow." + w + "(" + w + ", " + w + ")")
-            self.EmitMod(s: "declare { " + w + ", i1 } @llvm.ssub.with.overflow." + w + "(" + w + ", " + w + ")")
-            self.EmitMod(s: "declare { " + w + ", i1 } @llvm.usub.with.overflow." + w + "(" + w + ", " + w + ")")
-            self.EmitMod(s: "declare { " + w + ", i1 } @llvm.smul.with.overflow." + w + "(" + w + ", " + w + ")")
-            self.EmitMod(s: "declare { " + w + ", i1 } @llvm.umul.with.overflow." + w + "(" + w + ", " + w + ")")
-            self.EmitMod(s: "declare " + w + " @llvm.sadd.sat." + w + "(" + w + ", " + w + ")")
-            self.EmitMod(s: "declare " + w + " @llvm.uadd.sat." + w + "(" + w + ", " + w + ")")
-            self.EmitMod(s: "declare " + w + " @llvm.ssub.sat." + w + "(" + w + ", " + w + ")")
-            self.EmitMod(s: "declare " + w + " @llvm.usub.sat." + w + "(" + w + ", " + w + ")")
-        }
-        self.EmitMod(s: "")
     }
 
-    // ── Functions & Constants Emission ────────────────────────
+    query EmitModuleHeader(programs: [Program]) on mut Self {
+        self.EmitHeader(s: "; Generated by the Self-Hosted Grapheme LLVM Backend (RFC-0015 / Slices 1 & 2)")
+        self.EmitHeader(s: "")
+
+        // 1. Concrete (non-generic) named struct definitions
+        for prog in programs {
+            for d in prog.decls {
+                match d {
+                    TopDecl::StructDecl(sd) => {
+                        if sd.type_params.len() == 0 {
+                            let s_opt = self.symbols.structs.get(sd.name)
+                            if s_opt is None {
+                                // skip
+                            } else {
+                                let mut body = "{ "
+                                let mut i = 0
+                                for f in s_opt.fields {
+                                    let mat = self.MaterializeConcreteTy(ty: f.ty)
+                                    if i > 0 {
+                                        body = body + ", "
+                                    }
+                                    body = body + TyToLlvm(ty: mat, symbols: self.symbols)
+                                    i += 1
+                                }
+                                body = body + " }"
+                                self.EmitHeader(s: "%struct." + sd.name + " = type " + body)
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+
+        // 2. Concrete tagged enum definitions & per-variant payload struct types
+        for prog in programs {
+            for d in prog.decls {
+                match d {
+                    TopDecl::EnumDecl(ed) => {
+                        if ed.type_params.len() == 0 && !EnumIsUnitOnly(enum_name: ed.name, symbols: self.symbols) {
+                            let e_opt = self.symbols.enums.get(ed.name)
+                            if e_opt is None {
+                                // skip
+                            } else {
+                                let words = EnumMaxPayloadWords(enum_name: ed.name, symbols: self.symbols, visited: Set [])
+                                self.EmitHeader(s: "%enum." + ed.name + " = type { i32, [" + words.to_string() + " x i64] }")
+                                for v in e_opt.variants {
+                                    match v.payload {
+                                        VariantPayloadSym::Unit => {},
+                                        VariantPayloadSym::Tuple(ts) => {
+                                            let mut pbody = "{ "
+                                            let mut ti = 0
+                                            for t in ts {
+                                                if ti > 0 {
+                                                    pbody = pbody + ", "
+                                                }
+                                                let mat = self.MaterializeConcreteTy(ty: t)
+                                                if TyReachesEnum(ty: mat, target_enum: ed.name, symbols: self.symbols, visited: Set []) {
+                                                    pbody = pbody + "ptr"
+                                                } else {
+                                                    pbody = pbody + TyToLlvm(ty: mat, symbols: self.symbols)
+                                                }
+                                                ti += 1
+                                            }
+                                            pbody = pbody + " }"
+                                            self.EmitHeader(s: "%enum." + ed.name + "." + v.name + " = type " + pbody)
+                                        },
+                                        VariantPayloadSym::Record(fs) => {
+                                            let mut pbody = "{ "
+                                            let mut fi = 0
+                                            for f in fs {
+                                                if fi > 0 {
+                                                    pbody = pbody + ", "
+                                                }
+                                                let mat = self.MaterializeConcreteTy(ty: f.ty)
+                                                if TyReachesEnum(ty: mat, target_enum: ed.name, symbols: self.symbols, visited: Set []) {
+                                                    pbody = pbody + "ptr"
+                                                } else {
+                                                    pbody = pbody + TyToLlvm(ty: mat, symbols: self.symbols)
+                                                }
+                                                fi += 1
+                                            }
+                                            pbody = pbody + " }"
+                                            self.EmitHeader(s: "%enum." + ed.name + "." + v.name + " = type " + pbody)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+        self.EmitHeader(s: "")
+
+        // 3. Unboxed runtime shim declarations (100% scalar/ptr C ABI)
+        self.EmitHeader(s: "declare void @gr_rt_panic(ptr) noreturn")
+        self.EmitHeader(s: "declare void @gr_rt_trap_max_loop(i64) noreturn")
+        self.EmitHeader(s: "declare void @gr_rt_assert_cond(i1, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_box_alloc(i64)")
+        self.EmitHeader(s: "declare void @gr_rt_print_i64(i64)")
+        self.EmitHeader(s: "declare void @gr_rt_print_u64(i64)")
+        self.EmitHeader(s: "declare void @gr_rt_print_f64(double)")
+        self.EmitHeader(s: "declare void @gr_rt_print_bool(i1)")
+        self.EmitHeader(s: "declare void @gr_rt_print_char(i32)")
+        self.EmitHeader(s: "declare void @gr_rt_print_str(ptr)")
+        self.EmitHeader(s: "declare void @gr_rt_print_none()")
+        self.EmitHeader(s: "declare void @gr_rt_print_void()")
+        self.EmitHeader(s: "declare i64 @gr_rt_f64_to_u64_sat(double, i32)")
+        self.EmitHeader(s: "declare i64 @gr_rt_f64_to_i64_sat(double, i32)")
+        // String & Char runtime
+        self.EmitHeader(s: "declare ptr @gr_rt_str_from_len(ptr, i64)")
+        self.EmitHeader(s: "declare ptr @gr_rt_str_concat(ptr, ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_eq(ptr, ptr)")
+        self.EmitHeader(s: "declare i32 @gr_rt_str_cmp(ptr, ptr)")
+        self.EmitHeader(s: "declare i64 @gr_rt_str_len(ptr)")
+        self.EmitHeader(s: "declare i64 @gr_rt_str_byte_len(ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_is_empty(ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_char_at(ptr, i64, ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_byte_at(ptr, i64, ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_char_at_byte(ptr, i64, ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_next_char_offset(ptr, i64, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_str_slice_chars(ptr, i64, i64)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_slice_bytes(ptr, i64, i64, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_str_slice_ref(ptr, i64, i64)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_contains(ptr, ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_starts_with(ptr, ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_str_ends_with(ptr, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_str_trim(ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_str_chars(ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_str_split(ptr, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_str_lines(ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_i64_to_str(i64)")
+        self.EmitHeader(s: "declare ptr @gr_rt_u64_to_str(i64)")
+        self.EmitHeader(s: "declare ptr @gr_rt_f64_to_str(double)")
+        self.EmitHeader(s: "declare ptr @gr_rt_bool_to_str(i1)")
+        self.EmitHeader(s: "declare ptr @gr_rt_char_to_str(i32)")
+        self.EmitHeader(s: "declare i1 @gr_rt_char_is_ascii_digit(i32)")
+        self.EmitHeader(s: "declare i1 @gr_rt_char_is_ascii_alpha(i32)")
+        self.EmitHeader(s: "declare i1 @gr_rt_char_is_ascii_alnum(i32)")
+        self.EmitHeader(s: "declare i1 @gr_rt_char_is_whitespace(i32)")
+        // Unboxed COW List, Map & Set runtime
+        self.EmitHeader(s: "declare ptr @gr_rt_list_new(i64, i64, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_list_retain(ptr)")
+        self.EmitHeader(s: "declare void @gr_rt_list_release(ptr)")
+        self.EmitHeader(s: "declare i64 @gr_rt_list_len(ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_list_is_empty(ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_list_get_ptr(ptr, i64)")
+        self.EmitHeader(s: "declare ptr @gr_rt_list_first_ptr(ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_list_last_ptr(ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_list_push(ptr, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_list_set(ptr, i64, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_map_new(i64, i64, i32)")
+        self.EmitHeader(s: "declare ptr @gr_rt_map_retain(ptr)")
+        self.EmitHeader(s: "declare void @gr_rt_map_release(ptr)")
+        self.EmitHeader(s: "declare i64 @gr_rt_map_len(ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_map_is_empty(ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_map_has(ptr, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_map_get_ptr(ptr, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_map_set(ptr, ptr, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_map_remove(ptr, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_map_keys(ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_map_values(ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_set_union(ptr, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_set_intersect(ptr, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_set_diff(ptr, ptr)")
+        self.EmitHeader(s: "")
+
+        // 4. LLVM overflow & saturating arithmetic intrinsics
+        let widths = ["i8", "i16", "i32", "i64"]
+        for w in widths {
+            self.EmitHeader(s: "declare { " + w + ", i1 } @llvm.sadd.with.overflow." + w + "(" + w + ", " + w + ")")
+            self.EmitHeader(s: "declare { " + w + ", i1 } @llvm.uadd.with.overflow." + w + "(" + w + ", " + w + ")")
+            self.EmitHeader(s: "declare { " + w + ", i1 } @llvm.ssub.with.overflow." + w + "(" + w + ", " + w + ")")
+            self.EmitHeader(s: "declare { " + w + ", i1 } @llvm.usub.with.overflow." + w + "(" + w + ", " + w + ")")
+            self.EmitHeader(s: "declare { " + w + ", i1 } @llvm.smul.with.overflow." + w + "(" + w + ", " + w + ")")
+            self.EmitHeader(s: "declare { " + w + ", i1 } @llvm.umul.with.overflow." + w + "(" + w + ", " + w + ")")
+            self.EmitHeader(s: "declare " + w + " @llvm.sadd.sat." + w + "(" + w + ", " + w + ")")
+            self.EmitHeader(s: "declare " + w + " @llvm.uadd.sat." + w + "(" + w + ", " + w + ")")
+            self.EmitHeader(s: "declare " + w + " @llvm.ssub.sat." + w + "(" + w + ", " + w + ")")
+            self.EmitHeader(s: "declare " + w + " @llvm.usub.sat." + w + "(" + w + ", " + w + ")")
+        }
+        self.EmitHeader(s: "")
+    }
+
+    // ── Functions, Constants & Monomorphization Queue ─────────
 
     query EmitAllDefinitions(programs: [Program]) on mut Self -> Int {
         let mut fn_count = 0
@@ -719,26 +1419,44 @@ on LlvmCodegen {
                         self.EmitConstDef(c: c)
                     },
                     TopDecl::FnDecl(f) => {
-                        if f.has_body {
-                            self.EmitFnDef(ll_name: "@gr_fn_" + f.name, f: f, owner_ty: None)
+                        if f.has_body && f.type_params.len() == 0 {
+                            self.EmitFnDef(ll_name: "@gr_fn_" + f.name, f: f, owner_ty: None, subst: Map {})
                             fn_count += 1
                         }
                     },
                     TopDecl::SignDecl(s) => {
-                        let target_ty = BuildTargetTy(name: s.target_name, type_args: s.target_args)
-                        for m in s.methods {
-                            if m.has_body {
-                                self.EmitFnDef(ll_name: "@gr_m_" + s.target_name + "__" + m.name, f: m, owner_ty: target_ty)
-                                fn_count += 1
+                        let s_opt = self.symbols.structs.get(s.target_name)
+                        let mut owner_generic = false
+                        if s_opt is None {
+                            owner_generic = false
+                        } else {
+                            owner_generic = s_opt.type_params.len() > 0
+                        }
+                        if !owner_generic {
+                            let target_ty = BuildTargetTy(name: s.target_name, type_args: s.target_args)
+                            for m in s.methods {
+                                if m.has_body && m.type_params.len() == 0 {
+                                    self.EmitFnDef(ll_name: "@gr_m_" + s.target_name + "__" + m.name, f: m, owner_ty: target_ty, subst: Map {})
+                                    fn_count += 1
+                                }
                             }
                         }
                     },
                     TopDecl::OnBlockDecl(o) => {
-                        let target_ty = BuildTargetTy(name: o.target_name, type_args: o.target_args)
-                        for m in o.methods {
-                            if m.has_body {
-                                self.EmitFnDef(ll_name: "@gr_m_" + o.target_name + "__" + m.name, f: m, owner_ty: target_ty)
-                                fn_count += 1
+                        let s_opt = self.symbols.structs.get(o.target_name)
+                        let mut owner_generic = false
+                        if s_opt is None {
+                            owner_generic = false
+                        } else {
+                            owner_generic = s_opt.type_params.len() > 0
+                        }
+                        if !owner_generic {
+                            let target_ty = BuildTargetTy(name: o.target_name, type_args: o.target_args)
+                            for m in o.methods {
+                                if m.has_body && m.type_params.len() == 0 {
+                                    self.EmitFnDef(ll_name: "@gr_m_" + o.target_name + "__" + m.name, f: m, owner_ty: target_ty, subst: Map {})
+                                    fn_count += 1
+                                }
                             }
                         }
                     },
@@ -749,8 +1467,30 @@ on LlvmCodegen {
         return fn_count
     }
 
+    query DrainMonoQueue() on mut Self -> Int {
+        let mut count = 0
+        let mut idx = 0
+        @max(512)
+        while idx < self.mono_fn_queue.len() {
+            let task_opt = self.mono_fn_queue.get(idx)
+            idx += 1
+            if task_opt is None {
+                break
+            }
+            self.EmitFnDef(
+                ll_name: task_opt.ll_name,
+                f: task_opt.fn_def,
+                owner_ty: task_opt.owner_ty,
+                subst: task_opt.subst
+            )
+            count += 1
+        }
+        return count
+    }
+
     query EmitConstDef(c: ConstDef) on mut Self {
-        let cty = self.symbols.consts.get(c.name) ?? Ty::Int
+        let raw_cty = self.symbols.consts.get(c.name) ?? Ty::Int
+        let cty = self.MaterializeConcreteTy(ty: raw_cty)
         let ret_ll = TyToLlvm(ty: cty, symbols: self.symbols)
         self.fn_allocas = []
         self.fn_body = []
@@ -760,6 +1500,7 @@ on LlvmCodegen {
         self.scopes = []
         self.current_return_ty = cty
         self.self_ty = None
+        self.current_subst = Map {}
         self.PushScope()
 
         let v = self.EmitExpr(expr: c.value, expected: cty)
@@ -781,9 +1522,10 @@ on LlvmCodegen {
         self.PopScope()
     }
 
-    query EmitFnDef(ll_name: String, f: FnDef, owner_ty: Ty?) on mut Self {
+    query EmitFnDef(ll_name: String, f: FnDef, owner_ty: Ty?, subst: Map<String, Ty>) on mut Self {
         let sig = LowerFnSig(f: f, owner_ty: owner_ty)
-        let ret_ty = sig.return_ty
+        self.current_subst = subst
+        let ret_ty = self.ResolveTy(ty: sig.return_ty)
         let ret_ll = TyToLlvm(ty: ret_ty, symbols: self.symbols)
 
         self.fn_allocas = []
@@ -802,17 +1544,18 @@ on LlvmCodegen {
         let mut pcount = 0
 
         if f.receiver_mode != ReceiverMode::NoReceiver {
-            let mut st = Ty::Int
-            let rto = sig.receiver_ty
-            if rto is None {
-                if owner_ty is None {
-                    st = Ty::Int
+            let mut raw_st = Ty::Int
+            if owner_ty is None {
+                let rto = sig.receiver_ty
+                if rto is None {
+                    raw_st = Ty::Int
                 } else {
-                    st = owner_ty
+                    raw_st = StripRef(ty: rto)
                 }
             } else {
-                st = StripRef(ty: rto)
+                raw_st = owner_ty
             }
+            let st = self.ResolveTy(ty: raw_st)
             if f.receiver_mode == ReceiverMode::MutSelf || f.receiver_mode == ReceiverMode::RefSelf {
                 param_sig = param_sig + "ptr %p_self"
                 self.DefineVar(name: "self", ptr_reg: "%p_self", ty: st, is_ptr_param: true)
@@ -831,7 +1574,7 @@ on LlvmCodegen {
             if pcount > 0 {
                 param_sig = param_sig + ", "
             }
-            let pty = StripRef(ty: p.ty)
+            let pty = StripRef(ty: self.ResolveTy(ty: p.ty))
             let p_ll = TyToLlvm(ty: pty, symbols: self.symbols)
             if p.is_mut {
                 param_sig = param_sig + "ptr %p_" + p.name
@@ -889,10 +1632,13 @@ on LlvmCodegen {
                 if ty is None {
                     exp_opt = None
                 } else {
-                    exp_opt = LowerTypeExpr(te: ty)
+                    exp_opt = self.ResolveTy(ty: LowerTypeExpr(te: ty))
                 }
                 let raw_v = self.EmitExpr(expr: value, expected: exp_opt)
                 let v = self.CoerceToExpected(val: raw_v, expected: exp_opt)
+                if IsCopyFromVarExpr(expr: value) {
+                    self.RetainIfCow(val: v)
+                }
                 if name != "_" {
                     let v_ll = TyToLlvm(ty: v.ty, symbols: self.symbols)
                     let slot = self.FreshReg()
@@ -1016,81 +1762,7 @@ on LlvmCodegen {
                 self.EmitLabel(lbl: end_lbl)
             },
             Stmt::For { binding, iterable, body, span } => {
-                match iterable {
-                    ForIterable::Range { start, end, inclusive } => {
-                        let sv = self.EmitExpr(expr: start, expected: Ty::Int)
-                        let ev = self.EmitExpr(expr: end, expected: Ty::Int)
-                        let idx_slot = self.FreshReg()
-                        self.EmitAlloca(s: idx_slot + " = alloca i64")
-                        self.EmitInst(s: "store i64 " + sv.reg + ", ptr " + idx_slot)
-
-                        let cond_lbl = self.FreshLbl(prefix: "for.cond")
-                        let body_lbl = self.FreshLbl(prefix: "for.body")
-                        let step_lbl = self.FreshLbl(prefix: "for.step")
-                        let end_lbl = self.FreshLbl(prefix: "for.end")
-                        self.EmitTerm(s: "br label %" + cond_lbl)
-                        self.EmitLabel(lbl: cond_lbl)
-                        let cur = self.FreshReg()
-                        let cmp_reg = self.FreshReg()
-                        let pred = if inclusive then "sle" else "slt"
-                        self.EmitInst(s: cur + " = load i64, ptr " + idx_slot)
-                        self.EmitInst(s: cmp_reg + " = icmp " + pred + " i64 " + cur + ", " + ev.reg)
-                        self.EmitTerm(s: "br i1 " + cmp_reg + ", label %" + body_lbl + ", label %" + end_lbl)
-
-                        self.EmitLabel(lbl: body_lbl)
-                        self.PushScope()
-                        match binding {
-                            ForBinding::Single(n) => {
-                                if n != "_" {
-                                    let bslot = self.FreshReg()
-                                    self.EmitAlloca(s: bslot + " = alloca i64")
-                                    self.EmitInst(s: "store i64 " + cur + ", ptr " + bslot)
-                                    self.DefineVar(name: n, ptr_reg: bslot, ty: Ty::Int, is_ptr_param: false)
-                                }
-                            },
-                            ForBinding::RefBind(n) => {
-                                if n != "_" {
-                                    let bslot = self.FreshReg()
-                                    self.EmitAlloca(s: bslot + " = alloca i64")
-                                    self.EmitInst(s: "store i64 " + cur + ", ptr " + bslot)
-                                    self.DefineVar(name: n, ptr_reg: bslot, ty: Ty::Int, is_ptr_param: false)
-                                }
-                            },
-                            ForBinding::Indexed { item, index } => {
-                                if item != "_" {
-                                    let bslot = self.FreshReg()
-                                    self.EmitAlloca(s: bslot + " = alloca i64")
-                                    self.EmitInst(s: "store i64 " + cur + ", ptr " + bslot)
-                                    self.DefineVar(name: item, ptr_reg: bslot, ty: Ty::Int, is_ptr_param: false)
-                                }
-                                if index != "_" {
-                                    let off = self.FreshReg()
-                                    let islot = self.FreshReg()
-                                    self.EmitInst(s: off + " = sub i64 " + cur + ", " + sv.reg)
-                                    self.EmitAlloca(s: islot + " = alloca i64")
-                                    self.EmitInst(s: "store i64 " + off + ", ptr " + islot)
-                                    self.DefineVar(name: index, ptr_reg: islot, ty: Ty::Int, is_ptr_param: false)
-                                }
-                            },
-                            _ => {}
-                        }
-                        self.PushLoop(break_lbl: end_lbl, cont_lbl: step_lbl)
-                        self.EmitStmts(stmts: body)
-                        self.PopLoop()
-                        self.PopScope()
-                        self.EmitTerm(s: "br label %" + step_lbl)
-
-                        self.EmitLabel(lbl: step_lbl)
-                        let cur2 = self.FreshReg()
-                        let nxt = self.FreshReg()
-                        self.EmitInst(s: cur2 + " = load i64, ptr " + idx_slot)
-                        self.EmitInst(s: nxt + " = add i64 " + cur2 + ", 1")
-                        self.EmitInst(s: "store i64 " + nxt + ", ptr " + idx_slot)
-                        self.EmitTerm(s: "br label %" + cond_lbl)
-                        self.EmitLabel(lbl: end_lbl)
-                    },
-                    _ => {}
-                }
+                self.EmitForStmt(binding: binding, iterable: iterable, body: body)
             },
             Stmt::Break(_) => {
                 let bl = self.CurrentBreakLabel()
@@ -1118,6 +1790,9 @@ on LlvmCodegen {
                 } else {
                     let raw_r = self.EmitExpr(expr: value, expected: ret_ty)
                     let r = self.CoerceToExpected(val: raw_r, expected: ret_ty)
+                    if IsCopyFromVarExpr(expr: value) {
+                        self.RetainIfCow(val: r)
+                    }
                     self.EmitTerm(s: "ret " + ret_ll + " " + r.reg)
                 }
             },
@@ -1139,6 +1814,236 @@ on LlvmCodegen {
             },
             Stmt::ExprStmt { expr, span } => {
                 let _v = self.EmitExpr(expr: expr, expected: None)
+            }
+        }
+    }
+
+    query EmitForStmt(binding: ForBinding, iterable: ForIterable, body: [Stmt]) on mut Self {
+        match iterable {
+            ForIterable::Range { start, end, inclusive } => {
+                let sv = self.EmitExpr(expr: start, expected: Ty::Int)
+                let ev = self.EmitExpr(expr: end, expected: Ty::Int)
+                let idx_slot = self.FreshReg()
+                self.EmitAlloca(s: idx_slot + " = alloca i64")
+                self.EmitInst(s: "store i64 " + sv.reg + ", ptr " + idx_slot)
+
+                let cond_lbl = self.FreshLbl(prefix: "for.cond")
+                let body_lbl = self.FreshLbl(prefix: "for.body")
+                let step_lbl = self.FreshLbl(prefix: "for.step")
+                let end_lbl = self.FreshLbl(prefix: "for.end")
+                self.EmitTerm(s: "br label %" + cond_lbl)
+                self.EmitLabel(lbl: cond_lbl)
+                let cur = self.FreshReg()
+                let cmp_reg = self.FreshReg()
+                let pred = if inclusive then "sle" else "slt"
+                self.EmitInst(s: cur + " = load i64, ptr " + idx_slot)
+                self.EmitInst(s: cmp_reg + " = icmp " + pred + " i64 " + cur + ", " + ev.reg)
+                self.EmitTerm(s: "br i1 " + cmp_reg + ", label %" + body_lbl + ", label %" + end_lbl)
+
+                self.EmitLabel(lbl: body_lbl)
+                self.PushScope()
+                let off = self.FreshReg()
+                self.EmitInst(s: off + " = sub i64 " + cur + ", " + sv.reg)
+                self.BindForVar(binding: binding, elem_val: LlvmVal { reg: cur, ty: Ty::Int }, idx_reg: off)
+                self.PushLoop(break_lbl: end_lbl, cont_lbl: step_lbl)
+                self.EmitStmts(stmts: body)
+                self.PopLoop()
+                self.PopScope()
+                self.EmitTerm(s: "br label %" + step_lbl)
+
+                self.EmitLabel(lbl: step_lbl)
+                let cur2 = self.FreshReg()
+                let nxt = self.FreshReg()
+                self.EmitInst(s: cur2 + " = load i64, ptr " + idx_slot)
+                self.EmitInst(s: nxt + " = add i64 " + cur2 + ", 1")
+                self.EmitInst(s: "store i64 " + nxt + ", ptr " + idx_slot)
+                self.EmitTerm(s: "br label %" + cond_lbl)
+                self.EmitLabel(lbl: end_lbl)
+            },
+            ForIterable::Collection(col) => {
+                let cv = self.EmitExpr(expr: col, expected: None)
+                let col_ty = StripRef(ty: cv.ty)
+                match col_ty {
+                    Ty::Map { key: kt, val: vt } => {
+                        let ks_ptr = self.FreshReg()
+                        let vs_ptr = self.FreshReg()
+                        let len_reg = self.FreshReg()
+                        self.EmitInst(s: ks_ptr + " = call ptr @gr_rt_map_keys(ptr " + cv.reg + ")")
+                        self.EmitInst(s: vs_ptr + " = call ptr @gr_rt_map_values(ptr " + cv.reg + ")")
+                        self.EmitInst(s: len_reg + " = call i64 @gr_rt_list_len(ptr " + ks_ptr + ")")
+                        let idx_slot = self.FreshReg()
+                        self.EmitAlloca(s: idx_slot + " = alloca i64")
+                        self.EmitInst(s: "store i64 0, ptr " + idx_slot)
+
+                        let cond_lbl = self.FreshLbl(prefix: "formap.cond")
+                        let body_lbl = self.FreshLbl(prefix: "formap.body")
+                        let step_lbl = self.FreshLbl(prefix: "formap.step")
+                        let end_lbl = self.FreshLbl(prefix: "formap.end")
+                        self.EmitTerm(s: "br label %" + cond_lbl)
+                        self.EmitLabel(lbl: cond_lbl)
+                        let cur = self.FreshReg()
+                        let cmp = self.FreshReg()
+                        self.EmitInst(s: cur + " = load i64, ptr " + idx_slot)
+                        self.EmitInst(s: cmp + " = icmp slt i64 " + cur + ", " + len_reg)
+                        self.EmitTerm(s: "br i1 " + cmp + ", label %" + body_lbl + ", label %" + end_lbl)
+
+                        self.EmitLabel(lbl: body_lbl)
+                        let kll = TyToLlvm(ty: kt, symbols: self.symbols)
+                        let vll = TyToLlvm(ty: vt, symbols: self.symbols)
+                        let kp = self.FreshReg()
+                        let vp = self.FreshReg()
+                        let kv = self.FreshReg()
+                        let vv = self.FreshReg()
+                        self.EmitInst(s: kp + " = call ptr @gr_rt_list_get_ptr(ptr " + ks_ptr + ", i64 " + cur + ")")
+                        self.EmitInst(s: vp + " = call ptr @gr_rt_list_get_ptr(ptr " + vs_ptr + ", i64 " + cur + ")")
+                        self.EmitInst(s: kv + " = load " + kll + ", ptr " + kp)
+                        self.EmitInst(s: vv + " = load " + vll + ", ptr " + vp)
+                        let tup_ty = Ty::Tuple([kt, vt])
+                        let tup_ll = TyToLlvm(ty: tup_ty, symbols: self.symbols)
+                        let t1 = self.FreshReg()
+                        let t2 = self.FreshReg()
+                        self.EmitInst(s: t1 + " = insertvalue " + tup_ll + " zeroinitializer, " + kll + " " + kv + ", 0")
+                        self.EmitInst(s: t2 + " = insertvalue " + tup_ll + " " + t1 + ", " + vll + " " + vv + ", 1")
+                        self.PushScope()
+                        self.BindForVar(binding: binding, elem_val: LlvmVal { reg: t2, ty: tup_ty }, idx_reg: cur)
+                        self.PushLoop(break_lbl: end_lbl, cont_lbl: step_lbl)
+                        self.EmitStmts(stmts: body)
+                        self.PopLoop()
+                        self.PopScope()
+                        self.EmitTerm(s: "br label %" + step_lbl)
+
+                        self.EmitLabel(lbl: step_lbl)
+                        let cur2 = self.FreshReg()
+                        let nxt = self.FreshReg()
+                        self.EmitInst(s: cur2 + " = load i64, ptr " + idx_slot)
+                        self.EmitInst(s: nxt + " = add i64 " + cur2 + ", 1")
+                        self.EmitInst(s: "store i64 " + nxt + ", ptr " + idx_slot)
+                        self.EmitTerm(s: "br label %" + cond_lbl)
+                        self.EmitLabel(lbl: end_lbl)
+                    },
+                    _ => {
+                        let mut list_reg = cv.reg
+                        let mut elem_ty = Ty::Int
+                        match col_ty {
+                            Ty::List(e) => {
+                                elem_ty = StripRef(ty: e)
+                            },
+                            Ty::Set(e) => {
+                                elem_ty = StripRef(ty: e)
+                                let ks = self.FreshReg()
+                                self.EmitInst(s: ks + " = call ptr @gr_rt_map_keys(ptr " + cv.reg + ")")
+                                list_reg = ks
+                            },
+                            Ty::String => {
+                                elem_ty = Ty::Char
+                                let chs = self.FreshReg()
+                                self.EmitInst(s: chs + " = call ptr @gr_rt_str_chars(ptr " + cv.reg + ")")
+                                list_reg = chs
+                            },
+                            _ => {}
+                        }
+                        let len_reg = self.FreshReg()
+                        self.EmitInst(s: len_reg + " = call i64 @gr_rt_list_len(ptr " + list_reg + ")")
+                        let idx_slot = self.FreshReg()
+                        self.EmitAlloca(s: idx_slot + " = alloca i64")
+                        self.EmitInst(s: "store i64 0, ptr " + idx_slot)
+
+                        let cond_lbl = self.FreshLbl(prefix: "forcol.cond")
+                        let body_lbl = self.FreshLbl(prefix: "forcol.body")
+                        let step_lbl = self.FreshLbl(prefix: "forcol.step")
+                        let end_lbl = self.FreshLbl(prefix: "forcol.end")
+                        self.EmitTerm(s: "br label %" + cond_lbl)
+                        self.EmitLabel(lbl: cond_lbl)
+                        let cur = self.FreshReg()
+                        let cmp = self.FreshReg()
+                        self.EmitInst(s: cur + " = load i64, ptr " + idx_slot)
+                        self.EmitInst(s: cmp + " = icmp slt i64 " + cur + ", " + len_reg)
+                        self.EmitTerm(s: "br i1 " + cmp + ", label %" + body_lbl + ", label %" + end_lbl)
+
+                        self.EmitLabel(lbl: body_lbl)
+                        let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+                        let ep = self.FreshReg()
+                        let ev = self.FreshReg()
+                        self.EmitInst(s: ep + " = call ptr @gr_rt_list_get_ptr(ptr " + list_reg + ", i64 " + cur + ")")
+                        self.EmitInst(s: ev + " = load " + ell + ", ptr " + ep)
+                        self.PushScope()
+                        self.BindForVar(binding: binding, elem_val: LlvmVal { reg: ev, ty: elem_ty }, idx_reg: cur)
+                        self.PushLoop(break_lbl: end_lbl, cont_lbl: step_lbl)
+                        self.EmitStmts(stmts: body)
+                        self.PopLoop()
+                        self.PopScope()
+                        self.EmitTerm(s: "br label %" + step_lbl)
+
+                        self.EmitLabel(lbl: step_lbl)
+                        let cur2 = self.FreshReg()
+                        let nxt = self.FreshReg()
+                        self.EmitInst(s: cur2 + " = load i64, ptr " + idx_slot)
+                        self.EmitInst(s: nxt + " = add i64 " + cur2 + ", 1")
+                        self.EmitInst(s: "store i64 " + nxt + ", ptr " + idx_slot)
+                        self.EmitTerm(s: "br label %" + cond_lbl)
+                        self.EmitLabel(lbl: end_lbl)
+                    }
+                }
+            }
+        }
+    }
+
+    query BindForVar(binding: ForBinding, elem_val: LlvmVal, idx_reg: String) on mut Self {
+        let ell = TyToLlvm(ty: elem_val.ty, symbols: self.symbols)
+        match binding {
+            ForBinding::Single(n) => {
+                if n != "_" {
+                    let bslot = self.FreshReg()
+                    self.EmitAlloca(s: bslot + " = alloca " + ell)
+                    self.EmitInst(s: "store " + ell + " " + elem_val.reg + ", ptr " + bslot)
+                    self.DefineVar(name: n, ptr_reg: bslot, ty: elem_val.ty, is_ptr_param: false)
+                }
+            },
+            ForBinding::RefBind(n) => {
+                if n != "_" {
+                    let bslot = self.FreshReg()
+                    self.EmitAlloca(s: bslot + " = alloca " + ell)
+                    self.EmitInst(s: "store " + ell + " " + elem_val.reg + ", ptr " + bslot)
+                    self.DefineVar(name: n, ptr_reg: bslot, ty: elem_val.ty, is_ptr_param: false)
+                }
+            },
+            ForBinding::Indexed { item, index } => {
+                if item != "_" {
+                    let bslot = self.FreshReg()
+                    self.EmitAlloca(s: bslot + " = alloca " + ell)
+                    self.EmitInst(s: "store " + ell + " " + elem_val.reg + ", ptr " + bslot)
+                    self.DefineVar(name: item, ptr_reg: bslot, ty: elem_val.ty, is_ptr_param: false)
+                }
+                if index != "_" {
+                    let islot = self.FreshReg()
+                    self.EmitAlloca(s: islot + " = alloca i64")
+                    self.EmitInst(s: "store i64 " + idx_reg + ", ptr " + islot)
+                    self.DefineVar(name: index, ptr_reg: islot, ty: Ty::Int, is_ptr_param: false)
+                }
+            },
+            ForBinding::TupleBind(names) => {
+                let mut ets: [Ty] = []
+                match StripRef(ty: elem_val.ty) {
+                    Ty::Tuple(ts) => { ets = ts },
+                    _ => {}
+                }
+                let mut i = 0
+                let n = names.len()
+                @max(n + 1)
+                while i < n {
+                    let bn = names.get(i) ?? "_"
+                    if bn != "_" {
+                        let et = ets.get(i) ?? Ty::Int
+                        let tll = TyToLlvm(ty: et, symbols: self.symbols)
+                        let ev = self.FreshReg()
+                        self.EmitInst(s: ev + " = extractvalue " + ell + " " + elem_val.reg + ", " + i.to_string())
+                        let bslot = self.FreshReg()
+                        self.EmitAlloca(s: bslot + " = alloca " + tll)
+                        self.EmitInst(s: "store " + tll + " " + ev + ", ptr " + bslot)
+                        self.DefineVar(name: bn, ptr_reg: bslot, ty: et, is_ptr_param: false)
+                    }
+                    i += 1
+                }
             }
         }
     }
@@ -1165,6 +2070,9 @@ on LlvmCodegen {
         if op == "=" {
             let raw_rhs = self.EmitExpr(expr: value, expected: cur_ty)
             let rhs = self.CoerceToExpected(val: raw_rhs, expected: cur_ty)
+            if IsCopyFromVarExpr(expr: value) {
+                self.RetainIfCow(val: rhs)
+            }
             self.EmitInst(s: "store " + cur_ll + " " + rhs.reg + ", ptr " + cur_ptr)
             return
         }
@@ -1284,6 +2192,11 @@ on LlvmCodegen {
 
     query EmitMatchStmt(scrutinee: Expr, arms: [MatchArm], out_slot: String?, out_ty: Ty?) on mut Self {
         let sv = self.EmitExpr(expr: scrutinee, expected: None)
+        let sv_ll = TyToLlvm(ty: sv.ty, symbols: self.symbols)
+        let scrut_slot = self.FreshReg()
+        self.EmitAlloca(s: scrut_slot + " = alloca " + sv_ll)
+        self.EmitInst(s: "store " + sv_ll + " " + sv.reg + ", ptr " + scrut_slot)
+
         let end_lbl = self.FreshLbl(prefix: "match.end")
         for arm in arms {
             let cond = self.EmitPatternCond(pat: arm.pattern, scrut: sv)
@@ -1292,6 +2205,7 @@ on LlvmCodegen {
             self.EmitTerm(s: "br i1 " + cond + ", label %" + arm_lbl + ", label %" + next_lbl)
             self.EmitLabel(lbl: arm_lbl)
             self.PushScope()
+            self.EmitPatternBindings(pat: arm.pattern, scrut_slot: scrut_slot)
             if arm.is_block {
                 self.EmitStmts(stmts: arm.block)
             } else {
@@ -1342,11 +2256,31 @@ on LlvmCodegen {
                 self.EmitInst(s: cmp + " = icmp eq i32 " + scrut.reg + ", " + cp.to_string())
                 return cmp
             },
+            MatchPattern::LitString(raw) => {
+                let unq = UnquoteRawString(raw: raw)
+                let gptr = self.InternCString(s: unq)
+                let (_e, blen_nul) = EscapeLlvmCString(s: unq)
+                let blen = blen_nul - 1
+                let lit = self.FreshReg()
+                let cmp = self.FreshReg()
+                self.EmitInst(s: lit + " = call ptr @gr_rt_str_from_len(ptr " + gptr + ", i64 " + blen.to_string() + ")")
+                self.EmitInst(s: cmp + " = call i1 @gr_rt_str_eq(ptr " + scrut.reg + ", ptr " + lit + ")")
+                return cmp
+            },
             MatchPattern::LitBool(b) => {
                 let bstr = if b then "true" else "false"
                 let cmp = self.FreshReg()
                 self.EmitInst(s: cmp + " = icmp eq i1 " + scrut.reg + ", " + bstr)
                 return cmp
+            },
+            MatchPattern::VariantUnit { enum_name, variant } => {
+                return self.EmitEnumTagCheck(enum_name: enum_name, variant: variant, scrut: scrut)
+            },
+            MatchPattern::VariantTuple { enum_name, variant, bindings } => {
+                return self.EmitEnumTagCheck(enum_name: enum_name, variant: variant, scrut: scrut)
+            },
+            MatchPattern::VariantRecord { enum_name, variant, fields } => {
+                return self.EmitEnumTagCheck(enum_name: enum_name, variant: variant, scrut: scrut)
             },
             MatchPattern::Or(pats) => {
                 let mut acc = "false"
@@ -1359,6 +2293,116 @@ on LlvmCodegen {
                 return acc
             },
             _ => { return "false" }
+        }
+    }
+
+    query EmitEnumTagCheck(enum_name: String, variant: String, scrut: LlvmVal) on mut Self -> String {
+        let vidx = self.LookupEnumVariantIndex(enum_name: enum_name, variant: variant)
+        let cmp = self.FreshReg()
+        if EnumIsUnitOnly(enum_name: enum_name, symbols: self.symbols) {
+            self.EmitInst(s: cmp + " = icmp eq i32 " + scrut.reg + ", " + vidx.to_string())
+            return cmp
+        }
+        let tag = self.FreshReg()
+        self.EmitInst(s: tag + " = extractvalue %enum." + enum_name + " " + scrut.reg + ", 0")
+        self.EmitInst(s: cmp + " = icmp eq i32 " + tag + ", " + vidx.to_string())
+        return cmp
+    }
+
+    query EmitPatternBindings(pat: MatchPattern, scrut_slot: String) on mut Self {
+        match pat {
+            MatchPattern::VariantTuple { enum_name, variant, bindings } => {
+                let vsym = self.LookupEnumVariantSym(enum_name: enum_name, variant: variant)
+                if vsym is None {
+                    return
+                }
+                match vsym.payload {
+                    VariantPayloadSym::Tuple(ts) => {
+                        let pay_ptr = self.FreshReg()
+                        self.EmitInst(s: pay_ptr + " = getelementptr inbounds %enum." + enum_name + ", ptr " + scrut_slot + ", i32 0, i32 1")
+                        let vtype = "%enum." + enum_name + "." + variant
+                        let mut i = 0
+                        let n = bindings.len()
+                        @max(n + 1)
+                        while i < n {
+                            let bname = bindings.get(i) ?? "_"
+                            if bname != "_" {
+                                let raw_t = ts.get(i) ?? Ty::Int
+                                let fty = self.ResolveTy(ty: raw_t)
+                                let fll = TyToLlvm(ty: fty, symbols: self.symbols)
+                                let fp = self.FreshReg()
+                                self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_ptr + ", i32 0, i32 " + i.to_string())
+                                let mut loaded = ""
+                                if TyReachesEnum(ty: fty, target_enum: enum_name, symbols: self.symbols, visited: Set []) {
+                                    let box_p = self.FreshReg()
+                                    let val_r = self.FreshReg()
+                                    self.EmitInst(s: box_p + " = load ptr, ptr " + fp)
+                                    self.EmitInst(s: val_r + " = load " + fll + ", ptr " + box_p)
+                                    loaded = val_r
+                                } else {
+                                    let val_r = self.FreshReg()
+                                    self.EmitInst(s: val_r + " = load " + fll + ", ptr " + fp)
+                                    loaded = val_r
+                                }
+                                let bslot = self.FreshReg()
+                                self.EmitAlloca(s: bslot + " = alloca " + fll)
+                                self.EmitInst(s: "store " + fll + " " + loaded + ", ptr " + bslot)
+                                self.DefineVar(name: bname, ptr_reg: bslot, ty: fty, is_ptr_param: false)
+                            }
+                            i += 1
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            MatchPattern::VariantRecord { enum_name, variant, fields } => {
+                let vsym = self.LookupEnumVariantSym(enum_name: enum_name, variant: variant)
+                if vsym is None {
+                    return
+                }
+                match vsym.payload {
+                    VariantPayloadSym::Record(decl_fs) => {
+                        let pay_ptr = self.FreshReg()
+                        self.EmitInst(s: pay_ptr + " = getelementptr inbounds %enum." + enum_name + ", ptr " + scrut_slot + ", i32 0, i32 1")
+                        let vtype = "%enum." + enum_name + "." + variant
+                        for rf in fields {
+                            if rf.binding != "_" {
+                                let mut fidx = 0
+                                let mut fty = Ty::Int
+                                let mut di = 0
+                                for df in decl_fs {
+                                    if df.name == rf.field {
+                                        fidx = di
+                                        fty = self.ResolveTy(ty: df.ty)
+                                    }
+                                    di += 1
+                                }
+                                let fll = TyToLlvm(ty: fty, symbols: self.symbols)
+                                let fp = self.FreshReg()
+                                self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_ptr + ", i32 0, i32 " + fidx.to_string())
+                                let mut loaded = ""
+                                if TyReachesEnum(ty: fty, target_enum: enum_name, symbols: self.symbols, visited: Set []) {
+                                    let box_p = self.FreshReg()
+                                    let val_r = self.FreshReg()
+                                    self.EmitInst(s: box_p + " = load ptr, ptr " + fp)
+                                    self.EmitInst(s: val_r + " = load " + fll + ", ptr " + box_p)
+                                    loaded = val_r
+                                } else {
+                                    let val_r = self.FreshReg()
+                                    self.EmitInst(s: val_r + " = load " + fll + ", ptr " + fp)
+                                    loaded = val_r
+                                }
+                                let bslot = self.FreshReg()
+                                self.EmitAlloca(s: bslot + " = alloca " + fll)
+                                self.EmitInst(s: "store " + fll + " " + loaded + ", ptr " + bslot)
+                                self.DefineVar(name: rf.binding, ptr_reg: bslot, ty: fty, is_ptr_param: false)
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
         }
     }
 
@@ -1396,12 +2440,20 @@ on LlvmCodegen {
                 }
                 let body = FloatLitCleanBody(raw: raw)
                 if TyEquals(a: target, b: Ty::F32) {
-                    // Always fptrunc double -> float so non-exact f32 decimal literals (e.g. 0.1f32) are valid LLVM IR!
                     let r = self.FreshReg()
                     self.EmitInst(s: r + " = fptrunc double " + body + " to float")
                     return LlvmVal { reg: r, ty: Ty::F32 }
                 }
                 return LlvmVal { reg: body, ty: Ty::Float }
+            },
+            Expr::StringLit(raw) => {
+                let unq = UnquoteRawString(raw: raw)
+                let gptr = self.InternCString(s: unq)
+                let (_esc, blen_nul) = EscapeLlvmCString(s: unq)
+                let blen = blen_nul - 1
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_str_from_len(ptr " + gptr + ", i64 " + blen.to_string() + ")")
+                return LlvmVal { reg: r, ty: Ty::String }
             },
             Expr::CharLit(raw) => {
                 let cp = CharLitToCodepoint(raw: raw)
@@ -1423,10 +2475,11 @@ on LlvmCodegen {
                     if copt is None {
                         return LlvmVal { reg: "0", ty: Ty::Int }
                     }
-                    let cll = TyToLlvm(ty: copt, symbols: self.symbols)
+                    let cmat = self.MaterializeConcreteTy(ty: copt)
+                    let cll = TyToLlvm(ty: cmat, symbols: self.symbols)
                     let r = self.FreshReg()
                     self.EmitInst(s: r + " = call " + cll + " @gr_const_" + name + "()")
-                    return LlvmVal { reg: r, ty: copt }
+                    return LlvmVal { reg: r, ty: cmat }
                 }
                 let vll = TyToLlvm(ty: vopt.ty, symbols: self.symbols)
                 let r = self.FreshReg()
@@ -1475,13 +2528,11 @@ on LlvmCodegen {
                     self.EmitInst(s: r + " = xor " + ill + " " + iv.reg + ", -1")
                     return LlvmVal { reg: r, ty: iv.ty }
                 }
-                // Unary `-`
                 if TyIsFloat(ty: iv.ty) {
                     let r = self.FreshReg()
                     self.EmitInst(s: r + " = fneg " + ill + " " + iv.reg)
                     return LlvmVal { reg: r, ty: iv.ty }
                 }
-                // Checked signed negation: trap if iv == MIN
                 let min_s = TySignedMinStr(ty: iv.ty)
                 let is_min = self.FreshReg()
                 self.EmitInst(s: is_min + " = icmp eq " + ill + " " + iv.reg + ", " + min_s)
@@ -1491,7 +2542,7 @@ on LlvmCodegen {
                 return LlvmVal { reg: r, ty: iv.ty }
             },
             Expr::Cast { expr: inner, ty } => {
-                let dst = LowerTypeExpr(te: ty)
+                let dst = self.ResolveTy(ty: LowerTypeExpr(te: ty))
                 let src_v = self.EmitExpr(expr: inner, expected: None)
                 return self.EmitCast(src: src_v, dst_ty: dst)
             },
@@ -1561,7 +2612,6 @@ on LlvmCodegen {
                     self.EmitInst(s: out + " = load " + inner_ll + ", ptr " + res_slot)
                     return LlvmVal { reg: out, ty: inner_ty }
                 }
-                // Propagate contextual numeric type between operands (e.g., `x + 1` or `1 + x`)
                 if op == "<<" || op == ">>" {
                     let lv = self.EmitExpr(expr: left, expected: expected)
                     let rv = self.EmitExpr(expr: right, expected: None)
@@ -1580,7 +2630,6 @@ on LlvmCodegen {
                 return self.EmitBinaryOp(op: op, lhs: lv, rhs: rv)
             },
             Expr::Field { base, field } => {
-                // Fast zero-copy path when base is a local variable
                 match base {
                     Expr::Ident(vname) => {
                         let vopt = self.LookupVar(name: vname)
@@ -1648,26 +2697,365 @@ on LlvmCodegen {
                 return LlvmVal { reg: val, ty: inner_ty }
             },
             Expr::StructLit { name, type_args, fields } => {
-                let s_opt = self.symbols.structs.get(name)
-                if s_opt is None {
+                let mut concrete_name = name
+                let s_base_opt = self.symbols.structs.get(name)
+                if s_base_opt is None {
                     return LlvmVal { reg: "0", ty: Ty::Int }
                 }
-                let sll = "%struct." + name
+                let mut pre_emitted: [LlvmVal] = []
+                let mut has_pre_emitted = false
+                if s_base_opt.type_params.len() > 0 {
+                    let mut cargs: [Ty] = []
+                    if type_args.len() > 0 {
+                        for ta in type_args {
+                            cargs = cargs.push(self.ResolveTy(ty: LowerTypeExpr(te: ta)))
+                        }
+                    } else if expected is None {
+                        let mut all_in_subst = true
+                        for tp in s_base_opt.type_params {
+                            if !self.current_subst.has(tp) {
+                                all_in_subst = false
+                            }
+                        }
+                        if all_in_subst {
+                            for tp in s_base_opt.type_params {
+                                cargs = cargs.push(self.ResolveTy(ty: Ty::Named(tp)))
+                            }
+                        } else {
+                            // Infer generic struct type arguments directly from field expressions
+                            let mut tp_set: Set<String> = Set []
+                            for tp in s_base_opt.type_params {
+                                tp_set = tp_set.insert(tp)
+                            }
+                            let mut inf_subst: Map<String, Ty> = self.current_subst
+                            for f in fields {
+                                let fv = self.EmitExpr(expr: f.value, expected: None)
+                                pre_emitted = pre_emitted.push(fv)
+                                for sf in s_base_opt.fields {
+                                    if sf.name == f.name {
+                                        inf_subst = InferTypeParamBindings(param_ty: sf.ty, actual_ty: fv.ty, param_names: tp_set, acc: inf_subst, symbols: self.symbols)
+                                    }
+                                }
+                            }
+                            has_pre_emitted = true
+                            for tp in s_base_opt.type_params {
+                                cargs = cargs.push(inf_subst.get(tp) ?? Ty::Int)
+                            }
+                        }
+                    } else {
+                        match StripRef(ty: expected) {
+                            Ty::Named(en) => {
+                                if self.symbols.structs.has(en) {
+                                    concrete_name = en
+                                }
+                            },
+                            _ => {
+                                for tp in s_base_opt.type_params {
+                                    cargs = cargs.push(self.ResolveTy(ty: Ty::Named(tp)))
+                                }
+                            }
+                        }
+                    }
+                    if cargs.len() > 0 {
+                        concrete_name = self.EnsureMonoStruct(base_name: name, type_args: cargs)
+                    }
+                }
+                let sll = "%struct." + concrete_name
                 let slot = self.FreshReg()
                 self.EmitAlloca(s: slot + " = alloca " + sll)
                 self.EmitInst(s: "store " + sll + " zeroinitializer, ptr " + slot)
+                let mut fi = 0
                 for f in fields {
-                    let (fidx, fty) = self.LookupFieldIndexAndTy(struct_name: name, field: f.name)
-                    let raw_fv = self.EmitExpr(expr: f.value, expected: fty)
+                    let (fidx, fty) = self.LookupFieldIndexAndTy(struct_name: concrete_name, field: f.name)
+                    let mut raw_fv = LlvmVal { reg: "0", ty: fty }
+                    if has_pre_emitted {
+                        raw_fv = pre_emitted.get(fi) ?? LlvmVal { reg: "0", ty: fty }
+                    } else {
+                        raw_fv = self.EmitExpr(expr: f.value, expected: fty)
+                    }
                     let fv = self.CoerceToExpected(val: raw_fv, expected: fty)
+                    if IsCopyFromVarExpr(expr: f.value) {
+                        self.RetainIfCow(val: fv)
+                    }
                     let fll = TyToLlvm(ty: fty, symbols: self.symbols)
                     let gep = self.FreshReg()
                     self.EmitInst(s: gep + " = getelementptr inbounds " + sll + ", ptr " + slot + ", i32 0, i32 " + fidx.to_string())
                     self.EmitInst(s: "store " + fll + " " + fv.reg + ", ptr " + gep)
+                    fi += 1
                 }
                 let loaded = self.FreshReg()
                 self.EmitInst(s: loaded + " = load " + sll + ", ptr " + slot)
-                return LlvmVal { reg: loaded, ty: Ty::Named(name) }
+                return LlvmVal { reg: loaded, ty: Ty::Named(concrete_name) }
+            },
+            Expr::VariantUnit { enum_name, variant } => {
+                let vidx = self.LookupEnumVariantIndex(enum_name: enum_name, variant: variant)
+                if EnumIsUnitOnly(enum_name: enum_name, symbols: self.symbols) {
+                    return LlvmVal { reg: vidx.to_string(), ty: Ty::Named(enum_name) }
+                }
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = insertvalue %enum." + enum_name + " zeroinitializer, i32 " + vidx.to_string() + ", 0")
+                return LlvmVal { reg: r, ty: Ty::Named(enum_name) }
+            },
+            Expr::VariantTuple { enum_name, type_args, variant, args } => {
+                let vidx = self.LookupEnumVariantIndex(enum_name: enum_name, variant: variant)
+                let vsym = self.LookupEnumVariantSym(enum_name: enum_name, variant: variant)
+                let ell = "%enum." + enum_name
+                let vtype = "%enum." + enum_name + "." + variant
+                let slot = self.FreshReg()
+                self.EmitAlloca(s: slot + " = alloca " + ell)
+                self.EmitInst(s: "store " + ell + " zeroinitializer, ptr " + slot)
+                let tag_p = self.FreshReg()
+                self.EmitInst(s: tag_p + " = getelementptr inbounds " + ell + ", ptr " + slot + ", i32 0, i32 0")
+                self.EmitInst(s: "store i32 " + vidx.to_string() + ", ptr " + tag_p)
+                let pay_p = self.FreshReg()
+                self.EmitInst(s: pay_p + " = getelementptr inbounds " + ell + ", ptr " + slot + ", i32 0, i32 1")
+
+                let mut field_tys: [Ty] = []
+                if vsym is None {
+                    // empty
+                } else {
+                    match vsym.payload {
+                        VariantPayloadSym::Tuple(ts) => { field_tys = ts },
+                        _ => {}
+                    }
+                }
+                let mut i = 0
+                for a in args {
+                    let raw_t = field_tys.get(i) ?? Ty::Int
+                    let fty = self.ResolveTy(ty: raw_t)
+                    let fll = TyToLlvm(ty: fty, symbols: self.symbols)
+                    let raw_av = self.EmitExpr(expr: a, expected: fty)
+                    let av = self.CoerceToExpected(val: raw_av, expected: fty)
+                    if IsCopyFromVarExpr(expr: a) {
+                        self.RetainIfCow(val: av)
+                    }
+                    let fp = self.FreshReg()
+                    self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + i.to_string())
+                    if TyReachesEnum(ty: fty, target_enum: enum_name, symbols: self.symbols, visited: Set []) {
+                        let sz = self.EmitLlvmSizeOf(ty: fty)
+                        let box_p = self.FreshReg()
+                        self.EmitInst(s: box_p + " = call ptr @gr_rt_box_alloc(i64 " + sz + ")")
+                        self.EmitInst(s: "store " + fll + " " + av.reg + ", ptr " + box_p)
+                        self.EmitInst(s: "store ptr " + box_p + ", ptr " + fp)
+                    } else {
+                        self.EmitInst(s: "store " + fll + " " + av.reg + ", ptr " + fp)
+                    }
+                    i += 1
+                }
+                let loaded = self.FreshReg()
+                self.EmitInst(s: loaded + " = load " + ell + ", ptr " + slot)
+                return LlvmVal { reg: loaded, ty: Ty::Named(enum_name) }
+            },
+            Expr::VariantRecord { enum_name, type_args, variant, fields } => {
+                let vidx = self.LookupEnumVariantIndex(enum_name: enum_name, variant: variant)
+                let vsym = self.LookupEnumVariantSym(enum_name: enum_name, variant: variant)
+                let ell = "%enum." + enum_name
+                let vtype = "%enum." + enum_name + "." + variant
+                let slot = self.FreshReg()
+                self.EmitAlloca(s: slot + " = alloca " + ell)
+                self.EmitInst(s: "store " + ell + " zeroinitializer, ptr " + slot)
+                let tag_p = self.FreshReg()
+                self.EmitInst(s: tag_p + " = getelementptr inbounds " + ell + ", ptr " + slot + ", i32 0, i32 0")
+                self.EmitInst(s: "store i32 " + vidx.to_string() + ", ptr " + tag_p)
+                let pay_p = self.FreshReg()
+                self.EmitInst(s: pay_p + " = getelementptr inbounds " + ell + ", ptr " + slot + ", i32 0, i32 1")
+
+                let mut decl_fs: [FieldSym] = []
+                if vsym is None {
+                    // empty
+                } else {
+                    match vsym.payload {
+                        VariantPayloadSym::Record(fs) => { decl_fs = fs },
+                        _ => {}
+                    }
+                }
+                for f in fields {
+                    let mut fidx = 0
+                    let mut fty = Ty::Int
+                    let mut di = 0
+                    for df in decl_fs {
+                        if df.name == f.name {
+                            fidx = di
+                            fty = self.ResolveTy(ty: df.ty)
+                        }
+                        di += 1
+                    }
+                    let fll = TyToLlvm(ty: fty, symbols: self.symbols)
+                    let raw_fv = self.EmitExpr(expr: f.value, expected: fty)
+                    let fv = self.CoerceToExpected(val: raw_fv, expected: fty)
+                    if IsCopyFromVarExpr(expr: f.value) {
+                        self.RetainIfCow(val: fv)
+                    }
+                    let fp = self.FreshReg()
+                    self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + fidx.to_string())
+                    if TyReachesEnum(ty: fty, target_enum: enum_name, symbols: self.symbols, visited: Set []) {
+                        let sz = self.EmitLlvmSizeOf(ty: fty)
+                        let box_p = self.FreshReg()
+                        self.EmitInst(s: box_p + " = call ptr @gr_rt_box_alloc(i64 " + sz + ")")
+                        self.EmitInst(s: "store " + fll + " " + fv.reg + ", ptr " + box_p)
+                        self.EmitInst(s: "store ptr " + box_p + ", ptr " + fp)
+                    } else {
+                        self.EmitInst(s: "store " + fll + " " + fv.reg + ", ptr " + fp)
+                    }
+                }
+                let loaded = self.FreshReg()
+                self.EmitInst(s: loaded + " = load " + ell + ", ptr " + slot)
+                return LlvmVal { reg: loaded, ty: Ty::Named(enum_name) }
+            },
+            Expr::ListLit(items) => {
+                let mut elem_ty = Ty::Int
+                let mut has_exp_elem = false
+                if expected is None {
+                    // infer from first item
+                } else {
+                    match StripRef(ty: expected) {
+                        Ty::List(et) => {
+                            elem_ty = StripRef(ty: et)
+                            has_exp_elem = true
+                        },
+                        _ => {}
+                    }
+                }
+                let mut emitted: [LlvmVal] = []
+                for it in items {
+                    let exp_it: Ty? = if has_exp_elem then elem_ty else None
+                    let iv = self.EmitExpr(expr: it, expected: exp_it)
+                    if !has_exp_elem {
+                        elem_ty = StripRef(ty: iv.ty)
+                        has_exp_elem = true
+                    }
+                    let iv_c = self.CoerceToExpected(val: iv, expected: elem_ty)
+                    if IsCopyFromVarExpr(expr: it) {
+                        self.RetainIfCow(val: iv_c)
+                    }
+                    emitted = emitted.push(iv_c)
+                }
+                let esz = self.EmitLlvmSizeOf(ty: elem_ty)
+                let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+                let mut lreg = self.FreshReg()
+                self.EmitInst(s: lreg + " = call ptr @gr_rt_list_new(i64 " + esz + ", i64 0, ptr null)")
+                if emitted.len() > 0 {
+                    let eslot = self.FreshReg()
+                    self.EmitAlloca(s: eslot + " = alloca " + ell)
+                    for v in emitted {
+                        self.EmitInst(s: "store " + ell + " " + v.reg + ", ptr " + eslot)
+                        let nxt = self.FreshReg()
+                        self.EmitInst(s: nxt + " = call ptr @gr_rt_list_push(ptr " + lreg + ", ptr " + eslot + ")")
+                        lreg = nxt
+                    }
+                }
+                return LlvmVal { reg: lreg, ty: Ty::List(elem_ty) }
+            },
+            Expr::MapLit(entries) => {
+                let mut kt = Ty::String
+                let mut vt = Ty::Int
+                let mut has_exp = false
+                if expected is None {
+                    // infer from first entry
+                } else {
+                    match StripRef(ty: expected) {
+                        Ty::Map { key, val } => {
+                            kt = StripRef(ty: key)
+                            vt = StripRef(ty: val)
+                            has_exp = true
+                        },
+                        _ => {}
+                    }
+                }
+                let mut ks: [LlvmVal] = []
+                let mut vs: [LlvmVal] = []
+                for e in entries {
+                    let ek: Ty? = if has_exp then kt else None
+                    let ev: Ty? = if has_exp then vt else None
+                    let kv = self.EmitExpr(expr: e.key, expected: ek)
+                    let vv = self.EmitExpr(expr: e.value, expected: ev)
+                    if !has_exp {
+                        kt = StripRef(ty: kv.ty)
+                        vt = StripRef(ty: vv.ty)
+                        has_exp = true
+                    }
+                    let kv_c = self.CoerceToExpected(val: kv, expected: kt)
+                    let vv_c = self.CoerceToExpected(val: vv, expected: vt)
+                    if IsCopyFromVarExpr(expr: e.value) {
+                        self.RetainIfCow(val: vv_c)
+                    }
+                    ks = ks.push(kv_c)
+                    vs = vs.push(vv_c)
+                }
+                let ksz = self.EmitLlvmSizeOf(ty: kt)
+                let vsz = self.EmitLlvmSizeOf(ty: vt)
+                let kkind = if TyEquals(a: kt, b: Ty::String) then "1" else "0"
+                let mut mreg = self.FreshReg()
+                self.EmitInst(s: mreg + " = call ptr @gr_rt_map_new(i64 " + ksz + ", i64 " + vsz + ", i32 " + kkind + ")")
+                if ks.len() > 0 {
+                    let kll = TyToLlvm(ty: kt, symbols: self.symbols)
+                    let vll = TyToLlvm(ty: vt, symbols: self.symbols)
+                    let kslot = self.FreshReg()
+                    let vslot = self.FreshReg()
+                    self.EmitAlloca(s: kslot + " = alloca " + kll)
+                    self.EmitAlloca(s: vslot + " = alloca " + vll)
+                    let mut i = 0
+                    let n = ks.len()
+                    @max(n + 1)
+                    while i < n {
+                        let kitem = ks.get(i)
+                        let vitem = vs.get(i)
+                        if kitem is None {
+                            break
+                        }
+                        if vitem is None {
+                            break
+                        }
+                        self.EmitInst(s: "store " + kll + " " + kitem.reg + ", ptr " + kslot)
+                        self.EmitInst(s: "store " + vll + " " + vitem.reg + ", ptr " + vslot)
+                        let nxt = self.FreshReg()
+                        self.EmitInst(s: nxt + " = call ptr @gr_rt_map_set(ptr " + mreg + ", ptr " + kslot + ", ptr " + vslot + ")")
+                        mreg = nxt
+                        i += 1
+                    }
+                }
+                return LlvmVal { reg: mreg, ty: Ty::Map { key: kt, val: vt } }
+            },
+            Expr::SetLit(items) => {
+                let mut et = Ty::Int
+                let mut has_exp = false
+                if expected is None {
+                    // infer
+                } else {
+                    match StripRef(ty: expected) {
+                        Ty::Set(it) => {
+                            et = StripRef(ty: it)
+                            has_exp = true
+                        },
+                        _ => {}
+                    }
+                }
+                let mut emitted: [LlvmVal] = []
+                for it in items {
+                    let exp_it: Ty? = if has_exp then et else None
+                    let iv = self.EmitExpr(expr: it, expected: exp_it)
+                    if !has_exp {
+                        et = StripRef(ty: iv.ty)
+                        has_exp = true
+                    }
+                    emitted = emitted.push(self.CoerceToExpected(val: iv, expected: et))
+                }
+                let ksz = self.EmitLlvmSizeOf(ty: et)
+                let kkind = if TyEquals(a: et, b: Ty::String) then "1" else "0"
+                let mut sreg = self.FreshReg()
+                self.EmitInst(s: sreg + " = call ptr @gr_rt_map_new(i64 " + ksz + ", i64 1, i32 " + kkind + ")")
+                if emitted.len() > 0 {
+                    let ell = TyToLlvm(ty: et, symbols: self.symbols)
+                    let kslot = self.FreshReg()
+                    self.EmitAlloca(s: kslot + " = alloca " + ell)
+                    for v in emitted {
+                        self.EmitInst(s: "store " + ell + " " + v.reg + ", ptr " + kslot)
+                        let nxt = self.FreshReg()
+                        self.EmitInst(s: nxt + " = call ptr @gr_rt_map_set(ptr " + sreg + ", ptr " + kslot + ", ptr null)")
+                        sreg = nxt
+                    }
+                }
+                return LlvmVal { reg: sreg, ty: Ty::Set(et) }
             },
             Expr::TupleLit(items) => {
                 let mut vals: [LlvmVal] = []
@@ -1740,7 +3128,7 @@ on LlvmCodegen {
                 return LlvmVal { reg: out, ty: res_ty }
             },
             Expr::Call { callee, type_args, args } => {
-                return self.EmitCallExpr(callee: callee, call_args: args)
+                return self.EmitCallExpr(callee: callee, type_args: type_args, call_args: args)
             },
             Expr::MethodCall { receiver, method, args } => {
                 return self.EmitMethodCallExpr(receiver: receiver, method: method, call_args: args)
@@ -1751,15 +3139,47 @@ on LlvmCodegen {
         }
     }
 
-    // ── Binary Operations (Checked Arithmetic, Bitwise, Shifts, Comparisons) ─
+    // ── Binary Operations ─────────────────────────────────────
 
     query EmitBinaryOp(op: String, lhs: LlvmVal, rhs: LlvmVal) on mut Self -> LlvmVal {
         let ty = StripRef(ty: lhs.ty)
         let ll = TyToLlvm(ty: ty, symbols: self.symbols)
+
+        // String +, ==, !=, <, <=, >, >=
+        if TyEquals(a: ty, b: Ty::String) {
+            if op == "+" {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_str_concat(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::String }
+            }
+            if op == "==" {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 @gr_rt_str_eq(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            }
+            if op == "!=" {
+                let eq = self.FreshReg()
+                let r = self.FreshReg()
+                self.EmitInst(s: eq + " = call i1 @gr_rt_str_eq(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
+                self.EmitInst(s: r + " = xor i1 " + eq + ", true")
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            }
+            let c = self.FreshReg()
+            let r = self.FreshReg()
+            let pred = match op {
+                "<" => "slt",
+                "<=" => "sle",
+                ">" => "sgt",
+                _ => "sge"
+            }
+            self.EmitInst(s: c + " = call i32 @gr_rt_str_cmp(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
+            self.EmitInst(s: r + " = icmp " + pred + " i32 " + c + ", 0")
+            return LlvmVal { reg: r, ty: Ty::Bool }
+        }
+
         let is_flt = TyIsFloat(ty: ty)
         let is_uns = TyIsUnsignedInt(ty: ty)
 
-        // Comparisons
         if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
             let r = self.FreshReg()
             if is_flt {
@@ -1786,7 +3206,6 @@ on LlvmCodegen {
             return LlvmVal { reg: r, ty: Ty::Bool }
         }
 
-        // Bitwise &, |, ^
         if op == "&" {
             let r = self.FreshReg()
             self.EmitInst(s: r + " = and " + ll + " " + lhs.reg + ", " + rhs.reg)
@@ -1803,12 +3222,10 @@ on LlvmCodegen {
             return LlvmVal { reg: r, ty: ty }
         }
 
-        // Shifts <<, >> with bounds trapping
         if op == "<<" || op == ">>" {
             let w = TyBitWidth(ty: ty)
             let rw = TyBitWidth(ty: rhs.ty)
             let rll = TyToLlvm(ty: rhs.ty, symbols: self.symbols)
-            // Extend shift count to i64 for uniform bounds checking
             let mut sh64 = rhs.reg
             if rw < 64 {
                 let ext = self.FreshReg()
@@ -1840,7 +3257,6 @@ on LlvmCodegen {
             return LlvmVal { reg: r, ty: ty }
         }
 
-        // Float arithmetic
         if is_flt {
             if op == "/" {
                 let is_zero = self.FreshReg()
@@ -1859,7 +3275,6 @@ on LlvmCodegen {
             return LlvmVal { reg: r, ty: ty }
         }
 
-        // Checked integer +, -, * via LLVM overflow intrinsics
         if op == "+" || op == "-" || op == "*" {
             let prefix = if is_uns then "u" else "s"
             let opname = match op {
@@ -1878,7 +3293,6 @@ on LlvmCodegen {
             return LlvmVal { reg: val, ty: ty }
         }
 
-        // Checked integer / and %
         let is_zero = self.FreshReg()
         self.EmitInst(s: is_zero + " = icmp eq " + ll + " " + rhs.reg + ", 0")
         self.EmitPanicBranch(cond_i1: is_zero, msg: if op == "/" then "division by zero" else "modulo by zero")
@@ -1908,7 +3322,6 @@ on LlvmCodegen {
         let s_ll = TyToLlvm(ty: s_ty, symbols: self.symbols)
         let d_ll = TyToLlvm(ty: d_ty, symbols: self.symbols)
 
-        // Integer/Char/Bool -> Integer/Char
         let s_int_like = TyIsInteger(ty: s_ty) || TyEquals(a: s_ty, b: Ty::Char) || TyEquals(a: s_ty, b: Ty::Bool)
         let d_int_like = TyIsInteger(ty: d_ty) || TyEquals(a: d_ty, b: Ty::Char)
         if s_int_like && d_int_like {
@@ -1927,7 +3340,6 @@ on LlvmCodegen {
             return LlvmVal { reg: r, ty: d_ty }
         }
 
-        // Integer -> Float
         if TyIsInteger(ty: s_ty) && TyIsFloat(ty: d_ty) {
             let r = self.FreshReg()
             let op = if TyIsUnsignedInt(ty: s_ty) then "uitofp" else "sitofp"
@@ -1935,7 +3347,6 @@ on LlvmCodegen {
             return LlvmVal { reg: r, ty: d_ty }
         }
 
-        // Float -> Float
         if TyIsFloat(ty: s_ty) && TyIsFloat(ty: d_ty) {
             let r = self.FreshReg()
             let op = if s_ll == "float" && d_ll == "double" then "fpext" else "fptrunc"
@@ -1943,7 +3354,6 @@ on LlvmCodegen {
             return LlvmVal { reg: r, ty: d_ty }
         }
 
-        // Float -> Integer (saturating via runtime IEEE-754 helper — zero poison/UB!)
         if TyIsFloat(ty: s_ty) && TyIsInteger(ty: d_ty) {
             let mut d64 = src.reg
             if s_ll == "float" {
@@ -1969,10 +3379,22 @@ on LlvmCodegen {
         return LlvmVal { reg: src.reg, ty: d_ty }
     }
 
-    // ── Calls & Methods (User + Builtin Overflow Control) ─────
+    // ── Calls, Monomorphization & Methods ─────────────────────
 
-    query EmitOrderedCallArgs(sig: FnSym, call_args: [NamedArg]) on mut Self -> [String] {
-        // Align named & positional arguments to `sig.params` order with exact expected types.
+    query QueueMonoFn(ll_name: String, fn_def: FnDef, owner_ty: Ty?, subst: Map<String, Ty>) on mut Self {
+        if self.mono_fns_queued.has(ll_name) {
+            return
+        }
+        self.mono_fns_queued = self.mono_fns_queued.insert(ll_name)
+        self.mono_fn_queue = self.mono_fn_queue.push(MonoFnTask {
+            ll_name: ll_name,
+            fn_def: fn_def,
+            owner_ty: owner_ty,
+            subst: subst
+        })
+    }
+
+    query EmitOrderedCallArgsWithSubst(sig: FnSym, call_args: [NamedArg], subst: Map<String, Ty>) on mut Self -> [String] {
         let mut by_name: Map<String, Expr> = Map {}
         let mut positional: [Expr] = []
         for a in call_args {
@@ -1986,7 +3408,7 @@ on LlvmCodegen {
         let mut emitted: [String] = []
         let mut pi = 0
         for p in sig.params {
-            let pty = StripRef(ty: p.ty)
+            let pty = StripRef(ty: self.MaterializeConcreteTy(ty: SubstituteTy(ty: p.ty, subst: subst)))
             let pll = TyToLlvm(ty: pty, symbols: self.symbols)
             let found_opt = by_name.get(p.name)
             let mut arg_expr_opt: Expr? = None
@@ -2004,6 +3426,9 @@ on LlvmCodegen {
             } else {
                 let raw_v = self.EmitExpr(expr: arg_expr_opt, expected: pty)
                 let v = self.CoerceToExpected(val: raw_v, expected: pty)
+                if IsCopyFromVarExpr(expr: arg_expr_opt) {
+                    self.RetainIfCow(val: v)
+                }
                 emitted = emitted.push(pll + " " + v.reg)
             }
         }
@@ -2036,7 +3461,139 @@ on LlvmCodegen {
         return slot
     }
 
-    query EmitCallExpr(callee: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+    query EmitCallExpr(callee: String, type_args: [TypeExpr], call_args: [NamedArg]) on mut Self -> LlvmVal {
+        // 1. Check generic associated method call (e.g., `Box<u32>::New(v: 10)`)
+        let split_opt = SplitCalleeOwnerMethod(callee: callee)
+        if split_opt is None {
+            // free function call
+        } else {
+            let (owner_name, method_name) = split_opt
+            let gm_opt = self.generic_methods.get(callee)
+            if gm_opt is None {
+                // concrete associated method
+            } else {
+                let s_opt = self.symbols.structs.get(owner_name)
+                let mut tparam_names: [String] = []
+                if s_opt is None {
+                    // none
+                } else {
+                    tparam_names = s_opt.type_params
+                }
+                let mut cargs: [Ty] = []
+                for ta in type_args {
+                    cargs = cargs.push(self.ResolveTy(ty: LowerTypeExpr(te: ta)))
+                }
+                let subst = BuildSubstMap(param_names: tparam_names, arg_tys: cargs)
+                let mono_owner = self.EnsureMonoStruct(base_name: owner_name, type_args: cargs)
+                let mono_ll = "@gr_m_" + mono_owner + "__" + method_name
+                let owner_ty = Ty::Named(mono_owner)
+                self.QueueMonoFn(ll_name: mono_ll, fn_def: gm_opt, owner_ty: owner_ty, subst: subst)
+
+                let sig = LowerFnSig(f: gm_opt, owner_ty: owner_ty)
+                let arg_strs = self.EmitOrderedCallArgsWithSubst(sig: sig, call_args: call_args, subst: subst)
+                let ret_ty = self.MaterializeConcreteTy(ty: SubstituteTy(ty: sig.return_ty, subst: subst))
+                let ret_ll = TyToLlvm(ty: ret_ty, symbols: self.symbols)
+                if ret_ll == "void" {
+                    self.EmitInst(s: "call void " + mono_ll + "(" + JoinCommaLl(items: arg_strs) + ")")
+                    return LlvmVal { reg: "0", ty: Ty::Void }
+                }
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call " + ret_ll + " " + mono_ll + "(" + JoinCommaLl(items: arg_strs) + ")")
+                return LlvmVal { reg: r, ty: ret_ty }
+            }
+        }
+
+        // 2. Check generic free function call (with explicit OR inferred type args!)
+        let gf_opt = self.generic_fns.get(callee)
+        if gf_opt is None {
+            // concrete function or method
+        } else {
+            let sig = LowerFnSig(f: gf_opt, owner_ty: None)
+            let mut param_set: Set<String> = Set []
+            for tp in sig.type_params {
+                param_set = param_set.insert(tp)
+            }
+            let mut subst: Map<String, Ty> = Map {}
+            let mut cargs: [Ty] = []
+            if type_args.len() > 0 {
+                for ta in type_args {
+                    cargs = cargs.push(self.ResolveTy(ty: LowerTypeExpr(te: ta)))
+                }
+                subst = BuildSubstMap(param_names: sig.type_params, arg_tys: cargs)
+                let arg_strs = self.EmitOrderedCallArgsWithSubst(sig: sig, call_args: call_args, subst: subst)
+                let mut mono_ll = "@gr_fn_" + callee
+                for a in cargs {
+                    mono_ll = mono_ll + "__" + MangleTyPart(ty: a)
+                }
+                self.QueueMonoFn(ll_name: mono_ll, fn_def: gf_opt, owner_ty: None, subst: subst)
+                let ret_ty = self.MaterializeConcreteTy(ty: SubstituteTy(ty: sig.return_ty, subst: subst))
+                let ret_ll = TyToLlvm(ty: ret_ty, symbols: self.symbols)
+                if ret_ll == "void" {
+                    self.EmitInst(s: "call void " + mono_ll + "(" + JoinCommaLl(items: arg_strs) + ")")
+                    return LlvmVal { reg: "0", ty: Ty::Void }
+                }
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call " + ret_ll + " " + mono_ll + "(" + JoinCommaLl(items: arg_strs) + ")")
+                return LlvmVal { reg: r, ty: ret_ty }
+            }
+            // Type argument inference from emitted call arguments!
+            let mut by_name: Map<String, Expr> = Map {}
+            let mut positional: [Expr] = []
+            for a in call_args {
+                let an = a.name
+                if an is None {
+                    positional = positional.push(a.value)
+                } else {
+                    by_name = by_name.set(an, a.value)
+                }
+            }
+            let mut eval_vals: [LlvmVal] = []
+            let mut pi = 0
+            for p in sig.params {
+                let found_opt = by_name.get(p.name)
+                let mut arg_expr_opt: Expr? = None
+                if found_opt is None {
+                    arg_expr_opt = positional.get(pi)
+                    pi += 1
+                } else {
+                    arg_expr_opt = found_opt
+                }
+                if arg_expr_opt is None {
+                    eval_vals = eval_vals.push(LlvmVal { reg: "0", ty: Ty::Int })
+                } else {
+                    let v = self.EmitExpr(expr: arg_expr_opt, expected: None)
+                    subst = InferTypeParamBindings(param_ty: p.ty, actual_ty: v.ty, param_names: param_set, acc: subst, symbols: self.symbols)
+                    eval_vals = eval_vals.push(v)
+                }
+            }
+            let mut mono_ll = "@gr_fn_" + callee
+            for tp in sig.type_params {
+                let bound_ty = subst.get(tp) ?? Ty::Int
+                mono_ll = mono_ll + "__" + MangleTyPart(ty: bound_ty)
+            }
+            self.QueueMonoFn(ll_name: mono_ll, fn_def: gf_opt, owner_ty: None, subst: subst)
+            let mut arg_strs: [String] = []
+            let mut idx = 0
+            for p in sig.params {
+                let pty = StripRef(ty: self.MaterializeConcreteTy(ty: SubstituteTy(ty: p.ty, subst: subst)))
+                let pll = TyToLlvm(ty: pty, symbols: self.symbols)
+                let ev = eval_vals.get(idx) ?? LlvmVal { reg: "0", ty: pty }
+                let ev_c = self.CoerceToExpected(val: ev, expected: pty)
+                arg_strs = arg_strs.push(pll + " " + ev_c.reg)
+                idx += 1
+            }
+            let ret_ty = self.MaterializeConcreteTy(ty: SubstituteTy(ty: sig.return_ty, subst: subst))
+            let ret_ll = TyToLlvm(ty: ret_ty, symbols: self.symbols)
+            if ret_ll == "void" {
+                self.EmitInst(s: "call void " + mono_ll + "(" + JoinCommaLl(items: arg_strs) + ")")
+                return LlvmVal { reg: "0", ty: Ty::Void }
+            }
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call " + ret_ll + " " + mono_ll + "(" + JoinCommaLl(items: arg_strs) + ")")
+            return LlvmVal { reg: r, ty: ret_ty }
+        }
+
+        // 3. Concrete function or associated method
         let ll_fn = MangleLlvmCallee(callee: callee)
         let msig = self.symbols.methods.get(callee)
         let mut sig_opt: FnSym? = None
@@ -2048,8 +3605,8 @@ on LlvmCodegen {
         if sig_opt is None {
             return LlvmVal { reg: "0", ty: Ty::Int }
         }
-        let c_args = self.EmitOrderedCallArgs(sig: sig_opt, call_args: call_args)
-        let ret_ty = sig_opt.return_ty
+        let c_args = self.EmitOrderedCallArgsWithSubst(sig: sig_opt, call_args: call_args, subst: Map {})
+        let ret_ty = self.MaterializeConcreteTy(ty: sig_opt.return_ty)
         let ret_ll = TyToLlvm(ty: ret_ty, symbols: self.symbols)
         if ret_ll == "void" {
             self.EmitInst(s: "call void " + ll_fn + "(" + JoinCommaLl(items: c_args) + ")")
@@ -2061,21 +3618,33 @@ on LlvmCodegen {
     }
 
     query EmitMethodCallExpr(receiver: Expr, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
-        // Check for user method on a struct first
+        // 1. Check user method (including monomorphized generic struct methods!)
         let recv_ty_opt = self.PeekReceiverType(receiver: receiver)
         if recv_ty_opt is None {
-            // fall through to builtin
+            // builtin
         } else {
             let bname_opt = TyBaseName(ty: recv_ty_opt)
             if bname_opt is None {
                 // builtin
             } else {
+                // Check direct concrete method first
                 let key = bname_opt + "::" + method
                 let msig_opt = self.symbols.methods.get(key)
                 if msig_opt is None {
-                    // builtin
+                    // Check if `bname_opt` is a monomorphized struct (`Box__u32`) whose base has a generic method (`Box::Get`)!
+                    let mono_res = self.TryEmitMonoStructMethod(
+                        receiver: receiver,
+                        mono_struct: bname_opt,
+                        method: method,
+                        call_args: call_args
+                    )
+                    if mono_res is None {
+                        // builtin
+                    } else {
+                        return mono_res
+                    }
                 } else {
-                    let arg_strs = self.EmitOrderedCallArgs(sig: msig_opt, call_args: call_args)
+                    let arg_strs = self.EmitOrderedCallArgsWithSubst(sig: msig_opt, call_args: call_args, subst: Map {})
                     let mut all_args: [String] = []
                     if msig_opt.receiver_mode == ReceiverMode::MutSelf || msig_opt.receiver_mode == ReceiverMode::RefSelf {
                         let ptr_r = self.EmitPlacePtr(expr: receiver, fallback_ty: recv_ty_opt)
@@ -2088,7 +3657,7 @@ on LlvmCodegen {
                         all_args = all_args.push(a)
                     }
                     let ll_fn = "@gr_m_" + bname_opt + "__" + method
-                    let ret_ty = msig_opt.return_ty
+                    let ret_ty = self.MaterializeConcreteTy(ty: msig_opt.return_ty)
                     let ret_ll = TyToLlvm(ty: ret_ty, symbols: self.symbols)
                     if ret_ll == "void" {
                         self.EmitInst(s: "call void " + ll_fn + "(" + JoinCommaLl(items: all_args) + ")")
@@ -2100,42 +3669,548 @@ on LlvmCodegen {
                 }
             }
         }
-        // Builtin integer overflow control methods: wrapping_*, saturating_*, checked_*
+
+        // 2. Builtin methods on String, Char, List, Map, Set, and integer overflow control
         let rv = self.EmitExpr(expr: receiver, expected: None)
         let ty = StripRef(ty: rv.ty)
+
+        // `.to_string()` on any primitive or String
+        if method == "to_string" {
+            return self.EmitToString(val: rv)
+        }
+        if method == "to_owned" {
+            self.RetainIfCow(val: rv)
+            return rv
+        }
+
+        // String builtin methods
+        if TyEquals(a: ty, b: Ty::String) {
+            return self.EmitStringMethod(recv: rv, method: method, call_args: call_args)
+        }
+
+        // Char builtin methods
+        if TyEquals(a: ty, b: Ty::Char) {
+            return self.EmitCharMethod(recv: rv, method: method)
+        }
+
+        // List<T> builtin methods
+        match ty {
+            Ty::List(elem_ty) => {
+                return self.EmitListMethod(recv: rv, elem_ty: StripRef(ty: elem_ty), method: method, call_args: call_args)
+            },
+            Ty::Map { key: kt, val: vt } => {
+                return self.EmitMapMethod(recv: rv, key_ty: StripRef(ty: kt), val_ty: StripRef(ty: vt), method: method, call_args: call_args)
+            },
+            Ty::Set(et) => {
+                return self.EmitSetMethod(recv: rv, elem_ty: StripRef(ty: et), method: method, call_args: call_args)
+            },
+            _ => {}
+        }
+
+        // Integer overflow control methods
+        return self.EmitIntOverflowMethod(recv: rv, method: method, call_args: call_args)
+    }
+
+    query TryEmitMonoStructMethod(receiver: Expr, mono_struct: String, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal? {
+        // Find base generic struct whose mangled name matches `mono_struct`
+        let base_opt = SplitFirstDoubleUnderscore(s: mono_struct)
+        if base_opt is None {
+            return None
+        }
+        let gm_opt = self.generic_methods.get(base_opt + "::" + method)
+        if gm_opt is None {
+            return None
+        }
+        let base_s = self.symbols.structs.get(base_opt)
+        let mono_s = self.symbols.structs.get(mono_struct)
+        if base_s is None {
+            return None
+        }
+        if mono_s is None {
+            return None
+        }
+        // Recover concrete type parameter substitution by unifying base fields with concrete mono fields!
+        let mut param_set: Set<String> = Set []
+        for tp in base_s.type_params {
+            param_set = param_set.insert(tp)
+        }
+        let mut subst: Map<String, Ty> = Map {}
+        let mut fi = 0
+        let fn_len = base_s.fields.len()
+        @max(fn_len + 1)
+        while fi < fn_len {
+            let bf = base_s.fields.get(fi)
+            let mf = mono_s.fields.get(fi)
+            if bf is None {
+                break
+            }
+            if mf is None {
+                break
+            }
+            subst = InferTypeParamBindings(param_ty: bf.ty, actual_ty: mf.ty, param_names: param_set, acc: subst, symbols: self.symbols)
+            fi += 1
+        }
+        let owner_ty = Ty::Named(mono_struct)
+        let mono_ll = "@gr_m_" + mono_struct + "__" + method
+        self.QueueMonoFn(ll_name: mono_ll, fn_def: gm_opt, owner_ty: owner_ty, subst: subst)
+
+        let sig = LowerFnSig(f: gm_opt, owner_ty: owner_ty)
+        let arg_strs = self.EmitOrderedCallArgsWithSubst(sig: sig, call_args: call_args, subst: subst)
+        let mut all_args: [String] = []
+        if sig.receiver_mode == ReceiverMode::MutSelf || sig.receiver_mode == ReceiverMode::RefSelf {
+            let ptr_r = self.EmitPlacePtr(expr: receiver, fallback_ty: owner_ty)
+            all_args = all_args.push("ptr " + ptr_r)
+        } else {
+            let rv = self.EmitExpr(expr: receiver, expected: owner_ty)
+            all_args = all_args.push(TyToLlvm(ty: rv.ty, symbols: self.symbols) + " " + rv.reg)
+        }
+        for a in arg_strs {
+            all_args = all_args.push(a)
+        }
+        let ret_ty = self.MaterializeConcreteTy(ty: SubstituteTy(ty: sig.return_ty, subst: subst))
+        let ret_ll = TyToLlvm(ty: ret_ty, symbols: self.symbols)
+        if ret_ll == "void" {
+            self.EmitInst(s: "call void " + mono_ll + "(" + JoinCommaLl(items: all_args) + ")")
+            return LlvmVal { reg: "0", ty: Ty::Void }
+        }
+        let r = self.FreshReg()
+        self.EmitInst(s: r + " = call " + ret_ll + " " + mono_ll + "(" + JoinCommaLl(items: all_args) + ")")
+        return LlvmVal { reg: r, ty: ret_ty }
+    }
+
+    query EmitToString(val: LlvmVal) on mut Self -> LlvmVal {
+        let ty = StripRef(ty: val.ty)
+        let ll = TyToLlvm(ty: ty, symbols: self.symbols)
+        if TyEquals(a: ty, b: Ty::String) {
+            return val
+        }
+        if TyIsUnsignedInt(ty: ty) {
+            let mut v64 = val.reg
+            if TyBitWidth(ty: ty) < 64 {
+                let ext = self.FreshReg()
+                self.EmitInst(s: ext + " = zext " + ll + " " + val.reg + " to i64")
+                v64 = ext
+            }
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_u64_to_str(i64 " + v64 + ")")
+            return LlvmVal { reg: r, ty: Ty::String }
+        }
+        if TyIsSignedInt(ty: ty) {
+            let mut v64 = val.reg
+            if TyBitWidth(ty: ty) < 64 {
+                let ext = self.FreshReg()
+                self.EmitInst(s: ext + " = sext " + ll + " " + val.reg + " to i64")
+                v64 = ext
+            }
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_i64_to_str(i64 " + v64 + ")")
+            return LlvmVal { reg: r, ty: Ty::String }
+        }
+        if TyIsFloat(ty: ty) {
+            let mut d64 = val.reg
+            if ll == "float" {
+                let ext = self.FreshReg()
+                self.EmitInst(s: ext + " = fpext float " + val.reg + " to double")
+                d64 = ext
+            }
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_f64_to_str(double " + d64 + ")")
+            return LlvmVal { reg: r, ty: Ty::String }
+        }
+        if TyEquals(a: ty, b: Ty::Bool) {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_bool_to_str(i1 " + val.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::String }
+        }
+        if TyEquals(a: ty, b: Ty::Char) {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_char_to_str(i32 " + val.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::String }
+        }
+        let gptr = self.InternCString(s: "<value>")
+        let r = self.FreshReg()
+        self.EmitInst(s: r + " = call ptr @gr_rt_str_from_len(ptr " + gptr + ", i64 7)")
+        return LlvmVal { reg: r, ty: Ty::String }
+    }
+
+    query EmitStringMethod(recv: LlvmVal, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+        if method == "len" || method == "char_len" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i64 @gr_rt_str_len(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Int }
+        }
+        if method == "byte_len" || method == "len_bytes" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i64 @gr_rt_str_byte_len(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Int }
+        }
+        if method == "is_empty" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i1 @gr_rt_str_is_empty(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Bool }
+        }
+        if method == "trim" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_str_trim(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::String }
+        }
+        if method == "chars" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_str_chars(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::List(Ty::Char) }
+        }
+        if method == "lines" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_str_lines(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::List(Ty::String) }
+        }
+        let a0_opt = call_args.get(0)
+        if a0_opt is None {
+            return recv
+        }
+        if method == "char_at" || method == "char_at_byte" {
+            let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+            let out_slot = self.FreshReg()
+            self.EmitAlloca(s: out_slot + " = alloca i32")
+            self.EmitInst(s: "store i32 0, ptr " + out_slot)
+            let cfn = if method == "char_at" then "@gr_rt_str_char_at" else "@gr_rt_str_char_at_byte"
+            let ok = self.FreshReg()
+            let ch = self.FreshReg()
+            let o1 = self.FreshReg()
+            let o2 = self.FreshReg()
+            self.EmitInst(s: ok + " = call i1 " + cfn + "(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + out_slot + ")")
+            self.EmitInst(s: ch + " = load i32, ptr " + out_slot)
+            self.EmitInst(s: o1 + " = insertvalue { i1, i32 } zeroinitializer, i1 " + ok + ", 0")
+            self.EmitInst(s: o2 + " = insertvalue { i1, i32 } " + o1 + ", i32 " + ch + ", 1")
+            return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Char) }
+        }
+        if method == "byte_at" || method == "next_char_offset" {
+            let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+            let out_slot = self.FreshReg()
+            self.EmitAlloca(s: out_slot + " = alloca i64")
+            self.EmitInst(s: "store i64 0, ptr " + out_slot)
+            let cfn = if method == "byte_at" then "@gr_rt_str_byte_at" else "@gr_rt_str_next_char_offset"
+            let ok = self.FreshReg()
+            let v = self.FreshReg()
+            let o1 = self.FreshReg()
+            let o2 = self.FreshReg()
+            self.EmitInst(s: ok + " = call i1 " + cfn + "(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + out_slot + ")")
+            self.EmitInst(s: v + " = load i64, ptr " + out_slot)
+            self.EmitInst(s: o1 + " = insertvalue { i1, i64 } zeroinitializer, i1 " + ok + ", 0")
+            self.EmitInst(s: o2 + " = insertvalue { i1, i64 } " + o1 + ", i64 " + v + ", 1")
+            return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Int) }
+        }
+        if method == "contains" || method == "starts_with" || method == "ends_with" {
+            let arg = self.EmitExpr(expr: a0_opt.value, expected: Ty::String)
+            let cfn = match method {
+                "contains" => "@gr_rt_str_contains",
+                "starts_with" => "@gr_rt_str_starts_with",
+                _ => "@gr_rt_str_ends_with"
+            }
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i1 " + cfn + "(ptr " + recv.reg + ", ptr " + arg.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Bool }
+        }
+        if method == "split" {
+            let sep = self.EmitExpr(expr: a0_opt.value, expected: Ty::String)
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_str_split(ptr " + recv.reg + ", ptr " + sep.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::List(Ty::String) }
+        }
+        let a1_opt = call_args.get(1)
+        if a1_opt is None {
+            return recv
+        }
+        if method == "slice_chars" || method == "slice_ref" {
+            let st = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+            let en = self.EmitExpr(expr: a1_opt.value, expected: Ty::Int)
+            let cfn = if method == "slice_chars" then "@gr_rt_str_slice_chars" else "@gr_rt_str_slice_ref"
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr " + cfn + "(ptr " + recv.reg + ", i64 " + st.reg + ", i64 " + en.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::String }
+        }
+        if method == "slice_bytes" {
+            let st = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+            let en = self.EmitExpr(expr: a1_opt.value, expected: Ty::Int)
+            let out_slot = self.FreshReg()
+            self.EmitAlloca(s: out_slot + " = alloca ptr")
+            self.EmitInst(s: "store ptr null, ptr " + out_slot)
+            let ok = self.FreshReg()
+            let sp = self.FreshReg()
+            let o1 = self.FreshReg()
+            let o2 = self.FreshReg()
+            self.EmitInst(s: ok + " = call i1 @gr_rt_str_slice_bytes(ptr " + recv.reg + ", i64 " + st.reg + ", i64 " + en.reg + ", ptr " + out_slot + ")")
+            self.EmitInst(s: sp + " = load ptr, ptr " + out_slot)
+            self.EmitInst(s: o1 + " = insertvalue { i1, ptr } zeroinitializer, i1 " + ok + ", 0")
+            self.EmitInst(s: o2 + " = insertvalue { i1, ptr } " + o1 + ", ptr " + sp + ", 1")
+            return LlvmVal { reg: o2, ty: Ty::Optional(Ty::String) }
+        }
+        return recv
+    }
+
+    query EmitCharMethod(recv: LlvmVal, method: String) on mut Self -> LlvmVal {
+        let cfn = match method {
+            "is_ascii_digit" => "@gr_rt_char_is_ascii_digit",
+            "is_ascii_alpha" => "@gr_rt_char_is_ascii_alpha",
+            "is_ascii_alnum" => "@gr_rt_char_is_ascii_alnum",
+            _ => "@gr_rt_char_is_whitespace"
+        }
+        let r = self.FreshReg()
+        self.EmitInst(s: r + " = call i1 " + cfn + "(i32 " + recv.reg + ")")
+        return LlvmVal { reg: r, ty: Ty::Bool }
+    }
+
+    query EmitNullablePtrToOptional(ptr_reg: String, elem_ty: Ty) on mut Self -> LlvmVal {
+        let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+        let opt_ty = Ty::Optional(elem_ty)
+        let opt_ll = "{ i1, " + ell + " }"
+        let res_slot = self.FreshReg()
+        self.EmitAlloca(s: res_slot + " = alloca " + opt_ll)
+        self.EmitInst(s: "store " + opt_ll + " zeroinitializer, ptr " + res_slot)
+
+        let is_null = self.FreshReg()
+        let some_lbl = self.FreshLbl(prefix: "optptr.some")
+        let end_lbl = self.FreshLbl(prefix: "optptr.end")
+        self.EmitInst(s: is_null + " = icmp eq ptr " + ptr_reg + ", null")
+        self.EmitTerm(s: "br i1 " + is_null + ", label %" + end_lbl + ", label %" + some_lbl)
+
+        self.EmitLabel(lbl: some_lbl)
+        let val = self.FreshReg()
+        let o1 = self.FreshReg()
+        let o2 = self.FreshReg()
+        self.EmitInst(s: val + " = load " + ell + ", ptr " + ptr_reg)
+        self.EmitInst(s: o1 + " = insertvalue " + opt_ll + " zeroinitializer, i1 true, 0")
+        self.EmitInst(s: o2 + " = insertvalue " + opt_ll + " " + o1 + ", " + ell + " " + val + ", 1")
+        self.EmitInst(s: "store " + opt_ll + " " + o2 + ", ptr " + res_slot)
+        self.EmitTerm(s: "br label %" + end_lbl)
+
+        self.EmitLabel(lbl: end_lbl)
+        let out = self.FreshReg()
+        self.EmitInst(s: out + " = load " + opt_ll + ", ptr " + res_slot)
+        return LlvmVal { reg: out, ty: opt_ty }
+    }
+
+    query EmitListMethod(recv: LlvmVal, elem_ty: Ty, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+        if method == "len" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i64 @gr_rt_list_len(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Int }
+        }
+        if method == "is_empty" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i1 @gr_rt_list_is_empty(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Bool }
+        }
+        if method == "first" || method == "last" {
+            let cfn = if method == "first" then "@gr_rt_list_first_ptr" else "@gr_rt_list_last_ptr"
+            let p = self.FreshReg()
+            self.EmitInst(s: p + " = call ptr " + cfn + "(ptr " + recv.reg + ")")
+            return self.EmitNullablePtrToOptional(ptr_reg: p, elem_ty: elem_ty)
+        }
+        let a0_opt = call_args.get(0)
+        if a0_opt is None {
+            return recv
+        }
+        if method == "get" {
+            let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+            let p = self.FreshReg()
+            self.EmitInst(s: p + " = call ptr @gr_rt_list_get_ptr(ptr " + recv.reg + ", i64 " + idx.reg + ")")
+            return self.EmitNullablePtrToOptional(ptr_reg: p, elem_ty: elem_ty)
+        }
+        if method == "push" {
+            let raw_item = self.EmitExpr(expr: a0_opt.value, expected: elem_ty)
+            let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
+            if IsCopyFromVarExpr(expr: a0_opt.value) {
+                self.RetainIfCow(val: item)
+            }
+            let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+            let eslot = self.FreshReg()
+            self.EmitAlloca(s: eslot + " = alloca " + ell)
+            self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_list_push(ptr " + recv.reg + ", ptr " + eslot + ")")
+            return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
+        }
+        if method == "set" {
+            let a1_opt = call_args.get(1)
+            if a1_opt is None {
+                return recv
+            }
+            let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+            let raw_item = self.EmitExpr(expr: a1_opt.value, expected: elem_ty)
+            let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
+            if IsCopyFromVarExpr(expr: a1_opt.value) {
+                self.RetainIfCow(val: item)
+            }
+            let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+            let eslot = self.FreshReg()
+            self.EmitAlloca(s: eslot + " = alloca " + ell)
+            self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_list_set(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + eslot + ")")
+            return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
+        }
+        return recv
+    }
+
+    query EmitMapMethod(recv: LlvmVal, key_ty: Ty, val_ty: Ty, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+        if method == "len" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i64 @gr_rt_map_len(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Int }
+        }
+        if method == "is_empty" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i1 @gr_rt_map_is_empty(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Bool }
+        }
+        if method == "keys" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_map_keys(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::List(key_ty) }
+        }
+        if method == "values" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_map_values(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::List(val_ty) }
+        }
+        let a0_opt = call_args.get(0)
+        if a0_opt is None {
+            return recv
+        }
+        let kll = TyToLlvm(ty: key_ty, symbols: self.symbols)
+        let raw_k = self.EmitExpr(expr: a0_opt.value, expected: key_ty)
+        let kv = self.CoerceToExpected(val: raw_k, expected: key_ty)
+        let kslot = self.FreshReg()
+        self.EmitAlloca(s: kslot + " = alloca " + kll)
+        self.EmitInst(s: "store " + kll + " " + kv.reg + ", ptr " + kslot)
+
+        if method == "has" || method == "contains_key" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i1 @gr_rt_map_has(ptr " + recv.reg + ", ptr " + kslot + ")")
+            return LlvmVal { reg: r, ty: Ty::Bool }
+        }
+        if method == "get" {
+            let p = self.FreshReg()
+            self.EmitInst(s: p + " = call ptr @gr_rt_map_get_ptr(ptr " + recv.reg + ", ptr " + kslot + ")")
+            return self.EmitNullablePtrToOptional(ptr_reg: p, elem_ty: val_ty)
+        }
+        if method == "remove" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_map_remove(ptr " + recv.reg + ", ptr " + kslot + ")")
+            return LlvmVal { reg: r, ty: Ty::Map { key: key_ty, val: val_ty } }
+        }
+        if method == "set" || method == "insert" {
+            let a1_opt = call_args.get(1)
+            if a1_opt is None {
+                return recv
+            }
+            let raw_v = self.EmitExpr(expr: a1_opt.value, expected: val_ty)
+            let vv = self.CoerceToExpected(val: raw_v, expected: val_ty)
+            if IsCopyFromVarExpr(expr: a1_opt.value) {
+                self.RetainIfCow(val: vv)
+            }
+            let vll = TyToLlvm(ty: val_ty, symbols: self.symbols)
+            let vslot = self.FreshReg()
+            self.EmitAlloca(s: vslot + " = alloca " + vll)
+            self.EmitInst(s: "store " + vll + " " + vv.reg + ", ptr " + vslot)
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_map_set(ptr " + recv.reg + ", ptr " + kslot + ", ptr " + vslot + ")")
+            return LlvmVal { reg: r, ty: Ty::Map { key: key_ty, val: val_ty } }
+        }
+        return recv
+    }
+
+    query EmitSetMethod(recv: LlvmVal, elem_ty: Ty, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+        if method == "len" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i64 @gr_rt_map_len(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Int }
+        }
+        if method == "is_empty" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i1 @gr_rt_map_is_empty(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Bool }
+        }
+        if method == "to_list" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_map_keys(ptr " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
+        }
+        let a0_opt = call_args.get(0)
+        if a0_opt is None {
+            return recv
+        }
+        if method == "union" || method == "intersect" || method == "diff" {
+            let other = self.EmitExpr(expr: a0_opt.value, expected: Ty::Set(elem_ty))
+            let cfn = match method {
+                "union" => "@gr_rt_set_union",
+                "intersect" => "@gr_rt_set_intersect",
+                _ => "@gr_rt_set_diff"
+            }
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr " + cfn + "(ptr " + recv.reg + ", ptr " + other.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Set(elem_ty) }
+        }
+        let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+        let raw_k = self.EmitExpr(expr: a0_opt.value, expected: elem_ty)
+        let kv = self.CoerceToExpected(val: raw_k, expected: elem_ty)
+        let kslot = self.FreshReg()
+        self.EmitAlloca(s: kslot + " = alloca " + ell)
+        self.EmitInst(s: "store " + ell + " " + kv.reg + ", ptr " + kslot)
+        if method == "has" || method == "contains" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i1 @gr_rt_map_has(ptr " + recv.reg + ", ptr " + kslot + ")")
+            return LlvmVal { reg: r, ty: Ty::Bool }
+        }
+        if method == "insert" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_map_set(ptr " + recv.reg + ", ptr " + kslot + ", ptr null)")
+            return LlvmVal { reg: r, ty: Ty::Set(elem_ty) }
+        }
+        if method == "remove" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_map_remove(ptr " + recv.reg + ", ptr " + kslot + ")")
+            return LlvmVal { reg: r, ty: Ty::Set(elem_ty) }
+        }
+        return recv
+    }
+
+    query EmitIntOverflowMethod(recv: LlvmVal, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+        let ty = StripRef(ty: recv.ty)
         let ll = TyToLlvm(ty: ty, symbols: self.symbols)
         let is_uns = TyIsUnsignedInt(ty: ty)
         let a0_opt = call_args.get(0)
         if a0_opt is None {
-            return rv
+            return recv
         }
         let rhs = self.EmitExpr(expr: a0_opt.value, expected: ty)
 
         if method == "wrapping_add" {
             let r = self.FreshReg()
-            self.EmitInst(s: r + " = add " + ll + " " + rv.reg + ", " + rhs.reg)
+            self.EmitInst(s: r + " = add " + ll + " " + recv.reg + ", " + rhs.reg)
             return LlvmVal { reg: r, ty: ty }
         }
         if method == "wrapping_sub" {
             let r = self.FreshReg()
-            self.EmitInst(s: r + " = sub " + ll + " " + rv.reg + ", " + rhs.reg)
+            self.EmitInst(s: r + " = sub " + ll + " " + recv.reg + ", " + rhs.reg)
             return LlvmVal { reg: r, ty: ty }
         }
         if method == "wrapping_mul" {
             let r = self.FreshReg()
-            self.EmitInst(s: r + " = mul " + ll + " " + rv.reg + ", " + rhs.reg)
+            self.EmitInst(s: r + " = mul " + ll + " " + recv.reg + ", " + rhs.reg)
             return LlvmVal { reg: r, ty: ty }
         }
         if method == "saturating_add" {
             let intr = if is_uns then ("@llvm.uadd.sat." + ll) else ("@llvm.sadd.sat." + ll)
             let r = self.FreshReg()
-            self.EmitInst(s: r + " = call " + ll + " " + intr + "(" + ll + " " + rv.reg + ", " + ll + " " + rhs.reg + ")")
+            self.EmitInst(s: r + " = call " + ll + " " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
             return LlvmVal { reg: r, ty: ty }
         }
         if method == "saturating_sub" {
             let intr = if is_uns then ("@llvm.usub.sat." + ll) else ("@llvm.ssub.sat." + ll)
             let r = self.FreshReg()
-            self.EmitInst(s: r + " = call " + ll + " " + intr + "(" + ll + " " + rv.reg + ", " + ll + " " + rhs.reg + ")")
+            self.EmitInst(s: r + " = call " + ll + " " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
             return LlvmVal { reg: r, ty: ty }
         }
         if method == "saturating_mul" {
@@ -2143,7 +4218,7 @@ on LlvmCodegen {
             let pair = self.FreshReg()
             let prod = self.FreshReg()
             let ovf = self.FreshReg()
-            self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + rv.reg + ", " + ll + " " + rhs.reg + ")")
+            self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
             self.EmitInst(s: prod + " = extractvalue { " + ll + ", i1 } " + pair + ", 0")
             self.EmitInst(s: ovf + " = extractvalue { " + ll + ", i1 } " + pair + ", 1")
             if is_uns {
@@ -2156,7 +4231,7 @@ on LlvmCodegen {
             let same = self.FreshReg()
             let sat_bound = self.FreshReg()
             let clamped = self.FreshReg()
-            self.EmitInst(s: ln + " = icmp slt " + ll + " " + rv.reg + ", 0")
+            self.EmitInst(s: ln + " = icmp slt " + ll + " " + recv.reg + ", 0")
             self.EmitInst(s: rn + " = icmp slt " + ll + " " + rhs.reg + ", 0")
             self.EmitInst(s: same + " = icmp eq i1 " + ln + ", " + rn)
             self.EmitInst(s: sat_bound + " = select i1 " + same + ", " + ll + " " + TySignedMaxStr(ty: ty) + ", " + ll + " " + TySignedMinStr(ty: ty))
@@ -2179,7 +4254,7 @@ on LlvmCodegen {
             let opt_ll = "{ i1, " + ll + " }"
             let o1 = self.FreshReg()
             let o2 = self.FreshReg()
-            self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + rv.reg + ", " + ll + " " + rhs.reg + ")")
+            self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
             self.EmitInst(s: val + " = extractvalue { " + ll + ", i1 } " + pair + ", 0")
             self.EmitInst(s: ovf + " = extractvalue { " + ll + ", i1 } " + pair + ", 1")
             self.EmitInst(s: ok + " = xor i1 " + ovf + ", true")
@@ -2187,7 +4262,7 @@ on LlvmCodegen {
             self.EmitInst(s: o2 + " = insertvalue " + opt_ll + " " + o1 + ", " + ll + " " + val + ", 1")
             return LlvmVal { reg: o2, ty: opt_ty }
         }
-        return rv
+        return recv
     }
 
     query PeekReceiverType(receiver: Expr) on ref Self -> Ty? {
@@ -2212,6 +4287,13 @@ on LlvmCodegen {
                 return fty
             },
             Expr::StructLit { name, type_args, fields } => {
+                if type_args.len() > 0 {
+                    let mut cargs: [Ty] = []
+                    for ta in type_args {
+                        cargs = cargs.push(SubstituteTy(ty: LowerTypeExpr(te: ta), subst: self.current_subst))
+                    }
+                    return Ty::Named(MangleGenericStructName(base: name, type_args: cargs))
+                }
                 return Ty::Named(name)
             },
             Expr::Call { callee, type_args, args } => {
@@ -2240,7 +4322,7 @@ on LlvmCodegen {
         if fsig is None {
             return
         }
-        let ret_ty = StripRef(ty: fsig.return_ty)
+        let ret_ty = StripRef(ty: self.MaterializeConcreteTy(ty: fsig.return_ty))
         let ret_ll = TyToLlvm(ty: ret_ty, symbols: self.symbols)
 
         self.fn_allocas = []
@@ -2276,6 +4358,10 @@ on LlvmCodegen {
     query EmitPrintVal(val: LlvmVal) on mut Self {
         let ty = StripRef(ty: val.ty)
         let ll = TyToLlvm(ty: ty, symbols: self.symbols)
+        if TyEquals(a: ty, b: Ty::String) {
+            self.EmitInst(s: "call void @gr_rt_print_str(ptr " + val.reg + ")")
+            return
+        }
         if TyIsUnsignedInt(ty: ty) {
             let mut v64 = val.reg
             if TyBitWidth(ty: ty) < 64 {
@@ -2348,6 +4434,35 @@ query UnwrapOptionalTy(ty: Ty) -> Ty {
     }
 }
 
+query IsCopyFromVarExpr(expr: Expr) -> Bool {
+    match expr {
+        Expr::Ident(_) => { return true },
+        Expr::Field { base: _, field: _ } => { return true },
+        _ => { return false }
+    }
+}
+
+query SplitFirstDoubleUnderscore(s: String) -> String? {
+    let n = s.len()
+    let mut i = 0
+    @max(n + 1)
+    while i + 1 < n {
+        let c0 = s.char_at(i)
+        let c1 = s.char_at(i + 1)
+        if c0 is None {
+            break
+        }
+        if c1 is None {
+            break
+        }
+        if c0 == '_' && c1 == '_' {
+            return s.slice_chars(0, i)
+        }
+        i += 1
+    }
+    return None
+}
+
 query IsUntypedNumeric(expr: Expr) -> Bool {
     match expr {
         Expr::IntLit(raw) => { return !IntLitHasSuffix(raw: raw) },
@@ -2381,13 +4496,21 @@ query JoinCommaLl(items: [String]) -> String {
 
 query EmitLlvmForModules(programs: [Program], symbols: ProgramSymbols, main_mode: String) -> LlvmOutput {
     let mut cg = LlvmCodegen::New(symbols: symbols)
+    cg.CollectGenericTemplates(programs: programs)
     cg.EmitModuleHeader(programs: programs)
-    let fn_count = cg.EmitAllDefinitions(programs: programs)
+    let concrete_fns = cg.EmitAllDefinitions(programs: programs)
     cg.EmitMainHarness(main_mode: main_mode)
+    let mono_fns = cg.DrainMonoQueue()
 
     let mut all_chunks: [String] = []
-    for c in cg.module_chunks {
-        all_chunks = all_chunks.push(c)
+    for h in cg.header_chunks {
+        all_chunks = all_chunks.push(h)
+    }
+    for mt in cg.mono_type_chunks {
+        all_chunks = all_chunks.push(mt)
+    }
+    for m in cg.module_chunks {
+        all_chunks = all_chunks.push(m)
     }
     for sg in cg.str_globals {
         all_chunks = all_chunks.push(sg)
@@ -2395,7 +4518,7 @@ query EmitLlvmForModules(programs: [Program], symbols: ProgramSymbols, main_mode
 
     return LlvmOutput {
         llvm_ir: JoinChunks(chunks: all_chunks),
-        function_count: fn_count,
+        function_count: concrete_fns + mono_fns,
         parse_errors: [],
         type_errors: [],
         ownership_errors: []

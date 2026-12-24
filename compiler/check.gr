@@ -146,6 +146,92 @@ query BuildSubstMap(param_names: [String], arg_tys: [Ty]) -> Map<String, Ty> {
     return subst
 }
 
+query UnifyTypeParams(pattern: Ty, actual: Ty, tparams: Set<String>, subst: Map<String, Ty>) -> Map<String, Ty> {
+    let mut out = subst
+    let act = StripRef(ty: actual)
+    match StripRef(ty: pattern) {
+        Ty::Named(n) => {
+            if tparams.has(n) && !out.has(n) {
+                match act {
+                    Ty::Unknown => {},
+                    _ => { out = out.set(n, act) }
+                }
+            }
+        },
+        Ty::List(pe) => {
+            match act {
+                Ty::List(ae) => {
+                    out = UnifyTypeParams(pattern: pe, actual: ae, tparams: tparams, subst: out)
+                },
+                _ => {}
+            }
+        },
+        Ty::Set(pe) => {
+            match act {
+                Ty::Set(ae) => {
+                    out = UnifyTypeParams(pattern: pe, actual: ae, tparams: tparams, subst: out)
+                },
+                _ => {}
+            }
+        },
+        Ty::Optional(pe) => {
+            match act {
+                Ty::Optional(ae) => {
+                    out = UnifyTypeParams(pattern: pe, actual: ae, tparams: tparams, subst: out)
+                },
+                _ => {
+                    out = UnifyTypeParams(pattern: pe, actual: act, tparams: tparams, subst: out)
+                }
+            }
+        },
+        Ty::Map { key: pk, val: pv } => {
+            match act {
+                Ty::Map { key: ak, val: av } => {
+                    out = UnifyTypeParams(pattern: pk, actual: ak, tparams: tparams, subst: out)
+                    out = UnifyTypeParams(pattern: pv, actual: av, tparams: tparams, subst: out)
+                },
+                _ => {}
+            }
+        },
+        Ty::Tuple(pts) => {
+            match act {
+                Ty::Tuple(ats) => {
+                    let mut i = 0
+                    let n = pts.len()
+                    @max(n + 1)
+                    while i < n && i < ats.len() {
+                        let pti = pts.get(i) ?? Ty::Unknown
+                        let ati = ats.get(i) ?? Ty::Unknown
+                        out = UnifyTypeParams(pattern: pti, actual: ati, tparams: tparams, subst: out)
+                        i += 1
+                    }
+                },
+                _ => {}
+            }
+        },
+        Ty::Generic { name: pn, args: pargs } => {
+            match act {
+                Ty::Generic { name: an, args: aargs } => {
+                    if pn == an {
+                        let mut i = 0
+                        let n = pargs.len()
+                        @max(n + 1)
+                        while i < n && i < aargs.len() {
+                            let pa = pargs.get(i) ?? Ty::Unknown
+                            let aa = aargs.get(i) ?? Ty::Unknown
+                            out = UnifyTypeParams(pattern: pa, actual: aa, tparams: tparams, subst: out)
+                            i += 1
+                        }
+                    }
+                },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    return out
+}
+
 query StmtsAlwaysDiverge(stmts: [Stmt]) -> Bool {
     for st in stmts {
         match st {
@@ -1434,7 +1520,19 @@ on TypeChecker {
                     if msig is None {
                         return Ty::Unknown
                     }
-                    return self.CheckCallWithSig(sig: msig, type_args: [], call_args: args, arg_tys: arg_tys, span: span)
+                    let mut owner_subst: Map<String, Ty> = Map {}
+                    match StripRef(ty: rty) {
+                        Ty::Generic { name: gname, args: gargs } => {
+                            let gs_opt = self.symbols.structs.get(gname)
+                            if gs_opt is None {
+                                // no struct sym
+                            } else {
+                                owner_subst = BuildSubstMap(param_names: gs_opt.type_params, arg_tys: gargs)
+                            }
+                        },
+                        _ => {}
+                    }
+                    return self.CheckCallWithSigAndSubst(sig: msig, type_args: [], call_args: args, arg_tys: arg_tys, base_subst: owner_subst, span: span)
                 }
                 return builtin
             },
@@ -1453,18 +1551,55 @@ on TypeChecker {
                     }
                     return Ty::Named(name)
                 }
-                let subst = BuildSubstMap(param_names: s_opt.type_params, arg_tys: lowered_args)
+                let mut field_vtys: [Ty] = []
                 for f in fields {
-                    let vty = self.CheckExpr(expr: f.value, span: span)
+                    field_vtys = field_vtys.push(self.CheckExpr(expr: f.value, span: span))
+                }
+                let mut subst = BuildSubstMap(param_names: s_opt.type_params, arg_tys: lowered_args)
+                if s_opt.type_params.len() > 0 && lowered_args.len() == 0 {
+                    let mut tp_set: Set<String> = Set []
+                    for tp in s_opt.type_params {
+                        tp_set = tp_set.insert(tp)
+                    }
+                    let mut fi = 0
+                    let fn_len = fields.len()
+                    @max(fn_len + 1)
+                    while fi < fn_len {
+                        let f_opt = fields.get(fi)
+                        let vty = field_vtys.get(fi) ?? Ty::Unknown
+                        if f_opt is None {
+                            break
+                        }
+                        for sf in s_opt.fields {
+                            if sf.name == f_opt.name {
+                                subst = UnifyTypeParams(pattern: sf.ty, actual: vty, tparams: tp_set, subst: subst)
+                            }
+                        }
+                        fi += 1
+                    }
+                    for tp in s_opt.type_params {
+                        let resolved = subst.get(tp) ?? Ty::Unknown
+                        lowered_args = lowered_args.push(resolved)
+                    }
+                }
+                let mut fi2 = 0
+                let fn_len2 = fields.len()
+                @max(fn_len2 + 1)
+                while fi2 < fn_len2 {
+                    let f_opt = fields.get(fi2)
+                    let vty = field_vtys.get(fi2) ?? Ty::Unknown
+                    if f_opt is None {
+                        break
+                    }
                     let mut found_field = false
                     for sf in s_opt.fields {
-                        if sf.name == f.name {
+                        if sf.name == f_opt.name {
                             found_field = true
                             let expected = SubstituteTy(ty: sf.ty, subst: subst)
-                            if !self.CheckExprAssignable(expected: expected, actual: vty, expr: f.value) {
+                            if !self.CheckExprAssignable(expected: expected, actual: vty, expr: f_opt.value) {
                                 self.Emit(
                                     code: "type_mismatch",
-                                    message: "field '" + f.name + "' of struct '" + name + "' expects " + TyToString(ty: expected) + ", found " + TyToString(ty: vty),
+                                    message: "field '" + f_opt.name + "' of struct '" + name + "' expects " + TyToString(ty: expected) + ", found " + TyToString(ty: vty),
                                     span: span
                                 )
                             }
@@ -1473,10 +1608,11 @@ on TypeChecker {
                     if !found_field {
                         self.Emit(
                             code: "unknown_field",
-                            message: "struct '" + name + "' has no field '" + f.name + "'",
+                            message: "struct '" + name + "' has no field '" + f_opt.name + "'",
                             span: span
                         )
                     }
+                    fi2 += 1
                 }
                 if lowered_args.len() > 0 {
                     return Ty::Generic { name: name, args: lowered_args }
@@ -1626,11 +1762,51 @@ on TypeChecker {
     }
 
     query CheckCallWithSig(sig: FnSym, type_args: [TypeExpr], call_args: [NamedArg], arg_tys: [Ty], span: Span) on mut Self -> Ty {
+        return self.CheckCallWithSigAndSubst(sig: sig, type_args: type_args, call_args: call_args, arg_tys: arg_tys, base_subst: Map {}, span: span)
+    }
+
+    query CheckCallWithSigAndSubst(sig: FnSym, type_args: [TypeExpr], call_args: [NamedArg], arg_tys: [Ty], base_subst: Map<String, Ty>, span: Span) on mut Self -> Ty {
         let mut lowered_targs: [Ty] = []
         for ta in type_args {
             lowered_targs = lowered_targs.push(LowerTypeExpr(te: ta))
         }
-        let subst = BuildSubstMap(param_names: sig.type_params, arg_tys: lowered_targs)
+        let mut subst = base_subst
+        let explicit_subst = BuildSubstMap(param_names: sig.type_params, arg_tys: lowered_targs)
+        for (ek, ev) in explicit_subst {
+            subst = subst.set(ek, ev)
+        }
+        if sig.type_params.len() > 0 && lowered_targs.len() == 0 {
+            let mut tp_set: Set<String> = Set []
+            for tp in sig.type_params {
+                tp_set = tp_set.insert(tp)
+            }
+            let mut ui = 0
+            let un = call_args.len()
+            @max(un + 1)
+            while ui < un {
+                let uarg_opt = call_args.get(ui)
+                let uaty = arg_tys.get(ui) ?? Ty::Unknown
+                if uarg_opt is None {
+                    break
+                }
+                let uaname = uarg_opt.name
+                if uaname is None {
+                    let up_opt = sig.params.get(ui)
+                    if up_opt is None {
+                        // extra arg
+                    } else {
+                        subst = UnifyTypeParams(pattern: up_opt.ty, actual: uaty, tparams: tp_set, subst: subst)
+                    }
+                } else {
+                    for up in sig.params {
+                        if up.name == uaname {
+                            subst = UnifyTypeParams(pattern: up.ty, actual: uaty, tparams: tp_set, subst: subst)
+                        }
+                    }
+                }
+                ui += 1
+            }
+        }
         let mut i = 0
         let n = call_args.len()
         @max(n + 1)
