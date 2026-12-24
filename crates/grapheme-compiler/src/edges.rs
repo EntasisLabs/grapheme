@@ -146,9 +146,7 @@ impl Walk<'_> {
     /// only on the lifecycle state, so the reachable set is finite.
     fn each_limit(&self, idx: usize) -> Option<u32> {
         let cfg = self.functions[idx].loop_config.as_ref()?;
-        cfg.each
-            .as_ref()
-            .map(|_| cfg.max.unwrap_or(u32::MAX))
+        cfg.each.as_ref().map(|_| cfg.max.unwrap_or(u32::MAX))
     }
 
     /// Exits of an `each` loop. Zero iterations leave `start` unchanged. Each
@@ -241,7 +239,9 @@ impl Walk<'_> {
                     | MirInst::Borrow { .. }
                     | MirInst::AggregateBorrow { .. }
                     | MirInst::ReleaseBorrow { .. }
-                    | MirInst::Drop { .. } => {
+                    | MirInst::Drop { .. }
+                    | MirInst::DataQuery { .. }
+                    | MirInst::DataMutation { .. } => {
                         next.insert(state);
                     }
                 }

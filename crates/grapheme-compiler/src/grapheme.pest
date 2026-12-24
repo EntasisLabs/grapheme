@@ -37,6 +37,7 @@ removed_null_lit = @{ "null" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 kw_map = @{ "Map" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_set = @{ "Set" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_id  = @{ "Id" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 variable = ${ "$" ~ ident ~ ("." ~ ident ~ !"(")* }
 
@@ -157,6 +158,8 @@ scalar_type = @{
     ~ !(ASCII_ALPHANUMERIC | "_")
 }
 
+id_type = { kw_id ~ "<" ~ type_ref ~ ">" }
+
 map_type = { kw_map ~ "<" ~ type_ref ~ "," ~ type_ref ~ ">" }
 
 set_type = { kw_set ~ "<" ~ type_ref ~ ">" }
@@ -180,7 +183,7 @@ type_params = { "<" ~ type_param ~ ("," ~ type_param)* ~ ","? ~ ">" }
 type_args = { "<" ~ type_ref ~ ("," ~ type_ref)* ~ ","? ~ ">" }
 generic_named_type = { qualified_ident ~ type_args }
 
-type_ref = { kw_ref? ~ (scalar_type | map_type | set_type | list_type | tuple_type | generic_named_type | qualified_ident) ~ (type_opt | type_removed_bang)* }
+type_ref = { kw_ref? ~ (scalar_type | id_type | map_type | set_type | list_type | tuple_type | generic_named_type | qualified_ident) ~ (type_opt | type_removed_bang)* }
 
 field_def = { ident ~ ":" ~ type_ref ~ directive* }
 
@@ -228,6 +231,69 @@ store_def = {
     ~ store_item ~ (","? ~ store_item)* ~ ","?
     ~ "}"
 }
+
+// Database & relational query/mutation bodies (RFC-0018)
+kw_database  = @{ "database" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_table     = @{ "Table" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_relation  = @{ "relation" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_from      = @{ "from" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_join      = @{ "join" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_left      = @{ "left" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_where     = @{ "where" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_order     = @{ "order" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_by        = @{ "by" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_asc       = @{ "asc" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_desc      = @{ "desc" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_skip      = @{ "skip" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_take      = @{ "take" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_select    = @{ "select" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_insert    = @{ "insert" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_update    = @{ "update" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_delete    = @{ "delete" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_set_data  = @{ "set" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_returning = @{ "returning" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_one       = @{ "one" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_many      = @{ "many" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_count     = @{ "count" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_none_ret  = @{ "none" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+database_table    = { ident ~ ":" ~ kw_table ~ "<" ~ qualified_ident ~ ">" ~ kw_key ~ ident }
+database_relation = { kw_relation ~ ident ~ "." ~ ident ~ "->" ~ ident ~ "." ~ ident }
+database_item     = _{ database_relation | database_table }
+database_def      = {
+    kw_database ~ ident ~ "{"
+    ~ (database_item ~ ","?)*
+    ~ "}"
+}
+
+data_join_kind        = { kw_left ~ kw_join | kw_join }
+data_join_clause      = { data_join_kind ~ ident ~ kw_in ~ ident ~ kw_on ~ value }
+data_where_clause     = { kw_where ~ value }
+data_sort_dir         = { kw_asc | kw_desc }
+data_order_item       = { value ~ data_sort_dir? }
+data_order_clause     = { kw_order ~ kw_by ~ data_order_item ~ ("," ~ data_order_item)* }
+data_skip_clause      = { kw_skip ~ value }
+data_take_clause      = { kw_take ~ value }
+data_assign           = { ident ~ ":" ~ value }
+data_assign_block     = { "{" ~ (data_assign ~ (","? ~ data_assign)* ~ ","?)? ~ "}" }
+data_struct_select    = { qualified_ident ~ data_assign_block }
+data_select_clause    = { kw_select ~ (data_struct_select | value) }
+data_query_body       = {
+    kw_from ~ ident ~ kw_in ~ ident
+    ~ data_join_clause*
+    ~ data_where_clause?
+    ~ data_order_clause?
+    ~ data_skip_clause?
+    ~ data_take_clause?
+    ~ data_select_clause
+}
+
+data_returning_mode   = { kw_one | kw_many | kw_count | kw_none_ret }
+data_returning_clause = { kw_returning ~ data_returning_mode }
+data_insert_body      = { kw_insert ~ ident ~ data_assign_block ~ data_returning_clause? }
+data_update_body      = { kw_update ~ ident ~ data_where_clause? ~ kw_set_data ~ data_assign_block ~ data_returning_clause? }
+data_delete_body      = { kw_delete ~ ident ~ data_where_clause? ~ data_returning_clause? }
+data_mutation_body    = { data_insert_body | data_update_body | data_delete_body }
 
 // View (RFC-0007 Parts C, D): a declarative element tree over a store.
 // `view Name [on Store] { Element }`. Elements take named props `(k: v)` or one
@@ -768,13 +834,13 @@ expr_body = { value }
 // starts that way is the statement form.
 query_def = {
     "query" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
+    ~ (data_query_body ~ &"}" | !(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
     ~ "}"
 }
 
 mutation_def = {
     "mutation" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (data_mutation_body ~ &"}" | !(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
     ~ "}"
 }
 
@@ -1133,6 +1199,7 @@ definition = {
     | enum_def
     | state_machine_def
     | store_def
+    | database_def
     | const_def
     | theme_def
     | style_def

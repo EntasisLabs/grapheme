@@ -438,6 +438,7 @@ impl<'a> LayoutEngine<'a> {
                 self.cow_handle(format!("Set<{}>", crate::types::type_ref_label(elem))),
                 false,
             )),
+            TypeRef::Id(_) => Ok((self.cow_handle("String".to_string()), false)),
             TypeRef::Ref(inner) => {
                 let is_fat_slice = matches!(
                     inner.as_ref(),

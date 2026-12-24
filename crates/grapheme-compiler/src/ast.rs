@@ -300,6 +300,8 @@ pub enum TypeRef {
     Tuple(Vec<TypeRef>),
     Map(Box<TypeRef>, Box<TypeRef>),
     Set(Box<TypeRef>),
+    /// Nominal phantom-typed entity identifier: `Id<Patient>` (RFC-0018).
+    Id(Box<TypeRef>),
     Optional(Box<TypeRef>),
     Ref(Box<TypeRef>),
     Scalar(ScalarKind),
@@ -1587,6 +1589,9 @@ pub struct QueryDef {
     /// Statement body. Empty when the body is a 0.11 pipeline or expression.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<Stmt>,
+    /// Declarative relational query body (`from ... select ...`, RFC-0018).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_query: Option<DataQueryBody>,
 }
 
 /// Glyph: a workflow composition root, or a UI app on a store (RFC-0007 Part H).
@@ -1620,6 +1625,125 @@ pub struct MutationDef {
     pub pipelines: Vec<Pipeline>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub statements: Vec<Stmt>,
+    /// Declarative relational mutation body (`insert`/`update`/`delete`, RFC-0018).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_mutation: Option<DataMutationBody>,
+}
+
+// ── Database & Relational Data Bodies (RFC-0018) ──────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseDef {
+    pub name: String,
+    pub tables: Vec<DatabaseTableDef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<DatabaseRelationDef>,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseTableDef {
+    pub name: String,
+    pub row_type: String,
+    pub key_field: String,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseRelationDef {
+    pub from_table: String,
+    pub from_column: String,
+    pub to_table: String,
+    pub to_column: String,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataJoinKind {
+    Inner,
+    Left,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataJoinClause {
+    pub kind: DataJoinKind,
+    pub alias: String,
+    pub table: String,
+    pub on: Value,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataSortDir {
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataOrderItem {
+    pub expr: Value,
+    pub dir: DataSortDir,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum DataSelect {
+    Value(Value),
+    Struct {
+        type_name: String,
+        fields: Vec<(String, Value)>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataQueryBody {
+    pub alias: String,
+    pub table: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<DataJoinClause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_by: Vec<DataOrderItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<Value>,
+    pub select: DataSelect,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataMutationKind {
+    Insert,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DataReturning {
+    One,
+    Many,
+    Count,
+    None,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataMutationBody {
+    pub kind: DataMutationKind,
+    pub table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<(String, Value)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returning: Option<DataReturning>,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
 }
 
 /// Task: a store-bound effect workflow (RFC-0007 Part F).
@@ -1767,6 +1891,7 @@ pub enum Definition {
     Enum(EnumDef),
     StateMachine(StateMachineDef),
     Store(StoreDef),
+    Database(DatabaseDef),
     Const(ConstDef),
     Theme(ThemeDef),
     NamedStyle(NamedStyleDef),

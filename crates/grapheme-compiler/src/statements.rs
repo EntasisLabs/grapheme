@@ -249,6 +249,7 @@ impl<'a> Check<'a> {
                 Ok(())
             }
             TypeRef::Ref(inner) => self.known_type(inner),
+            TypeRef::Id(entity) => self.known_type(entity),
             TypeRef::Optional(inner) => self.known_type(inner),
             TypeRef::List(inner) => {
                 self.known_type(inner)?;
@@ -354,6 +355,9 @@ impl<'a> Check<'a> {
             };
             fun.check_params()?;
             fun.check_stmts(&def.statements)?;
+        } else if def.data_query.is_some() || def.data_mutation.is_some() {
+            // Relational data queries/mutations are type-checked in `databases.rs`
+            // and declare bare parameters in their signature (referenced as `$param` in body).
         } else {
             for param in &def.params {
                 if param.bare {

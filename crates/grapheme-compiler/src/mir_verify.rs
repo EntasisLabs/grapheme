@@ -419,7 +419,10 @@ fn verify_block_instructions(
                     for new_edge in &new_edges {
                         for existing_edge in &other_borrow.edges {
                             let direct_conflict = existing_edge.direct_src == new_edge.direct_src
-                                && mir_paths_overlap(&existing_edge.direct_path, &new_edge.direct_path)
+                                && mir_paths_overlap(
+                                    &existing_edge.direct_path,
+                                    &new_edge.direct_path,
+                                )
                                 && (new_edge.direct_mode == MirOwnershipMode::Mut
                                     || existing_edge.direct_mode == MirOwnershipMode::Mut);
 
@@ -522,7 +525,9 @@ fn verify_block_instructions(
             | MirInst::BranchCall { .. }
             | MirInst::MatchCall { .. }
             | MirInst::UsingEnter { .. }
-            | MirInst::UsingExit { .. } => {}
+            | MirInst::UsingExit { .. }
+            | MirInst::DataQuery { .. }
+            | MirInst::DataMutation { .. } => {}
         }
     }
     Ok(())

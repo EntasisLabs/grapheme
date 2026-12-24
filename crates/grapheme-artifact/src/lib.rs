@@ -16,10 +16,13 @@ pub use artifact::{
 };
 pub use capability::{Capability, CapabilityPolicy};
 pub use mir::{
-    MirBlock, MirCompareOp, MirConst, MirErrorDef, MirErrorField, MirFunction, MirFunctionKind,
-    MirInst, MirIntentConfig, MirLifecycle, MirLoopConfig, MirLoopMergeMode, MirLoopUntil,
-    MirMatchCase, MirMatchTarget, MirNamedStyle, MirOwnershipMode, MirParam, MirProgram,
-    MirRetryConfig, MirSpan, MirStore, MirStoreField, MirStoreFieldKind, MirTerminator, MirTheme,
-    MirThemeToken, MirTimeoutConfig, MirUiGlyph, MirView, MirViewBinding, MirViewFor, MirViewNode,
-    MirViewParam, VIEW_IR_COMPILER_VERSION, VIEW_IR_VERSION, view_ir_document,
+    DATA_IR_VERSION, MirBlock, MirColumn, MirCompareOp, MirConst, MirDataExpr, MirDatabase,
+    MirErrorDef, MirErrorField, MirFunction, MirFunctionKind, MirInst, MirIntentConfig, MirJoin,
+    MirJoinKind, MirLifecycle, MirLoopConfig, MirLoopMergeMode, MirLoopUntil, MirMatchCase,
+    MirMatchTarget, MirMutationKind, MirMutationPlan, MirNamedStyle, MirOrderBy, MirOwnershipMode,
+    MirParam, MirProgram, MirQueryPlan, MirRelation, MirRetryConfig, MirReturning, MirSelect,
+    MirSortDir, MirSpan, MirStore, MirStoreField, MirStoreFieldKind, MirTable, MirTerminator,
+    MirTheme, MirThemeToken, MirTimeoutConfig, MirUiGlyph, MirView, MirViewBinding, MirViewFor,
+    MirViewNode, MirViewParam, VIEW_IR_COMPILER_VERSION, VIEW_IR_VERSION, data_ir_document,
+    view_ir_document,
 };

@@ -86,6 +86,7 @@ fn canonical_rust_type(ty: &TypeRef) -> Json {
             "val": canonical_rust_type(v),
         }),
         TypeRef::Set(inner) => json!({ "kind": "Set", "elem": canonical_rust_type(inner) }),
+        TypeRef::Id(entity) => json!({ "kind": "Id", "entity": canonical_rust_type(entity) }),
         TypeRef::Tuple(elems) => json!({
             "kind": "Tuple",
             "elems": elems.iter().map(canonical_rust_type).collect::<Vec<_>>(),

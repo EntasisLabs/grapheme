@@ -2096,6 +2096,9 @@ fn build_lowered_method(
         timeout_args: None,
         intent_args: None,
         store: None,
+        database: None,
+        data_query: None,
+        data_mutation: None,
         span: None,
         throws,
         statements,
@@ -2277,6 +2280,7 @@ pub fn type_key(ty: &TypeRef) -> String {
         TypeRef::Scalar(s) => format!("{s:?}"),
         TypeRef::List(inner) => format!("List__{}", type_key(inner)),
         TypeRef::Set(inner) => format!("Set__{}", type_key(inner)),
+        TypeRef::Id(inner) => format!("Id__{}", type_key(inner)),
         TypeRef::Map(k, v) => format!("Map__{}__{}", type_key(k), type_key(v)),
         TypeRef::Optional(inner) => format!("Opt__{}", type_key(inner)),
         TypeRef::Tuple(es) => format!(
@@ -2290,9 +2294,11 @@ pub fn type_key(ty: &TypeRef) -> String {
 fn type_ref_has_generic(ty: &TypeRef) -> bool {
     match ty {
         TypeRef::Generic { .. } => true,
-        TypeRef::List(i) | TypeRef::Set(i) | TypeRef::Optional(i) | TypeRef::Ref(i) => {
-            type_ref_has_generic(i)
-        }
+        TypeRef::List(i)
+        | TypeRef::Set(i)
+        | TypeRef::Id(i)
+        | TypeRef::Optional(i)
+        | TypeRef::Ref(i) => type_ref_has_generic(i),
         TypeRef::Map(k, v) => type_ref_has_generic(k) || type_ref_has_generic(v),
         TypeRef::Tuple(es) => es.iter().any(type_ref_has_generic),
         TypeRef::Named(_) | TypeRef::Scalar(_) => false,
@@ -2328,6 +2334,7 @@ fn canonical_pattern_key(ty: &TypeRef, pnames: &HashSet<&str>) -> String {
         ),
         TypeRef::List(i) => format!("[{}]", canonical_pattern_key(i, pnames)),
         TypeRef::Set(i) => format!("Set<{}>", canonical_pattern_key(i, pnames)),
+        TypeRef::Id(i) => format!("Id<{}>", canonical_pattern_key(i, pnames)),
         TypeRef::Map(k, v) => format!(
             "Map<{},{}>",
             canonical_pattern_key(k, pnames),
@@ -2385,6 +2392,7 @@ fn unmangle_type_ref(
         },
         TypeRef::List(i) => TypeRef::List(Box::new(unmangle_type_ref(i, origin_map))),
         TypeRef::Set(i) => TypeRef::Set(Box::new(unmangle_type_ref(i, origin_map))),
+        TypeRef::Id(i) => TypeRef::Id(Box::new(unmangle_type_ref(i, origin_map))),
         TypeRef::Map(k, v) => TypeRef::Map(
             Box::new(unmangle_type_ref(k, origin_map)),
             Box::new(unmangle_type_ref(v, origin_map)),

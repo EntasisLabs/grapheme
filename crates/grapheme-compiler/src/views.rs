@@ -2060,9 +2060,10 @@ impl Ctx<'_> {
     fn require_known_type(&self, ty: &TypeRef, what: &str) -> Result<(), GraphemeError> {
         match ty {
             TypeRef::Scalar(_) => Ok(()),
-            TypeRef::List(inner) | TypeRef::Optional(inner) | TypeRef::Ref(inner) => {
-                self.require_known_type(inner, what)
-            }
+            TypeRef::List(inner)
+            | TypeRef::Optional(inner)
+            | TypeRef::Id(inner)
+            | TypeRef::Ref(inner) => self.require_known_type(inner, what),
             TypeRef::Generic { args, .. } => {
                 for arg in args {
                     self.require_known_type(arg, what)?;

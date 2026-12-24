@@ -30,6 +30,9 @@ pub struct HirProgram {
     pub themes: Vec<grapheme_artifact::MirTheme>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_styles: Vec<grapheme_artifact::MirNamedStyle>,
+    /// Relational `database` declarations lowered to `grapheme-data/1` IR (RFC-0018).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<grapheme_artifact::MirDatabase>,
     /// User `error` declarations. `message: String` is present even when the
     /// source left it implicit. Built-ins are not repeated here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -178,6 +181,15 @@ pub struct HirExecutable {
     /// The store this executable is bound to via `on Store`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
+    /// The database this executable is bound to via `on Database` (RFC-0018).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// Lowered `grapheme-data/1` query plan when this executable is a relational query.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_query: Option<grapheme_artifact::MirQueryPlan>,
+    /// Lowered `grapheme-data/1` mutation plan when this executable is a relational mutation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_mutation: Option<grapheme_artifact::MirMutationPlan>,
     /// Position of the executable name. Not serialized; lowered onto MIR in memory.
     #[serde(skip)]
     pub span: Option<crate::ast::SourcePos>,
@@ -190,7 +202,7 @@ pub struct HirExecutable {
     pub pipelines: Vec<HirPipeline>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HirExecutableKind {
     Query,
     Mutation,
@@ -248,6 +260,7 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Enum(_)
             | Definition::StateMachine(_)
             | Definition::Store(_)
+            | Definition::Database(_)
             | Definition::Const(_)
             | Definition::Theme(_)
             | Definition::NamedStyle(_)
@@ -349,6 +362,9 @@ pub(crate) fn lower_from_ast_with_catalog(
                 timeout_args: None,
                 intent_args: None,
                 store: None,
+                database: None,
+                data_query: None,
+                data_mutation: None,
                 span: None,
                 throws: Vec::new(),
                 statements: Vec::new(),
@@ -391,6 +407,9 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    database: None,
+                    data_query: None,
+                    data_mutation: None,
                     span: None,
                     throws: q.throws.clone(),
                     statements: q.statements.clone(),
@@ -433,6 +452,9 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    database: None,
+                    data_query: None,
+                    data_mutation: None,
                     span: None,
                     throws: m.throws.clone(),
                     statements: m.statements.clone(),
@@ -475,6 +497,9 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    database: None,
+                    data_query: None,
+                    data_mutation: None,
                     span: None,
                     throws: t.throws.clone(),
                     statements: t.statements.clone(),
@@ -517,6 +542,9 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    database: None,
+                    data_query: None,
+                    data_mutation: None,
                     span: None,
                     throws: s.throws.clone(),
                     statements: s.statements.clone(),
@@ -559,6 +587,9 @@ pub(crate) fn lower_from_ast_with_catalog(
                     timeout_args: first_timeout_args(&directives),
                     intent_args: first_intent_args(&directives),
                     store: None,
+                    database: None,
+                    data_query: None,
+                    data_mutation: None,
                     span: f.span,
                     throws: f.throws.clone(),
                     statements: f.statements.clone(),
@@ -578,6 +609,7 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Enum(_)
             | Definition::StateMachine(_)
             | Definition::Store(_)
+            | Definition::Database(_)
             | Definition::Const(_)
             | Definition::Theme(_)
             | Definition::NamedStyle(_)
@@ -601,6 +633,8 @@ pub(crate) fn lower_from_ast_with_catalog(
         &state_machines,
         &mut executable_defs,
     )?;
+    let databases =
+        crate::databases::bind_databases(program, &struct_defs, &enum_defs, &mut executable_defs)?;
     let mut lowered = crate::views::lower_views(
         program,
         &stores,
@@ -698,6 +732,7 @@ pub(crate) fn lower_from_ast_with_catalog(
         consts: lowered.consts,
         themes: lowered.themes,
         named_styles: lowered.named_styles,
+        databases,
         error_defs,
         tag_bindings,
     })

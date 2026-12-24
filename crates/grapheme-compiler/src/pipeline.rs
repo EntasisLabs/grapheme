@@ -61,8 +61,7 @@ pub fn compile_program(
     let mut ast = modules::link_program(ast, &options)?;
     let mut hir = hir::lower_from_ast_with_catalog(&ast, &options.element_catalog)?;
     let mut contracts = crate::contracts::lower_and_validate(&mut ast, &mut hir)?;
-    let had_generics =
-        crate::generics::check_and_monomorphize(&mut ast, &mut hir, &mut contracts)?;
+    let had_generics = crate::generics::check_and_monomorphize(&mut ast, &mut hir, &mut contracts)?;
     if (had_generics || contracts.active) && hir.executable_defs.is_empty() {
         return Ok(CompilationArtifact {
             ast,
@@ -77,6 +76,7 @@ pub fn compile_program(
                 consts: Vec::new(),
                 themes: Vec::new(),
                 named_styles: Vec::new(),
+                databases: Vec::new(),
             },
             lint_warnings: Vec::new(),
         });

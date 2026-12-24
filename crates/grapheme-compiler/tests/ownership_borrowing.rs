@@ -1,14 +1,15 @@
 //! RFC-0009 Ownership, Borrowing, Scoped Zero-Copy Views, and MIR Verification Conformance Tests.
 
+use grapheme_artifact::CapabilityPolicy;
 use grapheme_artifact::mir::{
     MirBlock, MirFunction, MirFunctionKind, MirInst, MirOwnershipMode, MirParam, MirProgram,
     MirTerminator,
 };
-use grapheme_artifact::CapabilityPolicy;
 use grapheme_compiler::{compile, verifier::verify_mir};
 
 fn expect_err(source: &str, code: &str) {
-    let err = compile(source).expect_err(&format!("expected compilation failure containing {code}"));
+    let err =
+        compile(source).expect_err(&format!("expected compilation failure containing {code}"));
     let msg = err.to_string();
     assert!(
         msg.contains(code),
@@ -232,7 +233,8 @@ query DisjointReadMut() -> Int {
   return pair.left + r.len_bytes()
 }
 "#;
-    compile(ok_disjoint_read_mut).expect("mutating disjoint field while sibling is borrowed should succeed");
+    compile(ok_disjoint_read_mut)
+        .expect("mutating disjoint field while sibling is borrowed should succeed");
 
     // Implicit ref -> owned is rejected; explicit .to_owned() succeeds.
     let bad_implicit_owned = r#"
@@ -455,7 +457,10 @@ query Pipeline(a: String) -> String {
         .iter()
         .find(|f| f.name == "Bump")
         .expect("Bump MIR function");
-    assert!(bump_fn.params[0].is_mut, "Bump param x should have is_mut=true");
+    assert!(
+        bump_fn.params[0].is_mut,
+        "Bump param x should have is_mut=true"
+    );
 
     let pipe_fn = artifact
         .mir
@@ -473,15 +478,23 @@ query Pipeline(a: String) -> String {
         "MIR should emit explicit Move: {insts:?}"
     );
     assert!(
-        insts
-            .iter()
-            .any(|i| matches!(i, MirInst::Borrow { mode: MirOwnershipMode::Read, .. })),
+        insts.iter().any(|i| matches!(
+            i,
+            MirInst::Borrow {
+                mode: MirOwnershipMode::Read,
+                ..
+            }
+        )),
         "MIR should emit explicit Read Borrow: {insts:?}"
     );
     assert!(
-        insts
-            .iter()
-            .any(|i| matches!(i, MirInst::Borrow { mode: MirOwnershipMode::Mut, .. })),
+        insts.iter().any(|i| matches!(
+            i,
+            MirInst::Borrow {
+                mode: MirOwnershipMode::Mut,
+                ..
+            }
+        )),
         "MIR should emit explicit Mut Borrow: {insts:?}"
     );
     assert!(
@@ -518,6 +531,7 @@ query Pipeline(a: String) -> String {
                 terminator: MirTerminator::ReturnState,
             }],
             store: None,
+            database: None,
             from_states: Default::default(),
             span: None,
             throws: vec![],
@@ -531,6 +545,7 @@ query Pipeline(a: String) -> String {
         consts: vec![],
         themes: vec![],
         named_styles: vec![],
+        databases: vec![],
     };
 
     let policy = CapabilityPolicy::default();

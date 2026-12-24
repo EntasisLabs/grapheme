@@ -301,7 +301,9 @@ impl<'a> Vm<'a> {
                     | MirInst::Borrow { .. }
                     | MirInst::AggregateBorrow { .. }
                     | MirInst::ReleaseBorrow { .. }
-                    | MirInst::Drop { .. } => {}
+                    | MirInst::Drop { .. }
+                    | MirInst::DataQuery { .. }
+                    | MirInst::DataMutation { .. } => {}
                 }
             }
         }
@@ -656,7 +658,10 @@ fn scan(
                         return false;
                     }
                 }
-                MirInst::UsingEnter { .. } | MirInst::UsingExit { .. } => return false,
+                MirInst::UsingEnter { .. }
+                | MirInst::UsingExit { .. }
+                | MirInst::DataQuery { .. }
+                | MirInst::DataMutation { .. } => return false,
                 MirInst::SlotInit { .. }
                 | MirInst::Copy { .. }
                 | MirInst::Move { .. }

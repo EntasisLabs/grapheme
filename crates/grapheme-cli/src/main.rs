@@ -10,7 +10,7 @@
 ///    grapheme --version
 ///    grapheme <file.gr>
 ///    grapheme parse <file.gr>
-///    grapheme compile <file.gr> --emit ast|hir|mir|view-ir|artifact|aot [--catalog file.json]
+///    grapheme compile <file.gr> --emit ast|hir|mir|view-ir|data-ir|artifact|aot [--catalog file.json]
 ///    grapheme build <file.gr> [--aot-stage stage_a|stage_b] [--out path]
 ///    grapheme plugins build [all|core|io ...]")
 ///    grapheme run <file.gr> [--glyph <name>] [--bind module=path.wasm ...] [--json] [--native-modules]
@@ -3381,6 +3381,13 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
             &grapheme_artifact::view_ir_document(&compilation.mir.views),
             output_mode,
         )?,
+        "data-ir" => print_discovery(
+            &grapheme_artifact::data_ir_document(
+                &compilation.mir.databases,
+                &compilation.mir.functions,
+            ),
+            output_mode,
+        )?,
         "artifact" => {
             print_discovery(&compiled.artifact, output_mode)?;
         }
@@ -3403,7 +3410,7 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
         }
         other => {
             return Err(CompilerError::RuntimeError(format!(
-                "unsupported emit target '{}'; expected ast|hir|mir|view-ir|artifact|aot|llvm",
+                "unsupported emit target '{}'; expected ast|hir|mir|view-ir|data-ir|artifact|aot|llvm",
                 other
             )));
         }
@@ -3801,7 +3808,7 @@ fn print_usage() {
     eprintln!("  grapheme <file.gr>");
     eprintln!("  grapheme parse [<file.gr>] [--yaml|--json]");
     eprintln!(
-        "  grapheme compile [<file.gr>] [--emit ast|hir|mir|view-ir|artifact|aot|llvm] [--entry <Fn>] [--aot-stage stage_a|stage_b] [--type-policy warn|strict] [--catalog file.json] [--yaml|--json]"
+        "  grapheme compile [<file.gr>] [--emit ast|hir|mir|view-ir|data-ir|artifact|aot|llvm] [--entry <Fn>] [--aot-stage stage_a|stage_b] [--type-policy warn|strict] [--catalog file.json] [--yaml|--json]"
     );
     eprintln!(
         "  grapheme build [<file.gr>] [--emit aot|llvm|native] [--entry <Fn>] [--aot-stage stage_a|stage_b] [--out path] [--catalog file.json] [--yaml|--json]"

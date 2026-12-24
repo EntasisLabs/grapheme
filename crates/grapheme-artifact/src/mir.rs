@@ -43,6 +43,209 @@ pub struct MirProgram {
     /// Top-level `style Name { … }` blocks, already type-checked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named_styles: Vec<MirNamedStyle>,
+    /// `database` declarations (RFC-0018).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<MirDatabase>,
+}
+
+/// Version tag for compiler `--emit data-ir` documents (RFC-0018).
+pub const DATA_IR_VERSION: &str = "grapheme-data/1";
+
+/// A `database` declaration lowered into MIR (RFC-0018).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirDatabase {
+    pub name: String,
+    pub tables: Vec<MirTable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relations: Vec<MirRelation>,
+}
+
+/// One table in a [`MirDatabase`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirTable {
+    pub name: String,
+    pub row_type: String,
+    pub key_field: String,
+    pub columns: Vec<MirColumn>,
+}
+
+/// One column on a [`MirTable`], derived from its row struct.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirColumn {
+    pub name: String,
+    pub type_name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+}
+
+/// One foreign-key relation `from_table.from_column -> to_table.to_column`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirRelation {
+    pub from_table: String,
+    pub from_column: String,
+    pub to_table: String,
+    pub to_column: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirJoinKind {
+    Inner,
+    Left,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirJoin {
+    pub kind: MirJoinKind,
+    pub table: String,
+    pub alias: String,
+    pub on: MirDataExpr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirSortDir {
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirOrderBy {
+    pub expr: MirDataExpr,
+    pub dir: MirSortDir,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MirSelect {
+    Alias {
+        alias: String,
+    },
+    Expr {
+        expr: MirDataExpr,
+    },
+    Struct {
+        type_name: String,
+        fields: Vec<(String, MirDataExpr)>,
+    },
+}
+
+/// Typed relational expression in `grapheme-data/1` IR.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MirDataExpr {
+    Literal {
+        value: JsonValue,
+    },
+    Param {
+        name: String,
+    },
+    Column {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
+        field: String,
+    },
+    Unary {
+        op: String,
+        expr: Box<MirDataExpr>,
+    },
+    Binary {
+        op: String,
+        left: Box<MirDataExpr>,
+        right: Box<MirDataExpr>,
+    },
+}
+
+/// Lowered relational `query ... on Database` plan (RFC-0018).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirQueryPlan {
+    pub database: String,
+    pub table: String,
+    pub alias: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joins: Vec<MirJoin>,
+    #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<MirDataExpr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_by: Vec<MirOrderBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip: Option<MirDataExpr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<MirDataExpr>,
+    pub select: MirSelect,
+    pub return_type: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirMutationKind {
+    Insert,
+    Update,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirReturning {
+    One,
+    Many,
+    Count,
+    None,
+}
+
+/// Lowered relational `mutation ... on Database` plan (RFC-0018).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirMutationPlan {
+    pub database: String,
+    pub kind: MirMutationKind,
+    pub table: String,
+    #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<MirDataExpr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<(String, MirDataExpr)>,
+    pub returning: MirReturning,
+    pub return_type: String,
+}
+
+/// A program's databases and relational query/mutation plans as a versioned
+/// compiler Data IR document (`grapheme-data/1`).
+pub fn data_ir_document(databases: &[MirDatabase], functions: &[MirFunction]) -> JsonValue {
+    let mut plans = Vec::new();
+    for func in functions {
+        let Some(db_name) = &func.database else {
+            continue;
+        };
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                match inst {
+                    MirInst::DataQuery { plan } => {
+                        plans.push(serde_json::json!({
+                            "name": func.name,
+                            "kind": "query",
+                            "database": db_name,
+                            "params": func.params,
+                            "plan": plan,
+                        }));
+                    }
+                    MirInst::DataMutation { plan } => {
+                        plans.push(serde_json::json!({
+                            "name": func.name,
+                            "kind": "mutation",
+                            "database": db_name,
+                            "params": func.params,
+                            "plan": plan,
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    serde_json::json!({
+        "$ir": DATA_IR_VERSION,
+        "databases": databases,
+        "plans": plans,
+    })
 }
 
 /// A static `const` literal. View IR inlines the value and also records it here.
@@ -274,6 +477,9 @@ pub struct MirFunction {
     /// Store this function is declared `on`; its runs commit store revisions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
+    /// Database this function is declared `on` (RFC-0018).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
     /// Lifecycle field -> the states this function can run from. The compiler
     /// infers it from the function's transitions; the runtime refuses an invoke
     /// from any other state before running it. A field that is absent is
@@ -440,6 +646,14 @@ pub enum MirInst {
     /// Deterministically drop/release an owned slot (RC decrement / cleanup).
     Drop {
         slot: u32,
+    },
+    /// Declarative relational query against a `database` (RFC-0018).
+    DataQuery {
+        plan: Box<MirQueryPlan>,
+    },
+    /// Declarative relational mutation against a `database` (RFC-0018).
+    DataMutation {
+        plan: Box<MirMutationPlan>,
     },
 }
 

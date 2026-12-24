@@ -35,7 +35,23 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
         .executable_defs
         .iter()
         .map(|def| {
-            let blocks = if !def.statements.is_empty() && def.pipelines.is_empty() {
+            let blocks = if let Some(plan) = &def.data_query {
+                vec![MirBlock {
+                    id: 0,
+                    instructions: vec![MirInst::DataQuery {
+                        plan: Box::new(plan.clone()),
+                    }],
+                    terminator: MirTerminator::ReturnState,
+                }]
+            } else if let Some(plan) = &def.data_mutation {
+                vec![MirBlock {
+                    id: 0,
+                    instructions: vec![MirInst::DataMutation {
+                        plan: Box::new(plan.clone()),
+                    }],
+                    terminator: MirTerminator::ReturnState,
+                }]
+            } else if !def.statements.is_empty() && def.pipelines.is_empty() {
                 lower_statements_to_cfg_mir(def, &ops, &ref_structs, &borrowed_fields)
             } else {
                 let mut instructions = Vec::new();
@@ -84,6 +100,7 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
                 loop_config: lower_loop_config(def.loop_args.as_ref()),
                 blocks,
                 store: def.store.clone(),
+                database: def.database.clone(),
                 from_states: Default::default(),
                 span: def.span.map(|pos| MirSpan {
                     line: pos.line,
@@ -104,6 +121,7 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
         consts: hir.consts.clone(),
         themes: hir.themes.clone(),
         named_styles: hir.named_styles.clone(),
+        databases: hir.databases.clone(),
         errors: hir
             .error_defs
             .iter()
