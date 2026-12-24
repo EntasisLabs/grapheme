@@ -1216,30 +1216,33 @@ fn rewrite_data_query(
     shadowed.insert(body.alias.clone());
     for j in &mut body.joins {
         shadowed.insert(j.alias.clone());
-        j.on = rewrite_value(j.on.clone(), scope, &shadowed, module_id)?;
+        j.on = rewrite_data_value(j.on.clone(), scope, &shadowed, module_id)?;
     }
     body.filter = body
         .filter
-        .map(|v| rewrite_value(v, scope, &shadowed, module_id))
+        .map(|v| rewrite_data_value(v, scope, &shadowed, module_id))
         .transpose()?;
     for item in &mut body.order_by {
-        item.expr = rewrite_value(item.expr.clone(), scope, &shadowed, module_id)?;
+        item.expr = rewrite_data_value(item.expr.clone(), scope, &shadowed, module_id)?;
     }
     body.skip = body
         .skip
-        .map(|v| rewrite_value(v, scope, &shadowed, module_id))
+        .map(|v| rewrite_data_value(v, scope, &shadowed, module_id))
         .transpose()?;
     body.take = body
         .take
-        .map(|v| rewrite_value(v, scope, &shadowed, module_id))
+        .map(|v| rewrite_data_value(v, scope, &shadowed, module_id))
         .transpose()?;
     body.select = match body.select {
         crate::ast::DataSelect::Value(v) => {
-            crate::ast::DataSelect::Value(rewrite_value(v, scope, &shadowed, module_id)?)
+            crate::ast::DataSelect::Value(rewrite_data_value(v, scope, &shadowed, module_id)?)
         }
         crate::ast::DataSelect::Struct { type_name, fields } => crate::ast::DataSelect::Struct {
             type_name: scope.resolve_name_if_present(&type_name, module_id)?,
-            fields: rewrite_named_values(fields, scope, &shadowed, module_id)?,
+            fields: fields
+                .into_iter()
+                .map(|(k, v)| Ok((k, rewrite_data_value(v, scope, &shadowed, module_id)?)))
+                .collect::<Result<Vec<_>, GraphemeError>>()?,
         },
     };
     Ok(body)
@@ -1253,10 +1256,128 @@ fn rewrite_data_mutation(
 ) -> Result<crate::ast::DataMutationBody, GraphemeError> {
     body.filter = body
         .filter
-        .map(|v| rewrite_value(v, scope, param_names, module_id))
+        .map(|v| rewrite_data_value(v, scope, param_names, module_id))
         .transpose()?;
-    body.assignments = rewrite_named_values(body.assignments, scope, param_names, module_id)?;
+    body.assignments = body
+        .assignments
+        .into_iter()
+        .map(|(k, v)| Ok((k, rewrite_data_value(v, scope, param_names, module_id)?)))
+        .collect::<Result<Vec<_>, GraphemeError>>()?;
     Ok(body)
+}
+
+/// Rewrite type/enum references inside relational expressions without rewriting bare `Value::Symbol`
+/// identifiers (which resolve to table columns or contextual unit enum variants, never module consts).
+fn rewrite_data_value(
+    value: Value,
+    scope: &ModuleScope,
+    shadowed: &HashSet<String>,
+    module_id: &str,
+) -> Result<Value, GraphemeError> {
+    Ok(match value {
+        Value::Path(path) => {
+            let parts: Vec<&str> = path.split('.').collect();
+            if parts.len() >= 2 && !shadowed.contains(parts[0]) {
+                if let Some(entry) = scope.resolve_symbol(parts[0], module_id)?
+                    && entry.kind == SymbolKind::Type
+                {
+                    let mut rewritten = vec![entry.canonical_name];
+                    rewritten.extend(parts[1..].iter().map(|s| (*s).to_string()));
+                    return Ok(Value::Path(rewritten.join(".")));
+                }
+                if let Some(entry) =
+                    scope.resolve_namespace_member(parts[0], parts[1], module_id)?
+                    && entry.kind == SymbolKind::Type
+                    && parts.len() >= 3
+                {
+                    let mut rewritten = vec![entry.canonical_name];
+                    rewritten.extend(parts[2..].iter().map(|s| (*s).to_string()));
+                    return Ok(Value::Path(rewritten.join(".")));
+                }
+            }
+            Value::Path(path)
+        }
+        Value::Variant {
+            enum_name,
+            variant,
+            payload,
+        } => Value::Variant {
+            enum_name: scope.resolve_name_if_present(&enum_name, module_id)?,
+            variant,
+            payload: match payload {
+                crate::ast::ValueVariantPayload::Unit => crate::ast::ValueVariantPayload::Unit,
+                crate::ast::ValueVariantPayload::Tuple(elems) => {
+                    crate::ast::ValueVariantPayload::Tuple(
+                        elems
+                            .into_iter()
+                            .map(|v| rewrite_data_value(v, scope, shadowed, module_id))
+                            .collect::<Result<Vec<_>, _>>()?,
+                    )
+                }
+                crate::ast::ValueVariantPayload::Record(fields) => {
+                    crate::ast::ValueVariantPayload::Record(
+                        fields
+                            .into_iter()
+                            .map(|(k, v)| {
+                                Ok((k, rewrite_data_value(v, scope, shadowed, module_id)?))
+                            })
+                            .collect::<Result<Vec<_>, GraphemeError>>()?,
+                    )
+                }
+            },
+        },
+        Value::List(items) => Value::List(
+            items
+                .into_iter()
+                .map(|v| rewrite_data_value(v, scope, shadowed, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Value::Tuple(items) => Value::Tuple(
+            items
+                .into_iter()
+                .map(|v| rewrite_data_value(v, scope, shadowed, module_id))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Value::Expr(expr) => {
+            let rewritten = match *expr {
+                ValueExpr::Unary(op, inner) => {
+                    ValueExpr::Unary(op, rewrite_data_value(inner, scope, shadowed, module_id)?)
+                }
+                ValueExpr::Binary(op, l, r) => ValueExpr::Binary(
+                    op,
+                    rewrite_data_value(l, scope, shadowed, module_id)?,
+                    rewrite_data_value(r, scope, shadowed, module_id)?,
+                ),
+                ValueExpr::Cast { expr, target_ty } => ValueExpr::Cast {
+                    expr: Box::new(rewrite_data_value(*expr, scope, shadowed, module_id)?),
+                    target_ty: rewrite_type_ref(target_ty, scope, module_id)?,
+                },
+                ValueExpr::If(c, t, e) => ValueExpr::If(
+                    rewrite_data_value(c, scope, shadowed, module_id)?,
+                    rewrite_data_value(t, scope, shadowed, module_id)?,
+                    rewrite_data_value(e, scope, shadowed, module_id)?,
+                ),
+                ValueExpr::TupleIndex { tuple, index } => ValueExpr::TupleIndex {
+                    tuple: Box::new(rewrite_data_value(*tuple, scope, shadowed, module_id)?),
+                    index,
+                },
+                ValueExpr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                } => ValueExpr::MethodCall {
+                    receiver: Box::new(rewrite_data_value(*receiver, scope, shadowed, module_id)?),
+                    method,
+                    args: args
+                        .into_iter()
+                        .map(|a| rewrite_data_value(a, scope, shadowed, module_id))
+                        .collect::<Result<Vec<_>, _>>()?,
+                },
+            };
+            Value::Expr(Box::new(rewritten))
+        }
+        other => other,
+    })
 }
 
 fn rewrite_task(
@@ -2741,19 +2862,19 @@ fn rewrite_value(
         Value::Path(path) => {
             let parts: Vec<&str> = path.split('.').collect();
             if parts.len() >= 2 && !shadowed.contains(parts[0]) {
-                // Case 1: `Theme.token`, `Enum.Variant`, or `ui::Theme.token`
+                // Case 1: `Theme.token` or `ui::Theme.token`
                 if let Some(entry) = scope.resolve_symbol(parts[0], module_id)?
-                    && matches!(entry.kind, SymbolKind::Theme | SymbolKind::Type)
+                    && entry.kind == SymbolKind::Theme
                 {
                     let mut rewritten = vec![entry.canonical_name];
                     rewritten.extend(parts[1..].iter().map(|s| (*s).to_string()));
                     return Ok(Value::Path(rewritten.join(".")));
                 }
-                // Case 2: `ui.Theme.token`, `mod.Enum.Variant`, or `ui.CONST_NAME`
+                // Case 2: `ui.Theme.token` or `ui.CONST_NAME`
                 if let Some(entry) =
                     scope.resolve_namespace_member(parts[0], parts[1], module_id)?
                 {
-                    if matches!(entry.kind, SymbolKind::Theme | SymbolKind::Type) && parts.len() >= 3 {
+                    if entry.kind == SymbolKind::Theme && parts.len() >= 3 {
                         let mut rewritten = vec![entry.canonical_name];
                         rewritten.extend(parts[2..].iter().map(|s| (*s).to_string()));
                         return Ok(Value::Path(rewritten.join(".")));
