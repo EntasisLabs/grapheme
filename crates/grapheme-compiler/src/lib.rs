@@ -77,13 +77,15 @@ pub fn compile_to_artifact(
             .iter()
             .filter_map(|def| match def {
                 Definition::Query(q)
-                    if !crate::stores::is_store_bound(&ast, q.signature.as_ref())
+                    if q.data_query.is_none()
+                        && !crate::stores::is_store_bound(&ast, q.signature.as_ref())
                         && !crate::databases::is_database_bound(&ast, q.signature.as_ref()) =>
                 {
                     Some(format!("query {}", q.name))
                 }
                 Definition::Mutation(m)
-                    if !crate::stores::is_store_bound(&ast, m.signature.as_ref())
+                    if m.data_mutation.is_none()
+                        && !crate::stores::is_store_bound(&ast, m.signature.as_ref())
                         && !crate::databases::is_database_bound(&ast, m.signature.as_ref()) =>
                 {
                     Some(format!("mutation {}", m.name))
