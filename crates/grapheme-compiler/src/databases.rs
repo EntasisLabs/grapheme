@@ -343,15 +343,7 @@ impl<'a> ExprScope<'a> {
     fn from_params(op_name: &'a str, params: &'a [HirParam], types: &'a TypeIndex<'a>) -> Self {
         let map = params
             .iter()
-            .map(|p| {
-                let base = Type::from_type_ref(&p.type_ref);
-                let ty = if p.required {
-                    base
-                } else {
-                    Type::optional(base)
-                };
-                (p.name.as_str(), ty)
-            })
+            .map(|p| (p.name.as_str(), Type::from_type_ref(&p.type_ref)))
             .collect();
         Self {
             op_name,
