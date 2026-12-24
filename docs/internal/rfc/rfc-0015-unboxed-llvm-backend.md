@@ -1,6 +1,6 @@
 # RFC-0015: Self-Hosted Unboxed Native LLVM IR Backend
 
-- **Status:** In Progress (Slice 1 implemented)
+- **Status:** In Progress (Slices 1 & 2 implemented)
 - **Depends on:** RFC-0009 (Ownership & CFG MIR), RFC-0013 (Self-Hosted Compiler), RFC-0014 (Sized Primitives, Bitwise Ops & Explicit `as` Casts)
 - **Implementation:** `compiler/llvm.gr`, `runtime/grapheme_llvm_rt.c`
 
