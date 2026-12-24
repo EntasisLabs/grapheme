@@ -1,8 +1,8 @@
 //! Slim MIR walker for Stage B workflow containers.
 
 use grapheme_artifact::{
-    Capability, MirCompareOp, MirFunction, MirInst, MirLoopMergeMode, MirMatchTarget, MirParam,
-    MirProgram,
+    Capability, DataPlanExecutor, MemoryDataStore, MirCompareOp, MirFunction, MirInst,
+    MirLoopMergeMode, MirMatchTarget, MirParam, MirProgram, params_from_locals,
 };
 use grapheme_stdlib::registry;
 use serde_json::{Map, Value as JsonValue, json};
@@ -41,6 +41,7 @@ struct WalkState<'a> {
     steps: usize,
     host_calls: Vec<JsonValue>,
     host_fulfillments: &'a [HostFulfillment],
+    data: MemoryDataStore,
 }
 
 pub fn walk_program(
@@ -67,6 +68,7 @@ pub fn walk_program(
         steps: 0,
         host_calls: Vec::new(),
         host_fulfillments,
+        data: MemoryDataStore::new(&mir.databases),
     };
 
     match execute_function(functions, function_idx, &mut state, &locals, 0, 32) {
@@ -147,14 +149,45 @@ fn execute_function(
                     | MirInst::AggregateBorrow { .. }
                     | MirInst::ReleaseBorrow { .. }
                     | MirInst::Drop { .. } => {}
-                    MirInst::DataQuery { .. } | MirInst::DataMutation { .. } => {
-                        return Err(WalkError {
-                            code: "UNSUPPORTED_DATA_PLAN".to_string(),
-                            message: "relational data plans require a DataDriver runtime"
-                                .to_string(),
-                            capability: Some("db".to_string()),
-                            step_index: state.steps,
-                        });
+                    MirInst::DataQuery { plan } => {
+                        state.steps += 1;
+                        let params = params_from_locals(&frame_locals);
+                        match DataPlanExecutor::execute_query(&mut state.data, plan, &params) {
+                            Ok(output) => {
+                                state.current = output;
+                            }
+                            Err(message) => {
+                                return Err(WalkError {
+                                    code: "DATA_QUERY_FAILED".to_string(),
+                                    message,
+                                    capability: Some(format!(
+                                        "db.read:{}.{}",
+                                        plan.database, plan.table
+                                    )),
+                                    step_index: state.steps.saturating_sub(1),
+                                });
+                            }
+                        }
+                    }
+                    MirInst::DataMutation { plan } => {
+                        state.steps += 1;
+                        let params = params_from_locals(&frame_locals);
+                        match DataPlanExecutor::execute_mutation(&mut state.data, plan, &params) {
+                            Ok(output) => {
+                                state.current = output;
+                            }
+                            Err(message) => {
+                                return Err(WalkError {
+                                    code: "DATA_MUTATION_FAILED".to_string(),
+                                    message,
+                                    capability: Some(format!(
+                                        "db.write:{}.{}",
+                                        plan.database, plan.table
+                                    )),
+                                    step_index: state.steps.saturating_sub(1),
+                                });
+                            }
+                        }
                     }
                     MirInst::Call {
                         module,

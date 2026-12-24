@@ -16,7 +16,6 @@ pub use grapheme_compiler::{
     CAPABILITY_MANIFEST_SCHEMA, CapabilityArgSpec, CapabilityModuleSpec, CapabilityOpSpec,
     ClauseReport, ClauseStatus, Diagnostic, ProofReport, SourceSpan, VerificationReport,
 };
-pub use testing::{TestCaseResult, TestReport, TestRunOptions, TestSuiteReport};
 use grapheme_compiler::{
     CapabilityCatalog, CompiledScript, Compiler, CompilerError, CompilerOptions, ElementCatalog,
 };
@@ -40,6 +39,7 @@ use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+pub use testing::{TestCaseResult, TestReport, TestRunOptions, TestSuiteReport};
 use thiserror::Error;
 
 type HostFactory = Arc<dyn Fn() -> Box<dyn CapabilityHost + Send> + Send + Sync>;
@@ -146,6 +146,21 @@ impl GraphemeEngineBuilder {
     /// Set policy guard for runtime admission checks.
     pub fn with_policy_guard(mut self, guard: PolicyGuard) -> Self {
         self.runtime_options.policy_guard = guard;
+        self
+    }
+
+    /// Install a [`grapheme_runtime::DataDriver`] for relational plans.
+    pub fn with_data_driver(
+        mut self,
+        driver: std::sync::Arc<dyn grapheme_runtime::DataDriver>,
+    ) -> Self {
+        self.runtime_options.data_driver = Some(grapheme_runtime::SharedDataDriver(driver));
+        self
+    }
+
+    /// Dispatch relational plans to a mounted `grapheme.capability/v1` module.
+    pub fn with_data_capability_module(mut self, module: impl Into<String>) -> Self {
+        self.runtime_options.data_capability_module = Some(module.into());
         self
     }
 
@@ -679,6 +694,59 @@ impl GraphemeStoreSession {
             self.session.invoke(mutation, args, options, &mut host)?
         };
         Ok(commit)
+    }
+
+    /// Seed tables on a declared `database` for this session.
+    pub fn seed_database(
+        &self,
+        database: &str,
+        tables: &serde_json::Map<String, JsonValue>,
+    ) -> Result<(), GraphemeSdkError> {
+        self.session.seed_database(database, tables)?;
+        Ok(())
+    }
+
+    /// Runs a relational `query ... on Database` against this session's tables.
+    pub fn query_data(
+        &self,
+        query: &str,
+        args: Option<JsonValue>,
+    ) -> Result<JsonValue, GraphemeSdkError> {
+        let options = self.runtime_options.clone();
+        let value = if let Some(factory) = &self.host_factory {
+            let mut host = factory();
+            self.session
+                .query_data(query, args, options, host.as_mut())?
+        } else {
+            let mut host = StdlibHost {
+                capability_observer: self.capability_observer.clone(),
+                capability_interceptor: self.capability_interceptor.clone(),
+            };
+            self.session.query_data(query, args, options, &mut host)?
+        };
+        Ok(value)
+    }
+
+    /// Runs a relational `mutation ... on Database` against this session's tables.
+    pub fn invoke_data(
+        &self,
+        mutation: &str,
+        args: Option<JsonValue>,
+    ) -> Result<JsonValue, GraphemeSdkError> {
+        let options = self.runtime_options.clone();
+        let value = if let Some(factory) = &self.host_factory {
+            let mut host = factory();
+            self.session
+                .invoke_data(mutation, args, options, host.as_mut())?
+        } else {
+            let mut host = StdlibHost {
+                capability_observer: self.capability_observer.clone(),
+                capability_interceptor: self.capability_interceptor.clone(),
+            };
+            self.session
+                .invoke_data(mutation, args, options, &mut host)?
+        };
+        Ok(value)
     }
 
     /// Runs a read-only store query and returns its result.
@@ -2270,6 +2338,57 @@ pub fn example_by_name(name: &str) -> Option<ExampleDiscoveryItem> {
         .iter()
         .find(|entry| entry.name.eq_ignore_ascii_case(name))
         .map(example_catalog_row)
+}
+
+/// Adapter that lets the default sqlx driver plug into [`grapheme_runtime::DataDriver`].
+#[cfg(feature = "host")]
+pub struct SqlxDataDriver {
+    inner: grapheme_stdlib::sql_driver::SqlxDataDriver,
+}
+
+#[cfg(feature = "host")]
+impl SqlxDataDriver {
+    pub fn connect(
+        connection: &str,
+        schemas: &[grapheme_artifact::MirDatabase],
+    ) -> Result<Self, String> {
+        Ok(Self {
+            inner: grapheme_stdlib::sql_driver::SqlxDataDriver::connect(connection, schemas)?,
+        })
+    }
+
+    pub fn seed_tables(
+        &self,
+        database: &str,
+        tables: &serde_json::Map<String, JsonValue>,
+    ) -> Result<(), String> {
+        self.inner.seed_tables(database, tables)
+    }
+}
+
+#[cfg(feature = "host")]
+impl grapheme_runtime::DataDriver for SqlxDataDriver {
+    fn execute_query(
+        &self,
+        db: &grapheme_artifact::MirDatabase,
+        plan: &grapheme_artifact::MirQueryPlan,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> Result<JsonValue, RuntimeError> {
+        self.inner
+            .execute_query(db, plan, params)
+            .map_err(RuntimeError::RuntimeError)
+    }
+
+    fn execute_mutation(
+        &self,
+        db: &grapheme_artifact::MirDatabase,
+        plan: &grapheme_artifact::MirMutationPlan,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> Result<JsonValue, RuntimeError> {
+        self.inner
+            .execute_mutation(db, plan, params)
+            .map_err(RuntimeError::RuntimeError)
+    }
 }
 
 struct StdlibHost {
@@ -4104,7 +4223,10 @@ query WriteDenied {{
         let env_ok = granted_engine
             .execute_source(env_src)
             .expect("granted env.get should succeed");
-        assert_eq!(env_ok.final_state["current"]["present"], serde_json::json!(true));
+        assert_eq!(
+            env_ok.final_state["current"]["present"],
+            serde_json::json!(true)
+        );
 
         let csv_io_src = format!(
             r#"
@@ -4456,7 +4578,10 @@ proof FetchScoreEffects on FetchScore {
         let report = engine
             .run_tests_source(src, &TestRunOptions::all())
             .expect("test suite should compile and run");
-        assert!(report.passed, "expected all tests & proofs to pass: {report:#?}");
+        assert!(
+            report.passed,
+            "expected all tests & proofs to pass: {report:#?}"
+        );
         let tests = report.tests.as_ref().unwrap();
         assert_eq!(tests.total, 4);
         assert_eq!(tests.passed_count, 4);
@@ -4520,7 +4645,10 @@ proof WalletNeverOverdraws on Wallet {
         let file_report = engine
             .run_tests_file(&spec_file, &TestRunOptions::all())
             .expect("multi-file test/proof suite should run");
-        assert!(file_report.passed, "expected multi-file spec to pass: {file_report:#?}");
+        assert!(
+            file_report.passed,
+            "expected multi-file spec to pass: {file_report:#?}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -4592,7 +4720,10 @@ test VaultFuzzConservation on Vault {
         let report = engine
             .run_tests_source(passing_src, &TestRunOptions::all())
             .expect("passing forall/fuzz suite should run");
-        assert!(report.passed, "expected forall/fuzz suite to pass: {report:#?}");
+        assert!(
+            report.passed,
+            "expected forall/fuzz suite to pass: {report:#?}"
+        );
         let tests = report.tests.as_ref().unwrap();
         assert_eq!(tests.total, 2);
         assert_eq!(tests.passed_count, 2);

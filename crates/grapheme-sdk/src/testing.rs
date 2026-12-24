@@ -17,9 +17,9 @@ use grapheme_compiler::ast::{
 use grapheme_compiler::hir::{HirExecutable, HirExecutableKind};
 use grapheme_compiler::{CompilationArtifact, VerificationReport, verify_program};
 use grapheme_runtime::{
-    CapabilityCall, CapabilityHost, CowList, CowRecord, CowString, CowValue, HostCallError,
-    MockRule, MockingCapabilityHost, PolicyGuard, RecordedCall, RuntimeEngine, SizedIntKind,
-    StoreSession, record_drop, record_move,
+    CapabilityCall, CapabilityHost, CowList, CowRecord, CowString, CowValue, DataSession,
+    HostCallError, MemoryDataStore, MockRule, MockingCapabilityHost, PolicyGuard, RecordedCall,
+    RuntimeEngine, SizedIntKind, StoreSession, record_drop, record_move,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
@@ -141,7 +141,15 @@ fn run_tests_on_artifact(
 enum TargetMode {
     Standalone,
     Store(String),
+    Database(String),
     Executable(String),
+}
+
+struct ForallSnapshot<'a> {
+    locals: &'a HashMap<String, JsonValue>,
+    given: &'a Option<JsonValue>,
+    store: Option<&'a Map<String, JsonValue>>,
+    data: Option<&'a MemoryDataStore>,
 }
 
 struct TestCtx<'a> {
@@ -152,6 +160,7 @@ struct TestCtx<'a> {
     last_result: JsonValue,
     given_state: Option<JsonValue>,
     store_session: Option<StoreSession>,
+    data_session: Option<DataSession>,
     mock_rules: Vec<(String, Option<String>, MockRule)>,
     recorded_calls: Arc<Mutex<Vec<RecordedCall>>>,
     assertions: usize,
@@ -178,6 +187,13 @@ fn run_single_test(
         Some(target) => {
             if compilation.mir.stores.iter().any(|s| s.name == *target) {
                 TargetMode::Store(target.clone())
+            } else if compilation
+                .mir
+                .databases
+                .iter()
+                .any(|db| db.name == *target)
+            {
+                TargetMode::Database(target.clone())
             } else if compilation
                 .hir
                 .executable_defs
@@ -231,6 +247,14 @@ fn run_single_test(
         _ => None,
     };
 
+    let data_session = if compilation.mir.databases.is_empty() {
+        None
+    } else if let Some(session) = &store_session {
+        Some(session.data_session().clone())
+    } else {
+        Some(DataSession::in_memory(&compilation.mir.databases))
+    };
+
     let mut ctx = TestCtx {
         engine,
         compilation,
@@ -239,6 +263,7 @@ fn run_single_test(
         last_result: JsonValue::Null,
         given_state: None,
         store_session,
+        data_session,
         mock_rules: Vec::new(),
         recorded_calls: Arc::new(Mutex::new(Vec::new())),
         assertions: 0,
@@ -294,11 +319,22 @@ impl TestCtx<'_> {
                 }
                 if let TargetMode::Store(store_name) = &self.mode {
                     let store_name = store_name.clone();
-                    if let Some(session) = self.store_session.as_mut() {
+                    if given_keys_are_tables(self.compilation, &map) {
+                        self.seed_given_tables(&map)?;
+                    } else if let Some(session) = self.store_session.as_mut() {
                         session
                             .hydrate_state(&store_name, &map)
                             .map_err(|e| format!("given failed: {e}"))?;
                     }
+                } else if let TargetMode::Database(database) = &self.mode {
+                    let database = database.clone();
+                    self.data_session
+                        .as_ref()
+                        .ok_or_else(|| "given failed: no data session".to_string())?
+                        .seed_tables(&database, &map)
+                        .map_err(|e| format!("given failed: {e}"))?;
+                } else if given_keys_are_tables(self.compilation, &map) {
+                    self.seed_given_tables(&map)?;
                 } else {
                     self.given_state = Some(JsonValue::Object(map));
                 }
@@ -426,16 +462,16 @@ impl TestCtx<'_> {
         let saved_locals = self.locals.clone();
         let saved_given = self.given_state.clone();
         let saved_store_snap = self.snapshot_store_state();
+        let saved_data = self.snapshot_data_state();
+        let saved = ForallSnapshot {
+            locals: &saved_locals,
+            given: &saved_given,
+            store: saved_store_snap.as_ref(),
+            data: saved_data.as_ref(),
+        };
 
         for assignment in candidates {
-            if let Err(initial_err) = self.run_forall_case(
-                &domains,
-                &assignment,
-                body,
-                &saved_locals,
-                &saved_given,
-                saved_store_snap.as_ref(),
-            ) {
+            if let Err(initial_err) = self.run_forall_case(&domains, &assignment, body, &saved) {
                 // Automatic shrinking toward simpler/smaller counterexample!
                 let mut best = assignment;
                 let mut best_err = initial_err;
@@ -447,14 +483,7 @@ impl TestCtx<'_> {
                         for smaller in dom.shrink_candidates(&best[idx]) {
                             let mut trial = best.clone();
                             trial[idx] = smaller;
-                            if let Err(err) = self.run_forall_case(
-                                &domains,
-                                &trial,
-                                body,
-                                &saved_locals,
-                                &saved_given,
-                                saved_store_snap.as_ref(),
-                            ) {
+                            if let Err(err) = self.run_forall_case(&domains, &trial, body, &saved) {
                                 best = trial;
                                 best_err = err;
                                 shrink_steps += 1;
@@ -466,7 +495,7 @@ impl TestCtx<'_> {
                 }
 
                 // Restore outer test state before returning failure.
-                self.restore_state(&saved_locals, &saved_given, saved_store_snap.as_ref());
+                self.restore_state(&saved);
                 let formatted_ce = domains
                     .iter()
                     .zip(best.iter())
@@ -479,7 +508,7 @@ impl TestCtx<'_> {
             }
         }
 
-        self.restore_state(&saved_locals, &saved_given, saved_store_snap.as_ref());
+        self.restore_state(&saved);
         Ok(())
     }
 
@@ -488,11 +517,9 @@ impl TestCtx<'_> {
         domains: &[(String, ResolvedDomain)],
         assignment: &[JsonValue],
         body: &[TestStmt],
-        saved_locals: &HashMap<String, JsonValue>,
-        saved_given: &Option<JsonValue>,
-        saved_store_snap: Option<&Map<String, JsonValue>>,
+        saved: &ForallSnapshot<'_>,
     ) -> Result<(), String> {
-        self.restore_state(saved_locals, saved_given, saved_store_snap);
+        self.restore_state(saved);
         for ((name, _), val) in domains.iter().zip(assignment.iter()) {
             self.locals.insert(name.clone(), val.clone());
         }
@@ -512,18 +539,20 @@ impl TestCtx<'_> {
         None
     }
 
-    fn restore_state(
-        &mut self,
-        saved_locals: &HashMap<String, JsonValue>,
-        saved_given: &Option<JsonValue>,
-        saved_store_snap: Option<&Map<String, JsonValue>>,
-    ) {
-        self.locals = saved_locals.clone();
-        self.given_state = saved_given.clone();
-        if let (TargetMode::Store(store_name), Some(map)) = (&self.mode, saved_store_snap)
+    fn snapshot_data_state(&self) -> Option<MemoryDataStore> {
+        self.data_session.as_ref().map(DataSession::snapshot_store)
+    }
+
+    fn restore_state(&mut self, saved: &ForallSnapshot<'_>) {
+        self.locals = saved.locals.clone();
+        self.given_state = saved.given.clone();
+        if let (TargetMode::Store(store_name), Some(map)) = (&self.mode, saved.store)
             && let Some(session) = self.store_session.as_mut()
         {
             let _ = session.hydrate_state(store_name, map);
+        }
+        if let (Some(session), Some(store)) = (&self.data_session, saved.data) {
+            session.restore_store(store.clone());
         }
     }
 
@@ -778,6 +807,17 @@ impl TestCtx<'_> {
                     }),
                 }
             }
+            TargetMode::Database(_) => {
+                let target_name = call.target.clone().ok_or_else(|| {
+                    "test on database `run` requires a query or mutation name (e.g. `run Pending(...)`)"
+                        .to_string()
+                })?;
+                let outcome = self.exec_executable(&target_name, args_json, None)?;
+                if let ExecOutcome::Ok(ref v) = outcome {
+                    self.last_result = v.clone();
+                }
+                Ok(outcome)
+            }
             TargetMode::Executable(default_target) => {
                 let target_name = call
                     .target
@@ -805,6 +845,19 @@ impl TestCtx<'_> {
         }
     }
 
+    fn seed_given_tables(&self, tables: &Map<String, JsonValue>) -> Result<(), String> {
+        let session = self
+            .data_session
+            .as_ref()
+            .ok_or_else(|| "given failed: no data session".to_string())?;
+        let database = database_for_tables(self.compilation, tables).ok_or_else(|| {
+            "given failed: table names do not match a declared database".to_string()
+        })?;
+        session
+            .seed_tables(&database, tables)
+            .map_err(|e| format!("given failed: {e}"))
+    }
+
     fn make_base_host(&self) -> Box<dyn CapabilityHost + Send> {
         if let Some(factory) = &self.engine.host_factory {
             factory()
@@ -826,6 +879,14 @@ impl TestCtx<'_> {
                 continue;
             }
             guard.mocked_ops.push((module.clone(), op.clone()));
+        }
+        // `test` blocks use the in-memory driver; grant relational scopes so
+        // fail-closed production policy does not break existing data tests.
+        if guard.allowed_db_read.is_empty() {
+            guard.allowed_db_read.push("*".to_string());
+        }
+        if guard.allowed_db_write.is_empty() {
+            guard.allowed_db_write.push("*".to_string());
         }
         guard
     }
@@ -854,6 +915,7 @@ impl TestCtx<'_> {
         runtime_options.policy_guard = self.test_policy_guard();
         runtime_options.initial_state_current = initial_state;
         runtime_options.entrypoint_args = Some(args);
+        runtime_options.data_session = self.data_session.clone();
 
         let runtime = RuntimeEngine::new(runtime_options);
         let mut base_host = self.make_base_host();
@@ -1284,6 +1346,29 @@ enum StmtFlow {
         error_type: Option<String>,
         message: String,
     },
+}
+
+fn given_keys_are_tables(
+    compilation: &CompilationArtifact,
+    tables: &Map<String, JsonValue>,
+) -> bool {
+    !tables.is_empty() && database_for_tables(compilation, tables).is_some()
+}
+
+fn database_for_tables(
+    compilation: &CompilationArtifact,
+    tables: &Map<String, JsonValue>,
+) -> Option<String> {
+    compilation.mir.databases.iter().find_map(|db| {
+        if tables
+            .keys()
+            .all(|key| db.tables.iter().any(|table| table.name == *key))
+        {
+            Some(db.name.clone())
+        } else {
+            None
+        }
+    })
 }
 
 fn is_unit_only_enum(compilation: &CompilationArtifact, enum_name: &str) -> bool {
@@ -4110,6 +4195,7 @@ impl GraphemeEngine {
             last_result: JsonValue::Null,
             given_state: None,
             store_session: None,
+            data_session: None,
             mock_rules: Vec::new(),
             recorded_calls: Arc::new(Mutex::new(Vec::new())),
             assertions: 0,

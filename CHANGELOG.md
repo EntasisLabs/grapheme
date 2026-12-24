@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **RFC-0018 Phase 3 — sqlx adapter, capability hook, policy, and LSP.** `RuntimeEngine` executes relational plans through a pluggable `DataDriver`. `grapheme-stdlib` compiles `MirQueryPlan` / `MirMutationPlan` (including inner and left join) to parameterized Postgres (`$1`) and SQLite (`?1`) SQL. External `grapheme.capability/v1` adapters can receive `grapheme-data/1` plans plus bound parameters. `PolicyGuard` enforces `db.read` / `db.write` fail-closed. `grapheme-lsp` adds semantic tokens, hover, and completions for database tables and columns.
+- **RFC-0018 Phase 2 — in-memory DataDriver.** Relational `query`/`mutation on Database` plans now execute through a `DataDriver` and a deterministic in-memory driver in `grapheme-runtime`, `StoreSession`, and the Stage B AOT walker. `test` blocks can seed tables with `given`. Each relational query/mutation records `db.read:<DB>.<table>` / `db.write:<DB>.<table>` in `MirProgram.capabilities`. PolicyGuard allowlist enforcement, the `sqlx` adapter, and LSP support remain Phase 3.
+
 ## [0.15.0] - 2026-12-22
 
 Every publishable workspace crate is **0.15.0**. Intra-workspace dependency requirements match. The VS Code extension is **0.15.0** (not published to a marketplace).

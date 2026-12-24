@@ -5,6 +5,7 @@
 
 pub mod capability_mount;
 pub mod cow;
+pub mod data;
 pub mod error;
 pub mod eval_tree;
 pub mod fuel;
@@ -39,6 +40,11 @@ pub use cow::{
     BytesSlice, CowBytes, CowList, CowMetrics, CowMutationKind, CowRecord, CowString, CowValue,
     SizedIntKind, StrSlice, record_drop, record_move, reset_cow_metrics, snapshot_cow_metrics,
 };
+pub use data::{
+    DataDriver, DataSession, InMemoryDataDriver, SharedDataDriver, capability_mutation_payload,
+    capability_query_payload, mutation_capabilities, mutation_capability, query_capabilities,
+    query_capability,
+};
 pub use error::RuntimeError;
 pub use eval_tree::{
     Color, EvalNode, EvalTree, EventBinding, FieldSet, FluidBorder, FluidEdges, FluidLength,
@@ -47,6 +53,7 @@ pub use eval_tree::{
     StyleWeight,
 };
 pub use fuel::{FuelBudget, FuelExhausted, FuelSpan, FuelStop};
+pub use grapheme_artifact::MemoryDataStore;
 pub use host::{
     CapabilityCall, CapabilityHost, HostCallError, MockRule, MockingCapabilityHost, RecordedCall,
 };

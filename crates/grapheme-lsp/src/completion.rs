@@ -718,6 +718,11 @@ fn complete_top_level(out: &mut Vec<CompletionItem>) {
             "Declare an application state store.",
         ),
         (
+            "database",
+            "database ${1:Name} {\n    ${2:rows}: Table<${3:Row}> key ${4:id}\n}",
+            "Declare a relational database schema.",
+        ),
+        (
             "state_machine",
             "state_machine ${1:Lifecycle} on ${2:Status} {\n    transition ${3:Draft} -> ${4:Done}\n    terminal ${4:Done}\n}",
             "Declare a verified state machine over an enum.",
@@ -960,6 +965,41 @@ fn complete_member_access(
             }
         }
         return;
+    }
+
+    // 1b. `claim.<column>` inside a relational query/mutation body.
+    {
+        let index = crate::database::index_databases(text);
+        if let Some(BlockKind::Executable {
+            store: Some(db),
+            kind,
+        }) = enclosing
+            && matches!(kind.as_str(), "query" | "mutation")
+            && index.databases.contains(db)
+        {
+            let mut columns = crate::database::columns_for_alias_or_table(&index, receiver);
+            if columns.is_empty() {
+                // Alias may differ from table name; offer every column on the database.
+                for table in crate::database::tables_for_database(&index, db) {
+                    columns.extend(table.columns);
+                }
+            }
+            for (field, ty) in columns {
+                if field.starts_with(prefix) {
+                    out.push(CompletionItem {
+                        label: field.clone(),
+                        kind: Some(CompletionItemKind::FIELD),
+                        detail: Some(format!("column `{field}: {ty}`")),
+                        sort_text: Some(format!("0_{field}")),
+                        insert_text: Some(field),
+                        ..CompletionItem::default()
+                    });
+                }
+            }
+            if !out.is_empty() {
+                return;
+            }
+        }
     }
 
     // 2. `$state.<field>` or `state.<field>` -> fields of enclosing/target store!
@@ -1721,6 +1761,16 @@ fn complete_executable_body(
         out,
     );
 
+    // 3b. Relational query/mutation bodies: tables, columns, and clause keywords.
+    if matches!(exec_kind, "query" | "mutation")
+        && let Some(db_name) = store
+        && crate::database::index_databases(text)
+            .databases
+            .contains(db_name)
+    {
+        complete_database_body(text, db_name, out);
+    }
+
     // 4. Imported stdlib modules & imported `.gr` file namespaces (ranked right at the top!).
     for m in imported_stdlib {
         out.push(CompletionItem {
@@ -2176,4 +2226,58 @@ pub(crate) fn extract_all_enums(text: &str) -> Vec<(String, Vec<String>)> {
         }
     }
     out
+}
+
+fn complete_database_body(text: &str, database: &str, out: &mut Vec<CompletionItem>) {
+    let index = crate::database::index_databases(text);
+    for (idx, kw) in [
+        "from",
+        "join",
+        "left",
+        "where",
+        "order",
+        "take",
+        "skip",
+        "select",
+        "insert",
+        "update",
+        "delete",
+        "set",
+        "returning",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        out.push(CompletionItem {
+            label: kw.to_string(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            detail: Some("relational clause".to_string()),
+            sort_text: Some(format!("0_db_{idx:02}_{kw}")),
+            insert_text: Some(kw.to_string()),
+            ..CompletionItem::default()
+        });
+    }
+    for table in crate::database::tables_for_database(&index, database) {
+        out.push(CompletionItem {
+            label: table.name.clone(),
+            kind: Some(CompletionItemKind::CLASS),
+            detail: Some(format!(
+                "table `{}.{}` (`{}` key `{}`)",
+                table.database, table.name, table.row_type, table.key_field
+            )),
+            sort_text: Some(format!("1_{}", table.name)),
+            insert_text: Some(table.name.clone()),
+            ..CompletionItem::default()
+        });
+        for (column, ty) in table.columns {
+            out.push(CompletionItem {
+                label: column.clone(),
+                kind: Some(CompletionItemKind::FIELD),
+                detail: Some(format!("column `{}.{column}: {ty}`", table.name)),
+                sort_text: Some(format!("2_{column}")),
+                insert_text: Some(column),
+                ..CompletionItem::default()
+            });
+        }
+    }
 }

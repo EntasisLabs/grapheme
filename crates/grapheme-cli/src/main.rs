@@ -2689,6 +2689,8 @@ fn policy_guard_from_env() -> PolicyGuard {
         allowed_secret_names: parse_csv_env("GRAPHEME_ALLOWED_SECRETS"),
         allowed_sql_connections: parse_csv_env("GRAPHEME_ALLOWED_SQL_CONNECTIONS"),
         allowed_surreal_connections: parse_csv_env("GRAPHEME_ALLOWED_SURREAL_CONNECTIONS"),
+        allowed_db_read: parse_csv_env("GRAPHEME_ALLOWED_DB_READ"),
+        allowed_db_write: parse_csv_env("GRAPHEME_ALLOWED_DB_WRITE"),
         allowed_env_vars,
         project_root: Some(cwd),
         allowed_fs_read_roots,

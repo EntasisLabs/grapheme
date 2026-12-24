@@ -1,0 +1,117 @@
+{
+  "functions": [
+    {
+      "name": "Main",
+      "kind": "Query",
+      "params": [
+        { "name": "id", "type_name": "Id<Patient>", "required": true },
+        { "name": "name", "type_name": "String", "required": true }
+      ],
+      "loop_config": null,
+      "blocks": [
+        {
+          "id": 0,
+          "instructions": [
+            {
+              "Call": {
+                "module": "call",
+                "op": "CreatePatient",
+                "capability": "call.CreatePatient",
+                "arg_count": 0,
+                "args": {},
+                "stores_state": true
+              }
+            },
+            {
+              "Call": {
+                "module": "call",
+                "op": "AllPatients",
+                "capability": "call.AllPatients",
+                "arg_count": 0,
+                "args": {},
+                "stores_state": true
+              }
+            }
+          ],
+          "terminator": "ReturnState"
+        }
+      ]
+    },
+    {
+      "name": "CreatePatient",
+      "kind": "Mutation",
+      "database": "Billing",
+      "params": [
+        { "name": "id", "type_name": "Id<Patient>", "required": true },
+        { "name": "name", "type_name": "String", "required": true }
+      ],
+      "loop_config": null,
+      "blocks": [
+        {
+          "id": 0,
+          "instructions": [
+            {
+              "DataMutation": {
+                "plan": {
+                  "database": "Billing",
+                  "kind": "insert",
+                  "table": "patients",
+                  "assignments": [
+                    ["id", { "kind": "param", "name": "id" }],
+                    ["name", { "kind": "param", "name": "name" }]
+                  ],
+                  "returning": "one",
+                  "return_type": "Patient"
+                }
+              }
+            }
+          ],
+          "terminator": "ReturnState"
+        }
+      ]
+    },
+    {
+      "name": "AllPatients",
+      "kind": "Query",
+      "database": "Billing",
+      "params": [],
+      "loop_config": null,
+      "blocks": [
+        {
+          "id": 0,
+          "instructions": [
+            {
+              "DataQuery": {
+                "plan": {
+                  "database": "Billing",
+                  "table": "patients",
+                  "alias": "patient",
+                  "select": { "kind": "alias", "alias": "patient" },
+                  "return_type": "[Patient]"
+                }
+              }
+            }
+          ],
+          "terminator": "ReturnState"
+        }
+      ]
+    }
+  ],
+  "capabilities": ["db.write:Billing.patients", "db.read:Billing.patients"],
+  "databases": [
+    {
+      "name": "Billing",
+      "tables": [
+        {
+          "name": "patients",
+          "row_type": "Patient",
+          "key_field": "id",
+          "columns": [
+            { "name": "id", "type_name": "Id<Patient>" },
+            { "name": "name", "type_name": "String" }
+          ]
+        }
+      ]
+    }
+  ]
+}

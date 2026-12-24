@@ -106,6 +106,15 @@ fn compiles_billing_database_queries_and_mutations_to_data_ir() {
     assert_eq!(doc["$ir"], DATA_IR_VERSION);
     assert_eq!(doc["databases"].as_array().unwrap().len(), 1);
     assert_eq!(doc["plans"].as_array().unwrap().len(), 2);
+
+    let caps: Vec<&str> = compiled
+        .mir
+        .capabilities
+        .iter()
+        .map(|cap| cap.0.as_str())
+        .collect();
+    assert!(caps.contains(&"db.read:Billing.claims"), "{caps:?}");
+    assert!(caps.contains(&"db.write:Billing.claims"), "{caps:?}");
 }
 
 #[test]

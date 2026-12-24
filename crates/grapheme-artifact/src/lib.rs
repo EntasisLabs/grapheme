@@ -5,6 +5,8 @@
 
 pub mod artifact;
 pub mod capability;
+pub mod data_driver;
+pub mod data_exec;
 pub mod expr;
 pub mod mir;
 
@@ -15,6 +17,8 @@ pub use artifact::{
     build_stage_b_container_from_aot, validate_aot_host_interface_boundary,
 };
 pub use capability::{Capability, CapabilityPolicy};
+pub use data_driver::DataPlanExecutor;
+pub use data_exec::{MemoryDataStore, params_from_locals};
 pub use mir::{
     DATA_IR_VERSION, MirBlock, MirColumn, MirCompareOp, MirConst, MirDataExpr, MirDatabase,
     MirErrorDef, MirErrorField, MirFunction, MirFunctionKind, MirInst, MirIntentConfig, MirJoin,

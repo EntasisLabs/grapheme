@@ -35,6 +35,12 @@ pub struct PolicyGuard {
     pub allow_compiler_compile: bool,
     /// Whether executing a `kind = "native"` capability binary is permitted.
     pub allow_native_exec: bool,
+    /// Allowlist of `db.read` scopes (`Billing.claims`, `Billing.*`, `*`).
+    /// Empty means relational reads are denied (fail-closed).
+    pub allowed_db_read: Vec<String>,
+    /// Allowlist of `db.write` scopes (`Billing.claims`, `Billing.*`, `*`).
+    /// Empty means relational writes are denied (fail-closed).
+    pub allowed_db_write: Vec<String>,
     /// Capabilities mocked in a test harness (`(module, optional_op)`).
     /// Calls matching an entry skip host policy checks because they are
     /// intercepted by `MockingCapabilityHost` and never perform real I/O.
@@ -123,6 +129,20 @@ impl PolicyGuard {
                 let target = target.trim();
                 if !target.is_empty() {
                     guard.allowed_tcp_targets.push(target.to_string());
+                }
+            } else if trimmed == "db.read" || trimmed == "db.read:*" {
+                guard.allowed_db_read.push("*".to_string());
+            } else if let Some(scope) = trimmed.strip_prefix("db.read:") {
+                let scope = scope.trim();
+                if !scope.is_empty() {
+                    guard.allowed_db_read.push(scope.to_string());
+                }
+            } else if trimmed == "db.write" || trimmed == "db.write:*" {
+                guard.allowed_db_write.push("*".to_string());
+            } else if let Some(scope) = trimmed.strip_prefix("db.write:") {
+                let scope = scope.trim();
+                if !scope.is_empty() {
+                    guard.allowed_db_write.push(scope.to_string());
                 }
             }
         }
@@ -366,6 +386,16 @@ impl PolicyGuard {
         }
     }
 
+    /// Verify that a relational read of `database.table` is granted.
+    pub fn check_db_read(&self, database: &str, table: &str) -> Result<(), RuntimeError> {
+        check_db_scope(&self.allowed_db_read, "db.read", database, table)
+    }
+
+    /// Verify that a relational write of `database.table` is granted.
+    pub fn check_db_write(&self, database: &str, table: &str) -> Result<(), RuntimeError> {
+        check_db_scope(&self.allowed_db_write, "db.write", database, table)
+    }
+
     /// Verify that executing a native capability binary has been granted.
     pub fn check_native_exec(&self) -> Result<(), RuntimeError> {
         if self.allow_native_exec {
@@ -521,6 +551,35 @@ impl PolicyGuard {
             )))
         }
     }
+}
+
+fn check_db_scope(
+    allowed: &[String],
+    grant_name: &str,
+    database: &str,
+    table: &str,
+) -> Result<(), RuntimeError> {
+    if allowed.is_empty() {
+        return Err(RuntimeError::RuntimeError(format!(
+            "policy: {grant_name} is denied (no allowed {grant_name} scopes configured)"
+        )));
+    }
+    let qualified = format!("{database}.{table}");
+    let db_wildcard = format!("{database}.*");
+    for pattern in allowed {
+        let pat = pattern.trim();
+        if pat == "*" || pat == qualified || pat == db_wildcard || pat == database {
+            return Ok(());
+        }
+        if let Some(prefix) = pat.strip_suffix(".*")
+            && prefix == database
+        {
+            return Ok(());
+        }
+    }
+    Err(RuntimeError::RuntimeError(format!(
+        "policy: {grant_name}:{qualified} is not allowed"
+    )))
 }
 
 fn extract_host(url: &str) -> Option<String> {
@@ -802,5 +861,26 @@ mod tests {
         assert!(guard.check_io_read(&root.join("../etc/passwd")).is_err());
         assert!(guard.check_io_write(&root.join("out/report.csv")).is_ok());
         assert!(guard.check_io_write(&root.join("data.json")).is_err());
+    }
+
+    #[test]
+    fn db_read_and_write_fail_closed_and_honor_wildcards() {
+        let default_guard = PolicyGuard::default();
+        assert!(default_guard.check_db_read("Billing", "claims").is_err());
+        assert!(default_guard.check_db_write("Billing", "claims").is_err());
+
+        let root = std::env::temp_dir().join("grapheme_policy_db_test");
+        let guard = PolicyGuard::from_grants(
+            &root,
+            &[
+                "db.read:Billing.*".to_string(),
+                "db.write:Billing.claims".to_string(),
+            ],
+        );
+        assert!(guard.check_db_read("Billing", "claims").is_ok());
+        assert!(guard.check_db_read("Billing", "patients").is_ok());
+        assert!(guard.check_db_read("Other", "claims").is_err());
+        assert!(guard.check_db_write("Billing", "claims").is_ok());
+        assert!(guard.check_db_write("Billing", "patients").is_err());
     }
 }
