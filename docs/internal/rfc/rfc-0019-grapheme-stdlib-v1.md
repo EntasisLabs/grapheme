@@ -17,7 +17,7 @@ Grapheme today has **no standard library written in Grapheme**. What programs ca
 
 This RFC proposes a **Grapheme-authored library of `.gr` modules** that sits **beside** those surfaces. It does not remove existing execution targets, the Rust crate, capability modules, or host policy. Pure algorithms that the language can already express (`compiler/*.gr` already reimplements many of them ad hoc) become importable Grapheme code. Operations that need clocks, entropy, files, sockets, TLS, databases, secrets, or process execution stay **host capabilities**.
 
-The library is a design proposal only. **Grapheme syntax decisions belong to Tom.** The import approach, prelude, and export rule are decided in sections 10 and 12. Only the reserved-prefix spelling stays open. This RFC does not add a new keyword.
+The library is a design proposal only. **Grapheme syntax decisions belong to Tom.** The import approach, reserved-prefix spelling `std::` (for example `"std::strings"`), prelude, and export rule are decided in sections 10 and 12. This RFC does not add a new keyword.
 
 ## 1. Motivation
 
@@ -208,7 +208,7 @@ Until Tom decides otherwise, **the bootstrap compiler stays on language built-in
 
 ## 5. Where a `.gr` Library Would Live
 
-**Decided by Tom on 2026-12-24:** the first-party Grapheme library lives in `stdlib/` at the repo root. `crates/grapheme-stdlib` stays unchanged.
+**Decided by Tom on 2026-12-24:** the first-party Grapheme library lives in `stdlib/` at the repo root. `crates/grapheme-stdlib` stays unchanged. Programs name those modules with the locked import prefix `std::`, for example `"std::strings"`, `"std::lists"`, and `"std::maps"`.
 
 ```text
 stdlib/                 # first-party Grapheme library sources
@@ -241,16 +241,16 @@ The Rust crate **stays**. Over time, pure ops may be **reimplemented** in `stdli
 - No prelude. Every library use is an explicit `import`.
 - Resolve first-party library modules through a **reserved toolchain prefix**, distinct from `@/`, pointing at the library root, so a user directory cannot shadow it.
 - Do **not** use `"grapheme/std/strings.gr"` (today that is a relative file import) or capability-style `"grapheme/strings"`.
-- The **exact spelling of the reserved prefix is not locked**. Tom approved the reserved-prefix approach and did not name a spelling. Examples in this section are placeholders only.
+- **Locked spelling (Tom):** the reserved prefix is `std::`. Examples: `"std::strings"`, `"std::lists"`, `"std::maps"`.
 
-Illustrative only — the reserved prefix spelling remains open for Tom:
+`::` already namespaces names in Grapheme: enum variants (`TokenKind::Eof`), imported members (`loki::QueryLogs`, `ui::SiteTheme`), and `call mod::StepName`. The import path itself is a string literal, so `"std::strings"` does not introduce a new token form. Today that string is not a file import (`is_file_import_path` is true only for `./`, `../`, `@/`, or a `.gr` suffix), so the resolver must learn the reserved `std::` prefix; that is an implementation gap, not a parser conflict.
 
 ```gr
 // Named import of a library module (existing file-import form)
-import { Split, Join } from "<reserved-prefix>/strings.gr"
+import { Split, Join } from "std::strings"
 
 // Namespace import of a library module (existing file-import form)
-import strings from "<reserved-prefix>/strings.gr"
+import strings from "std::strings"
 // strings.Split(...)  or  strings::Split(...)
 
 // Capability imports stay unchanged
@@ -326,7 +326,7 @@ Docs and decisions first. No compiler change in this RFC.
 
 | Stage | Deliverable | Bootstrap impact | Paths |
 | --- | --- | --- | --- |
-| **0 — Decisions** | Done except the reserved-prefix spelling, which stays open for Tom. Decisions are recorded in §10 and §12. | None | All unchanged |
+| **0 — Decisions** | Done. Decisions, including the `std::` import-prefix spelling, are recorded in §10 and §12. | None | All unchanged |
 | **1 — Empty tree + load path** | `stdlib/` with a README and one trivial pure module; resolver/driver design notes; still no requirement that `compiler/*.gr` import it | None if compiler does not import | Rust compile of a user file that imports the module; document Wasm/native driver gaps |
 | **2 — Pure core library** | Strings + lists + maps written in Grapheme; tests; `compiler/*.gr` still built-in-only | None | Interpreter +, once drivers load multi-file sources, C99/LLVM |
 | **3 — Differential pure ports** | Optional Grapheme `json` / `url` / `encode` hex+base64 vs Rust crate | None unless compiler imports them | Interpreter + Wasm-safe paths |
@@ -338,19 +338,19 @@ Each implementation stage is a separate change after this RFC. Stages 2+ need th
 
 ## 10. Decisions (Tom, 2026-12-24)
 
-Tom approved the RFC-0019 recommendations and locked the following on 2026-12-24. One item remains open: the exact spelling of the reserved import prefix.
+Tom approved the RFC-0019 recommendations and locked the following on 2026-12-24, including the reserved import-prefix spelling `std::`.
 
 ### Q1. Library location — decided
 
 `stdlib/` at the repo root. `crates/grapheme-stdlib` stays unchanged.
 
-### Q2. Import specifier — approach decided; spelling open
+### Q2. Import specifier — decided
 
 Use a **reserved toolchain prefix**, distinct from `@/`, resolved to the library root, so a user directory cannot shadow it.
 
 Do **not** use `"grapheme/std/strings.gr"` (relative today) or capability-style `"grapheme/strings"`.
 
-The exact spelling is **not locked**. Tom approved the reserved-prefix approach. An example such as `std:strings` was offered only as an example; he did not name a spelling. The spelling remains explicitly open for Tom. This RFC does **not** present `std:strings` as decided.
+The locked spelling is `std::`, for example `"std::strings"`, `"std::lists"`, and `"std::maps"`. Tom locked this spelling and noted that `std::strings` feels right and that Grapheme already uses `::` for namespacing. That matches the codebase: `::` is the existing qualifier for enum variants and imported members, and the import path is a string literal, so `"std::strings"` does not conflict with the import parser. The current resolver does not yet treat `std::` as a library root; that remains an implementation task.
 
 ### Q3. Named imports from library modules — decided
 
@@ -401,10 +401,10 @@ Native LLVM/C99 emit and `grapheme-wasm` must load more than one source file bef
 1. The RFC lives at `docs/internal/rfc/rfc-0019-grapheme-stdlib-v1.md` and follows existing RFC numbering.
 2. It inventories current built-ins, `grapheme-stdlib`, runtime host modules, and capability modules.
 3. It separates Grapheme-writable library code from host capabilities.
-4. It proposes a repo location and import approach **without locking syntax**. Those draft criteria are now recorded as decisions in §10 and §12; only the reserved-prefix spelling stays open.
+4. It proposes a repo location and import approach **without locking syntax**. Those draft criteria are now recorded as decisions in §10 and §12, including the `std::` spelling.
 5. It covers Rust runtime/SDK, C99, LLVM, Wasm, and AOT without dropping a path.
 6. It records bootstrap constraints for `compiler/*.gr` and the C runtimes.
-7. It lists open decisions for Tom. The draft decisions are now recorded; only the reserved-prefix spelling remains open.
+7. It lists open decisions for Tom. The draft decisions are now recorded, including the `std::` import-prefix spelling.
 8. This change is documentation only.
 
 ## 12. Decision
@@ -412,7 +412,7 @@ Native LLVM/C99 emit and `grapheme-wasm` must load more than one source file bef
 **Decided by Tom on 2026-12-24.** The locked v1 choices are:
 
 1. Library location is `stdlib/` at the repo root. `crates/grapheme-stdlib` stays unchanged.
-2. Imports use a reserved toolchain prefix, distinct from `@/`, resolved to the library root so a user directory cannot shadow it. `"grapheme/std/strings.gr"` and capability-style `"grapheme/strings"` are rejected. The exact spelling is **not locked** and remains open for Tom. `std:strings` is not a decided spelling.
+2. Imports use a reserved toolchain prefix, distinct from `@/`, resolved to the library root so a user directory cannot shadow it. `"grapheme/std/strings.gr"` and capability-style `"grapheme/strings"` are rejected. The locked spelling is `std::`, for example `"std::strings"`, `"std::lists"`, and `"std::maps"`. This aligns with existing Grapheme `::` namespacing; the import path remains a string literal and does not conflict with the import parser.
 3. Use only the existing named and namespace file imports. No new import syntax.
 4. No prelude.
 5. Every top-level definition stays importable. No export marker in v1.
