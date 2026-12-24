@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **RFC-0018 Phase 2 — in-memory DataDriver.** Relational `query`/`mutation on Database` plans now execute through a `DataDriver` and a deterministic in-memory driver in `grapheme-runtime`, `StoreSession`, and the Stage B AOT walker. `test` blocks can seed tables with `given`. Each relational query/mutation records `db.read:<DB>.<table>` / `db.write:<DB>.<table>` in `MirProgram.capabilities`. PolicyGuard allowlist enforcement, the `sqlx` adapter, and LSP support remain Phase 3.
+
 ## [0.15.0] - 2026-12-22
 
 Every publishable workspace crate is **0.15.0**. Intra-workspace dependency requirements match. The VS Code extension is **0.15.0** (not published to a marketplace).

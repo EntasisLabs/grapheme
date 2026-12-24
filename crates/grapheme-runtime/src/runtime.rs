@@ -65,6 +65,10 @@ pub struct RuntimeOptions {
     pub initial_state_lane: Option<JsonValue>,
     /// Optional entrypoint parameter bindings (`{ "priority": "high" }`).
     pub entrypoint_args: Option<JsonValue>,
+    /// Shared in-memory (or host-supplied) data session for relational plans.
+    /// When unset, [`RuntimeEngine::execute_artifact`] uses a fresh in-memory
+    /// session for that run.
+    pub data_session: Option<crate::data::DataSession>,
     /// Host fuel for this run. Unset (the default) does not count steps or
     /// read a clock. See [`FuelBudget`].
     pub fuel: FuelBudget,
@@ -87,6 +91,7 @@ impl Default for RuntimeOptions {
             initial_state_current: None,
             initial_state_lane: None,
             entrypoint_args: None,
+            data_session: None,
             fuel: FuelBudget::unset(),
         }
     }
@@ -316,6 +321,8 @@ pub struct RuntimeEngine {
     /// The charge below loads this cell and returns when it is false.
     fuel_on: Cell<bool>,
     fuel: RefCell<FuelMeter>,
+    /// Active data session for the current artifact execution.
+    data: RefCell<crate::data::DataSession>,
     #[cfg(feature = "wasix-runtime")]
     wasix_backend: WasixBackend,
 }
@@ -327,8 +334,18 @@ impl RuntimeEngine {
             options,
             fuel_on: Cell::new(false),
             fuel: RefCell::new(FuelMeter::off()),
+            data: RefCell::new(crate::data::DataSession::default()),
             #[cfg(feature = "wasix-runtime")]
             wasix_backend: WasixBackend::new(),
+        }
+    }
+
+    fn bind_data_session(&self, databases: &[grapheme_artifact::MirDatabase]) {
+        if let Some(session) = &self.options.data_session {
+            session.ensure_schemas(databases);
+            *self.data.borrow_mut() = session.clone();
+        } else {
+            *self.data.borrow_mut() = crate::data::DataSession::in_memory(databases);
         }
     }
 
@@ -473,6 +490,7 @@ impl RuntimeEngine {
             verify_artifact_integrity(artifact)?;
         }
 
+        self.bind_data_session(&artifact.payload.mir.databases);
         let functions = &artifact.payload.mir.functions;
         let function_index = build_function_index(functions);
         let entrypoint_index = function_index
@@ -1089,11 +1107,31 @@ impl RuntimeEngine {
                         | MirInst::Drop { .. } => {
                             continue;
                         }
-                        MirInst::DataQuery { .. } | MirInst::DataMutation { .. } => {
-                            return Err(GraphemeError::RuntimeError(
-                                "relational data plans require a DataDriver runtime (Phase 2)"
-                                    .to_string(),
-                            ));
+                        MirInst::DataQuery { plan } => {
+                            let output = self
+                                .data
+                                .borrow()
+                                .execute_query_with_locals(plan, &loop_frame.locals)?;
+                            state.advance_in_place_with_context(
+                                *step_index,
+                                crate::data::query_capability(plan),
+                                output,
+                                base_context,
+                            );
+                            *step_index += 1;
+                        }
+                        MirInst::DataMutation { plan } => {
+                            let output = self
+                                .data
+                                .borrow()
+                                .execute_mutation_with_locals(plan, &loop_frame.locals)?;
+                            state.advance_in_place_with_context(
+                                *step_index,
+                                crate::data::mutation_capability(plan),
+                                output,
+                                base_context,
+                            );
+                            *step_index += 1;
                         }
                         MirInst::Call {
                             module,

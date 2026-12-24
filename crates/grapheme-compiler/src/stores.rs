@@ -23,6 +23,14 @@ pub(crate) fn bind_stores(
     state_machines: &[HirStateMachineDef],
     executables: &mut [HirExecutable],
 ) -> Result<Vec<HirStore>, GraphemeError> {
+    let database_names: HashSet<String> = program
+        .definitions
+        .iter()
+        .filter_map(|def| match def {
+            Definition::Database(db) => Some(db.name.clone()),
+            _ => None,
+        })
+        .collect();
     let mut stores = Vec::new();
     for def in &program.definitions {
         if let Definition::Store(store) = def {
@@ -54,7 +62,7 @@ pub(crate) fn bind_stores(
         });
     }
 
-    let read_only = bind_executables(&stores, executables)?;
+    let read_only = bind_executables(&stores, executables, &database_names)?;
 
     for exec in executables.iter_mut() {
         if matches!(exec.kind, HirExecutableKind::Task) && exec.store.is_none() {
@@ -332,6 +340,7 @@ fn is_synthetic(exec: &HirExecutable) -> bool {
 fn bind_executables(
     stores: &[HirStore],
     executables: &mut [HirExecutable],
+    database_names: &HashSet<String>,
 ) -> Result<HashSet<String>, GraphemeError> {
     let mut queue = Vec::new();
     let mut read_only = HashSet::new();
@@ -434,6 +443,12 @@ fn bind_executables(
                 None if is_synthetic(callee) => {
                     callee.store = Some(store.clone());
                     queue.push(t);
+                }
+                None if store_input_name(callee)
+                    .is_some_and(|name| database_names.contains(name)) =>
+                {
+                    // RFC-0018: a store task/mutation may call a relational
+                    // query or mutation on a declared database.
                 }
                 None => {
                     return Err(type_error(format!(

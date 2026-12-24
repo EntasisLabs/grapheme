@@ -659,6 +659,7 @@ pub(crate) fn lower_from_ast_with_catalog(
         .flat_map(|p| p.steps.iter())
         .map(|s| s.capability.clone())
         .collect::<Vec<_>>();
+    capabilities.extend(relational_capabilities(&executable_defs));
 
     capabilities.sort();
     capabilities.dedup();
@@ -1373,4 +1374,38 @@ pub fn op_kind_to_str(kind: &OpKind) -> &'static str {
         OpKind::Query => "query",
         OpKind::Mutation => "mutation",
     }
+}
+
+/// RFC-0018 scoped capabilities for relational query/mutation plans.
+fn relational_capabilities(executables: &[HirExecutable]) -> Vec<Capability> {
+    let mut out = Vec::new();
+    for exec in executables {
+        if let Some(plan) = &exec.data_query {
+            out.push(Capability(format!(
+                "db.read:{}.{}",
+                plan.database, plan.table
+            )));
+            for join in &plan.joins {
+                out.push(Capability(format!(
+                    "db.read:{}.{}",
+                    plan.database, join.table
+                )));
+            }
+        }
+        if let Some(plan) = &exec.data_mutation {
+            out.push(Capability(format!(
+                "db.write:{}.{}",
+                plan.database, plan.table
+            )));
+            let reads = plan.filter.is_some()
+                || !matches!(plan.returning, grapheme_artifact::MirReturning::None);
+            if reads {
+                out.push(Capability(format!(
+                    "db.read:{}.{}",
+                    plan.database, plan.table
+                )));
+            }
+        }
+    }
+    out
 }
