@@ -51,7 +51,7 @@ RFC-0006 already separated “runtime compiled *to* Wasm” from “workflow com
 3. State what a runtime written in Grapheme would still need from a host.
 4. Describe how direct machine code would sit next to `--emit=llvm` and `--emit=native`, and what object versus executable output would mean.
 5. Keep the byte-for-byte fixed-point bootstraps intact: new backends and runtimes are **new files**.
-6. Leave target architecture, object format, and any new Grapheme syntax as open decisions for Donato, with options.
+6. Leave target architecture, object format, and any new Grapheme syntax as open decisions for Tom, with options.
 7. Keep RFC-0018 data at the adapter/capability layer.
 
 ## 3. Non-Goals
@@ -207,7 +207,7 @@ The Rust interpreter already gets (1)–(7) from the OS via Rust std. Wasm gets 
 
 ### 5.5 Hosting shapes (open options)
 
-These are investigation options for Donato. This RFC does not pick one, and none of them require changing current C files.
+These are investigation options for Tom. This RFC does not pick one, and none of them require changing current C files.
 
 | Option | Idea | Still needs from host | Risk |
 | --- | --- | --- | --- |
@@ -216,7 +216,7 @@ These are investigation options for Donato. This RFC does not pick one, and none
 | **C. Dual ABI** | Grapheme runtime exports the **existing** `gr_rt_*` (unboxed) and/or `gr_*` (boxed) symbols so `llvm.gr` / `codegen.gr` stay untouched | Shim + linker | Must match C ABI exactly, including hook function pointers on LLVM lists/maps |
 | **D. Engine-in-Grapheme later** | MIR walker + policy in Grapheme, value runtime still C or B | Full host + capabilities | Much larger; overlaps the interpreter. Native codegen can proceed without it |
 
-Recommended investigation order if Donato wants a default later: **C on top of B**, unboxed LLVM ABI first (RFC-0016 already has real free and telemetry), C99 boxed ABI second. That recommendation is **not** locked by this RFC.
+Recommended investigation order if Tom wants a default later: **C on top of B**, unboxed LLVM ABI first (RFC-0016 already has real free and telemetry), C99 boxed ABI second. That recommendation is **not** locked by this RFC.
 
 ### 5.6 Compatibility rules for a Grapheme runtime
 
@@ -249,7 +249,7 @@ A direct path would add a sibling:
          \-> still links a runtime (C today; Grapheme-hosted later)
 ```
 
-Flag spellings are **not** decided here. Plausible options for Donato (names only):
+Flag spellings are **not** decided here. Plausible options for Tom (names only):
 
 - `--emit=asm` — textual assembly for the chosen ISA (inspectable, like `--emit=llvm`).
 - `--emit=obj` — relocatable object.
@@ -334,7 +334,7 @@ Rules:
 - Wasm and AOT stay. Direct machine code is not a Wasm replacement. Runtime-in-Wasm (RFC-0006) stays the way to run the **Rust** engine inside Wasm.
 - A stdlib written in Grapheme, if accepted in its own RFC, would be ordinary Grapheme compiled by whichever backend the user chooses; it is not specified here.
 
-## 9. Open decisions for Donato
+## 9. Open decisions for Tom
 
 None of the following are decided by this RFC. Each lists options only.
 
@@ -387,7 +387,7 @@ Also open: whether slice 1 emits `.o` at all, or only asm plus an external assem
 A Grapheme runtime or machine-code backend may eventually need surface for some of: raw bytes/pointers, allocation, exported symbols, target/ISA attributes, or inline machine code. **This RFC does not propose spellings, keywords, or grammar.** Options for *whether* syntax is required:
 
 - **A.** No new syntax: runtime stays C; machine-code backend is a compiler implementation detail.
-- **B.** New syntax, designed in a follow-up RFC after Donato chooses the host cut in §5.5.
+- **B.** New syntax, designed in a follow-up RFC after Tom chooses the host cut in §5.5.
 - **C.** Attributes or pragmas only, still a later RFC.
 
 Until that follow-up, implementation must not add language syntax.
@@ -400,7 +400,7 @@ Until that follow-up, implementation must not add language syntax.
 
 ### 9.9 CLI spelling
 
-Leave `--emit=llvm` and `--emit=native` unchanged. New flag names in §6.2 are options for Donato.
+Leave `--emit=llvm` and `--emit=native` unchanged. New flag names in §6.2 are options for Tom.
 
 ### 9.10 Relationship of the two goals
 
@@ -408,15 +408,15 @@ Leave `--emit=llvm` and `--emit=native` unchanged. New flag names in §6.2 are o
 - **B.** Grapheme runtime first, compiled by existing LLVM/C99 backends; machine code later.
 - **C.** Parallel, with a frozen ABI document as the join point.
 
-The shared ABI is the reason they belong in one RFC; the order is Donato’s.
+The shared ABI is the reason they belong in one RFC; the order is Tom’s.
 
 ## 10. Staged plan (design / investigation only)
 
-No stage in this plan is authorized to land compiler, runtime, or CLI code until Donato accepts the relevant open decisions. Stages exist so later work can be sliced without touching current fixed-point files.
+No stage in this plan is authorized to land compiler, runtime, or CLI code until Tom accepts the relevant open decisions. Stages exist so later work can be sliced without touching current fixed-point files.
 
 **Stage 0 — This RFC.** Inventory, boundary, open decisions. Docs only.
 
-**Stage 1 — ABI freeze note (docs).** After Donato picks §9.5 and §9.6, write a short ABI appendix: symbol list, calling convention, object layout comments, trap codes. Still no code. C runtimes remain the reference implementation.
+**Stage 1 — ABI freeze note (docs).** After Tom picks §9.5 and §9.6, write a short ABI appendix: symbol list, calling convention, object layout comments, trap codes. Still no code. C runtimes remain the reference implementation.
 
 **Stage 2 — Differential harness design (docs / test plan).** Specify how a candidate runtime or machine-code output is compared to Stage 0 and to `--emit=native` binaries: return values, stdout, trap exits, and RFC-0016 `live_allocs=0` where ARC applies. RFC-0018 data programs are **not** required native fixtures.
 
@@ -451,10 +451,10 @@ Rollback at every stage is “keep using C runtimes and LLVM/`clang`.”
 4. Host requirements for a Grapheme-written runtime are listed.
 5. Direct machine code is positioned beside `--emit=llvm` and `--emit=native`, with object vs executable defined.
 6. Bootstrap rules require new files.
-7. Open decisions for Donato include architecture, object format, and syntax, with options and no syntax chosen.
+7. Open decisions for Tom include architecture, object format, and syntax, with options and no syntax chosen.
 8. RFC-0018 data stays at the adapter/capability layer.
 9. No compiler, runtime, or CLI code changes.
 
 ## 13. Decision
 
-Pending Donato’s review of §9. Until then: keep all current hosts and targets; treat a Grapheme-hosted value runtime and a direct machine-code emitter as optional future additions that share the native runtime ABI; do not implement either in this change.
+Pending Tom’s review of §9. Until then: keep all current hosts and targets; treat a Grapheme-hosted value runtime and a direct machine-code emitter as optional future additions that share the native runtime ABI; do not implement either in this change.
