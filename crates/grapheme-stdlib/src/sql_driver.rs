@@ -685,6 +685,9 @@ mod tests {
         let err = driver
             .execute_mutation(&db, &trap, &BTreeMap::new())
             .expect_err("returning one must trap");
-        assert!(err.contains("returning one matched"), "{err}");
+        assert!(
+            err.contains("returning one matched"),
+            "returning one must trap when multiple rows match"
+        );
     }
 }

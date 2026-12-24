@@ -643,25 +643,28 @@ mod tests {
         let pg = compile_query(SqlDialect::Postgres, &db, &plan, &params).unwrap();
         let sqlite = compile_query(SqlDialect::Sqlite, &db, &plan, &params).unwrap();
 
-        assert!(pg.sql.contains("$1"), "{}", pg.sql);
-        assert!(pg.sql.contains("$2"), "{}", pg.sql);
-        assert!(sqlite.sql.contains("?1"), "{}", sqlite.sql);
-        assert!(sqlite.sql.contains("?2"), "{}", sqlite.sql);
+        assert!(
+            pg.sql.contains("$1"),
+            "postgres SQL must use $1 placeholders"
+        );
+        assert!(
+            pg.sql.contains("$2"),
+            "postgres SQL must use $2 placeholders"
+        );
+        assert!(
+            sqlite.sql.contains("?1"),
+            "sqlite SQL must use ?1 placeholders"
+        );
+        assert!(
+            sqlite.sql.contains("?2"),
+            "sqlite SQL must use ?2 placeholders"
+        );
         for compiled in [&pg, &sqlite] {
-            assert!(
-                !compiled.sql.contains("p1"),
-                "param value leaked into SQL: {}",
-                compiled.sql
-            );
-            assert!(
-                !compiled.sql.contains("Pending"),
-                "literal leaked into SQL: {}",
-                compiled.sql
-            );
+            assert!(!compiled.sql.contains("p1"), "param value leaked into SQL");
+            assert!(!compiled.sql.contains("Pending"), "literal leaked into SQL");
             assert!(
                 !compiled.sql.contains("DROP TABLE"),
-                "injection payload leaked into SQL: {}",
-                compiled.sql
+                "injection payload leaked into SQL"
             );
         }
         assert_eq!(pg.params[0], json!("p1'; DROP TABLE claims;--"));
@@ -714,12 +717,12 @@ mod tests {
         let mut params = BTreeMap::new();
         params.insert("patientId".to_string(), json!("p1"));
         let compiled = compile_query(SqlDialect::Postgres, &db, &plan, &params).unwrap();
-        assert!(compiled.sql.contains("INNER JOIN"), "{}", compiled.sql);
+        assert!(compiled.sql.contains("INNER JOIN"), "expected INNER JOIN");
         assert!(compiled.sql.contains("LEFT JOIN") == false);
 
         plan.joins[0].kind = MirJoinKind::Left;
         let compiled = compile_query(SqlDialect::Sqlite, &db, &plan, &params).unwrap();
-        assert!(compiled.sql.contains("LEFT JOIN"), "{}", compiled.sql);
+        assert!(compiled.sql.contains("LEFT JOIN"), "expected LEFT JOIN");
     }
 
     #[test]
@@ -780,12 +783,14 @@ mod tests {
         let compiled = compile_mutation(SqlDialect::Postgres, &db, &plan, &params).unwrap();
         assert!(
             compiled.sql.starts_with("UPDATE \"claims\" SET"),
-            "{}",
-            compiled.sql
+            "expected UPDATE claims"
         );
-        assert!(compiled.sql.contains("RETURNING"), "{}", compiled.sql);
-        assert!(!compiled.sql.contains("Approved"), "{}", compiled.sql);
-        assert!(!compiled.sql.contains("c1"), "{}", compiled.sql);
+        assert!(compiled.sql.contains("RETURNING"), "expected RETURNING");
+        assert!(
+            !compiled.sql.contains("Approved"),
+            "literal leaked into SQL"
+        );
+        assert!(!compiled.sql.contains("c1"), "param value leaked into SQL");
         assert!(compiled.params.contains(&json!("Approved")));
         assert!(compiled.params.contains(&json!("c1")));
     }
