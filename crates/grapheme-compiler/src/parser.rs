@@ -2123,9 +2123,11 @@ fn parse_data_query_body(pair: Pair<Rule>) -> Result<DataQueryBody, GraphemeErro
                 for jp in p.into_inner() {
                     match jp.as_rule() {
                         Rule::data_join_kind => {
-                            if jp.into_inner().any(|k| k.as_rule() == Rule::kw_left) {
-                                kind = DataJoinKind::Left;
-                            }
+                            kind = if jp.into_inner().any(|k| k.as_rule() == Rule::kw_left) {
+                                DataJoinKind::Left
+                            } else {
+                                DataJoinKind::Inner
+                            };
                         }
                         Rule::ident => {
                             if j_alias.is_empty() {
@@ -2161,9 +2163,11 @@ fn parse_data_query_body(pair: Pair<Rule>) -> Result<DataQueryBody, GraphemeErro
                             match op.as_rule() {
                                 Rule::value => expr = Some(parse_value(op)?),
                                 Rule::data_sort_dir => {
-                                    if op.into_inner().any(|d| d.as_rule() == Rule::kw_desc) {
-                                        dir = DataSortDir::Desc;
-                                    }
+                                    dir = if op.into_inner().any(|d| d.as_rule() == Rule::kw_desc) {
+                                        DataSortDir::Desc
+                                    } else {
+                                        DataSortDir::Asc
+                                    };
                                 }
                                 _ => {}
                             }
@@ -2219,15 +2223,15 @@ fn parse_data_query_body(pair: Pair<Rule>) -> Result<DataQueryBody, GraphemeErro
 
 fn parse_data_returning(pair: Pair<Rule>) -> DataReturning {
     for p in pair.into_inner() {
-        if p.as_rule() == Rule::data_returning_mode {
-            for m in p.into_inner() {
-                return match m.as_rule() {
-                    Rule::kw_one => DataReturning::One,
-                    Rule::kw_many => DataReturning::Many,
-                    Rule::kw_count => DataReturning::Count,
-                    _ => DataReturning::None,
-                };
-            }
+        if p.as_rule() == Rule::data_returning_mode
+            && let Some(m) = p.into_inner().next()
+        {
+            return match m.as_rule() {
+                Rule::kw_one => DataReturning::One,
+                Rule::kw_many => DataReturning::Many,
+                Rule::kw_count => DataReturning::Count,
+                _ => DataReturning::None,
+            };
         }
     }
     DataReturning::None
