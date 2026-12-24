@@ -880,6 +880,14 @@ impl TestCtx<'_> {
             }
             guard.mocked_ops.push((module.clone(), op.clone()));
         }
+        // `test` blocks use the in-memory driver; grant relational scopes so
+        // fail-closed production policy does not break existing data tests.
+        if guard.allowed_db_read.is_empty() {
+            guard.allowed_db_read.push("*".to_string());
+        }
+        if guard.allowed_db_write.is_empty() {
+            guard.allowed_db_write.push("*".to_string());
+        }
         guard
     }
 

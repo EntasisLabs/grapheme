@@ -453,7 +453,7 @@ fn parse_transaction_steps(args: &JsonValue) -> Result<Vec<TransactionStep>, Str
     Ok(out)
 }
 
-fn bind_params<'q>(
+pub(crate) fn bind_params<'q>(
     mut query: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments>,
     params: &[JsonValue],
 ) -> Result<sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments>, String> {
@@ -488,7 +488,7 @@ fn bind_params<'q>(
     Ok(query)
 }
 
-fn resolve_connection(connection: &str) -> Result<String, String> {
+pub(crate) fn resolve_connection(connection: &str) -> Result<String, String> {
     if connection.contains("://") || connection.starts_with("sqlite:") {
         return Ok(connection.to_string());
     }
@@ -527,7 +527,7 @@ fn resolve_connection(connection: &str) -> Result<String, String> {
     ))
 }
 
-fn decode_row_value(row: &sqlx::any::AnyRow, idx: usize) -> JsonValue {
+pub(crate) fn decode_row_value(row: &sqlx::any::AnyRow, idx: usize) -> JsonValue {
     if let Ok(v) = row.try_get::<Option<i64>, _>(idx) {
         return v.map(JsonValue::from).unwrap_or(JsonValue::Null);
     }
@@ -580,7 +580,7 @@ fn transaction_failure_payload(
     })
 }
 
-fn ensure_any_drivers() {
+pub(crate) fn ensure_any_drivers() {
     SQLX_ANY_DRIVERS.call_once(sqlx::any::install_default_drivers);
 }
 

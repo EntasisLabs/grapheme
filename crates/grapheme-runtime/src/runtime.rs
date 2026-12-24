@@ -69,6 +69,13 @@ pub struct RuntimeOptions {
     /// When unset, [`RuntimeEngine::execute_artifact`] uses a fresh in-memory
     /// session for that run.
     pub data_session: Option<crate::data::DataSession>,
+    /// Optional [`crate::DataDriver`] (sqlx adapter, custom store). When unset,
+    /// relational plans run on [`Self::data_session`] or a fresh in-memory driver.
+    pub data_driver: Option<crate::data::SharedDataDriver>,
+    /// When set, relational plans are dispatched to this `grapheme.capability/v1`
+    /// module as `execute_query` / `execute_mutation` with a `grapheme-data/1`
+    /// payload and bound parameters.
+    pub data_capability_module: Option<String>,
     /// Host fuel for this run. Unset (the default) does not count steps or
     /// read a clock. See [`FuelBudget`].
     pub fuel: FuelBudget,
@@ -92,6 +99,8 @@ impl Default for RuntimeOptions {
             initial_state_lane: None,
             entrypoint_args: None,
             data_session: None,
+            data_driver: None,
+            data_capability_module: None,
             fuel: FuelBudget::unset(),
         }
     }
@@ -323,6 +332,8 @@ pub struct RuntimeEngine {
     fuel: RefCell<FuelMeter>,
     /// Active data session for the current artifact execution.
     data: RefCell<crate::data::DataSession>,
+    /// Database schemas for the artifact currently executing.
+    data_schemas: RefCell<Vec<grapheme_artifact::MirDatabase>>,
     #[cfg(feature = "wasix-runtime")]
     wasix_backend: WasixBackend,
 }
@@ -335,18 +346,115 @@ impl RuntimeEngine {
             fuel_on: Cell::new(false),
             fuel: RefCell::new(FuelMeter::off()),
             data: RefCell::new(crate::data::DataSession::default()),
+            data_schemas: RefCell::new(Vec::new()),
             #[cfg(feature = "wasix-runtime")]
             wasix_backend: WasixBackend::new(),
         }
     }
 
     fn bind_data_session(&self, databases: &[grapheme_artifact::MirDatabase]) {
+        *self.data_schemas.borrow_mut() = databases.to_vec();
         if let Some(session) = &self.options.data_session {
             session.ensure_schemas(databases);
             *self.data.borrow_mut() = session.clone();
         } else {
             *self.data.borrow_mut() = crate::data::DataSession::in_memory(databases);
         }
+    }
+
+    fn lookup_database(&self, name: &str) -> Result<grapheme_artifact::MirDatabase, GraphemeError> {
+        self.data_schemas
+            .borrow()
+            .iter()
+            .find(|db| db.name == name)
+            .cloned()
+            .ok_or_else(|| GraphemeError::RuntimeError(format!("unknown database '{name}'")))
+    }
+
+    fn enforce_query_policy(
+        &self,
+        plan: &grapheme_artifact::MirQueryPlan,
+    ) -> Result<(), GraphemeError> {
+        for cap in crate::data::query_capabilities(plan) {
+            let scope = cap.strip_prefix("db.read:").unwrap_or(&cap);
+            let (database, table) = scope.split_once('.').ok_or_else(|| {
+                GraphemeError::RuntimeError(format!("invalid db.read capability '{cap}'"))
+            })?;
+            self.options.policy_guard.check_db_read(database, table)?;
+        }
+        Ok(())
+    }
+
+    fn enforce_mutation_policy(
+        &self,
+        plan: &grapheme_artifact::MirMutationPlan,
+    ) -> Result<(), GraphemeError> {
+        for cap in crate::data::mutation_capabilities(plan) {
+            if let Some(scope) = cap.strip_prefix("db.write:") {
+                let (database, table) = scope.split_once('.').ok_or_else(|| {
+                    GraphemeError::RuntimeError(format!("invalid db.write capability '{cap}'"))
+                })?;
+                self.options.policy_guard.check_db_write(database, table)?;
+            } else if let Some(scope) = cap.strip_prefix("db.read:") {
+                let (database, table) = scope.split_once('.').ok_or_else(|| {
+                    GraphemeError::RuntimeError(format!("invalid db.read capability '{cap}'"))
+                })?;
+                self.options.policy_guard.check_db_read(database, table)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_data_query(
+        &self,
+        host: &mut dyn CapabilityHost,
+        plan: &grapheme_artifact::MirQueryPlan,
+        locals: &Map<String, JsonValue>,
+        step_index: usize,
+    ) -> Result<JsonValue, GraphemeError> {
+        self.enforce_query_policy(plan)?;
+        let db = self.lookup_database(&plan.database)?;
+        let params = grapheme_artifact::params_from_locals(locals);
+        if let Some(driver) = &self.options.data_driver {
+            return driver.0.execute_query(&db, plan, &params);
+        }
+        if let Some(module) = &self.options.data_capability_module {
+            return dispatch_data_capability(
+                host,
+                module,
+                "execute_query",
+                crate::data::query_capability(plan),
+                crate::data::capability_query_payload(&db, plan, &params),
+                step_index,
+            );
+        }
+        self.data.borrow().execute_query(plan, &params)
+    }
+
+    fn execute_data_mutation(
+        &self,
+        host: &mut dyn CapabilityHost,
+        plan: &grapheme_artifact::MirMutationPlan,
+        locals: &Map<String, JsonValue>,
+        step_index: usize,
+    ) -> Result<JsonValue, GraphemeError> {
+        self.enforce_mutation_policy(plan)?;
+        let db = self.lookup_database(&plan.database)?;
+        let params = grapheme_artifact::params_from_locals(locals);
+        if let Some(driver) = &self.options.data_driver {
+            return driver.0.execute_mutation(&db, plan, &params);
+        }
+        if let Some(module) = &self.options.data_capability_module {
+            return dispatch_data_capability(
+                host,
+                module,
+                "execute_mutation",
+                crate::data::mutation_capability(plan),
+                crate::data::capability_mutation_payload(&db, plan, &params),
+                step_index,
+            );
+        }
+        self.data.borrow().execute_mutation(plan, &params)
     }
 
     /// Replace the fuel budget used by the next evaluation.
@@ -1108,10 +1216,12 @@ impl RuntimeEngine {
                             continue;
                         }
                         MirInst::DataQuery { plan } => {
-                            let output = self
-                                .data
-                                .borrow()
-                                .execute_query_with_locals(plan, &loop_frame.locals)?;
+                            let output = self.execute_data_query(
+                                host,
+                                plan,
+                                &loop_frame.locals,
+                                *step_index,
+                            )?;
                             state.advance_in_place_with_context(
                                 *step_index,
                                 crate::data::query_capability(plan),
@@ -1121,10 +1231,12 @@ impl RuntimeEngine {
                             *step_index += 1;
                         }
                         MirInst::DataMutation { plan } => {
-                            let output = self
-                                .data
-                                .borrow()
-                                .execute_mutation_with_locals(plan, &loop_frame.locals)?;
+                            let output = self.execute_data_mutation(
+                                host,
+                                plan,
+                                &loop_frame.locals,
+                                *step_index,
+                            )?;
                             state.advance_in_place_with_context(
                                 *step_index,
                                 crate::data::mutation_capability(plan),
@@ -1792,6 +1904,29 @@ fn build_function_index(functions: &[MirFunction]) -> HashMap<String, usize> {
 
 fn is_store_apply(module: &Option<String>, op: &str) -> bool {
     module.as_deref() == Some("core") && op == "set_fields"
+}
+
+fn dispatch_data_capability(
+    host: &mut dyn CapabilityHost,
+    module: &str,
+    op: &str,
+    capability: String,
+    args: JsonValue,
+    step_index: usize,
+) -> Result<JsonValue, GraphemeError> {
+    let call = CapabilityCall {
+        module: Some(module.to_string()),
+        op: op.to_string(),
+        capability,
+        arg_count: 1,
+        args,
+        step_index,
+    };
+    host.call(&call).map_err(|err| match err {
+        HostCallError::Retryable(message) | HostCallError::Fatal(message) => {
+            GraphemeError::RuntimeError(message)
+        }
+    })
 }
 
 fn is_call_step(module: &Option<String>) -> bool {

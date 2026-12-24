@@ -149,6 +149,21 @@ impl GraphemeEngineBuilder {
         self
     }
 
+    /// Install a [`grapheme_runtime::DataDriver`] for relational plans.
+    pub fn with_data_driver(
+        mut self,
+        driver: std::sync::Arc<dyn grapheme_runtime::DataDriver>,
+    ) -> Self {
+        self.runtime_options.data_driver = Some(grapheme_runtime::SharedDataDriver(driver));
+        self
+    }
+
+    /// Dispatch relational plans to a mounted `grapheme.capability/v1` module.
+    pub fn with_data_capability_module(mut self, module: impl Into<String>) -> Self {
+        self.runtime_options.data_capability_module = Some(module.into());
+        self
+    }
+
     /// Set trace policy shaping runtime pipeline history.
     pub fn with_trace_policy(mut self, policy: TracePolicy) -> Self {
         self.runtime_options.trace_policy = policy;
@@ -2323,6 +2338,57 @@ pub fn example_by_name(name: &str) -> Option<ExampleDiscoveryItem> {
         .iter()
         .find(|entry| entry.name.eq_ignore_ascii_case(name))
         .map(example_catalog_row)
+}
+
+/// Adapter that lets the default sqlx driver plug into [`grapheme_runtime::DataDriver`].
+#[cfg(feature = "host")]
+pub struct SqlxDataDriver {
+    inner: grapheme_stdlib::sql_driver::SqlxDataDriver,
+}
+
+#[cfg(feature = "host")]
+impl SqlxDataDriver {
+    pub fn connect(
+        connection: &str,
+        schemas: &[grapheme_artifact::MirDatabase],
+    ) -> Result<Self, String> {
+        Ok(Self {
+            inner: grapheme_stdlib::sql_driver::SqlxDataDriver::connect(connection, schemas)?,
+        })
+    }
+
+    pub fn seed_tables(
+        &self,
+        database: &str,
+        tables: &serde_json::Map<String, JsonValue>,
+    ) -> Result<(), String> {
+        self.inner.seed_tables(database, tables)
+    }
+}
+
+#[cfg(feature = "host")]
+impl grapheme_runtime::DataDriver for SqlxDataDriver {
+    fn execute_query(
+        &self,
+        db: &grapheme_artifact::MirDatabase,
+        plan: &grapheme_artifact::MirQueryPlan,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> Result<JsonValue, RuntimeError> {
+        self.inner
+            .execute_query(db, plan, params)
+            .map_err(RuntimeError::RuntimeError)
+    }
+
+    fn execute_mutation(
+        &self,
+        db: &grapheme_artifact::MirDatabase,
+        plan: &grapheme_artifact::MirMutationPlan,
+        params: &std::collections::BTreeMap<String, JsonValue>,
+    ) -> Result<JsonValue, RuntimeError> {
+        self.inner
+            .execute_mutation(db, plan, params)
+            .map_err(RuntimeError::RuntimeError)
+    }
 }
 
 struct StdlibHost {

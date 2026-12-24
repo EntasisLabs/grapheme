@@ -179,3 +179,66 @@ pub fn query_capability(plan: &MirQueryPlan) -> String {
 pub fn mutation_capability(plan: &MirMutationPlan) -> String {
     format!("db.write:{}.{}", plan.database, plan.table)
 }
+
+/// Every `db.read` scope required by a query, including join tables.
+pub fn query_capabilities(plan: &MirQueryPlan) -> Vec<String> {
+    let mut caps = vec![query_capability(plan)];
+    for join in &plan.joins {
+        let cap = format!("db.read:{}.{}", plan.database, join.table);
+        if !caps.contains(&cap) {
+            caps.push(cap);
+        }
+    }
+    caps
+}
+
+/// `db.write` plus `db.read` when the mutation reads via `where` / `returning`.
+pub fn mutation_capabilities(plan: &MirMutationPlan) -> Vec<String> {
+    let mut caps = vec![mutation_capability(plan)];
+    let reads =
+        plan.filter.is_some() || !matches!(plan.returning, grapheme_artifact::MirReturning::None);
+    if reads {
+        caps.push(format!("db.read:{}.{}", plan.database, plan.table));
+    }
+    caps
+}
+
+/// Payload handed to a `grapheme.capability/v1` data adapter.
+pub fn capability_query_payload(
+    db: &MirDatabase,
+    plan: &MirQueryPlan,
+    params: &BTreeMap<String, JsonValue>,
+) -> JsonValue {
+    serde_json::json!({
+        "$ir": grapheme_artifact::DATA_IR_VERSION,
+        "kind": "query",
+        "database": db,
+        "plan": plan,
+        "params": params,
+    })
+}
+
+/// Payload handed to a `grapheme.capability/v1` data adapter.
+pub fn capability_mutation_payload(
+    db: &MirDatabase,
+    plan: &MirMutationPlan,
+    params: &BTreeMap<String, JsonValue>,
+) -> JsonValue {
+    serde_json::json!({
+        "$ir": grapheme_artifact::DATA_IR_VERSION,
+        "kind": "mutation",
+        "database": db,
+        "plan": plan,
+        "params": params,
+    })
+}
+
+/// Shared driver handle stored on [`crate::RuntimeOptions`].
+#[derive(Clone)]
+pub struct SharedDataDriver(pub Arc<dyn DataDriver>);
+
+impl std::fmt::Debug for SharedDataDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DataDriver")
+    }
+}

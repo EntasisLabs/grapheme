@@ -41,7 +41,9 @@ pub use cow::{
     SizedIntKind, StrSlice, record_drop, record_move, reset_cow_metrics, snapshot_cow_metrics,
 };
 pub use data::{
-    DataDriver, DataSession, InMemoryDataDriver, mutation_capability, query_capability,
+    DataDriver, DataSession, InMemoryDataDriver, SharedDataDriver, capability_mutation_payload,
+    capability_query_payload, mutation_capabilities, mutation_capability, query_capabilities,
+    query_capability,
 };
 pub use error::RuntimeError;
 pub use eval_tree::{
