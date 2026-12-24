@@ -148,16 +148,22 @@ fn stage3_llvm_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
             let stage3_ll = tmp_dir.join("stage3.ll");
             let t2 = Instant::now();
             let s2_run = Command::new(&stage2_bin)
+                .env("GRAPHEME_MEM_STATS", "1")
                 .arg("emit-llvm")
                 .arg(&stage3_ll)
                 .args(&full_paths)
                 .output()
                 .expect("run native stage2_llvm compiler");
             let stage2_ms = t2.elapsed().as_millis();
+            let s2_stdout = String::from_utf8_lossy(&s2_run.stdout);
+            let s2_stderr = String::from_utf8_lossy(&s2_run.stderr);
             assert!(
                 s2_run.status.success(),
-                "native stage2_llvm emit-llvm failed:\nstderr: {}",
-                String::from_utf8_lossy(&s2_run.stderr)
+                "native stage2_llvm emit-llvm failed:\nstderr: {s2_stderr}"
+            );
+            assert!(
+                s2_stdout.contains("allocs=0 bytes=0"),
+                "native stage2_llvm emit-llvm leaked memory:\nstdout: {s2_stdout}\nstderr: {s2_stderr}"
             );
 
             // ── Byte-for-Byte Fixed Point: stage1.ll == stage2.ll == stage3.ll ──
@@ -173,26 +179,33 @@ fn stage3_llvm_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
             );
 
             eprintln!(
-                "[RFC-0015 Bootstrap] 10 modules -> {} bytes LLVM IR | Stage0={}ms clang={}ms Stage1(native)={}ms Stage2(native)={}ms",
+                "[RFC-0016 Bootstrap] 10 modules -> {} bytes LLVM IR | Stage0={}ms clang={}ms Stage1(native)={}ms Stage2(native)={}ms | {}",
                 stage1_ll_str.len(),
                 stage0_ms,
                 clang1_ms,
                 stage1_ms,
-                stage2_ms
+                stage2_ms,
+                s2_stdout.trim()
             );
 
             // ── Bonus Gate 1: Native stage2_llvm emit-mir -> mir_verify ─────
             let mir_json_path = tmp_dir.join("stage2_mir.json");
             let mir_run = Command::new(&stage2_bin)
+                .env("GRAPHEME_MEM_STATS", "1")
                 .arg("emit-mir")
                 .arg(&mir_json_path)
                 .args(&full_paths)
                 .output()
                 .expect("run native stage2_llvm emit-mir");
+            let mir_stdout = String::from_utf8_lossy(&mir_run.stdout);
+            let mir_stderr = String::from_utf8_lossy(&mir_run.stderr);
             assert!(
                 mir_run.status.success(),
-                "native stage2_llvm emit-mir failed:\nstderr: {}",
-                String::from_utf8_lossy(&mir_run.stderr)
+                "native stage2_llvm emit-mir failed:\nstderr: {mir_stderr}"
+            );
+            assert!(
+                mir_stdout.contains("allocs=0 bytes=0"),
+                "native stage2_llvm emit-mir leaked memory:\nstdout: {mir_stdout}\nstderr: {mir_stderr}"
             );
             let mir_json_str = std::fs::read_to_string(&mir_json_path).expect("read mir json");
             let mir_program: MirProgram = serde_json::from_str(&mir_json_str)

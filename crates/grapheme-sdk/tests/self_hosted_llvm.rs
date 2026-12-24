@@ -524,7 +524,7 @@ query Main() -> Int {
             let ir = llvm_out["llvm_ir"].as_str().expect("llvm_ir string");
 
             // Structural assertions: unit-only Op is bare i32, payload Token is unboxed tagged union,
-            // recursive Expr uses ptr-boxed payload fields via @gr_rt_box_alloc.
+            // recursive Expr uses ptr-boxed payload fields via @gr_rt_box_alloc_arc.
             assert!(
                 !ir.contains("%enum.Op = type"),
                 "Unit-only enum Op must be bare i32"
@@ -532,7 +532,7 @@ query Main() -> Int {
             assert!(ir.contains("%enum.Token = type { i32,"));
             assert!(ir.contains("%enum.Token.Tag = type { i8, i1 }"));
             assert!(ir.contains("%enum.Expr.Add = type { ptr, ptr }"));
-            assert!(ir.contains("call ptr @gr_rt_box_alloc("));
+            assert!(ir.contains("call ptr @gr_rt_box_alloc_arc("));
             assert!(!ir.contains("GrVal"));
 
             let ll_path = tmp_dir.join("enums.ll");

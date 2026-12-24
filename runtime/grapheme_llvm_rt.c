@@ -1,20 +1,31 @@
 /*
- * Grapheme Unboxed Native LLVM Runtime Shim (RFC-0015 / Slices 1 & 2)
+ * Self-Hosted Grapheme Unboxed LLVM Backend — Native Runtime Shim (RFC-0015 + RFC-0016)
  *
- * Strict-C99 runtime linked alongside LLVM 18+ IR (.ll) emitted by
- * compiler/llvm.gr. Zero GrVal boxing: all functions accept/return native
- * unboxed ABI scalars and opaque pointers.
+ * Strictly C99 (`clang -std=c99 -O2 -Wall -Wextra -Werror`).
+ * All C ABI functions pass/return ONLY primitive scalars or opaque `ptr`
+ * (zero struct-by-value C FFI returns).
+ *
+ * RFC-0016 Memory Architecture:
+ *   - Real heap management (`malloc` / `realloc` / `free`) with O(1) live telemetry
+ *     (`gr_rt_live_allocs`, `gr_rt_live_bytes`, `gr_rt_total_frees`).
+ *   - 32-bit object magic headers poisoned on free to deterministically catch
+ *     double-frees and use-after-frees.
+ *   - Single-allocation `GrLlStr` (header + UTF-8 payload in one `malloc`).
+ *   - Element-hooked COW `GrLlList` & `GrLlMap`/`Set` (NULL hooks for POD elements =
+ *     zero per-element overhead; `realloc` in-place growth when `rc == 1`).
+ *   - Refcounted recursive ADT boxes (`GrLlBoxHdr`) placed immediately before the
+ *     returned payload pointer so LLVM GEP field offsets remain unchanged.
  */
 
 #include <ctype.h>
+#include <math.h>
 #include <stdbool.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ── Panic & Guards ────────────────────────────────────────────────────── */
+/* ── Panic & Trap Helpers ──────────────────────────────────────────────── */
 
 void gr_rt_panic(const char *msg) {
     fprintf(stderr, "grapheme runtime panic: %s\n", msg ? msg : "unknown error");
@@ -32,43 +43,130 @@ void gr_rt_assert_cond(bool cond, const char *msg) {
     }
 }
 
-/* ── Fast Bump-Slab Allocator (Recursive Boxes & COW Objects) ──────────── */
+/* ── ARC Heap Allocator, Magic Poison Guards & Telemetry ───────────────── */
 
-#define GR_LL_SLAB_SIZE (4u * 1024u * 1024u)
+#define GR_MAGIC_STR   0x47525354u /* "GRST" */
+#define GR_MAGIC_LIST  0x47524C53u /* "GRLS" */
+#define GR_MAGIC_MAP   0x47524D50u /* "GRMP" */
+#define GR_MAGIC_BOX   0x47524258u /* "GRBX" */
+#define GR_MAGIC_FREED 0xDEAD4752u
 
-static unsigned char *gr_ll_slab_cur = NULL;
-static size_t gr_ll_slab_rem = 0;
+typedef void (*GrLlElemFn)(void *elem_ptr);
 
-static void *gr_ll_alloc(size_t n) {
+static int64_t gr_rt_stat_live_allocs = 0;
+static int64_t gr_rt_stat_live_bytes = 0;
+static int64_t gr_rt_stat_total_frees = 0;
+
+int64_t gr_rt_live_allocs(void) {
+    return gr_rt_stat_live_allocs;
+}
+
+int64_t gr_rt_live_bytes(void) {
+    return gr_rt_stat_live_bytes;
+}
+
+int64_t gr_rt_total_frees(void) {
+    return gr_rt_stat_total_frees;
+}
+
+void gr_rt_print_mem_stats(void) {
+    printf("allocs=%lld bytes=%lld frees=%lld\n",
+           (long long)gr_rt_stat_live_allocs,
+           (long long)gr_rt_stat_live_bytes,
+           (long long)gr_rt_stat_total_frees);
+}
+
+static void *gr_ll_malloc(size_t n) {
     if (n == 0) n = 1;
-    size_t aligned = (n + 7u) & ~(size_t)7u;
-    if (aligned <= 65536u) {
-        if (aligned > gr_ll_slab_rem) {
-            gr_ll_slab_cur = (unsigned char *)malloc(GR_LL_SLAB_SIZE);
-            if (!gr_ll_slab_cur) gr_rt_panic("out of memory");
-            gr_ll_slab_rem = GR_LL_SLAB_SIZE;
-        }
-        void *p = gr_ll_slab_cur;
-        gr_ll_slab_cur += aligned;
-        gr_ll_slab_rem -= aligned;
-        return p;
-    }
-    void *p = malloc(aligned);
+    void *p = malloc(n);
     if (!p) gr_rt_panic("out of memory");
+    gr_rt_stat_live_bytes += (int64_t)n;
     return p;
 }
 
-static void *gr_ll_calloc(size_t count, size_t size) {
+static void *gr_ll_calloc_tracked(size_t count, size_t size) {
     size_t total = count * size;
     if (total == 0) total = 1;
-    void *p = gr_ll_alloc(total);
-    memset(p, 0, total);
+    void *p = calloc(1, total);
+    if (!p) gr_rt_panic("out of memory");
+    gr_rt_stat_live_bytes += (int64_t)total;
     return p;
+}
+
+static void *gr_ll_realloc_tracked(void *old_ptr, size_t old_bytes, size_t new_bytes) {
+    if (new_bytes == 0) new_bytes = 1;
+    void *p = realloc(old_ptr, new_bytes);
+    if (!p) gr_rt_panic("out of memory");
+    gr_rt_stat_live_bytes += (int64_t)new_bytes - (int64_t)old_bytes;
+    return p;
+}
+
+static void gr_ll_free_tracked(void *ptr, size_t bytes) {
+    if (!ptr) return;
+    if (bytes == 0) bytes = 1;
+    gr_rt_stat_live_bytes -= (int64_t)bytes;
+    free(ptr);
+}
+
+/* ── Refcounted Recursive ADT Box (`GrLlBoxHdr`) ───────────────────────── */
+
+typedef struct {
+    uint64_t rc;
+    size_t payload_bytes;
+    GrLlElemFn drop_fn;
+    uint32_t magic;
+    uint32_t _pad;
+} GrLlBoxHdr;
+
+void *gr_rt_box_alloc_arc(int64_t bytes, GrLlElemFn drop_fn) {
+    size_t pay = bytes > 0 ? (size_t)bytes : 8;
+    size_t total = sizeof(GrLlBoxHdr) + pay;
+    GrLlBoxHdr *hdr = (GrLlBoxHdr *)gr_ll_malloc(total);
+    hdr->rc = 1;
+    hdr->payload_bytes = pay;
+    hdr->drop_fn = drop_fn;
+    hdr->magic = GR_MAGIC_BOX;
+    hdr->_pad = 0;
+    gr_rt_stat_live_allocs += 1;
+    void *payload = (void *)(hdr + 1);
+    memset(payload, 0, pay);
+    return payload;
 }
 
 void *gr_rt_box_alloc(int64_t bytes) {
-    if (bytes <= 0) bytes = 8;
-    return gr_ll_alloc((size_t)bytes);
+    return gr_rt_box_alloc_arc(bytes, NULL);
+}
+
+void *gr_rt_box_retain(void *payload_ptr) {
+    if (!payload_ptr) return NULL;
+    GrLlBoxHdr *hdr = ((GrLlBoxHdr *)payload_ptr) - 1;
+    if (hdr->magic != GR_MAGIC_BOX) {
+        gr_rt_panic("use-after-free detected in gr_rt_box_retain");
+    }
+    hdr->rc += 1;
+    return payload_ptr;
+}
+
+void gr_rt_box_release(void *payload_ptr) {
+    if (!payload_ptr) return;
+    GrLlBoxHdr *hdr = ((GrLlBoxHdr *)payload_ptr) - 1;
+    if (hdr->magic != GR_MAGIC_BOX) {
+        gr_rt_panic("double-free or use-after-free detected in gr_rt_box_release");
+    }
+    if (hdr->rc > 1) {
+        hdr->rc -= 1;
+        return;
+    }
+    GrLlElemFn drop_fn = hdr->drop_fn;
+    size_t total = sizeof(GrLlBoxHdr) + hdr->payload_bytes;
+    hdr->rc = 0;
+    hdr->magic = GR_MAGIC_FREED;
+    if (drop_fn) {
+        drop_fn(payload_ptr);
+    }
+    gr_rt_stat_live_allocs -= 1;
+    gr_rt_stat_total_frees += 1;
+    gr_ll_free_tracked(hdr, total);
 }
 
 /* ── UTF-8 Helpers ─────────────────────────────────────────────────────── */
@@ -138,22 +236,22 @@ void gr_rt_print_f64(double v) {
 }
 
 void gr_rt_print_bool(bool v) {
-    puts(v ? "true" : "false");
+    printf("%s\n", v ? "true" : "false");
 }
 
 void gr_rt_print_char(uint32_t cp) {
-    char out[4];
-    size_t n = gr_ll_utf8_encode_one(cp, out);
-    fwrite(out, 1, n, stdout);
+    char tmp[4];
+    size_t n = gr_ll_utf8_encode_one(cp, tmp);
+    fwrite(tmp, 1, n, stdout);
     fputc('\n', stdout);
 }
 
 void gr_rt_print_none(void) {
-    puts("None");
+    printf("None\n");
 }
 
 void gr_rt_print_void(void) {
-    /* intentional no-op */
+    printf("()\n");
 }
 
 uint64_t gr_rt_f64_to_u64_sat(double d, uint32_t width) {
@@ -181,12 +279,13 @@ int64_t gr_rt_f64_to_i64_sat(double d, uint32_t width) {
     return (int64_t)d;
 }
 
-/* ── Unboxed String (Immutable / Refcounted UTF-8) ─────────────────────── */
+/* ── Unboxed UTF-8 String (`GrLlStr`) ──────────────────────────────────── */
 
 typedef struct {
     uint64_t rc;
     size_t byte_len;
     size_t char_len;
+    uint32_t magic;
     bool is_ascii;
     char *data;
 } GrLlStr;
@@ -197,18 +296,27 @@ typedef struct {
     size_t len;
     size_t cap;
     uint8_t *data;
+    GrLlElemFn elem_retain;
+    GrLlElemFn elem_drop;
+    uint32_t magic;
+    uint32_t _pad;
 } GrLlList;
 
 GrLlList *gr_rt_list_new(int64_t elem_size, int64_t count, const void *init_buf);
+GrLlList *gr_rt_list_set_hooks(GrLlList *list, GrLlElemFn retain_fn, GrLlElemFn drop_fn);
 GrLlList *gr_rt_list_push(GrLlList *list, const void *elem_ptr);
+GrLlList *gr_rt_list_retain(GrLlList *list);
+void gr_rt_list_release(GrLlList *list);
 
 GrLlStr *gr_rt_str_from_len(const char *ptr, int64_t byte_len) {
     if (byte_len < 0) byte_len = 0;
     size_t blen = (size_t)byte_len;
-    GrLlStr *s = (GrLlStr *)gr_ll_alloc(sizeof(GrLlStr));
+    size_t total = sizeof(GrLlStr) + blen + 1;
+    GrLlStr *s = (GrLlStr *)gr_ll_malloc(total);
     s->rc = 1;
     s->byte_len = blen;
-    s->data = (char *)gr_ll_alloc(blen + 1);
+    s->magic = GR_MAGIC_STR;
+    s->data = (char *)(s + 1);
     if (blen > 0 && ptr) {
         memcpy(s->data, ptr, blen);
     }
@@ -232,12 +340,63 @@ GrLlStr *gr_rt_str_from_len(const char *ptr, int64_t byte_len) {
     }
     s->is_ascii = ascii;
     s->char_len = chars;
+    gr_rt_stat_live_allocs += 1;
     return s;
 }
 
 GrLlStr *gr_rt_str_new(const char *cstr) {
     if (!cstr) return gr_rt_str_from_len("", 0);
     return gr_rt_str_from_len(cstr, (int64_t)strlen(cstr));
+}
+
+GrLlStr *gr_rt_str_retain(GrLlStr *s) {
+    if (!s) return NULL;
+    if (s->magic != GR_MAGIC_STR) {
+        gr_rt_panic("use-after-free detected in gr_rt_str_retain");
+    }
+    s->rc += 1;
+    return s;
+}
+
+void gr_rt_str_release(GrLlStr *s) {
+    if (!s) return;
+    if (s->magic != GR_MAGIC_STR) {
+        gr_rt_panic("double-free or use-after-free detected in gr_rt_str_release");
+    }
+    if (s->rc > 1) {
+        s->rc -= 1;
+        return;
+    }
+    size_t total = sizeof(GrLlStr) + s->byte_len + 1;
+    s->rc = 0;
+    s->magic = GR_MAGIC_FREED;
+    gr_rt_stat_live_allocs -= 1;
+    gr_rt_stat_total_frees += 1;
+    gr_ll_free_tracked(s, total);
+}
+
+void gr_rt_str_elem_retain(void *slot) {
+    GrLlStr *s = NULL;
+    memcpy(&s, slot, sizeof(s));
+    if (s) gr_rt_str_retain(s);
+}
+
+void gr_rt_str_elem_drop(void *slot) {
+    GrLlStr *s = NULL;
+    memcpy(&s, slot, sizeof(s));
+    if (s) gr_rt_str_release(s);
+}
+
+void gr_rt_list_elem_retain(void *slot) {
+    GrLlList *l = NULL;
+    memcpy(&l, slot, sizeof(l));
+    if (l) gr_rt_list_retain(l);
+}
+
+void gr_rt_list_elem_drop(void *slot) {
+    GrLlList *l = NULL;
+    memcpy(&l, slot, sizeof(l));
+    if (l) gr_rt_list_release(l);
 }
 
 void gr_rt_print_str(const GrLlStr *s) {
@@ -248,19 +407,20 @@ void gr_rt_print_str(const GrLlStr *s) {
 }
 
 GrLlStr *gr_rt_str_concat(const GrLlStr *a, const GrLlStr *b) {
-    if (!a) a = gr_rt_str_from_len("", 0);
-    if (!b) b = gr_rt_str_from_len("", 0);
-    size_t al = a->byte_len;
-    size_t bl = b->byte_len;
-    GrLlStr *s = (GrLlStr *)gr_ll_alloc(sizeof(GrLlStr));
+    size_t al = a ? a->byte_len : 0;
+    size_t bl = b ? b->byte_len : 0;
+    size_t total = sizeof(GrLlStr) + al + bl + 1;
+    GrLlStr *s = (GrLlStr *)gr_ll_malloc(total);
     s->rc = 1;
     s->byte_len = al + bl;
-    s->char_len = a->char_len + b->char_len;
-    s->is_ascii = a->is_ascii && b->is_ascii;
-    s->data = (char *)gr_ll_alloc(s->byte_len + 1);
+    s->char_len = (a ? a->char_len : 0) + (b ? b->char_len : 0);
+    s->is_ascii = (a ? a->is_ascii : true) && (b ? b->is_ascii : true);
+    s->magic = GR_MAGIC_STR;
+    s->data = (char *)(s + 1);
     if (al > 0) memcpy(s->data, a->data, al);
     if (bl > 0) memcpy(s->data + al, b->data, bl);
     s->data[s->byte_len] = '\0';
+    gr_rt_stat_live_allocs += 1;
     return s;
 }
 
@@ -426,24 +586,31 @@ GrLlList *gr_rt_str_chars(const GrLlStr *s) {
 
 GrLlList *gr_rt_str_split(const GrLlStr *s, const GrLlStr *sep) {
     GrLlList *out = gr_rt_list_new((int64_t)sizeof(GrLlStr *), 0, NULL);
+    gr_rt_list_set_hooks(out, gr_rt_str_elem_retain, gr_rt_str_elem_drop);
     if (!s || !sep) return out;
     if (sep->byte_len == 0) {
-        return gr_rt_list_push(out, &s);
+        const GrLlStr *sp = s;
+        return gr_rt_list_push(out, &sp);
     }
     const char *cur = s->data;
     const char *found = NULL;
     while ((found = strstr(cur, sep->data)) != NULL) {
         GrLlStr *part = gr_rt_str_from_len(cur, (int64_t)(found - cur));
         out = gr_rt_list_push(out, &part);
+        gr_rt_str_release(part);
         cur = found + sep->byte_len;
     }
     GrLlStr *tail = gr_rt_str_new(cur);
-    return gr_rt_list_push(out, &tail);
+    out = gr_rt_list_push(out, &tail);
+    gr_rt_str_release(tail);
+    return out;
 }
 
 GrLlList *gr_rt_str_lines(const GrLlStr *s) {
     GrLlStr *nl = gr_rt_str_from_len("\n", 1);
-    return gr_rt_str_split(s, nl);
+    GrLlList *res = gr_rt_str_split(s, nl);
+    gr_rt_str_release(nl);
+    return res;
 }
 
 /* ── Primitive to_string & Char Predicates ─────────────────────────────── */
@@ -497,15 +664,25 @@ bool gr_rt_char_is_whitespace(uint32_t ch) {
 static GrLlList *gr_ll_list_clone(const GrLlList *src, size_t min_cap) {
     size_t cap = src->cap > min_cap ? src->cap : min_cap;
     if (cap < 4) cap = 4;
-    GrLlList *dst = (GrLlList *)gr_ll_alloc(sizeof(GrLlList));
+    GrLlList *dst = (GrLlList *)gr_ll_malloc(sizeof(GrLlList));
     dst->rc = 1;
     dst->elem_size = src->elem_size;
     dst->len = src->len;
     dst->cap = cap;
-    dst->data = (uint8_t *)gr_ll_alloc(cap * src->elem_size);
+    dst->elem_retain = src->elem_retain;
+    dst->elem_drop = src->elem_drop;
+    dst->magic = GR_MAGIC_LIST;
+    dst->_pad = 0;
+    dst->data = (uint8_t *)gr_ll_malloc(cap * src->elem_size);
     if (src->len > 0) {
         memcpy(dst->data, src->data, src->len * src->elem_size);
+        if (dst->elem_retain) {
+            for (size_t i = 0; i < dst->len; i++) {
+                dst->elem_retain(dst->data + i * dst->elem_size);
+            }
+        }
     }
+    gr_rt_stat_live_allocs += 1;
     return dst;
 }
 
@@ -513,25 +690,63 @@ GrLlList *gr_rt_list_new(int64_t elem_size, int64_t count, const void *init_buf)
     size_t esz = elem_size > 0 ? (size_t)elem_size : 1;
     size_t cnt = count > 0 ? (size_t)count : 0;
     size_t cap = cnt > 4 ? cnt : 4;
-    GrLlList *l = (GrLlList *)gr_ll_alloc(sizeof(GrLlList));
+    GrLlList *l = (GrLlList *)gr_ll_malloc(sizeof(GrLlList));
     l->rc = 1;
     l->elem_size = esz;
     l->len = cnt;
     l->cap = cap;
-    l->data = (uint8_t *)gr_ll_alloc(cap * esz);
+    l->elem_retain = NULL;
+    l->elem_drop = NULL;
+    l->magic = GR_MAGIC_LIST;
+    l->_pad = 0;
+    l->data = (uint8_t *)gr_ll_malloc(cap * esz);
     if (cnt > 0 && init_buf) {
         memcpy(l->data, init_buf, cnt * esz);
     }
+    gr_rt_stat_live_allocs += 1;
     return l;
 }
 
+GrLlList *gr_rt_list_set_hooks(GrLlList *list, GrLlElemFn retain_fn, GrLlElemFn drop_fn) {
+    if (list) {
+        if (list->magic != GR_MAGIC_LIST) {
+            gr_rt_panic("corrupted list in gr_rt_list_set_hooks");
+        }
+        list->elem_retain = retain_fn;
+        list->elem_drop = drop_fn;
+    }
+    return list;
+}
+
 GrLlList *gr_rt_list_retain(GrLlList *list) {
-    if (list) list->rc++;
+    if (!list) return NULL;
+    if (list->magic != GR_MAGIC_LIST) {
+        gr_rt_panic("use-after-free detected in gr_rt_list_retain");
+    }
+    list->rc += 1;
     return list;
 }
 
 void gr_rt_list_release(GrLlList *list) {
-    if (list && list->rc > 1) list->rc--;
+    if (!list) return;
+    if (list->magic != GR_MAGIC_LIST) {
+        gr_rt_panic("double-free or use-after-free detected in gr_rt_list_release");
+    }
+    if (list->rc > 1) {
+        list->rc -= 1;
+        return;
+    }
+    list->rc = 0;
+    list->magic = GR_MAGIC_FREED;
+    if (list->elem_drop && list->data) {
+        for (size_t i = 0; i < list->len; i++) {
+            list->elem_drop(list->data + i * list->elem_size);
+        }
+    }
+    gr_ll_free_tracked(list->data, list->cap * list->elem_size);
+    gr_rt_stat_live_allocs -= 1;
+    gr_rt_stat_total_frees += 1;
+    gr_ll_free_tracked(list, sizeof(GrLlList));
 }
 
 int64_t gr_rt_list_len(const GrLlList *list) {
@@ -559,23 +774,29 @@ const void *gr_rt_list_last_ptr(const GrLlList *list) {
 
 GrLlList *gr_rt_list_push(GrLlList *list, const void *elem_ptr) {
     if (!list) gr_rt_panic("gr_rt_list_push on null list");
+    if (list->magic != GR_MAGIC_LIST) {
+        gr_rt_panic("use-after-free detected in gr_rt_list_push");
+    }
     if (list->rc > 1) {
         size_t need = list->len + 1;
         size_t cap = list->cap;
         while (cap < need) cap *= 2;
         GrLlList *copy = gr_ll_list_clone(list, cap);
-        list->rc--;
+        list->rc -= 1;
         list = copy;
     } else if (list->len >= list->cap) {
-        size_t new_cap = list->cap == 0 ? 4 : list->cap * 2;
-        uint8_t *nd = (uint8_t *)gr_ll_alloc(new_cap * list->elem_size);
-        if (list->len > 0) {
-            memcpy(nd, list->data, list->len * list->elem_size);
-        }
-        list->data = nd;
+        size_t old_cap = list->cap;
+        size_t new_cap = old_cap == 0 ? 4 : old_cap * 2;
+        list->data = (uint8_t *)gr_ll_realloc_tracked(
+            list->data, old_cap * list->elem_size, new_cap * list->elem_size
+        );
         list->cap = new_cap;
     }
-    memcpy(list->data + (list->len * list->elem_size), elem_ptr, list->elem_size);
+    uint8_t *slot = list->data + (list->len * list->elem_size);
+    memcpy(slot, elem_ptr, list->elem_size);
+    if (list->elem_retain) {
+        list->elem_retain(slot);
+    }
     list->len += 1;
     return list;
 }
@@ -584,12 +805,34 @@ GrLlList *gr_rt_list_set(GrLlList *list, int64_t idx, const void *elem_ptr) {
     if (!list || idx < 0 || (size_t)idx >= list->len) {
         gr_rt_panic("List.set index out of bounds");
     }
+    if (list->magic != GR_MAGIC_LIST) {
+        gr_rt_panic("use-after-free detected in gr_rt_list_set");
+    }
     if (list->rc > 1) {
         GrLlList *copy = gr_ll_list_clone(list, list->cap);
-        list->rc--;
+        list->rc -= 1;
         list = copy;
     }
-    memcpy(list->data + ((size_t)idx * list->elem_size), elem_ptr, list->elem_size);
+    uint8_t *slot = list->data + ((size_t)idx * list->elem_size);
+    /* Retain incoming value BEFORE dropping overwritten slot (safe on aliasing). */
+    if (list->elem_retain) {
+        uint8_t tmp_stack[256];
+        void *tmp = list->elem_size <= sizeof(tmp_stack) ? (void *)tmp_stack : gr_ll_malloc(list->elem_size);
+        memcpy(tmp, elem_ptr, list->elem_size);
+        list->elem_retain(tmp);
+        if (list->elem_drop) {
+            list->elem_drop(slot);
+        }
+        memcpy(slot, tmp, list->elem_size);
+        if (tmp != (void *)tmp_stack) {
+            gr_ll_free_tracked(tmp, list->elem_size);
+        }
+    } else {
+        if (list->elem_drop) {
+            list->elem_drop(slot);
+        }
+        memcpy(slot, elem_ptr, list->elem_size);
+    }
     return list;
 }
 
@@ -605,6 +848,7 @@ typedef struct {
     size_t key_size;
     size_t val_size;
     int32_t key_kind;
+    uint32_t magic;
     size_t len;
     size_t entry_len;
     size_t entry_cap;
@@ -613,7 +857,26 @@ typedef struct {
     uint8_t *occupied;
     size_t bucket_cap;
     int64_t *buckets; /* +1 stored; 0 = empty, -1 = tombstone */
+    GrLlElemFn key_retain;
+    GrLlElemFn key_drop;
+    GrLlElemFn val_retain;
+    GrLlElemFn val_drop;
 } GrLlMap;
+
+GrLlMap *gr_rt_map_retain(GrLlMap *m);
+void gr_rt_map_release(GrLlMap *m);
+
+void gr_rt_map_elem_retain(void *slot) {
+    GrLlMap *m = NULL;
+    memcpy(&m, slot, sizeof(m));
+    if (m) gr_rt_map_retain(m);
+}
+
+void gr_rt_map_elem_drop(void *slot) {
+    GrLlMap *m = NULL;
+    memcpy(&m, slot, sizeof(m));
+    if (m) gr_rt_map_release(m);
+}
 
 static uint64_t gr_ll_hash_key(const GrLlMap *m, const void *key_ptr) {
     uint64_t h = 1469598103934665603ULL;
@@ -650,53 +913,98 @@ static bool gr_ll_key_eq(const GrLlMap *m, const void *a, const void *b) {
 
 static void gr_ll_map_rehash(GrLlMap *m, size_t new_bcap) {
     if (new_bcap < 8) new_bcap = 8;
-    int64_t *buckets = (int64_t *)gr_ll_calloc(new_bcap, sizeof(int64_t));
+    size_t old_bcap = m->bucket_cap;
+    int64_t *old_buckets = m->buckets;
+    int64_t *nb = (int64_t *)gr_ll_calloc_tracked(new_bcap, sizeof(int64_t));
     size_t mask = new_bcap - 1;
     for (size_t i = 0; i < m->entry_len; i++) {
         if (!m->occupied[i]) continue;
         size_t pos = (size_t)gr_ll_hash_key(m, m->keys + i * m->key_size) & mask;
-        while (buckets[pos] != 0) {
+        while (nb[pos] != 0) {
             pos = (pos + 1) & mask;
         }
-        buckets[pos] = (int64_t)(i + 1);
+        nb[pos] = (int64_t)(i + 1);
     }
-    m->buckets = buckets;
+    m->buckets = nb;
     m->bucket_cap = new_bcap;
+    if (old_buckets) {
+        gr_ll_free_tracked(old_buckets, old_bcap * sizeof(int64_t));
+    }
 }
 
 GrLlMap *gr_rt_map_new(int64_t key_size, int64_t val_size, int32_t key_kind) {
-    GrLlMap *m = (GrLlMap *)gr_ll_alloc(sizeof(GrLlMap));
+    size_t ks = key_size > 0 ? (size_t)key_size : 1;
+    size_t vs = val_size > 0 ? (size_t)val_size : 1;
+    GrLlMap *m = (GrLlMap *)gr_ll_malloc(sizeof(GrLlMap));
     m->rc = 1;
-    m->key_size = key_size > 0 ? (size_t)key_size : 1;
-    m->val_size = val_size > 0 ? (size_t)val_size : 1;
+    m->key_size = ks;
+    m->val_size = vs;
     m->key_kind = key_kind;
+    m->magic = GR_MAGIC_MAP;
     m->len = 0;
     m->entry_len = 0;
-    m->entry_cap = 0;
-    m->keys = NULL;
-    m->vals = NULL;
-    m->occupied = NULL;
-    m->bucket_cap = 8;
-    m->buckets = (int64_t *)gr_ll_calloc(m->bucket_cap, sizeof(int64_t));
+    m->entry_cap = 8;
+    m->keys = (uint8_t *)gr_ll_malloc(m->entry_cap * ks);
+    m->vals = (uint8_t *)gr_ll_malloc(m->entry_cap * vs);
+    m->occupied = (uint8_t *)gr_ll_calloc_tracked(m->entry_cap, 1);
+    m->bucket_cap = 16;
+    m->buckets = (int64_t *)gr_ll_calloc_tracked(m->bucket_cap, sizeof(int64_t));
+    m->key_retain = (key_kind == 1) ? gr_rt_str_elem_retain : NULL;
+    m->key_drop = (key_kind == 1) ? gr_rt_str_elem_drop : NULL;
+    m->val_retain = NULL;
+    m->val_drop = NULL;
+    gr_rt_stat_live_allocs += 1;
+    return m;
+}
+
+GrLlMap *gr_rt_map_set_hooks(
+    GrLlMap *m,
+    GrLlElemFn key_retain,
+    GrLlElemFn key_drop,
+    GrLlElemFn val_retain,
+    GrLlElemFn val_drop
+) {
+    if (m) {
+        if (m->magic != GR_MAGIC_MAP) {
+            gr_rt_panic("corrupted map in gr_rt_map_set_hooks");
+        }
+        if (key_retain || key_drop || m->key_kind != 1) {
+            m->key_retain = key_retain;
+            m->key_drop = key_drop;
+        }
+        m->val_retain = val_retain;
+        m->val_drop = val_drop;
+    }
     return m;
 }
 
 static GrLlMap *gr_ll_map_clone(const GrLlMap *src) {
     GrLlMap *dst = gr_rt_map_new((int64_t)src->key_size, (int64_t)src->val_size, src->key_kind);
+    dst->key_retain = src->key_retain;
+    dst->key_drop = src->key_drop;
+    dst->val_retain = src->val_retain;
+    dst->val_drop = src->val_drop;
     if (src->len == 0) return dst;
     size_t bcap = 8;
     while (bcap < src->len * 2) bcap *= 2;
     size_t ecap = src->len * 2;
     if (ecap < 8) ecap = 8;
-    dst->entry_cap = ecap;
-    dst->keys = (uint8_t *)gr_ll_alloc(ecap * dst->key_size);
-    dst->vals = (uint8_t *)gr_ll_alloc(ecap * dst->val_size);
-    dst->occupied = (uint8_t *)gr_ll_calloc(ecap, 1);
+    if (ecap > dst->entry_cap) {
+        dst->keys = (uint8_t *)gr_ll_realloc_tracked(dst->keys, dst->entry_cap * dst->key_size, ecap * dst->key_size);
+        dst->vals = (uint8_t *)gr_ll_realloc_tracked(dst->vals, dst->entry_cap * dst->val_size, ecap * dst->val_size);
+        gr_ll_free_tracked(dst->occupied, dst->entry_cap);
+        dst->occupied = (uint8_t *)gr_ll_calloc_tracked(ecap, 1);
+        dst->entry_cap = ecap;
+    }
     size_t idx = 0;
     for (size_t i = 0; i < src->entry_len; i++) {
         if (!src->occupied[i]) continue;
-        memcpy(dst->keys + idx * dst->key_size, src->keys + i * src->key_size, dst->key_size);
-        memcpy(dst->vals + idx * dst->val_size, src->vals + i * src->val_size, dst->val_size);
+        uint8_t *dk = dst->keys + idx * dst->key_size;
+        uint8_t *dv = dst->vals + idx * dst->val_size;
+        memcpy(dk, src->keys + i * src->key_size, dst->key_size);
+        memcpy(dv, src->vals + i * src->val_size, dst->val_size);
+        if (dst->key_retain) dst->key_retain(dk);
+        if (dst->val_retain) dst->val_retain(dv);
         dst->occupied[idx] = 1;
         idx++;
     }
@@ -725,12 +1033,39 @@ static int64_t gr_ll_map_find(const GrLlMap *m, const void *key_ptr) {
 }
 
 GrLlMap *gr_rt_map_retain(GrLlMap *m) {
-    if (m) m->rc++;
+    if (!m) return NULL;
+    if (m->magic != GR_MAGIC_MAP) {
+        gr_rt_panic("use-after-free detected in gr_rt_map_retain");
+    }
+    m->rc += 1;
     return m;
 }
 
 void gr_rt_map_release(GrLlMap *m) {
-    if (m && m->rc > 1) m->rc--;
+    if (!m) return;
+    if (m->magic != GR_MAGIC_MAP) {
+        gr_rt_panic("double-free or use-after-free detected in gr_rt_map_release");
+    }
+    if (m->rc > 1) {
+        m->rc -= 1;
+        return;
+    }
+    m->rc = 0;
+    m->magic = GR_MAGIC_FREED;
+    if (m->key_drop || m->val_drop) {
+        for (size_t i = 0; i < m->entry_len; i++) {
+            if (!m->occupied[i]) continue;
+            if (m->key_drop) m->key_drop(m->keys + i * m->key_size);
+            if (m->val_drop) m->val_drop(m->vals + i * m->val_size);
+        }
+    }
+    gr_ll_free_tracked(m->keys, m->entry_cap * m->key_size);
+    gr_ll_free_tracked(m->vals, m->entry_cap * m->val_size);
+    gr_ll_free_tracked(m->occupied, m->entry_cap);
+    gr_ll_free_tracked(m->buckets, m->bucket_cap * sizeof(int64_t));
+    gr_rt_stat_live_allocs -= 1;
+    gr_rt_stat_total_frees += 1;
+    gr_ll_free_tracked(m, sizeof(GrLlMap));
 }
 
 int64_t gr_rt_map_len(const GrLlMap *m) {
@@ -753,15 +1088,30 @@ const void *gr_rt_map_get_ptr(const GrLlMap *m, const void *key_ptr) {
 
 GrLlMap *gr_rt_map_set(GrLlMap *m, const void *key_ptr, const void *val_ptr) {
     if (!m) gr_rt_panic("gr_rt_map_set on null map");
+    if (m->magic != GR_MAGIC_MAP) {
+        gr_rt_panic("use-after-free detected in gr_rt_map_set");
+    }
     if (m->rc > 1) {
         GrLlMap *copy = gr_ll_map_clone(m);
-        m->rc--;
+        m->rc -= 1;
         m = copy;
     }
     int64_t existing = gr_ll_map_find(m, key_ptr);
     if (existing >= 0) {
         if (val_ptr) {
-            memcpy(m->vals + ((size_t)existing * m->val_size), val_ptr, m->val_size);
+            uint8_t *vslot = m->vals + ((size_t)existing * m->val_size);
+            if (m->val_retain) {
+                uint8_t tmp_stack[256];
+                void *tmp = m->val_size <= sizeof(tmp_stack) ? (void *)tmp_stack : gr_ll_malloc(m->val_size);
+                memcpy(tmp, val_ptr, m->val_size);
+                m->val_retain(tmp);
+                if (m->val_drop) m->val_drop(vslot);
+                memcpy(vslot, tmp, m->val_size);
+                if (tmp != (void *)tmp_stack) gr_ll_free_tracked(tmp, m->val_size);
+            } else {
+                if (m->val_drop) m->val_drop(vslot);
+                memcpy(vslot, val_ptr, m->val_size);
+            }
         }
         return m;
     }
@@ -769,26 +1119,24 @@ GrLlMap *gr_rt_map_set(GrLlMap *m, const void *key_ptr, const void *val_ptr) {
         gr_ll_map_rehash(m, m->bucket_cap * 2);
     }
     if (m->entry_len >= m->entry_cap) {
-        size_t new_cap = m->entry_cap == 0 ? 8 : m->entry_cap * 2;
-        uint8_t *nk = (uint8_t *)gr_ll_alloc(new_cap * m->key_size);
-        uint8_t *nv = (uint8_t *)gr_ll_alloc(new_cap * m->val_size);
-        uint8_t *no = (uint8_t *)gr_ll_calloc(new_cap, 1);
-        if (m->entry_len > 0) {
-            memcpy(nk, m->keys, m->entry_len * m->key_size);
-            memcpy(nv, m->vals, m->entry_len * m->val_size);
-            memcpy(no, m->occupied, m->entry_len);
-        }
-        m->keys = nk;
-        m->vals = nv;
-        m->occupied = no;
+        size_t old_cap = m->entry_cap;
+        size_t new_cap = old_cap == 0 ? 8 : old_cap * 2;
+        m->keys = (uint8_t *)gr_ll_realloc_tracked(m->keys, old_cap * m->key_size, new_cap * m->key_size);
+        m->vals = (uint8_t *)gr_ll_realloc_tracked(m->vals, old_cap * m->val_size, new_cap * m->val_size);
+        m->occupied = (uint8_t *)gr_ll_realloc_tracked(m->occupied, old_cap, new_cap);
+        memset(m->occupied + old_cap, 0, new_cap - old_cap);
         m->entry_cap = new_cap;
     }
     size_t eidx = m->entry_len;
-    memcpy(m->keys + eidx * m->key_size, key_ptr, m->key_size);
+    uint8_t *kslot = m->keys + eidx * m->key_size;
+    uint8_t *vslot = m->vals + eidx * m->val_size;
+    memcpy(kslot, key_ptr, m->key_size);
+    if (m->key_retain) m->key_retain(kslot);
     if (val_ptr) {
-        memcpy(m->vals + eidx * m->val_size, val_ptr, m->val_size);
+        memcpy(vslot, val_ptr, m->val_size);
+        if (m->val_retain) m->val_retain(vslot);
     } else {
-        memset(m->vals + eidx * m->val_size, 1, m->val_size);
+        memset(vslot, 1, m->val_size);
     }
     m->occupied[eidx] = 1;
     m->entry_len = eidx + 1;
@@ -805,11 +1153,14 @@ GrLlMap *gr_rt_map_set(GrLlMap *m, const void *key_ptr, const void *val_ptr) {
 
 GrLlMap *gr_rt_map_remove(GrLlMap *m, const void *key_ptr) {
     if (!m) return NULL;
+    if (m->magic != GR_MAGIC_MAP) {
+        gr_rt_panic("use-after-free detected in gr_rt_map_remove");
+    }
     int64_t existing = gr_ll_map_find(m, key_ptr);
     if (existing < 0) return m;
     if (m->rc > 1) {
         GrLlMap *copy = gr_ll_map_clone(m);
-        m->rc--;
+        m->rc -= 1;
         m = copy;
         existing = gr_ll_map_find(m, key_ptr);
         if (existing < 0) return m;
@@ -825,6 +1176,8 @@ GrLlMap *gr_rt_map_remove(GrLlMap *m, const void *key_ptr) {
         }
         pos = (pos + 1) & mask;
     }
+    if (m->key_drop) m->key_drop(m->keys + (size_t)existing * m->key_size);
+    if (m->val_drop) m->val_drop(m->vals + (size_t)existing * m->val_size);
     m->occupied[existing] = 0;
     m->len -= 1;
     return m;
@@ -833,6 +1186,7 @@ GrLlMap *gr_rt_map_remove(GrLlMap *m, const void *key_ptr) {
 GrLlList *gr_rt_map_keys(const GrLlMap *m) {
     if (!m) return gr_rt_list_new(1, 0, NULL);
     GrLlList *out = gr_rt_list_new((int64_t)m->key_size, 0, NULL);
+    gr_rt_list_set_hooks(out, m->key_retain, m->key_drop);
     for (size_t i = 0; i < m->entry_len; i++) {
         if (m->occupied[i]) {
             out = gr_rt_list_push(out, m->keys + i * m->key_size);
@@ -844,6 +1198,7 @@ GrLlList *gr_rt_map_keys(const GrLlMap *m) {
 GrLlList *gr_rt_map_values(const GrLlMap *m) {
     if (!m) return gr_rt_list_new(1, 0, NULL);
     GrLlList *out = gr_rt_list_new((int64_t)m->val_size, 0, NULL);
+    gr_rt_list_set_hooks(out, m->val_retain, m->val_drop);
     for (size_t i = 0; i < m->entry_len; i++) {
         if (m->occupied[i]) {
             out = gr_rt_list_push(out, m->vals + i * m->val_size);
@@ -865,6 +1220,8 @@ GrLlMap *gr_rt_set_union(GrLlMap *a, const GrLlMap *b) {
 
 GrLlMap *gr_rt_set_intersect(const GrLlMap *a, const GrLlMap *b) {
     GrLlMap *out = gr_rt_map_new((int64_t)a->key_size, (int64_t)a->val_size, a->key_kind);
+    out->key_retain = a->key_retain;
+    out->key_drop = a->key_drop;
     if (!a || !b) return out;
     for (size_t i = 0; i < a->entry_len; i++) {
         if (a->occupied[i] && gr_rt_map_has(b, a->keys + i * a->key_size)) {
@@ -876,6 +1233,8 @@ GrLlMap *gr_rt_set_intersect(const GrLlMap *a, const GrLlMap *b) {
 
 GrLlMap *gr_rt_set_diff(const GrLlMap *a, const GrLlMap *b) {
     GrLlMap *out = gr_rt_map_new((int64_t)a->key_size, (int64_t)a->val_size, a->key_kind);
+    out->key_retain = a->key_retain;
+    out->key_drop = a->key_drop;
     if (!a) return out;
     for (size_t i = 0; i < a->entry_len; i++) {
         if (a->occupied[i] && (!b || !gr_rt_map_has(b, a->keys + i * a->key_size))) {
@@ -885,7 +1244,7 @@ GrLlMap *gr_rt_set_diff(const GrLlMap *a, const GrLlMap *b) {
     return out;
 }
 
-/* ── Native Host File I/O (for Slice 3 Self-Hosting CLI) ───────────────── */
+/* ── Native Host File I/O & Self-Hosting Compiler CLI ──────────────────── */
 
 GrLlStr *gr_rt_read_file(const char *path) {
     FILE *fp = fopen(path, "rb");
@@ -942,12 +1301,15 @@ int gr_rt_run_compiler_cli(
     const char *mode = argv[1];
     const char *out_path = argv[2];
     GrLlList *sources = gr_rt_list_new((int64_t)sizeof(GrLlStr *), 0, NULL);
+    gr_rt_list_set_hooks(sources, gr_rt_str_elem_retain, gr_rt_str_elem_drop);
     for (int i = 3; i < argc; i++) {
         GrLlStr *src = gr_rt_read_file(argv[i]);
         sources = gr_rt_list_push(sources, &src);
+        gr_rt_str_release(src);
     }
     if (strcmp(mode, "emit-llvm") == 0 || strncmp(mode, "emit-llvm-run:", 14) == 0) {
         if (!emit_llvm_cb) {
+            gr_rt_list_release(sources);
             fprintf(stderr, "emit-llvm callback unavailable\n");
             return 1;
         }
@@ -968,17 +1330,24 @@ int gr_rt_run_compiler_cli(
         int64_t errs = 0;
         emit_llvm_cb(sources, main_mode, &ir, &errs);
         if (errs > 0) {
+            if (ir) gr_rt_str_release(ir);
             fprintf(stderr, "llvm compile failed with %lld error(s)\n", (long long)errs);
             return 1;
         }
-        if (!gr_rt_write_file(out_path, ir)) {
+        bool ok = gr_rt_write_file(out_path, ir);
+        if (ir) gr_rt_str_release(ir);
+        if (!ok) {
             fprintf(stderr, "failed to write %s\n", out_path);
             return 1;
+        }
+        if (getenv("GRAPHEME_MEM_STATS")) {
+            gr_rt_print_mem_stats();
         }
         return 0;
     }
     if (strcmp(mode, "emit-mir") == 0) {
         if (!emit_mir_cb) {
+            gr_rt_list_release(sources);
             fprintf(stderr, "emit-mir callback unavailable\n");
             return 1;
         }
@@ -986,16 +1355,22 @@ int gr_rt_run_compiler_cli(
         int64_t errs = 0;
         emit_mir_cb(sources, &mir_json, &errs);
         if (errs > 0) {
+            if (mir_json) gr_rt_str_release(mir_json);
             fprintf(stderr, "mir compile failed with %lld error(s)\n", (long long)errs);
             return 1;
         }
-        if (!gr_rt_write_file(out_path, mir_json)) {
+        bool ok = gr_rt_write_file(out_path, mir_json);
+        if (mir_json) gr_rt_str_release(mir_json);
+        if (!ok) {
             fprintf(stderr, "failed to write %s\n", out_path);
             return 1;
         }
+        if (getenv("GRAPHEME_MEM_STATS")) {
+            gr_rt_print_mem_stats();
+        }
         return 0;
     }
+    gr_rt_list_release(sources);
     fprintf(stderr, "unknown compiler_cli mode: %s\n", mode);
     return 1;
 }
-
