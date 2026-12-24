@@ -365,6 +365,9 @@ pub struct StoreSession {
     export_ir: bool,
     /// Host fuel copied into each evaluation. Unset does not count or time.
     fuel: FuelBudget,
+    /// In-memory relational databases for this session (RFC-0018). Tasks that
+    /// call `query`/`mutation on Database` read and write these tables.
+    data: crate::data::DataSession,
 }
 
 /// Inputs of the last successful app snapshot. Compared, not reused: the tree
@@ -459,6 +462,7 @@ impl StoreSession {
         if let Some(unknown) = consts.keys().find(|k| !stores.contains_key(*k)) {
             return Err(session_error(format!("no state named '{unknown}'")));
         }
+        let data = crate::data::DataSession::in_memory(&artifact.payload.mir.databases);
         Ok(Self {
             artifact: RefCell::new(artifact),
             stores: RefCell::new(stores),
@@ -475,6 +479,7 @@ impl StoreSession {
             program_strings: RefCell::new(Arc::new(program)),
             export_ir: true,
             fuel: FuelBudget::unset(),
+            data,
         })
     }
 
@@ -500,7 +505,24 @@ impl StoreSession {
         if options.fuel.is_unset() {
             options.fuel = self.fuel;
         }
+        if options.data_session.is_none() {
+            options.data_session = Some(self.data.clone());
+        }
         options
+    }
+
+    /// Seed tables on a declared database. Used by tests and headless sessions.
+    pub fn seed_database(
+        &self,
+        database: &str,
+        tables: &Map<String, JsonValue>,
+    ) -> Result<(), RuntimeError> {
+        self.data.seed_tables(database, tables)
+    }
+
+    /// The relational data session owned by this store session.
+    pub fn data_session(&self) -> &crate::data::DataSession {
+        &self.data
     }
 
     /// When `export` is false, [`Self::render`] and [`Self::app_snapshot`] skip
@@ -545,6 +567,7 @@ impl StoreSession {
             &artifact.payload.mir.views,
             &artifact.payload.mir.stores,
         ));
+        self.data.ensure_schemas(&artifact.payload.mir.databases);
         *self.artifact.borrow_mut() = artifact;
         Ok(ReloadOutcome {
             revisions,
@@ -940,6 +963,88 @@ impl StoreSession {
         }
         let (state, _) = self.run(query, &store, args, options, host)?;
         Ok(state.current)
+    }
+
+    /// Runs a relational `query ... on Database` against this session's tables.
+    pub fn query_data(
+        &self,
+        query: &str,
+        args: Option<JsonValue>,
+        mut options: RuntimeOptions,
+        host: &mut dyn CapabilityHost,
+    ) -> Result<JsonValue, RuntimeError> {
+        options = self.with_session_fuel(options);
+        self.ensure_not_notifying()?;
+        self.bound_database(query, MirFunctionKind::Query)?;
+        let mut artifact = self.artifact.borrow().clone();
+        artifact.entrypoint = query.to_string();
+        options.entrypoint_args = args;
+        let (state, result) = RuntimeEngine::new(options).execute_artifact(&artifact, host)?;
+        if !matches!(result.outcome, ExecutionOutcome::Succeeded) {
+            return Err(session_error(format!(
+                "'{query}' failed: {}",
+                result.message.unwrap_or_default()
+            )));
+        }
+        Ok(state.current)
+    }
+
+    /// Runs a relational `mutation ... on Database` against this session's tables.
+    pub fn invoke_data(
+        &self,
+        mutation: &str,
+        args: Option<JsonValue>,
+        mut options: RuntimeOptions,
+        host: &mut dyn CapabilityHost,
+    ) -> Result<JsonValue, RuntimeError> {
+        options = self.with_session_fuel(options);
+        self.ensure_not_notifying()?;
+        self.bound_database(mutation, MirFunctionKind::Mutation)?;
+        let mut artifact = self.artifact.borrow().clone();
+        artifact.entrypoint = mutation.to_string();
+        options.entrypoint_args = args;
+        let (state, result) = RuntimeEngine::new(options).execute_artifact(&artifact, host)?;
+        if !matches!(result.outcome, ExecutionOutcome::Succeeded) {
+            return Err(session_error(format!(
+                "'{mutation}' failed: {}",
+                result.message.unwrap_or_default()
+            )));
+        }
+        Ok(state.current)
+    }
+
+    fn bound_database(
+        &self,
+        name: &str,
+        expected: MirFunctionKind,
+    ) -> Result<String, RuntimeError> {
+        let artifact = self.artifact.borrow();
+        let function = artifact
+            .payload
+            .mir
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .ok_or_else(|| session_error(format!("'{name}' is not declared")))?;
+        let kind_ok = match expected {
+            MirFunctionKind::Query => matches!(function.kind, MirFunctionKind::Query),
+            MirFunctionKind::Mutation => matches!(function.kind, MirFunctionKind::Mutation),
+            _ => false,
+        };
+        if !kind_ok {
+            return Err(session_error(format!(
+                "'{name}' is not a {}",
+                match expected {
+                    MirFunctionKind::Query => "query",
+                    MirFunctionKind::Mutation => "mutation",
+                    _ => "data operation",
+                }
+            )));
+        }
+        function
+            .database
+            .clone()
+            .ok_or_else(|| session_error(format!("'{name}' is not declared on a database")))
     }
 
     /// Evaluates `view` against its store's latest revision and returns the

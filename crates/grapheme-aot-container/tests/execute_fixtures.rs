@@ -1,14 +1,11 @@
 use grapheme_aot_container::{
-    execute, execute_to_json, parse_stdin_request, ExecuteRequest, HostFulfillment,
+    ExecuteRequest, HostFulfillment, execute, execute_to_json, parse_stdin_request,
 };
 use grapheme_artifact::MirProgram;
 use serde_json::json;
 
 fn load_mir(name: &str) -> MirProgram {
-    let path = format!(
-        "{}/tests/fixtures/{name}",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
     let raw = std::fs::read_to_string(path).expect("read fixture");
     serde_json::from_str(&raw).expect("parse mir fixture")
 }
@@ -76,8 +73,15 @@ fn host_fulfillment_resumes_past_capability_boundary() {
     };
 
     let result = execute(&request).expect("execute");
-    assert!(result.ok, "expected ok after fulfillment, error={:?}", result.error);
-    assert_eq!(result.current.get("status").and_then(|v| v.as_u64()), Some(200));
+    assert!(
+        result.ok,
+        "expected ok after fulfillment, error={:?}",
+        result.error
+    );
+    assert_eq!(
+        result.current.get("status").and_then(|v| v.as_u64()),
+        Some(200)
+    );
     assert!(result.host_calls.is_empty());
 }
 
@@ -97,6 +101,23 @@ fn parse_wasix_envelope_extracts_execute_request() {
     let request = parse_stdin_request(&raw).expect("parse wasix envelope");
     let out = execute_to_json(&request);
     assert_eq!(out.get("ok").and_then(|v| v.as_bool()), Some(true));
+}
+
+#[test]
+fn walks_relational_insert_then_query() {
+    let mir = load_mir("data-plan.mir.json");
+    let request = ExecuteRequest {
+        entrypoint: Some("Main".to_string()),
+        mir,
+        initial_current: Some(json!({})),
+        args: Some(json!({ "id": "p1", "name": "Ada" })),
+        allowed_imports: None,
+        host_fulfillments: Vec::new(),
+    };
+
+    let result = execute(&request).expect("execute");
+    assert!(result.ok, "expected ok, error={:?}", result.error);
+    assert_eq!(result.current, json!([{ "id": "p1", "name": "Ada" }]));
 }
 
 #[test]
