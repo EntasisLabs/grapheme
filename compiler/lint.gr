@@ -1454,6 +1454,150 @@ query CollectMethodListPushes(stmts: [Stmt], list_fields: Set<String>) -> Set<St
     return pushed
 }
 
+// A `recv.field = recv.field.set(key, ..)` write; `group` is `recv|key`.
+struct MapFieldSet {
+    group: String
+    field: String
+}
+
+query ExtractMapFieldSet(stmt: Stmt) -> MapFieldSet? {
+    match stmt {
+        Stmt::Assign { target, fields, op, value, span: _ } => {
+            match op {
+                "=" => {},
+                _ => { return None }
+            }
+            if fields.is_empty() {
+                return None
+            }
+            let last_idx = fields.len() - 1
+            let mut recv = target
+            let mut field = ""
+            for f, i in fields {
+                if i == last_idx {
+                    field = f
+                } else {
+                    recv = recv + "." + f
+                }
+            }
+            match value {
+                Expr::MethodCall { receiver, method, args } => {
+                    match method {
+                        "set" => {},
+                        _ => { return None }
+                    }
+                    let rk = ExprSubjectKey(expr: receiver) ?? ""
+                    if rk != recv + "." + field {
+                        return None
+                    }
+                    let a0 = args.get(0)
+                    if a0 is None {
+                        return None
+                    }
+                    let key = ExprSubjectKey(expr: a0.value)
+                    if key is None {
+                        return None
+                    }
+                    return MapFieldSet { group: recv + "|" + key, field: field }
+                },
+                _ => { return None }
+            }
+        },
+        _ => { return None }
+    }
+}
+
+// Collects, for every block, the sets of Map fields written with the same receiver
+// and the same key among sibling statements (i.e. updated in lockstep).
+query CollectLockstepMapGroups(stmts: [Stmt], acc: [Set<String>]) -> [Set<String>] {
+    let mut out = acc
+    let mut by_group: Map<String, Set<String>> = Map {}
+    for st in stmts {
+        let site = ExtractMapFieldSet(stmt: st)
+        if site is None {
+            // not a keyed map write
+        } else {
+            let empty: Set<String> = Set []
+            let seen = by_group.get(site.group) ?? empty
+            by_group = by_group.set(site.group, seen.insert(site.field))
+        }
+        out = CollectNestedLockstepMapGroups(stmt: st, acc: out)
+    }
+    for (_group, written) in by_group {
+        if written.len() >= 2 {
+            out = out.push(written)
+        }
+    }
+    return out
+}
+
+query CollectNestedLockstepMapGroups(stmt: Stmt, acc: [Set<String>]) -> [Set<String>] {
+    match stmt {
+        Stmt::If { cond: _, then_body, else_body, has_else: _, span: _ } => {
+            let after_then = CollectLockstepMapGroups(stmts: then_body, acc: acc)
+            return CollectLockstepMapGroups(stmts: else_body, acc: after_then)
+        },
+        Stmt::While { cond: _, max: _, body, span: _ } => { return CollectLockstepMapGroups(stmts: body, acc: acc) },
+        Stmt::Loop { max: _, body, span: _ } => { return CollectLockstepMapGroups(stmts: body, acc: acc) },
+        Stmt::For { binding: _, iterable: _, body, span: _ } => { return CollectLockstepMapGroups(stmts: body, acc: acc) },
+        Stmt::Match { scrutinee: _, arms, span: _ } => {
+            let mut out = acc
+            for arm in arms {
+                out = CollectLockstepMapGroups(stmts: arm.block, acc: out)
+            }
+            return out
+        },
+        _ => { return acc }
+    }
+}
+
+// Fields of `candidates` that some lockstep group writes together with another candidate.
+query LockstepFieldsWithin(candidates: Set<String>, groups: [Set<String>]) -> Set<String> {
+    let mut hit: Set<String> = Set []
+    for g in groups {
+        let mut shared = 0
+        for f in g.to_list() {
+            if candidates.has(f) {
+                shared = shared + 1
+            }
+        }
+        if shared >= 2 {
+            for f in g.to_list() {
+                if candidates.has(f) {
+                    hit = hit.insert(f)
+                }
+            }
+        }
+    }
+    return hit
+}
+
+query CollectProgramLockstepMapGroups(program: Program) -> [Set<String>] {
+    let mut groups: [Set<String>] = []
+    for decl in program.decls {
+        match decl {
+            TopDecl::FnDecl(fd) => { groups = CollectLockstepMapGroups(stmts: fd.body, acc: groups) },
+            TopDecl::OnBlockDecl(ob) => {
+                for m in ob.methods {
+                    groups = CollectLockstepMapGroups(stmts: m.body, acc: groups)
+                }
+            },
+            TopDecl::SignDecl(sg) => {
+                for m in sg.methods {
+                    groups = CollectLockstepMapGroups(stmts: m.body, acc: groups)
+                }
+            },
+            TopDecl::ContractDecl(cd) => {
+                for m in cd.methods {
+                    groups = CollectLockstepMapGroups(stmts: m.body, acc: groups)
+                }
+            },
+            _ => {}
+        }
+    }
+    return groups
+}
+
 // ── Optional Coalescing Pattern Helpers ───────────────────────
 
 query IsReturnOfSameExpr(stmt: Stmt, target: Expr) -> Bool {
@@ -1564,12 +1708,13 @@ on FileLinter {
     query LintProgram(program: Program) on mut Self {
         let mut struct_defs: Map<String, StructDef> = Map {}
         let mut on_methods: Map<String, [FnDef]> = Map {}
+        let lockstep_groups = CollectProgramLockstepMapGroups(program: program)
 
         for decl in program.decls {
             match decl {
                 TopDecl::StructDecl(sd) => {
                     struct_defs = struct_defs.set(sd.name, sd)
-                    self.CheckStructParallelMaps(sd: sd)
+                    self.CheckStructParallelMaps(sd: sd, lockstep_groups: lockstep_groups)
                 },
                 TopDecl::FnDecl(fd) => {
                     self.LintFnDef(fd: fd)
@@ -1617,30 +1762,32 @@ on FileLinter {
 
     // ── Rule 7: Parallel State Collections & Rule 9: Flat Phase Reset ─
 
-    query CheckStructParallelMaps(sd: StructDef) on mut Self {
-        let mut by_key: Map<String, [String]> = Map {}
+    query CheckStructParallelMaps(sd: StructDef, lockstep_groups: [Set<String>]) on mut Self {
+        let mut by_key: Map<String, Set<String>> = Map {}
         for f in sd.fields {
             match f.ty {
                 TypeExpr::Map { key, val: _ } => {
                     let kstr = TypeExprKey(ty: key)
-                    let empty_names: [String] = []
-                    let mut names: [String] = by_key.get(kstr) ?? empty_names
-                    names = names.push(f.name)
-                    by_key = by_key.set(kstr, names)
+                    let empty_names: Set<String> = Set []
+                    let names = by_key.get(kstr) ?? empty_names
+                    by_key = by_key.set(kstr, names.insert(f.name))
                 },
                 _ => {}
             }
         }
         for (kstr, names) in by_key {
-            if names.len() >= 3 {
-                let joined = JoinSep(items: names, sep: ", ")
-                self.Emit(
-                    rule: LintRule::ParallelStateCollections,
-                    message: "struct '" + sd.name + "' stores " + names.len().to_string()
-                        + " parallel Map<" + kstr + ", _> fields (" + joined + ")",
-                    suggestion: "combine into a single Map<" + kstr + ", EntryStruct> so state stays atomic",
-                    span: sd.span
-                )
+            if names.len() >= 2 {
+                let lockstep = LockstepFieldsWithin(candidates: names, groups: lockstep_groups)
+                if lockstep.len() >= 2 {
+                    let joined = JoinSep(items: lockstep.to_list(), sep: ", ")
+                    self.Emit(
+                        rule: LintRule::ParallelStateCollections,
+                        message: "struct '" + sd.name + "' updates " + lockstep.len().to_string()
+                            + " parallel Map<" + kstr + ", _> fields (" + joined + ") in lockstep",
+                        suggestion: "combine into a single Map<" + kstr + ", EntryStruct> so state stays atomic",
+                        span: sd.span
+                    )
+                }
             }
         }
     }

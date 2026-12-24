@@ -26,12 +26,22 @@ struct CodegenOutput {
     ownership_errors: [Diagnostic]
 }
 
+// One lexical scope of the function being emitted: the types bound in it and the
+// names already declared as C locals in it.
+struct ScopeFrame {
+    var_types: Map<String, Ty>
+    declared: Set<String>
+}
+
+query EmptyScopeFrame() -> ScopeFrame {
+    return ScopeFrame { var_types: Map {}, declared: Set [] }
+}
+
 struct Codegen {
     symbols: ProgramSymbols
     chunks: [String]
     next_tmp: Int
-    var_types: [Map<String, Ty>]
-    declared_scopes: [Set<String>]
+    scopes: [ScopeFrame]
     ptr_vars: Set<String>
     self_ty: Ty?
     current_return_ty: Ty
@@ -311,23 +321,15 @@ query EscapeCStringFromRaw(raw: String) -> String {
                 }
                 i += 2
             }
-        } else if ch == '"' {
-            out = out + "\\\""
-            i += 1
-        } else if ch == '?' {
-            out = out + "\\?"
-            i += 1
-        } else if ch == '\n' {
-            out = out + "\\n"
-            i += 1
-        } else if ch == '\r' {
-            out = out + "\\r"
-            i += 1
-        } else if ch == '\t' {
-            out = out + "\\t"
-            i += 1
         } else {
-            out = out + ch.to_string()
+            match ch {
+                '"' => { out = out + "\\\"" },
+                '?' => { out = out + "\\?" },
+                '\n' => { out = out + "\\n" },
+                '\r' => { out = out + "\\r" },
+                '\t' => { out = out + "\\t" },
+                _ => { out = out + ch.to_string() }
+            }
             i += 1
         }
     }
@@ -436,8 +438,7 @@ on Codegen {
             symbols: symbols,
             chunks: [],
             next_tmp: 0,
-            var_types: [],
-            declared_scopes: [],
+            scopes: [],
             ptr_vars: Set [],
             self_ty: None,
             current_return_ty: Ty::Void
@@ -459,69 +460,64 @@ on Codegen {
     }
 
     query PushScope() on mut Self {
-        let empty_t: Map<String, Ty> = Map {}
-        let empty_d: Set<String> = Set []
-        self.var_types = self.var_types.push(empty_t)
-        self.declared_scopes = self.declared_scopes.push(empty_d)
+        self.scopes = self.scopes.push(EmptyScopeFrame())
     }
 
     query PopScope() on mut Self {
-        if self.var_types.len() == 0 {
+        if self.scopes.len() == 0 {
             return
         }
-        let limit = self.var_types.len() - 1
-        let mut next_t: [Map<String, Ty>] = []
-        let mut next_d: [Set<String>] = []
-        let mut i = 0
-        @max(limit + 1)
-        while i < limit {
-            let mt = self.var_types.get(i) ?? Map<String, Ty> {}
-            let md = self.declared_scopes.get(i) ?? Set<String> []
-            next_t = next_t.push(mt)
-            next_d = next_d.push(md)
-            i += 1
+        let limit = self.scopes.len() - 1
+        let mut next: [ScopeFrame] = []
+        for i in 0..limit {
+            next = next.push(self.scopes.get(i) ?? EmptyScopeFrame())
         }
-        self.var_types = next_t
-        self.declared_scopes = next_d
+        self.scopes = next
     }
 
     query SetVarType(name: String, ty: Ty) on mut Self {
-        if name == "_" || self.var_types.len() == 0 {
+        if name == "_" || self.scopes.len() == 0 {
             return
         }
-        let idx = self.var_types.len() - 1
-        let top = self.var_types.get(idx) ?? Map<String, Ty> {}
-        self.var_types = self.var_types.set(idx, top.set(name, ty))
+        let idx = self.scopes.len() - 1
+        let top = self.scopes.get(idx) ?? EmptyScopeFrame()
+        self.scopes = self.scopes.set(idx, ScopeFrame {
+            var_types: top.var_types.set(name, ty),
+            declared: top.declared
+        })
     }
 
     query IsDeclaredInCurrentScope(name: String) on ref Self -> Bool {
-        if self.declared_scopes.len() == 0 {
+        if self.scopes.len() == 0 {
             return false
         }
-        let idx = self.declared_scopes.len() - 1
-        let top = self.declared_scopes.get(idx) ?? Set<String> []
-        return top.has(name)
+        let idx = self.scopes.len() - 1
+        let top = self.scopes.get(idx) ?? EmptyScopeFrame()
+        return top.declared.has(name)
     }
 
     query MarkDeclared(name: String) on mut Self {
-        if name == "_" || self.declared_scopes.len() == 0 {
+        if name == "_" || self.scopes.len() == 0 {
             return
         }
-        let idx = self.declared_scopes.len() - 1
-        let top = self.declared_scopes.get(idx) ?? Set<String> []
-        self.declared_scopes = self.declared_scopes.set(idx, top.insert(name))
+        let idx = self.scopes.len() - 1
+        let top = self.scopes.get(idx) ?? EmptyScopeFrame()
+        self.scopes = self.scopes.set(idx, ScopeFrame {
+            var_types: top.var_types,
+            declared: top.declared.insert(name)
+        })
     }
 
     query LookupVarType(name: String) on ref Self -> Ty? {
-        let mut i = self.var_types.len() - 1
-        let bound = self.var_types.len() + 1
+        let mut i = self.scopes.len() - 1
+        let bound = self.scopes.len() + 1
         @max(bound)
         while i >= 0 {
-            let sc = self.var_types.get(i)
+            let sc = self.scopes.get(i)
             if sc is None {
                 break
             }
-            let found = sc.get(name)
+            let found = sc.var_types.get(name)
             if found is None {
                 i -= 1
             } else {
@@ -566,14 +562,7 @@ on Codegen {
             Expr::NoneLit => { return Ty::NoneTy },
             Expr::Ident(name) => {
                 let vopt = self.LookupVarType(name: name)
-                if vopt is None {
-                    let copt = self.symbols.consts.get(name)
-                    if copt is None {
-                        return Ty::Unknown
-                    }
-                    return copt
-                }
-                return vopt
+                return vopt ?? (self.symbols.consts.get(name) ?? Ty::Unknown)
             },
             Expr::Move(inner) => {
                 return self.InferExprType(expr: inner)
@@ -606,38 +595,43 @@ on Codegen {
                 }
             },
             Expr::Unary { op, expr: inner } => {
-                if op == "!" {
-                    return Ty::Bool
+                match op {
+                    "!" => { return Ty::Bool },
+                    _ => { return self.InferExprType(expr: inner) }
                 }
-                return self.InferExprType(expr: inner)
             },
             Expr::Cast { expr: _, ty } => {
                 return LowerTypeExpr(te: ty)
             },
             Expr::Binary { op, left, right } => {
-                if op == "??" {
-                    let lt = StripRef(ty: self.InferExprType(expr: left))
-                    match lt {
-                        Ty::Optional(inner) => { return inner },
-                        _ => { return self.InferExprType(expr: right) }
-                    }
-                }
-                if op == "&&" || op == "||" || op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
-                    return Ty::Bool
-                }
-                let lt = self.InferExprType(expr: left)
-                if op != "<<" && op != ">>" {
-                    let ltag = TySizedCoerceTag(ty: lt)
-                    if ltag is None {
-                        let rt = self.InferExprType(expr: right)
-                        let rtag = TySizedCoerceTag(ty: rt)
-                        if rtag is None {
-                            return lt
+                match op {
+                    "??" => {
+                        let lt = StripRef(ty: self.InferExprType(expr: left))
+                        match lt {
+                            Ty::Optional(inner) => { return inner },
+                            _ => { return self.InferExprType(expr: right) }
                         }
-                        return rt
+                    },
+                    "&&" | "||" | "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                        return Ty::Bool
+                    },
+                    "<<" | ">>" => {
+                        return self.InferExprType(expr: left)
+                    },
+                    _ => {
+                        let lt = self.InferExprType(expr: left)
+                        let ltag = TySizedCoerceTag(ty: lt)
+                        if ltag is None {
+                            let rt = self.InferExprType(expr: right)
+                            let rtag = TySizedCoerceTag(ty: rt)
+                            if rtag is None {
+                                return lt
+                            }
+                            return rt
+                        }
+                        return lt
                     }
                 }
-                return lt
             },
             Expr::Call { callee, type_args, args } => {
                 let msig = self.symbols.methods.get(callee)
@@ -869,8 +863,7 @@ on Codegen {
     }
 
     query EmitConstDef(c: ConstDef) on mut Self {
-        self.var_types = []
-        self.declared_scopes = []
+        self.scopes = []
         self.ptr_vars = Set []
         self.self_ty = None
         self.PushScope()
@@ -884,8 +877,7 @@ on Codegen {
 
     query EmitFnDef(c_name: String, f: FnDef, owner_ty: Ty?) on mut Self {
         let sig = LowerFnSig(f: f, owner_ty: owner_ty)
-        self.var_types = []
-        self.declared_scopes = []
+        self.scopes = []
         self.ptr_vars = Set []
         self.self_ty = owner_ty
         self.current_return_ty = sig.return_ty
@@ -898,11 +890,7 @@ on Codegen {
             let mut st = Ty::Any
             let rto = sig.receiver_ty
             if rto is None {
-                if owner_ty is None {
-                    st = Ty::Any
-                } else {
-                    st = owner_ty
-                }
+                st = owner_ty ?? Ty::Any
             } else {
                 st = StripRef(ty: rto)
             }
@@ -983,11 +971,7 @@ on Codegen {
                 let rhs = self.EmitExpr(expr: value)
                 let tmp = self.FreshTmp()
                 self.EmitLine(s: "    GrVal " + tmp + " = " + rhs + ";")
-                let mut i = 0
-                let n = names.len()
-                @max(n + 1)
-                while i < n {
-                    let bname = names.get(i) ?? "_"
+                for bname, i in names {
                     if bname != "_" {
                         let mut et = Ty::Unknown
                         match rhs_ty {
@@ -1002,7 +986,6 @@ on Codegen {
                             self.EmitLine(s: "    GrVal v_" + bname + " = gr_tuple_get(" + tmp + ", " + i.to_string() + "); (void)v_" + bname + ";")
                         }
                     }
-                    i += 1
                 }
             },
             Stmt::Assign { target, fields, op, value, span } => {
@@ -1203,65 +1186,84 @@ on Codegen {
         self.EmitLine(s: "    *" + base_ptr + " = " + new_val + ";")
     }
 
+    query EmitExprsToTmps(exprs: [Expr]) on mut Self -> [String] {
+        let mut out: [String] = []
+        for e in exprs {
+            let ev = self.EmitExpr(expr: e)
+            let t = self.FreshTmp()
+            self.EmitLine(s: "    GrVal " + t + " = " + ev + ";")
+            out = out.push(t)
+        }
+        return out
+    }
+
+    query EmitNamedArgsToTmps(call_args: [NamedArg]) on mut Self -> [String] {
+        let mut out: [String] = []
+        for a in call_args {
+            let av = self.EmitExpr(expr: a.value)
+            let at = self.FreshTmp()
+            self.EmitLine(s: "    GrVal " + at + " = " + av + ";")
+            out = out.push(at)
+        }
+        return out
+    }
+
     query EmitUniqueSelfMutExpr(target: String, field: String?, value: Expr) on mut Self -> String {
         // Detects `x = x.push(a)` / `x = x.set(k, v)` / `x = x.insert(a)` / `x = x.remove(k)`
         // and `self.f = self.f.push(a)` so we take unique ownership (`rc == 1`) without extra retain!
         match value {
             Expr::MethodCall { receiver, method, args } => {
-                if method == "push" || method == "set" || method == "insert" || method == "remove" {
-                    let mut matches_target = false
-                    if field is None {
-                        match receiver {
-                            Expr::Ident(rn) => {
-                                if rn == target {
-                                    matches_target = true
-                                }
-                            },
-                            _ => {}
-                        }
-                    } else {
-                        match receiver {
-                            Expr::Field { base, field: rf } => {
-                                match base {
-                                    Expr::Ident(rn) => {
-                                        if rn == target && rf == field {
-                                            matches_target = true
-                                        }
-                                    },
-                                    _ => {}
-                                }
-                            },
-                            _ => {}
-                        }
-                    }
-                    if matches_target {
-                        let mut eval_args: [String] = []
-                        for a in args {
-                            let av = self.EmitExpr(expr: a.value)
-                            let at = self.FreshTmp()
-                            self.EmitLine(s: "    GrVal " + at + " = " + av + ";")
-                            eval_args = eval_args.push(at)
-                        }
-                        let recv_tmp = self.FreshTmp()
+                match method {
+                    "push" | "set" | "insert" | "remove" => {
+                        let mut matches_target = false
                         if field is None {
-                            self.EmitLine(s: "    GrVal " + recv_tmp + " = " + self.VarReadExpr(name: target) + ";")
+                            match receiver {
+                                Expr::Ident(rn) => {
+                                    if rn == target {
+                                        matches_target = true
+                                    }
+                                },
+                                _ => {}
+                            }
                         } else {
-                            let bp = self.VarPtrExpr(name: target)
-                            self.EmitLine(s: "    GrVal " + recv_tmp + " = gr_field_take(" + bp + ", " + EscapeCPlainString(s: field) + ");")
+                            match receiver {
+                                Expr::Field { base, field: rf } => {
+                                    match base {
+                                        Expr::Ident(rn) => {
+                                            if rn == target && rf == field {
+                                                matches_target = true
+                                            }
+                                        },
+                                        _ => {}
+                                    }
+                                },
+                                _ => {}
+                            }
                         }
-                        let res = self.FreshTmp()
-                        if eval_args.len() == 1 {
-                            let a0 = eval_args.get(0) ?? "gr_none()"
-                            self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method1(" + recv_tmp + ", " + EscapeCPlainString(s: method) + ", " + a0 + ");")
-                        } else if eval_args.len() == 2 {
-                            let a0 = eval_args.get(0) ?? "gr_none()"
-                            let a1 = eval_args.get(1) ?? "gr_none()"
-                            self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method2(" + recv_tmp + ", " + EscapeCPlainString(s: method) + ", " + a0 + ", " + a1 + ");")
-                        } else {
-                            self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method0(" + recv_tmp + ", " + EscapeCPlainString(s: method) + ");")
+                        if matches_target {
+                            let eval_args = self.EmitNamedArgsToTmps(call_args: args)
+                            let recv_tmp = self.FreshTmp()
+                            if field is None {
+                                self.EmitLine(s: "    GrVal " + recv_tmp + " = " + self.VarReadExpr(name: target) + ";")
+                            } else {
+                                let bp = self.VarPtrExpr(name: target)
+                                self.EmitLine(s: "    GrVal " + recv_tmp + " = gr_field_take(" + bp + ", " + EscapeCPlainString(s: field) + ");")
+                            }
+                            let res = self.FreshTmp()
+                            if eval_args.len() == 1 {
+                                let a0 = eval_args.get(0) ?? "gr_none()"
+                                self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method1(" + recv_tmp + ", " + EscapeCPlainString(s: method) + ", " + a0 + ");")
+                            } else if eval_args.len() == 2 {
+                                let a0 = eval_args.get(0) ?? "gr_none()"
+                                let a1 = eval_args.get(1) ?? "gr_none()"
+                                self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method2(" + recv_tmp + ", " + EscapeCPlainString(s: method) + ", " + a0 + ", " + a1 + ");")
+                            } else {
+                                self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method0(" + recv_tmp + ", " + EscapeCPlainString(s: method) + ");")
+                            }
+                            return res
                         }
-                        return res
-                    }
+                    },
+                    _ => {}
                 }
             },
             _ => {}
@@ -1345,11 +1347,7 @@ on Codegen {
                 }
             },
             ForBinding::TupleBind(names) => {
-                let mut i = 0
-                let n = names.len()
-                @max(n + 1)
-                while i < n {
-                    let bname = names.get(i) ?? "_"
+                for bname, i in names {
                     if bname != "_" {
                         let mut et = Ty::Unknown
                         match elem_ty {
@@ -1360,7 +1358,6 @@ on Codegen {
                         self.MarkDeclared(name: bname)
                         self.EmitLine(s: "        GrVal v_" + bname + " = gr_tuple_get(" + elem_expr + ", " + i.to_string() + "); (void)v_" + bname + ";")
                     }
-                    i += 1
                 }
             }
         }
@@ -1513,18 +1510,13 @@ on Codegen {
                         }
                     }
                 }
-                let mut i = 0
-                let n = bindings.len()
-                @max(n + 1)
-                while i < n {
-                    let b = bindings.get(i) ?? "_"
+                for b, i in bindings {
                     if b != "_" {
                         let fty = field_tys.get(i) ?? Ty::Unknown
                         self.SetVarType(name: b, ty: fty)
                         self.MarkDeclared(name: b)
                         self.EmitLine(s: "        GrVal v_" + b + " = gr_tuple_get(" + scrut_tmp + ", " + i.to_string() + "); (void)v_" + b + ";")
                     }
-                    i += 1
                 }
             },
             MatchPattern::VariantRecord { enum_name, variant, fields } => {
@@ -1626,22 +1618,30 @@ on Codegen {
                 return self.EmitExpr(expr: inner)
             },
             Expr::Unary { op, expr: inner } => {
-                if op == "-" {
-                    match inner {
-                        Expr::IntLit(raw) => {
-                            return EmitIntLitC(raw: raw, negated: true)
-                        },
-                        _ => {}
+                match op {
+                    "-" => {
+                        match inner {
+                            Expr::IntLit(raw) => {
+                                return EmitIntLitC(raw: raw, negated: true)
+                            },
+                            _ => {}
+                        }
+                        let iv = self.EmitExpr(expr: inner)
+                        return "gr_neg(" + iv + ")"
+                    },
+                    "!" => {
+                        let iv = self.EmitExpr(expr: inner)
+                        return "gr_not(" + iv + ")"
+                    },
+                    "~" => {
+                        let iv = self.EmitExpr(expr: inner)
+                        return "gr_bit_not(" + iv + ")"
+                    },
+                    _ => {
+                        let iv = self.EmitExpr(expr: inner)
+                        return "gr_neg(" + iv + ")"
                     }
                 }
-                let iv = self.EmitExpr(expr: inner)
-                if op == "!" {
-                    return "gr_not(" + iv + ")"
-                }
-                if op == "~" {
-                    return "gr_bit_not(" + iv + ")"
-                }
-                return "gr_neg(" + iv + ")"
             },
             Expr::Cast { expr: inner, ty } => {
                 let iv = self.EmitExpr(expr: inner)
@@ -1649,57 +1649,61 @@ on Codegen {
                 return "gr_cast(" + iv + ", " + target_tag + ")"
             },
             Expr::Binary { op, left, right } => {
-                if op == "&&" {
-                    let res = self.FreshTmp()
-                    self.EmitLine(s: "    GrVal " + res + " = gr_bool(false);")
-                    let lv = self.EmitExpr(expr: left)
-                    self.EmitLine(s: "    if (gr_truthy(" + lv + ")) {")
-                    let rv = self.EmitExpr(expr: right)
-                    self.EmitLine(s: "        " + res + " = " + rv + ";")
-                    self.EmitLine(s: "    }")
-                    return res
-                }
-                if op == "||" {
-                    let res = self.FreshTmp()
-                    self.EmitLine(s: "    GrVal " + res + " = gr_bool(true);")
-                    let lv = self.EmitExpr(expr: left)
-                    self.EmitLine(s: "    if (!gr_truthy(" + lv + ")) {")
-                    let rv = self.EmitExpr(expr: right)
-                    self.EmitLine(s: "        " + res + " = " + rv + ";")
-                    self.EmitLine(s: "    }")
-                    return res
-                }
-                if op == "??" {
-                    let lt_ty = StripRef(ty: self.InferExprType(expr: left))
-                    let lv = self.EmitExpr(expr: left)
-                    let res = self.FreshTmp()
-                    self.EmitLine(s: "    GrVal " + res + " = " + lv + ";")
-                    self.EmitLine(s: "    if (gr_is_none(" + res + ")) {")
-                    let rv = self.EmitExpr(expr: right)
-                    let mut final_rv = rv
-                    match lt_ty {
-                        Ty::Optional(inner) => {
-                            let ctag = TySizedCoerceTag(ty: inner)
-                            if ctag is None {
-                                // keep
-                            } else {
-                                final_rv = "gr_coerce_sized(" + rv + ", " + ctag + ")"
-                            }
-                        },
-                        _ => {}
+                match op {
+                    "&&" => {
+                        let res = self.FreshTmp()
+                        self.EmitLine(s: "    GrVal " + res + " = gr_bool(false);")
+                        let lv = self.EmitExpr(expr: left)
+                        self.EmitLine(s: "    if (gr_truthy(" + lv + ")) {")
+                        let rv = self.EmitExpr(expr: right)
+                        self.EmitLine(s: "        " + res + " = " + rv + ";")
+                        self.EmitLine(s: "    }")
+                        return res
+                    },
+                    "||" => {
+                        let res = self.FreshTmp()
+                        self.EmitLine(s: "    GrVal " + res + " = gr_bool(true);")
+                        let lv = self.EmitExpr(expr: left)
+                        self.EmitLine(s: "    if (!gr_truthy(" + lv + ")) {")
+                        let rv = self.EmitExpr(expr: right)
+                        self.EmitLine(s: "        " + res + " = " + rv + ";")
+                        self.EmitLine(s: "    }")
+                        return res
+                    },
+                    "??" => {
+                        let lt_ty = StripRef(ty: self.InferExprType(expr: left))
+                        let lv = self.EmitExpr(expr: left)
+                        let res = self.FreshTmp()
+                        self.EmitLine(s: "    GrVal " + res + " = " + lv + ";")
+                        self.EmitLine(s: "    if (gr_is_none(" + res + ")) {")
+                        let rv = self.EmitExpr(expr: right)
+                        let mut final_rv = rv
+                        match lt_ty {
+                            Ty::Optional(inner) => {
+                                let ctag = TySizedCoerceTag(ty: inner)
+                                if ctag is None {
+                                    // keep
+                                } else {
+                                    final_rv = "gr_coerce_sized(" + rv + ", " + ctag + ")"
+                                }
+                            },
+                            _ => {}
+                        }
+                        self.EmitLine(s: "        " + res + " = " + final_rv + ";")
+                        self.EmitLine(s: "    }")
+                        return res
+                    },
+                    _ => {
+                        let lv = self.EmitExpr(expr: left)
+                        let lt = self.FreshTmp()
+                        self.EmitLine(s: "    GrVal " + lt + " = " + lv + ";")
+                        let rv = self.EmitExpr(expr: right)
+                        let rt = self.FreshTmp()
+                        self.EmitLine(s: "    GrVal " + rt + " = " + rv + ";")
+                        let fn_op = BinaryOpToCFn(op: op)
+                        return fn_op + "(" + lt + ", " + rt + ")"
                     }
-                    self.EmitLine(s: "        " + res + " = " + final_rv + ";")
-                    self.EmitLine(s: "    }")
-                    return res
                 }
-                let lv = self.EmitExpr(expr: left)
-                let lt = self.FreshTmp()
-                self.EmitLine(s: "    GrVal " + lt + " = " + lv + ";")
-                let rv = self.EmitExpr(expr: right)
-                let rt = self.FreshTmp()
-                self.EmitLine(s: "    GrVal " + rt + " = " + rv + ";")
-                let fn_op = BinaryOpToCFn(op: op)
-                return fn_op + "(" + lt + ", " + rt + ")"
             },
             Expr::Field { base, field } => {
                 let bv = self.EmitBorrowedExpr(expr: base)
@@ -1734,13 +1738,7 @@ on Codegen {
                     return "gr_variant_tuple(" + tag + ", 0, NULL)"
                 }
                 let arr = self.FreshTmp()
-                let mut items: [String] = []
-                for a in args {
-                    let av = self.EmitExpr(expr: a)
-                    let at = self.FreshTmp()
-                    self.EmitLine(s: "    GrVal " + at + " = " + av + ";")
-                    items = items.push(at)
-                }
+                let items = self.EmitExprsToTmps(exprs: args)
                 self.EmitLine(s: "    GrVal " + arr + "[" + items.len().to_string() + "] = {" + JoinComma(items: items) + "};")
                 let res = self.FreshTmp()
                 self.EmitLine(s: "    GrVal " + res + " = gr_variant_tuple(" + tag + ", " + items.len().to_string() + ", " + arr + ");")
@@ -1754,13 +1752,7 @@ on Codegen {
                     return "gr_list_new(0, NULL)"
                 }
                 let arr = self.FreshTmp()
-                let mut vals: [String] = []
-                for it in items {
-                    let iv = self.EmitExpr(expr: it)
-                    let itmp = self.FreshTmp()
-                    self.EmitLine(s: "    GrVal " + itmp + " = " + iv + ";")
-                    vals = vals.push(itmp)
-                }
+                let vals = self.EmitExprsToTmps(exprs: items)
                 self.EmitLine(s: "    GrVal " + arr + "[" + vals.len().to_string() + "] = {" + JoinComma(items: vals) + "};")
                 let res = self.FreshTmp()
                 self.EmitLine(s: "    GrVal " + res + " = gr_list_new(" + vals.len().to_string() + ", " + arr + ");")
@@ -1771,13 +1763,7 @@ on Codegen {
                     return "gr_tuple_new(0, NULL)"
                 }
                 let arr = self.FreshTmp()
-                let mut vals: [String] = []
-                for it in items {
-                    let iv = self.EmitExpr(expr: it)
-                    let itmp = self.FreshTmp()
-                    self.EmitLine(s: "    GrVal " + itmp + " = " + iv + ";")
-                    vals = vals.push(itmp)
-                }
+                let vals = self.EmitExprsToTmps(exprs: items)
                 self.EmitLine(s: "    GrVal " + arr + "[" + vals.len().to_string() + "] = {" + JoinComma(items: vals) + "};")
                 let res = self.FreshTmp()
                 self.EmitLine(s: "    GrVal " + res + " = gr_tuple_new(" + vals.len().to_string() + ", " + arr + ");")
@@ -1788,13 +1774,7 @@ on Codegen {
                     return "gr_set_new(0, NULL)"
                 }
                 let arr = self.FreshTmp()
-                let mut vals: [String] = []
-                for it in items {
-                    let iv = self.EmitExpr(expr: it)
-                    let itmp = self.FreshTmp()
-                    self.EmitLine(s: "    GrVal " + itmp + " = " + iv + ";")
-                    vals = vals.push(itmp)
-                }
+                let vals = self.EmitExprsToTmps(exprs: items)
                 self.EmitLine(s: "    GrVal " + arr + "[" + vals.len().to_string() + "] = {" + JoinComma(items: vals) + "};")
                 let res = self.FreshTmp()
                 self.EmitLine(s: "    GrVal " + res + " = gr_set_new(" + vals.len().to_string() + ", " + arr + ");")
@@ -1944,12 +1924,7 @@ on Codegen {
         if msig is None {
             let fsig = self.symbols.fns.get(callee)
             if fsig is None {
-                for a in call_args {
-                    let ev = self.EmitExpr(expr: a.value)
-                    let t = self.FreshTmp()
-                    self.EmitLine(s: "    GrVal " + t + " = " + ev + ";")
-                    c_args = c_args.push(t)
-                }
+                c_args = self.EmitNamedArgsToTmps(call_args: call_args)
             } else {
                 c_args = self.EmitOrderedCallArgs(sig: fsig, call_args: call_args)
             }
@@ -2032,13 +2007,7 @@ on Codegen {
             let rv = self.EmitExpr(expr: receiver)
             self.EmitLine(s: "    GrVal " + rtmp + " = " + rv + ";")
         }
-        let mut eval_args: [String] = []
-        for a in call_args {
-            let av = self.EmitExpr(expr: a.value)
-            let at = self.FreshTmp()
-            self.EmitLine(s: "    GrVal " + at + " = " + av + ";")
-            eval_args = eval_args.push(at)
-        }
+        let eval_args = self.EmitNamedArgsToTmps(call_args: call_args)
         let res = self.FreshTmp()
         let mstr = EscapeCPlainString(s: method)
         if eval_args.len() == 0 {
@@ -2060,64 +2029,66 @@ on Codegen {
     // ── Entrypoint Harness Emission ───────────────────────────
 
     query EmitMainHarness(main_mode: String) on mut Self {
-        if main_mode == "none" || main_mode == "" {
-            return
-        }
-        if main_mode == "compiler_cli" {
-            self.EmitLine(s: "int main(int argc, char **argv) {")
-            self.EmitLine(s: "    if (argc < 4) {")
-            self.EmitLine(s: "        fprintf(stderr, \"usage: %s <emit-c|emit-mir> <out-file> <input1.gr> [input2.gr ...]\\n\", argv[0]);")
-            self.EmitLine(s: "        return 1;")
-            self.EmitLine(s: "    }")
-            self.EmitLine(s: "    const char *mode = argv[1];")
-            self.EmitLine(s: "    const char *out_path = argv[2];")
-            self.EmitLine(s: "    GrVal sources = gr_list_new(0, NULL);")
-            self.EmitLine(s: "    for (int i = 3; i < argc; i++) {")
-            self.EmitLine(s: "        sources = gr_list_push(sources, gr_read_file(argv[i]));")
-            self.EmitLine(s: "    }")
-            self.EmitLine(s: "    if (strcmp(mode, \"emit-c\") == 0) {")
-            self.EmitLine(s: "        GrVal out = gr_fn_CompileModulesToC(sources, gr_str_new(\"compiler_cli\"));")
-            self.EmitLine(s: "        int64_t pe = gr_list_len(gr_field_get(out, \"parse_errors\")).as.i;")
-            self.EmitLine(s: "        int64_t te = gr_list_len(gr_field_get(out, \"type_errors\")).as.i;")
-            self.EmitLine(s: "        int64_t oe = gr_list_len(gr_field_get(out, \"ownership_errors\")).as.i;")
-            self.EmitLine(s: "        if (pe > 0 || te > 0 || oe > 0) {")
-            self.EmitLine(s: "            fprintf(stderr, \"compile failed: parse=%lld type=%lld own=%lld\\n\", (long long)pe, (long long)te, (long long)oe);")
-            self.EmitLine(s: "            return 1;")
-            self.EmitLine(s: "        }")
-            self.EmitLine(s: "        if (!gr_write_file(out_path, gr_field_get(out, \"c_source\"))) {")
-            self.EmitLine(s: "            fprintf(stderr, \"failed to write %s\\n\", out_path);")
-            self.EmitLine(s: "            return 1;")
-            self.EmitLine(s: "        }")
-            self.EmitLine(s: "        return 0;")
-            self.EmitLine(s: "    }")
-            self.EmitLine(s: "    if (strcmp(mode, \"emit-mir\") == 0) {")
-            self.EmitLine(s: "        GrVal out = gr_fn_CompileModulesToMirJson(sources);")
-            self.EmitLine(s: "        int64_t pe = gr_list_len(gr_field_get(out, \"parse_errors\")).as.i;")
-            self.EmitLine(s: "        int64_t te = gr_list_len(gr_field_get(out, \"type_errors\")).as.i;")
-            self.EmitLine(s: "        int64_t oe = gr_list_len(gr_field_get(out, \"ownership_errors\")).as.i;")
-            self.EmitLine(s: "        if (pe > 0 || te > 0 || oe > 0) {")
-            self.EmitLine(s: "            fprintf(stderr, \"mir compile failed: parse=%lld type=%lld own=%lld\\n\", (long long)pe, (long long)te, (long long)oe);")
-            self.EmitLine(s: "            return 1;")
-            self.EmitLine(s: "        }")
-            self.EmitLine(s: "        if (!gr_write_file(out_path, gr_field_get(out, \"mir_json\"))) {")
-            self.EmitLine(s: "            fprintf(stderr, \"failed to write %s\\n\", out_path);")
-            self.EmitLine(s: "            return 1;")
-            self.EmitLine(s: "        }")
-            self.EmitLine(s: "        return 0;")
-            self.EmitLine(s: "    }")
-            self.EmitLine(s: "    fprintf(stderr, \"unknown mode: %s\\n\", mode);")
-            self.EmitLine(s: "    return 1;")
-            self.EmitLine(s: "}")
-            return
-        }
-        // `run:<FnName>` standalone executable harness
-        if main_mode.len() > 4 && main_mode.slice_chars(0, 4) == "run:" {
-            let entry = StrAfterPrefix(s: main_mode, prefix_len: 4)
-            self.EmitLine(s: "int main(void) {")
-            self.EmitLine(s: "    GrVal res = gr_fn_" + entry + "();")
-            self.EmitLine(s: "    gr_print_val(res);")
-            self.EmitLine(s: "    return 0;")
-            self.EmitLine(s: "}")
+        match main_mode {
+            "none" | "" => { return },
+            "compiler_cli" => {
+                self.EmitLine(s: "int main(int argc, char **argv) {")
+                self.EmitLine(s: "    if (argc < 4) {")
+                self.EmitLine(s: "        fprintf(stderr, \"usage: %s <emit-c|emit-mir> <out-file> <input1.gr> [input2.gr ...]\\n\", argv[0]);")
+                self.EmitLine(s: "        return 1;")
+                self.EmitLine(s: "    }")
+                self.EmitLine(s: "    const char *mode = argv[1];")
+                self.EmitLine(s: "    const char *out_path = argv[2];")
+                self.EmitLine(s: "    GrVal sources = gr_list_new(0, NULL);")
+                self.EmitLine(s: "    for (int i = 3; i < argc; i++) {")
+                self.EmitLine(s: "        sources = gr_list_push(sources, gr_read_file(argv[i]));")
+                self.EmitLine(s: "    }")
+                self.EmitLine(s: "    if (strcmp(mode, \"emit-c\") == 0) {")
+                self.EmitLine(s: "        GrVal out = gr_fn_CompileModulesToC(sources, gr_str_new(\"compiler_cli\"));")
+                self.EmitLine(s: "        int64_t pe = gr_list_len(gr_field_get(out, \"parse_errors\")).as.i;")
+                self.EmitLine(s: "        int64_t te = gr_list_len(gr_field_get(out, \"type_errors\")).as.i;")
+                self.EmitLine(s: "        int64_t oe = gr_list_len(gr_field_get(out, \"ownership_errors\")).as.i;")
+                self.EmitLine(s: "        if (pe > 0 || te > 0 || oe > 0) {")
+                self.EmitLine(s: "            fprintf(stderr, \"compile failed: parse=%lld type=%lld own=%lld\\n\", (long long)pe, (long long)te, (long long)oe);")
+                self.EmitLine(s: "            return 1;")
+                self.EmitLine(s: "        }")
+                self.EmitLine(s: "        if (!gr_write_file(out_path, gr_field_get(out, \"c_source\"))) {")
+                self.EmitLine(s: "            fprintf(stderr, \"failed to write %s\\n\", out_path);")
+                self.EmitLine(s: "            return 1;")
+                self.EmitLine(s: "        }")
+                self.EmitLine(s: "        return 0;")
+                self.EmitLine(s: "    }")
+                self.EmitLine(s: "    if (strcmp(mode, \"emit-mir\") == 0) {")
+                self.EmitLine(s: "        GrVal out = gr_fn_CompileModulesToMirJson(sources);")
+                self.EmitLine(s: "        int64_t pe = gr_list_len(gr_field_get(out, \"parse_errors\")).as.i;")
+                self.EmitLine(s: "        int64_t te = gr_list_len(gr_field_get(out, \"type_errors\")).as.i;")
+                self.EmitLine(s: "        int64_t oe = gr_list_len(gr_field_get(out, \"ownership_errors\")).as.i;")
+                self.EmitLine(s: "        if (pe > 0 || te > 0 || oe > 0) {")
+                self.EmitLine(s: "            fprintf(stderr, \"mir compile failed: parse=%lld type=%lld own=%lld\\n\", (long long)pe, (long long)te, (long long)oe);")
+                self.EmitLine(s: "            return 1;")
+                self.EmitLine(s: "        }")
+                self.EmitLine(s: "        if (!gr_write_file(out_path, gr_field_get(out, \"mir_json\"))) {")
+                self.EmitLine(s: "            fprintf(stderr, \"failed to write %s\\n\", out_path);")
+                self.EmitLine(s: "            return 1;")
+                self.EmitLine(s: "        }")
+                self.EmitLine(s: "        return 0;")
+                self.EmitLine(s: "    }")
+                self.EmitLine(s: "    fprintf(stderr, \"unknown mode: %s\\n\", mode);")
+                self.EmitLine(s: "    return 1;")
+                self.EmitLine(s: "}")
+                return
+            },
+            _ => {
+                // `run:<FnName>` standalone executable harness
+                if main_mode.len() > 4 && main_mode.slice_chars(0, 4) == "run:" {
+                    let entry = StrAfterPrefix(s: main_mode, prefix_len: 4)
+                    self.EmitLine(s: "int main(void) {")
+                    self.EmitLine(s: "    GrVal res = gr_fn_" + entry + "();")
+                    self.EmitLine(s: "    gr_print_val(res);")
+                    self.EmitLine(s: "    return 0;")
+                    self.EmitLine(s: "}")
+                }
+            }
         }
     }
 }
@@ -2138,20 +2109,22 @@ query IsReadOnlyBuiltinMethod(method: String) -> Bool {
 query IsUniqueSelfMut(target: String, field: String, value: Expr) -> Bool {
     match value {
         Expr::MethodCall { receiver, method, args } => {
-            if method == "push" || method == "set" || method == "insert" || method == "remove" {
-                match receiver {
-                    Expr::Field { base, field: rf } => {
-                        match base {
-                            Expr::Ident(rn) => {
-                                return rn == target && rf == field
-                            },
-                            _ => { return false }
-                        }
-                    },
-                    _ => { return false }
-                }
+            match method {
+                "push" | "set" | "insert" | "remove" => {
+                    match receiver {
+                        Expr::Field { base, field: rf } => {
+                            match base {
+                                Expr::Ident(rn) => {
+                                    return rn == target && rf == field
+                                },
+                                _ => { return false }
+                            }
+                        },
+                        _ => { return false }
+                    }
+                },
+                _ => { return false }
             }
-            return false
         },
         _ => { return false }
     }

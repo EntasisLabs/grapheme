@@ -234,7 +234,7 @@ on CfgLowerer {
         self.env.scopes = self.env.scopes.push(empty)
     }
 
-    query PushScopeEntry(name: String, slot: Int, is_borrow: Bool) on mut Self {
+    query BindScopeEntry(name: String, slot: Int, is_borrow: Bool) on mut Self {
         if self.env.scopes.len() == 0 {
             return
         }
@@ -247,19 +247,32 @@ on CfgLowerer {
         }))
     }
 
+    query BindFreshOwnedLocal(name: String) on mut Self {
+        if name != "_" {
+            let s = self.AllocSlot()
+            self.Emit(inst: MirInst::SlotInit(s))
+            self.env.live_owned = self.env.live_owned.insert(s)
+            self.env.slots = self.env.slots.set(name, s)
+            self.BindScopeEntry(name: name, slot: s, is_borrow: false)
+        }
+    }
+
+    query BindFreshOwnedNames(names: [String]) on mut Self {
+        for n in names {
+            self.BindFreshOwnedLocal(name: n)
+        }
+    }
+
     query PopScope() on mut Self {
-        if self.env.scopes.len() == 0 {
+        if self.terminated || self.env.scopes.len() == 0 {
             return
         }
         let last_idx = self.env.scopes.len() - 1
         let entries = self.env.scopes.get(last_idx) ?? []
         let mut next_scopes: [[ScopeEntry]] = []
-        let mut i = 0
-        @max(last_idx + 1)
-        while i < last_idx {
-            let sc = self.env.scopes.get(i) ?? []
-            next_scopes = next_scopes.push(sc)
-            i += 1
+        let empty_sc: [ScopeEntry] = []
+        for i in 0..last_idx {
+            next_scopes = next_scopes.push(self.env.scopes.get(i) ?? empty_sc)
         }
         self.env.scopes = next_scopes
 
@@ -455,22 +468,14 @@ on CfgLowerer {
                 if name != "_" {
                     self.env.slots = self.env.slots.set(name, dst)
                 }
-                self.PushScopeEntry(name: name, slot: dst, is_borrow: is_borrow)
+                self.BindScopeEntry(name: name, slot: dst, is_borrow: is_borrow)
             },
             Stmt::LetTuple { names, ty, value, span } => {
                 self.LowerExprEffects(expr: value)
                 if self.terminated {
                     return
                 }
-                for n in names {
-                    if n != "_" {
-                        let dst = self.AllocSlot()
-                        self.Emit(inst: MirInst::SlotInit(dst))
-                        self.env.live_owned = self.env.live_owned.insert(dst)
-                        self.env.slots = self.env.slots.set(n, dst)
-                        self.PushScopeEntry(name: n, slot: dst, is_borrow: false)
-                    }
-                }
+                self.BindFreshOwnedNames(names: names)
             },
             Stmt::Assign { target, fields, op, value, span } => {
                 let target_opt = self.env.slots.get(target)
@@ -551,8 +556,8 @@ on CfgLowerer {
                 })
                 self.PushScope()
                 self.LowerStmts(stmts: body)
+                self.PopScope()
                 if !self.terminated {
-                    self.PopScope()
                     self.Terminate(term: MirTerminator::Goto(header_bb))
                 }
                 let target = self.PopLoopTarget()
@@ -600,8 +605,8 @@ on CfgLowerer {
                 })
                 self.PushScope()
                 self.LowerStmts(stmts: body)
+                self.PopScope()
                 if !self.terminated {
-                    self.PopScope()
                     self.Terminate(term: MirTerminator::Goto(header_bb))
                 }
                 let target = self.PopLoopTarget()
@@ -615,13 +620,10 @@ on CfgLowerer {
                 } else if target.break_envs.len() > 0 {
                     let first_b = target.break_envs.get(0) ?? pre_env
                     let mut exit_env = first_b
-                    let mut bi = 1
                     let bn = target.break_envs.len()
-                    @max(bn + 1)
-                    while bi < bn {
+                    for bi in 1..bn {
                         let next_b = target.break_envs.get(bi) ?? pre_env
                         exit_env = MergeCfgEnvs(a: exit_env, b: next_b)
-                        bi += 1
                     }
                     self.StartBlock(id: exit_bb, start_env: exit_env)
                 } else {
@@ -636,16 +638,19 @@ on CfgLowerer {
                     ForIterable::Range { start, end, inclusive } => {
                         self.LowerExprEffects(expr: start)
                         if self.terminated {
+                            self.PopScope()
                             return
                         }
                         self.LowerExprEffects(expr: end)
                         if self.terminated {
+                            self.PopScope()
                             return
                         }
                     },
                     ForIterable::Collection(col) => {
                         self.LowerExprEffects(expr: col)
                         if self.terminated {
+                            self.PopScope()
                             return
                         }
                         let pl = ExtractPlace(expr: col)
@@ -659,7 +664,7 @@ on CfgLowerer {
                                 let iter_slot = self.AllocSlot()
                                 self.Emit(inst: MirInst::Borrow { dst: iter_slot, src: sopt, mode: MirOwnershipMode::Read, path: pl.fields })
                                 self.env.active_borrows = self.env.active_borrows.set(iter_slot, [sopt])
-                                self.PushScopeEntry(name: "__for_iter_" + iter_slot.to_string(), slot: iter_slot, is_borrow: true)
+                                self.BindScopeEntry(name: "__for_iter_" + iter_slot.to_string(), slot: iter_slot, is_borrow: true)
                                 iter_borrow_src = sopt
                             }
                         }
@@ -687,61 +692,32 @@ on CfgLowerer {
                 self.PushScope()
                 match binding {
                     ForBinding::Single(n) => {
-                        if n != "_" {
-                            let s = self.AllocSlot()
-                            self.Emit(inst: MirInst::SlotInit(s))
-                            self.env.live_owned = self.env.live_owned.insert(s)
-                            self.env.slots = self.env.slots.set(n, s)
-                            self.PushScopeEntry(name: n, slot: s, is_borrow: false)
-                        }
+                        self.BindFreshOwnedLocal(name: n)
                     },
                     ForBinding::RefBind(n) => {
                         if n != "_" {
-                            let s = self.AllocSlot()
                             if iter_borrow_src is None {
-                                self.Emit(inst: MirInst::SlotInit(s))
-                                self.env.live_owned = self.env.live_owned.insert(s)
-                                self.env.slots = self.env.slots.set(n, s)
-                                self.PushScopeEntry(name: n, slot: s, is_borrow: false)
+                                self.BindFreshOwnedLocal(name: n)
                             } else {
+                                let s = self.AllocSlot()
                                 self.Emit(inst: MirInst::Borrow { dst: s, src: iter_borrow_src, mode: MirOwnershipMode::Read, path: [] })
                                 self.env.active_borrows = self.env.active_borrows.set(s, [iter_borrow_src])
                                 self.env.slots = self.env.slots.set(n, s)
-                                self.PushScopeEntry(name: n, slot: s, is_borrow: true)
+                                self.BindScopeEntry(name: n, slot: s, is_borrow: true)
                             }
                         }
                     },
                     ForBinding::Indexed { item, index } => {
-                        if item != "_" {
-                            let s1 = self.AllocSlot()
-                            self.Emit(inst: MirInst::SlotInit(s1))
-                            self.env.live_owned = self.env.live_owned.insert(s1)
-                            self.env.slots = self.env.slots.set(item, s1)
-                            self.PushScopeEntry(name: item, slot: s1, is_borrow: false)
-                        }
-                        if index != "_" {
-                            let s2 = self.AllocSlot()
-                            self.Emit(inst: MirInst::SlotInit(s2))
-                            self.env.live_owned = self.env.live_owned.insert(s2)
-                            self.env.slots = self.env.slots.set(index, s2)
-                            self.PushScopeEntry(name: index, slot: s2, is_borrow: false)
-                        }
+                        self.BindFreshOwnedLocal(name: item)
+                        self.BindFreshOwnedLocal(name: index)
                     },
                     ForBinding::TupleBind(names) => {
-                        for n in names {
-                            if n != "_" {
-                                let s = self.AllocSlot()
-                                self.Emit(inst: MirInst::SlotInit(s))
-                                self.env.live_owned = self.env.live_owned.insert(s)
-                                self.env.slots = self.env.slots.set(n, s)
-                                self.PushScopeEntry(name: n, slot: s, is_borrow: false)
-                            }
-                        }
+                        self.BindFreshOwnedNames(names: names)
                     }
                 }
                 self.LowerStmts(stmts: body)
+                self.PopScope()
                 if !self.terminated {
-                    self.PopScope()
                     self.Terminate(term: MirTerminator::Goto(header_bb))
                 }
                 let target = self.PopLoopTarget()
@@ -815,18 +791,14 @@ on CfgLowerer {
                 self.PushScope()
                 if then_bind is None {
                     // no binding
-                } else if then_bind != "_" {
-                    let s = self.AllocSlot()
-                    self.Emit(inst: MirInst::SlotInit(s))
-                    self.env.live_owned = self.env.live_owned.insert(s)
-                    self.env.slots = self.env.slots.set(then_bind, s)
-                    self.PushScopeEntry(name: then_bind, slot: s, is_borrow: false)
+                } else {
+                    self.BindFreshOwnedLocal(name: then_bind)
                 }
                 self.LowerStmts(stmts: then_body)
+                self.PopScope()
                 let mut has_then_out = false
                 let mut then_out = before_env
                 if !self.terminated {
-                    self.PopScope()
                     then_out = self.env
                     has_then_out = true
                     self.Terminate(term: MirTerminator::Goto(merge_bb))
@@ -839,8 +811,8 @@ on CfgLowerer {
                 if has_else {
                     self.PushScope()
                     self.LowerStmts(stmts: else_body)
+                    self.PopScope()
                     if !self.terminated {
-                        self.PopScope()
                         else_out = self.env
                         has_else_out = true
                         self.Terminate(term: MirTerminator::Goto(merge_bb))
@@ -876,15 +848,8 @@ on CfgLowerer {
                 self.Terminate(term: MirTerminator::Switch(arm_bbs))
 
                 let mut reaching: [CfgEnv] = []
-                let mut ai = 0
-                let an = arms.len()
-                @max(an + 1)
-                while ai < an {
-                    let arm_opt = arms.get(ai)
+                for arm_opt, ai in arms {
                     let bb = arm_bbs.get(ai) ?? 0
-                    if arm_opt is None {
-                        break
-                    }
                     self.StartBlock(id: bb, start_env: before_env)
                     self.PushScope()
                     self.LowerPatternBinds(pat: arm_opt.pattern)
@@ -898,23 +863,19 @@ on CfgLowerer {
                             self.LowerExprEffects(expr: ae)
                         }
                     }
+                    self.PopScope()
                     if !self.terminated {
-                        self.PopScope()
                         reaching = reaching.push(self.env)
                         self.Terminate(term: MirTerminator::Goto(merge_bb))
                     }
-                    ai += 1
                 }
 
                 if reaching.len() > 0 {
                     let mut merged = reaching.get(0) ?? before_env
-                    let mut ri = 1
                     let rn = reaching.len()
-                    @max(rn + 1)
-                    while ri < rn {
+                    for ri in 1..rn {
                         let next_r = reaching.get(ri) ?? before_env
                         merged = MergeCfgEnvs(a: merged, b: next_r)
-                        ri += 1
                     }
                     self.StartBlock(id: merge_bb, start_env: merged)
                 } else {
@@ -960,22 +921,16 @@ on CfgLowerer {
 
     query PopLoopTarget() on mut Self -> LoopTarget {
         let last_idx = self.loop_targets.len() - 1
-        let popped = self.loop_targets.get(last_idx) ?? LoopTarget {
+        let fallback = LoopTarget {
             header_bb: 0,
             exit_bb: 0,
             outer_scope_len: 0,
             break_envs: []
         }
+        let popped = self.loop_targets.get(last_idx) ?? fallback
         let mut next: [LoopTarget] = []
-        let mut i = 0
-        @max(last_idx + 1)
-        while i < last_idx {
-            let item = self.loop_targets.get(i)
-            if item is None {
-                break
-            }
-            next = next.push(item)
-            i += 1
+        for i in 0..last_idx {
+            next = next.push(self.loop_targets.get(i) ?? fallback)
         }
         self.loop_targets = next
         return popped
@@ -984,35 +939,15 @@ on CfgLowerer {
     query LowerPatternBinds(pat: MatchPattern) on mut Self {
         match pat {
             MatchPattern::VariantTuple { enum_name, variant, bindings } => {
-                for b in bindings {
-                    if b != "_" {
-                        let s = self.AllocSlot()
-                        self.Emit(inst: MirInst::SlotInit(s))
-                        self.env.live_owned = self.env.live_owned.insert(s)
-                        self.env.slots = self.env.slots.set(b, s)
-                        self.PushScopeEntry(name: b, slot: s, is_borrow: false)
-                    }
-                }
+                self.BindFreshOwnedNames(names: bindings)
             },
             MatchPattern::VariantRecord { enum_name, variant, fields } => {
                 for rf in fields {
-                    if rf.binding != "_" {
-                        let s = self.AllocSlot()
-                        self.Emit(inst: MirInst::SlotInit(s))
-                        self.env.live_owned = self.env.live_owned.insert(s)
-                        self.env.slots = self.env.slots.set(rf.binding, s)
-                        self.PushScopeEntry(name: rf.binding, slot: s, is_borrow: false)
-                    }
+                    self.BindFreshOwnedLocal(name: rf.binding)
                 }
             },
             MatchPattern::TypeBind { ty_name, binding } => {
-                if binding != "_" {
-                    let s = self.AllocSlot()
-                    self.Emit(inst: MirInst::SlotInit(s))
-                    self.env.live_owned = self.env.live_owned.insert(s)
-                    self.env.slots = self.env.slots.set(binding, s)
-                    self.PushScopeEntry(name: binding, slot: s, is_borrow: false)
-                }
+                self.BindFreshOwnedLocal(name: binding)
             },
             MatchPattern::Or(pats) => {
                 for sub in pats {

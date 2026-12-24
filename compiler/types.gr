@@ -507,18 +507,7 @@ query TyAssignable(expected: Ty, actual: Ty) -> Bool {
                     if e_elems.len() != a_elems.len() {
                         return false
                     }
-                    let mut i = 0
-                    let n = e_elems.len()
-                    @max(n + 1)
-                    while i < n {
-                        let ea = e_elems.get(i) ?? Ty::Unknown
-                        let aa = a_elems.get(i) ?? Ty::Unknown
-                        if !TyAssignable(expected: ea, actual: aa) {
-                            return false
-                        }
-                        i += 1
-                    }
-                    return true
+                    return TyListAssignable(expected: e_elems, actual: a_elems)
                 },
                 _ => {}
             }
@@ -529,18 +518,7 @@ query TyAssignable(expected: Ty, actual: Ty) -> Bool {
                     if name != an || args.len() != aargs.len() {
                         return false
                     }
-                    let mut i = 0
-                    let n = args.len()
-                    @max(n + 1)
-                    while i < n {
-                        let ea = args.get(i) ?? Ty::Unknown
-                        let aa = aargs.get(i) ?? Ty::Unknown
-                        if !TyAssignable(expected: ea, actual: aa) {
-                            return false
-                        }
-                        i += 1
-                    }
-                    return true
+                    return TyListAssignable(expected: args, actual: aargs)
                 },
                 _ => {}
             }
@@ -567,16 +545,23 @@ query TyAssignable(expected: Ty, actual: Ty) -> Bool {
     return false
 }
 
+// Element-wise assignability; callers check that the lists have equal length.
+query TyListAssignable(expected: [Ty], actual: [Ty]) -> Bool {
+    for ea, i in expected {
+        let aa = actual.get(i) ?? Ty::Unknown
+        if !TyAssignable(expected: ea, actual: aa) {
+            return false
+        }
+    }
+    return true
+}
+
 // ── Type Substitution (Generic Instantiation) ─────────────────
 
 query SubstituteTy(ty: Ty, subst: Map<String, Ty>) -> Ty {
     match ty {
         Ty::Named(n) => {
-            let mapped = subst.get(n)
-            if mapped is None {
-                return ty
-            }
-            return mapped
+            return subst.get(n) ?? ty
         },
         Ty::Generic { name, args } => {
             let mut new_args: [Ty] = []

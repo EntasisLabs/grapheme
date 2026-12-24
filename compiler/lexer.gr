@@ -125,7 +125,9 @@ on Lexer {
         return self.pos
     }
 
-    query ScanIdentOrKeyword(start: Int, line: Int, col: Int) on mut Self -> Int {
+    // Advances past a (possibly empty) run of identifier-continue characters
+    // and returns the new cursor position.
+    query SkipIdentContinue() on mut Self -> Int {
         let bound = self.len - self.pos + 1
         @max(bound)
         loop {
@@ -139,6 +141,30 @@ on Lexer {
                 break
             }
         }
+        return self.pos
+    }
+
+    // Advances past a (possibly empty) run of decimal digits and `_`
+    // separators and returns the new cursor position.
+    query SkipDecimalDigits() on mut Self -> Int {
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        loop {
+            let next = self.Peek()
+            if next is None {
+                break
+            }
+            if next.is_ascii_digit() || next == '_' {
+                self.Advance()
+            } else {
+                break
+            }
+        }
+        return self.pos
+    }
+
+    query ScanIdentOrKeyword(start: Int, line: Int, col: Int) on mut Self -> Int {
+        self.SkipIdentContinue()
         let word = self.source.slice_bytes(start, self.pos) ?? ""
         let kind = KeywordKind(word: word)
         return self.Emit(kind: kind, start: start, line: line, col: col)
@@ -152,19 +178,7 @@ on Lexer {
         if !IsIdentStart(ch: first) {
             return self.Emit(kind: TokenKind::At, start: start, line: line, col: col)
         }
-        let bound = self.len - self.pos + 1
-        @max(bound)
-        loop {
-            let next = self.Peek()
-            if next is None {
-                break
-            }
-            if IsIdentContinue(ch: next) {
-                self.Advance()
-            } else {
-                break
-            }
-        }
+        self.SkipIdentContinue()
         return self.Emit(kind: TokenKind::Directive, start: start, line: line, col: col)
     }
 
@@ -176,19 +190,7 @@ on Lexer {
         if !IsIdentStart(ch: first) {
             return self.RecordError(message: "expected identifier after '$'", start: start, line: line, col: col)
         }
-        let bound = self.len - self.pos + 1
-        @max(bound)
-        loop {
-            let next = self.Peek()
-            if next is None {
-                break
-            }
-            if IsIdentContinue(ch: next) {
-                self.Advance()
-            } else {
-                break
-            }
-        }
+        self.SkipIdentContinue()
         return self.Emit(kind: TokenKind::DollarVar, start: start, line: line, col: col)
     }
 
@@ -293,19 +295,7 @@ on Lexer {
                 return self.Emit(kind: TokenKind::IntLit, start: start, line: line, col: col)
             }
         }
-        let bound = self.len - self.pos + 1
-        @max(bound)
-        loop {
-            let next = self.Peek()
-            if next is None {
-                break
-            }
-            if next.is_ascii_digit() || next == '_' {
-                self.Advance()
-            } else {
-                break
-            }
-        }
+        self.SkipDecimalDigits()
         // Only treat '.' as a decimal point when immediately followed by a digit
         // so ranges (`0..5`, `0..=5`) and method calls (`1.to_string()`) stay intact.
         let mut is_float = false
@@ -320,19 +310,7 @@ on Lexer {
             } else if after_dot.is_ascii_digit() {
                 is_float = true
                 self.Advance()
-                let fbound = self.len - self.pos + 1
-                @max(fbound)
-                loop {
-                    let d = self.Peek()
-                    if d is None {
-                        break
-                    }
-                    if d.is_ascii_digit() || d == '_' {
-                        self.Advance()
-                    } else {
-                        break
-                    }
-                }
+                self.SkipDecimalDigits()
             }
         }
         is_float = self.ScanNumberSuffix(is_float: is_float)
@@ -639,16 +617,14 @@ on Lexer {
                 self.ScanIdentOrKeyword(start: start, line: line, col: col)
             } else if ch.is_ascii_digit() {
                 self.ScanNumber(first: ch, start: start, line: line, col: col)
-            } else if ch == '"' {
-                self.ScanString(start: start, line: line, col: col)
-            } else if ch == '\'' {
-                self.ScanChar(start: start, line: line, col: col)
-            } else if ch == '@' {
-                self.ScanDirective(start: start, line: line, col: col)
-            } else if ch == '$' {
-                self.ScanDollarVar(start: start, line: line, col: col)
             } else {
-                self.ScanPunctOrOp(ch: ch, start: start, line: line, col: col)
+                match ch {
+                    '"' => { self.ScanString(start: start, line: line, col: col) },
+                    '\'' => { self.ScanChar(start: start, line: line, col: col) },
+                    '@' => { self.ScanDirective(start: start, line: line, col: col) },
+                    '$' => { self.ScanDollarVar(start: start, line: line, col: col) },
+                    _ => { self.ScanPunctOrOp(ch: ch, start: start, line: line, col: col) }
+                }
             }
         }
         return self.tokens.len()
