@@ -39,6 +39,7 @@ pub fn is_database_bound(program: &Program, signature: Option<&ExecutableSignatu
 struct ResolvedTable {
     name: String,
     row_type: String,
+    key_field: String,
     /// field_name -> (Type, optional)
     columns: HashMap<String, (Type, bool)>,
 }
@@ -260,6 +261,7 @@ fn lower_database_def(
             ResolvedTable {
                 name: table.name.clone(),
                 row_type: table.row_type.clone(),
+                key_field: table.key_field.clone(),
                 columns: columns_map,
             },
         );
@@ -291,6 +293,12 @@ fn lower_database_def(
                 rel.to_table, rel.to_column
             )));
         };
+        if rel.to_column != to_tbl.key_field {
+            return Err(GraphemeError::type_error(format!(
+                "error[relation_target_not_key]: relation target '{}.{}' must be the primary key '{}' of table '{}'",
+                rel.to_table, rel.to_column, to_tbl.key_field, to_tbl.name
+            )));
+        }
 
         let unwrapped_from = match from_ty {
             Type::Optional(inner) => inner.as_ref(),
