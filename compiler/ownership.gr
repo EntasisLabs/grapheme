@@ -40,12 +40,17 @@ struct Place {
     fields: [String]
 }
 
+// Per-slot metadata and flow-sensitive state. `name` is "" for anonymous/`_` slots.
+struct SlotInfo {
+    name: String
+    is_mut: Bool
+    is_param: Bool
+    state: SlotState
+}
+
 struct OwnEnv {
     slots: Map<String, Int>
-    slot_names: Map<Int, String>
-    states: Map<Int, SlotState>
-    muts: Map<Int, Bool>
-    is_param: Map<Int, Bool>
+    slot_info: Map<Int, SlotInfo>
     borrows: [BorrowEdge]
     scopes: [[Int]]
 }
@@ -68,10 +73,7 @@ struct OwnershipChecker {
 query EmptyOwnEnv() -> OwnEnv {
     return OwnEnv {
         slots: Map {},
-        slot_names: Map {},
-        states: Map {},
-        muts: Map {},
-        is_param: Map {},
+        slot_info: Map {},
         borrows: [],
         scopes: []
     }
@@ -102,30 +104,32 @@ query PathsOverlap(a: [String], b: [String]) -> Bool {
     if b.len() < min_len {
         min_len = b.len()
     }
-    let mut i = 0
-    @max(min_len + 1)
-    while i < min_len {
+    for i in 0..min_len {
         let pa = a.get(i) ?? ""
         let pb = b.get(i) ?? ""
         if pa != pb {
             return false
         }
-        i += 1
     }
     return true
 }
 
 query JoinOwnEnvs(a: OwnEnv, b: OwnEnv) -> OwnEnv {
-    let mut out_states = a.states
-    for k in b.states.keys() {
-        let sa = a.states.get(k)
-        let sb = b.states.get(k)
-        if sb is None {
+    let mut out_info = a.slot_info
+    for k in b.slot_info.keys() {
+        let ia = a.slot_info.get(k)
+        let ib = b.slot_info.get(k)
+        if ib is None {
             // nothing
-        } else if sa is None {
-            out_states = out_states.set(k, sb)
+        } else if ia is None {
+            out_info = out_info.set(k, ib)
         } else {
-            out_states = out_states.set(k, JoinSlotState(a: sa, b: sb))
+            out_info = out_info.set(k, SlotInfo {
+                name: ia.name,
+                is_mut: ia.is_mut,
+                is_param: ia.is_param,
+                state: JoinSlotState(a: ia.state, b: ib.state)
+            })
         }
     }
     let mut out_borrows = a.borrows
@@ -142,10 +146,7 @@ query JoinOwnEnvs(a: OwnEnv, b: OwnEnv) -> OwnEnv {
     }
     return OwnEnv {
         slots: a.slots,
-        slot_names: a.slot_names,
-        states: out_states,
-        muts: a.muts,
-        is_param: a.is_param,
+        slot_info: out_info,
         borrows: out_borrows,
         scopes: a.scopes
     }
@@ -201,12 +202,16 @@ on OwnershipChecker {
     query AllocSlot(name: String, slot_state: SlotState, is_mut: Bool, is_param: Bool) on mut Self -> Int {
         let id = self.next_slot
         self.next_slot += 1
-        self.env.states = self.env.states.set(id, slot_state)
-        self.env.muts = self.env.muts.set(id, is_mut)
-        self.env.is_param = self.env.is_param.set(id, is_param)
-        if name != "" && name != "_" {
+        let is_named = name != "" && name != "_"
+        let stored_name = if is_named then name else ""
+        self.env.slot_info = self.env.slot_info.set(id, SlotInfo {
+            name: stored_name,
+            is_mut: is_mut,
+            is_param: is_param,
+            state: slot_state
+        })
+        if is_named {
             self.env.slots = self.env.slots.set(name, id)
-            self.env.slot_names = self.env.slot_names.set(id, name)
         }
         if self.env.scopes.len() > 0 {
             let top_idx = self.env.scopes.len() - 1
@@ -214,6 +219,61 @@ on OwnershipChecker {
             self.env.scopes = self.env.scopes.set(top_idx, top.push(id))
         }
         return id
+    }
+
+    // Display name of a slot, or `fallback` for unknown/anonymous slots.
+    query SlotName(slot: Int, fallback: String) on ref Self -> String {
+        let info = self.env.slot_info.get(slot)
+        if info is None {
+            return fallback
+        }
+        if info.name == "" {
+            return fallback
+        }
+        return info.name
+    }
+
+    query SlotIsMut(slot: Int) on ref Self -> Bool {
+        let info = self.env.slot_info.get(slot)
+        if info is None {
+            return false
+        }
+        return info.is_mut
+    }
+
+    query SlotIsParam(slot: Int) on ref Self -> Bool {
+        let info = self.env.slot_info.get(slot)
+        if info is None {
+            return false
+        }
+        return info.is_param
+    }
+
+    query SlotStateOf(slot: Int) on ref Self -> SlotState {
+        let info = self.env.slot_info.get(slot)
+        if info is None {
+            return SlotState::Live
+        }
+        return info.state
+    }
+
+    query SetSlotState(slot: Int, st: SlotState) on mut Self {
+        let info = self.env.slot_info.get(slot)
+        if info is None {
+            self.env.slot_info = self.env.slot_info.set(slot, SlotInfo {
+                name: "",
+                is_mut: false,
+                is_param: false,
+                state: st
+            })
+        } else {
+            self.env.slot_info = self.env.slot_info.set(slot, SlotInfo {
+                name: info.name,
+                is_mut: info.is_mut,
+                is_param: info.is_param,
+                state: st
+            })
+        }
     }
 
     query PushScope() on mut Self {
@@ -244,9 +304,9 @@ on OwnershipChecker {
         // Then mark owned locals dropped and release dependent borrows
         for slot in popped {
             self.ReleaseBorrowsTargeting(target_slot: slot)
-            let is_p = self.env.is_param.get(slot) ?? false
+            let is_p = self.SlotIsParam(slot: slot)
             if !is_p {
-                self.env.states = self.env.states.set(slot, SlotState::Dropped)
+                self.SetSlotState(slot: slot, st: SlotState::Dropped)
             }
         }
     }
@@ -274,10 +334,8 @@ on OwnershipChecker {
     query ResolveRootSlots(src_slot: Int) on ref Self -> [Int] {
         let mut roots: [Int] = []
         for e in self.env.borrows {
-            if e.borrow_slot == src_slot {
-                if !ContainsInt(items: roots, target: e.root_src) {
-                    roots = roots.push(e.root_src)
-                }
+            if e.borrow_slot == src_slot && !ContainsInt(items: roots, target: e.root_src) {
+                roots = roots.push(e.root_src)
             }
         }
         if roots.len() == 0 {
@@ -288,10 +346,8 @@ on OwnershipChecker {
 
     query HasAnyBorrowTargeting(target_slot: Int, path: [String]) on ref Self -> Bool {
         for e in self.env.borrows {
-            if e.direct_src == target_slot || e.root_src == target_slot {
-                if PathsOverlap(a: e.path, b: path) {
-                    return true
-                }
+            if (e.direct_src == target_slot || e.root_src == target_slot) && PathsOverlap(a: e.path, b: path) {
+                return true
             }
         }
         return false
@@ -299,19 +355,17 @@ on OwnershipChecker {
 
     query HasMutBorrowTargeting(target_slot: Int, path: [String]) on ref Self -> Bool {
         for e in self.env.borrows {
-            if e.mode == BorrowMode::Mut && (e.direct_src == target_slot || e.root_src == target_slot) {
-                if PathsOverlap(a: e.path, b: path) {
-                    return true
-                }
+            if e.mode == BorrowMode::Mut && (e.direct_src == target_slot || e.root_src == target_slot) && PathsOverlap(a: e.path, b: path) {
+                return true
             }
         }
         return false
     }
 
     query AddBorrowEdge(borrow_slot: Int, src_slot: Int, mode: BorrowMode, path: [String], span: Span) on mut Self {
-        let st = self.env.states.get(src_slot) ?? SlotState::Live
+        let st = self.SlotStateOf(slot: src_slot)
         if !IsReadableState(st: st) {
-            let sname = self.env.slot_names.get(src_slot) ?? "<slot>"
+            let sname = self.SlotName(slot: src_slot, fallback: "<slot>")
             self.Emit(
                 code: "use_after_move",
                 message: "cannot borrow moved value '" + sname + "'",
@@ -320,9 +374,9 @@ on OwnershipChecker {
             return
         }
         if mode == BorrowMode::Mut {
-            let is_m = self.env.muts.get(src_slot) ?? false
+            let is_m = self.SlotIsMut(slot: src_slot)
             if !is_m {
-                let sname = self.env.slot_names.get(src_slot) ?? "<slot>"
+                let sname = self.SlotName(slot: src_slot, fallback: "<slot>")
                 self.Emit(
                     code: "mut_required",
                     message: "cannot mutably borrow immutable binding '" + sname + "'",
@@ -330,7 +384,7 @@ on OwnershipChecker {
                 )
             }
             if self.HasAnyBorrowTargeting(target_slot: src_slot, path: path) {
-                let sname = self.env.slot_names.get(src_slot) ?? "<slot>"
+                let sname = self.SlotName(slot: src_slot, fallback: "<slot>")
                 self.Emit(
                     code: "aliasing_mut",
                     message: "cannot mutably borrow '" + sname + "' while already borrowed",
@@ -339,7 +393,7 @@ on OwnershipChecker {
             }
         } else {
             if self.HasMutBorrowTargeting(target_slot: src_slot, path: path) {
-                let sname = self.env.slot_names.get(src_slot) ?? "<slot>"
+                let sname = self.SlotName(slot: src_slot, fallback: "<slot>")
                 self.Emit(
                     code: "aliasing_mut",
                     message: "cannot borrow '" + sname + "' while mutably borrowed",
@@ -360,9 +414,9 @@ on OwnershipChecker {
     }
 
     query CheckReadSlot(slot: Int, span: Span) on mut Self {
-        let st = self.env.states.get(slot) ?? SlotState::Live
+        let st = self.SlotStateOf(slot: slot)
         if !IsReadableState(st: st) {
-            let sname = self.env.slot_names.get(slot) ?? "<slot>"
+            let sname = self.SlotName(slot: slot, fallback: "<slot>")
             self.Emit(
                 code: "use_after_move",
                 message: "use of moved value '" + sname + "'",
@@ -371,7 +425,7 @@ on OwnershipChecker {
             return
         }
         if self.HasMutBorrowTargeting(target_slot: slot, path: []) {
-            let sname = self.env.slot_names.get(slot) ?? "<slot>"
+            let sname = self.SlotName(slot: slot, fallback: "<slot>")
             self.Emit(
                 code: "aliasing_mut",
                 message: "cannot read '" + sname + "' while mutably borrowed",
@@ -381,9 +435,9 @@ on OwnershipChecker {
     }
 
     query CheckMoveSlot(slot: Int, span: Span) on mut Self {
-        let st = self.env.states.get(slot) ?? SlotState::Live
+        let st = self.SlotStateOf(slot: slot)
         if !IsReadableState(st: st) {
-            let sname = self.env.slot_names.get(slot) ?? "<slot>"
+            let sname = self.SlotName(slot: slot, fallback: "<slot>")
             self.Emit(
                 code: "use_after_move",
                 message: "cannot move already-moved value '" + sname + "'",
@@ -392,7 +446,7 @@ on OwnershipChecker {
             return
         }
         if self.HasAnyBorrowTargeting(target_slot: slot, path: []) {
-            let sname = self.env.slot_names.get(slot) ?? "<slot>"
+            let sname = self.SlotName(slot: slot, fallback: "<slot>")
             self.Emit(
                 code: "move_while_borrowed",
                 message: "cannot move '" + sname + "' while it is borrowed",
@@ -400,7 +454,7 @@ on OwnershipChecker {
             )
             return
         }
-        self.env.states = self.env.states.set(slot, SlotState::Moved)
+        self.SetSlotState(slot: slot, st: SlotState::Moved)
     }
 
     // ── Program & Function Checking ───────────────────────────
@@ -509,7 +563,7 @@ on OwnershipChecker {
                 if slot_opt is None {
                     return
                 }
-                let is_m = self.env.muts.get(slot_opt) ?? false
+                let is_m = self.SlotIsMut(slot: slot_opt)
                 if !is_m {
                     self.Emit(
                         code: "mut_required",
@@ -528,12 +582,12 @@ on OwnershipChecker {
                     // Re-initializing whole binding restores Live/Borrowed state
                     self.ReleaseBorrowSlot(borrow_slot: slot_opt)
                     if rhs_roots.len() > 0 {
-                        self.env.states = self.env.states.set(slot_opt, SlotState::Borrowed)
+                        self.SetSlotState(slot: slot_opt, st: SlotState::Borrowed)
                         for rslot in rhs_roots {
                             self.AddBorrowEdge(borrow_slot: slot_opt, src_slot: rslot, mode: BorrowMode::Read, path: [], span: span)
                         }
                     } else {
-                        self.env.states = self.env.states.set(slot_opt, SlotState::Live)
+                        self.SetSlotState(slot: slot_opt, st: SlotState::Live)
                     }
                 }
             },
@@ -697,8 +751,8 @@ on OwnershipChecker {
                 for root_slot in roots {
                     let transitive = self.ResolveRootSlots(src_slot: root_slot)
                     for origin in transitive {
-                        let is_p = self.env.is_param.get(origin) ?? false
-                        let pname = self.env.slot_names.get(origin) ?? ""
+                        let is_p = self.SlotIsParam(slot: origin)
+                        let pname = self.SlotName(slot: origin, fallback: "")
                         if !is_p {
                             self.Emit(
                                 code: "ref_escape",
@@ -775,7 +829,7 @@ on OwnershipChecker {
                     return []
                 }
                 self.CheckReadSlot(slot: sopt, span: span)
-                let st = self.env.states.get(sopt) ?? SlotState::Live
+                let st = self.SlotStateOf(slot: sopt)
                 if st == SlotState::Borrowed {
                     return [sopt]
                 }

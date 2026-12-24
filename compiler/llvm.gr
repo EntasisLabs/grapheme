@@ -166,6 +166,28 @@ struct LlvmOwnedSlot {
     ty: Ty
 }
 
+// One lexical scope: its bindings plus the `owned_slots` length when it was opened
+// (slots at or above the mark are dropped when the scope closes).
+struct LlvmScopeFrame {
+    vars: Map<String, LlvmVar>
+    owned_mark: Int
+}
+
+// One enclosing loop: `break`/`continue` targets and the scope depth to unwind to.
+struct LlvmLoopFrame {
+    break_lbl: String
+    cont_lbl: String
+    scope_depth: Int
+}
+
+query EmptyLlvmScopeFrame(owned_mark: Int) -> LlvmScopeFrame {
+    return LlvmScopeFrame { vars: Map {}, owned_mark: owned_mark }
+}
+
+query EmptyLlvmLoopFrame() -> LlvmLoopFrame {
+    return LlvmLoopFrame { break_lbl: "", cont_lbl: "", scope_depth: 0 }
+}
+
 struct ArcHookTask {
     mangled: String
     ty: Ty
@@ -193,15 +215,12 @@ struct LlvmCodegen {
     next_reg: Int
     next_lbl: Int
     terminated: Bool
-    scopes: [Map<String, LlvmVar>]
+    scopes: [LlvmScopeFrame]
     owned_slots: [LlvmOwnedSlot]
-    scope_owned_marks: [Int]
     current_return_ty: Ty
     self_ty: Ty?
     current_subst: Map<String, Ty>
-    loop_break_labels: [String]
-    loop_continue_labels: [String]
-    loop_scope_depths: [Int]
+    loops: [LlvmLoopFrame]
     generic_fns: Map<String, FnDef>
     generic_structs: Map<String, StructDef>
     generic_methods: Map<String, FnDef>
@@ -391,7 +410,10 @@ query ComputeReachableFromName(start_name: String, symbols: ProgramSymbols) -> S
     let mut queue: [String] = [start_name]
     let mut qi = 0
     @max(2048)
-    while qi < queue.len() {
+    loop {
+        if qi >= queue.len() {
+            break
+        }
         let name_opt = queue.get(qi)
         qi += 1
         if name_opt is None {
@@ -950,20 +972,12 @@ query InferTypeParamBindings(param_ty: Ty, actual_ty: Ty, param_names: Set<Strin
             match a {
                 Ty::Generic { name: an, args: aa } => {
                     if pn == an {
-                        let mut i = 0
-                        let n = pa.len()
-                        @max(n + 1)
-                        while i < n {
-                            let pe = pa.get(i)
+                        for pe, i in pa {
                             let ae = aa.get(i)
-                            if pe is None {
-                                break
-                            }
                             if ae is None {
                                 break
                             }
                             out = InferTypeParamBindings(param_ty: pe, actual_ty: ae, param_names: param_names, acc: out, symbols: symbols)
-                            i += 1
                         }
                     }
                     return out
@@ -1139,13 +1153,10 @@ on LlvmCodegen {
             terminated: false,
             scopes: [],
             owned_slots: [],
-            scope_owned_marks: [],
             current_return_ty: Ty::Void,
             self_ty: None,
             current_subst: Map {},
-            loop_break_labels: [],
-            loop_continue_labels: [],
-            loop_scope_depths: [],
+            loops: [],
             generic_fns: Map {},
             generic_structs: Map {},
             generic_methods: Map {},
@@ -1175,6 +1186,9 @@ on LlvmCodegen {
         self.next_reg = 0
         self.next_lbl = 0
         self.terminated = false
+        self.scopes = []
+        self.owned_slots = []
+        self.loops = []
     }
 
     query EmitCompletedFn(header: String) on mut Self {
@@ -1507,15 +1521,9 @@ on LlvmCodegen {
             return
         }
         let mut next: [LlvmOwnedSlot] = []
-        let mut i = 0
-        @max(mark + 1)
-        while i < mark {
-            let s_opt = self.owned_slots.get(i)
-            if s_opt is None {
-                break
-            }
-            next = next.push(s_opt)
-            i += 1
+        let fallback = LlvmOwnedSlot { ptr_reg: "", ty: Ty::Void }
+        for i in 0..mark {
+            next = next.push(self.owned_slots.get(i) ?? fallback)
         }
         self.owned_slots = next
     }
@@ -1530,10 +1538,16 @@ on LlvmCodegen {
     }
 
     query EmitDropScopesFrom(start_depth: Int) on mut Self {
-        if self.terminated || self.scope_owned_marks.len() == 0 {
+        if self.terminated || self.scopes.len() == 0 {
             return
         }
-        let mark = self.scope_owned_marks.get(start_depth) ?? 0
+        let sc_opt = self.scopes.get(start_depth)
+        let mut mark = 0
+        if sc_opt is None {
+            // default 0
+        } else {
+            mark = sc_opt.owned_mark
+        }
         self.EmitDropSlotsFrom(mark: mark)
     }
 
@@ -1548,7 +1562,10 @@ on LlvmCodegen {
     query DrainArcHookQueue() on mut Self {
         let mut idx = 0
         @max(4096)
-        while idx < self.arc_hook_queue.len() {
+        loop {
+            if idx >= self.arc_hook_queue.len() {
+                break
+            }
             let task_opt = self.arc_hook_queue.get(idx)
             idx += 1
             if task_opt is None {
@@ -1563,11 +1580,31 @@ on LlvmCodegen {
         self.EmitSingleArcHook(fn_name: "@gr_arc_drop_" + mangled, ty: ty, is_retain: false)
     }
 
+    query EmitArcVariantField(vtype: String, pay_p: String, enum_name: String, fi: Int, ft: Ty, is_retain: Bool) on mut Self {
+        let fm = StripRef(ty: self.MaterializeConcreteTy(ty: ft))
+        if TyReachesEnumFast(ty: fm, target_enum: enum_name, reaches_map: self.reaches_map) {
+            let fp = self.FreshReg()
+            let bp = self.FreshReg()
+            self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + fi.to_string())
+            self.EmitInst(s: bp + " = load ptr, ptr " + fp)
+            if is_retain {
+                self.EmitInst(s: "call void @gr_rt_box_retain(ptr " + bp + ")")
+            } else {
+                self.EmitInst(s: "call void @gr_rt_box_release(ptr " + bp + ")")
+            }
+        } else if self.TyNeedsArc(ty: fm, depth: 0) {
+            let fp = self.FreshReg()
+            self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + fi.to_string())
+            if is_retain {
+                self.EmitRetainPtr(ptr_reg: fp, ty: fm)
+            } else {
+                self.EmitDropPtr(ptr_reg: fp, ty: fm)
+            }
+        }
+    }
+
     query EmitSingleArcHook(fn_name: String, ty: Ty, is_retain: Bool) on mut Self {
         self.ResetFnBuffers()
-        self.scopes = []
-        self.owned_slots = []
-        self.scope_owned_marks = []
         self.current_subst = Map {}
 
         let is_null = self.FreshReg()
@@ -1675,81 +1712,27 @@ on LlvmCodegen {
                             self.EmitTerm(s: "ret void")
                         } else {
                             let mut sw = "switch i32 " + tag + ", label %" + done_lbl + " ["
-                            let mut ci = 0
-                            let cn = case_indices.len()
-                            @max(cn + 1)
-                            while ci < cn {
-                                let idx_v = case_indices.get(ci) ?? 0
+                            for idx_v, ci in case_indices {
                                 let lbl_v = case_labels.get(ci) ?? done_lbl
                                 sw = sw + " i32 " + idx_v.to_string() + ", label %" + lbl_v
-                                ci += 1
                             }
                             sw = sw + " ]"
                             self.EmitTerm(s: sw)
 
-                            let mut bi = 0
-                            @max(cn + 1)
-                            while bi < cn {
+                            for v_opt, bi in case_variants {
                                 let lbl_v = case_labels.get(bi) ?? done_lbl
-                                let v_opt = case_variants.get(bi)
-                                bi += 1
-                                if v_opt is None {
-                                    break
-                                }
                                 self.EmitLabel(lbl: lbl_v)
                                 let vtype = "%enum." + n + "." + v_opt.name
                                 match v_opt.payload {
                                     VariantPayloadSym::Unit => {},
                                     VariantPayloadSym::Tuple(ts) => {
-                                        let mut fi = 0
-                                        for ft in ts {
-                                            let fm = StripRef(ty: self.MaterializeConcreteTy(ty: ft))
-                                            if TyReachesEnumFast(ty: fm, target_enum: n, reaches_map: self.reaches_map) {
-                                                let fp = self.FreshReg()
-                                                let bp = self.FreshReg()
-                                                self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + fi.to_string())
-                                                self.EmitInst(s: bp + " = load ptr, ptr " + fp)
-                                                if is_retain {
-                                                    self.EmitInst(s: "call void @gr_rt_box_retain(ptr " + bp + ")")
-                                                } else {
-                                                    self.EmitInst(s: "call void @gr_rt_box_release(ptr " + bp + ")")
-                                                }
-                                            } else if self.TyNeedsArc(ty: fm, depth: 0) {
-                                                let fp = self.FreshReg()
-                                                self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + fi.to_string())
-                                                if is_retain {
-                                                    self.EmitRetainPtr(ptr_reg: fp, ty: fm)
-                                                } else {
-                                                    self.EmitDropPtr(ptr_reg: fp, ty: fm)
-                                                }
-                                            }
-                                            fi += 1
+                                        for ft, fi in ts {
+                                            self.EmitArcVariantField(vtype: vtype, pay_p: pay_p, enum_name: n, fi: fi, ft: ft, is_retain: is_retain)
                                         }
                                     },
                                     VariantPayloadSym::Record(fs) => {
-                                        let mut fi = 0
-                                        for f in fs {
-                                            let fm = StripRef(ty: self.MaterializeConcreteTy(ty: f.ty))
-                                            if TyReachesEnumFast(ty: fm, target_enum: n, reaches_map: self.reaches_map) {
-                                                let fp = self.FreshReg()
-                                                let bp = self.FreshReg()
-                                                self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + fi.to_string())
-                                                self.EmitInst(s: bp + " = load ptr, ptr " + fp)
-                                                if is_retain {
-                                                    self.EmitInst(s: "call void @gr_rt_box_retain(ptr " + bp + ")")
-                                                } else {
-                                                    self.EmitInst(s: "call void @gr_rt_box_release(ptr " + bp + ")")
-                                                }
-                                            } else if self.TyNeedsArc(ty: fm, depth: 0) {
-                                                let fp = self.FreshReg()
-                                                self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + fi.to_string())
-                                                if is_retain {
-                                                    self.EmitRetainPtr(ptr_reg: fp, ty: fm)
-                                                } else {
-                                                    self.EmitDropPtr(ptr_reg: fp, ty: fm)
-                                                }
-                                            }
-                                            fi += 1
+                                        for f, fi in fs {
+                                            self.EmitArcVariantField(vtype: vtype, pay_p: pay_p, enum_name: n, fi: fi, ft: f.ty, is_retain: is_retain)
                                         }
                                     }
                                 }
@@ -1787,9 +1770,7 @@ on LlvmCodegen {
     }
 
     query PushScope() on mut Self {
-        let empty: Map<String, LlvmVar> = Map {}
-        self.scopes = self.scopes.push(empty)
-        self.scope_owned_marks = self.scope_owned_marks.push(self.owned_slots.len())
+        self.scopes = self.scopes.push(EmptyLlvmScopeFrame(owned_mark: self.owned_slots.len()))
     }
 
     query PopScope() on mut Self {
@@ -1797,24 +1778,23 @@ on LlvmCodegen {
             return
         }
         let top_idx = self.scopes.len() - 1
-        let mark = self.scope_owned_marks.get(top_idx) ?? 0
+        let top_opt = self.scopes.get(top_idx)
+        let mut mark = 0
+        if top_opt is None {
+            // default 0
+        } else {
+            mark = top_opt.owned_mark
+        }
         if !self.terminated {
             self.EmitDropSlotsFrom(mark: mark)
         }
         self.TruncateOwnedSlots(mark: mark)
-        let mut next: [Map<String, LlvmVar>] = []
-        let mut next_marks: [Int] = []
-        let mut i = 0
-        @max(top_idx + 1)
-        while i < top_idx {
-            let sc = self.scopes.get(i) ?? Map<String, LlvmVar> {}
-            let mk = self.scope_owned_marks.get(i) ?? 0
-            next = next.push(sc)
-            next_marks = next_marks.push(mk)
-            i += 1
+        let mut next: [LlvmScopeFrame] = []
+        let fallback = EmptyLlvmScopeFrame(owned_mark: 0)
+        for i in 0..top_idx {
+            next = next.push(self.scopes.get(i) ?? fallback)
         }
         self.scopes = next
-        self.scope_owned_marks = next_marks
     }
 
     query DefineVar(name: String, ptr_reg: String, ty: Ty, is_ptr_param: Bool) on mut Self {
@@ -1822,9 +1802,12 @@ on LlvmCodegen {
             return
         }
         let idx = self.scopes.len() - 1
-        let top = self.scopes.get(idx) ?? Map<String, LlvmVar> {}
+        let top = self.scopes.get(idx) ?? EmptyLlvmScopeFrame(owned_mark: 0)
         let v = LlvmVar { ptr_reg: ptr_reg, ty: ty, is_ptr_param: is_ptr_param }
-        self.scopes = self.scopes.set(idx, top.set(name, v))
+        self.scopes = self.scopes.set(idx, LlvmScopeFrame {
+            vars: top.vars.set(name, v),
+            owned_mark: top.owned_mark
+        })
         if !is_ptr_param {
             self.DefineOwnedTemp(ptr_reg: ptr_reg, ty: ty)
         }
@@ -1839,7 +1822,7 @@ on LlvmCodegen {
             if sc is None {
                 break
             }
-            let found = sc.get(name)
+            let found = sc.vars.get(name)
             if found is None {
                 i -= 1
             } else {
@@ -1850,51 +1833,57 @@ on LlvmCodegen {
     }
 
     query PushLoop(break_lbl: String, cont_lbl: String, scope_depth: Int) on mut Self {
-        self.loop_break_labels = self.loop_break_labels.push(break_lbl)
-        self.loop_continue_labels = self.loop_continue_labels.push(cont_lbl)
-        self.loop_scope_depths = self.loop_scope_depths.push(scope_depth)
+        self.loops = self.loops.push(LlvmLoopFrame {
+            break_lbl: break_lbl,
+            cont_lbl: cont_lbl,
+            scope_depth: scope_depth
+        })
     }
 
     query PopLoop() on mut Self {
-        if self.loop_break_labels.len() == 0 {
+        if self.loops.len() == 0 {
             return
         }
-        let limit = self.loop_break_labels.len() - 1
-        let mut nb: [String] = []
-        let mut nc: [String] = []
-        let mut nd: [Int] = []
-        let mut i = 0
-        @max(limit + 1)
-        while i < limit {
-            nb = nb.push(self.loop_break_labels.get(i) ?? "")
-            nc = nc.push(self.loop_continue_labels.get(i) ?? "")
-            nd = nd.push(self.loop_scope_depths.get(i) ?? 0)
-            i += 1
+        let limit = self.loops.len() - 1
+        let mut next: [LlvmLoopFrame] = []
+        let fallback = EmptyLlvmLoopFrame()
+        for i in 0..limit {
+            next = next.push(self.loops.get(i) ?? fallback)
         }
-        self.loop_break_labels = nb
-        self.loop_continue_labels = nc
-        self.loop_scope_depths = nd
+        self.loops = next
     }
 
     query CurrentBreakLabel() on ref Self -> String {
-        if self.loop_break_labels.len() == 0 {
+        if self.loops.len() == 0 {
             return ""
         }
-        return self.loop_break_labels.get(self.loop_break_labels.len() - 1) ?? ""
+        let top = self.loops.get(self.loops.len() - 1)
+        if top is None {
+            return ""
+        }
+        return top.break_lbl
     }
 
     query CurrentContinueLabel() on ref Self -> String {
-        if self.loop_continue_labels.len() == 0 {
+        if self.loops.len() == 0 {
             return ""
         }
-        return self.loop_continue_labels.get(self.loop_continue_labels.len() - 1) ?? ""
+        let top = self.loops.get(self.loops.len() - 1)
+        if top is None {
+            return ""
+        }
+        return top.cont_lbl
     }
 
     query CurrentLoopScopeDepth() on ref Self -> Int {
-        if self.loop_scope_depths.len() == 0 {
+        if self.loops.len() == 0 {
             return 0
         }
-        return self.loop_scope_depths.get(self.loop_scope_depths.len() - 1) ?? 0
+        let top = self.loops.get(self.loops.len() - 1)
+        if top is None {
+            return 0
+        }
+        return top.scope_depth
     }
 
     query LookupFieldIndexAndTy(struct_name: String, field: String) on ref Self -> (Int, Ty) {
@@ -2090,40 +2079,18 @@ on LlvmCodegen {
                                     match v.payload {
                                         VariantPayloadSym::Unit => {},
                                         VariantPayloadSym::Tuple(ts) => {
-                                            let mut pbody = "{ "
-                                            let mut ti = 0
+                                            let mut parts: [String] = []
                                             for t in ts {
-                                                if ti > 0 {
-                                                    pbody = pbody + ", "
-                                                }
-                                                let mat = self.MaterializeConcreteTy(ty: t)
-                                                if TyReachesEnumFast(ty: mat, target_enum: ed.name, reaches_map: self.reaches_map) {
-                                                    pbody = pbody + "ptr"
-                                                } else {
-                                                    pbody = pbody + TyToLlvm(ty: mat, symbols: self.symbols)
-                                                }
-                                                ti += 1
+                                                parts = parts.push(self.FormatEnumPayloadFieldLlvm(ty: t, enum_name: ed.name))
                                             }
-                                            pbody = pbody + " }"
-                                            self.EmitHeader(s: "%enum." + ed.name + "." + v.name + " = type " + pbody)
+                                            self.EmitHeader(s: "%enum." + ed.name + "." + v.name + " = type { " + JoinCommaLl(items: parts) + " }")
                                         },
                                         VariantPayloadSym::Record(fs) => {
-                                            let mut pbody = "{ "
-                                            let mut fi = 0
+                                            let mut parts: [String] = []
                                             for f in fs {
-                                                if fi > 0 {
-                                                    pbody = pbody + ", "
-                                                }
-                                                let mat = self.MaterializeConcreteTy(ty: f.ty)
-                                                if TyReachesEnumFast(ty: mat, target_enum: ed.name, reaches_map: self.reaches_map) {
-                                                    pbody = pbody + "ptr"
-                                                } else {
-                                                    pbody = pbody + TyToLlvm(ty: mat, symbols: self.symbols)
-                                                }
-                                                fi += 1
+                                                parts = parts.push(self.FormatEnumPayloadFieldLlvm(ty: f.ty, enum_name: ed.name))
                                             }
-                                            pbody = pbody + " }"
-                                            self.EmitHeader(s: "%enum." + ed.name + "." + v.name + " = type " + pbody)
+                                            self.EmitHeader(s: "%enum." + ed.name + "." + v.name + " = type { " + JoinCommaLl(items: parts) + " }")
                                         }
                                     }
                                 }
@@ -2300,11 +2267,22 @@ on LlvmCodegen {
         return fn_count
     }
 
+    query FormatEnumPayloadFieldLlvm(ty: Ty, enum_name: String) on mut Self -> String {
+        let mat = self.MaterializeConcreteTy(ty: ty)
+        if TyReachesEnumFast(ty: mat, target_enum: enum_name, reaches_map: self.reaches_map) {
+            return "ptr"
+        }
+        return TyToLlvm(ty: mat, symbols: self.symbols)
+    }
+
     query DrainMonoQueue() on mut Self -> Int {
         let mut count = 0
         let mut idx = 0
         @max(512)
-        while idx < self.mono_fn_queue.len() {
+        loop {
+            if idx >= self.mono_fn_queue.len() {
+                break
+            }
             let task_opt = self.mono_fn_queue.get(idx)
             idx += 1
             if task_opt is None {
@@ -2326,9 +2304,6 @@ on LlvmCodegen {
         let cty = self.MaterializeConcreteTy(ty: raw_cty)
         let ret_ll = TyToLlvm(ty: cty, symbols: self.symbols)
         self.ResetFnBuffers()
-        self.scopes = []
-        self.owned_slots = []
-        self.scope_owned_marks = []
         self.current_return_ty = cty
         self.self_ty = None
         self.current_subst = Map {}
@@ -2350,14 +2325,8 @@ on LlvmCodegen {
         let ret_ll = TyToLlvm(ty: ret_ty, symbols: self.symbols)
 
         self.ResetFnBuffers()
-        self.scopes = []
-        self.owned_slots = []
-        self.scope_owned_marks = []
         self.current_return_ty = ret_ty
         self.self_ty = owner_ty
-        self.loop_break_labels = []
-        self.loop_continue_labels = []
-        self.loop_scope_depths = []
         self.PushScope()
 
         let mut param_sig = ""
@@ -2464,11 +2433,7 @@ on LlvmCodegen {
                     Ty::Tuple(es) => { elem_tys = es },
                     _ => {}
                 }
-                let mut i = 0
-                let n = names.len()
-                @max(n + 1)
-                while i < n {
-                    let bname = names.get(i) ?? "_"
+                for bname, i in names {
                     let ety = elem_tys.get(i) ?? Ty::Int
                     let ell = TyToLlvm(ty: ety, symbols: self.symbols)
                     let ev = self.FreshReg()
@@ -2481,7 +2446,6 @@ on LlvmCodegen {
                     } else {
                         self.EmitDropVal(val: LlvmVal { reg: ev, ty: ety })
                     }
-                    i += 1
                 }
             },
             Stmt::Assign { target, fields, op, value, span } => {
@@ -2780,7 +2744,6 @@ on LlvmCodegen {
                         self.EmitInst(s: "store i64 " + nxt + ", ptr " + idx_slot)
                         self.EmitTerm(s: "br label %" + cond_lbl)
                         self.EmitLabel(lbl: end_lbl)
-                        self.PopScope()
                     },
                     _ => {
                         let mut list_reg = cv.reg
@@ -2852,9 +2815,9 @@ on LlvmCodegen {
                         self.EmitInst(s: "store i64 " + nxt + ", ptr " + idx_slot)
                         self.EmitTerm(s: "br label %" + cond_lbl)
                         self.EmitLabel(lbl: end_lbl)
-                        self.PopScope()
                     }
                 }
+                self.PopScope()
             }
         }
     }
@@ -2901,11 +2864,7 @@ on LlvmCodegen {
                     Ty::Tuple(ts) => { ets = ts },
                     _ => {}
                 }
-                let mut i = 0
-                let n = names.len()
-                @max(n + 1)
-                while i < n {
-                    let bn = names.get(i) ?? "_"
+                for bn, i in names {
                     if bn != "_" {
                         let et = ets.get(i) ?? Ty::Int
                         let tll = TyToLlvm(ty: et, symbols: self.symbols)
@@ -2917,7 +2876,6 @@ on LlvmCodegen {
                         self.EmitInst(s: "store " + tll + " " + ev + ", ptr " + bslot)
                         self.DefineVar(name: bn, ptr_reg: bslot, ty: et, is_ptr_param: false)
                     }
-                    i += 1
                 }
             }
         }
@@ -2932,136 +2890,145 @@ on LlvmCodegen {
                 match cur_ty {
                     Ty::List(et_raw) => {
                         let elem_ty = StripRef(ty: et_raw)
-                        if method == "push" {
-                            let a0_opt = args.get(0)
-                            if a0_opt is None {
-                                return false
-                            }
-                            let raw_item = self.EmitExpr(expr: a0_opt.value, expected: elem_ty)
-                            let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
-                            let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
-                            let eslot = self.FreshReg()
-                            self.EmitAlloca(s: eslot + " = alloca " + ell)
-                            self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
-                            let old_recv = self.FreshReg()
-                            self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
-                            self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
-                            let nxt = self.FreshReg()
-                            self.EmitInst(s: nxt + " = call ptr @gr_rt_list_push(ptr " + old_recv + ", ptr " + eslot + ")")
-                            self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
-                            self.EmitDropVal(val: item)
-                            return true
+                        match method {
+                            "push" => {
+                                let a0_opt = args.get(0)
+                                if a0_opt is None {
+                                    return false
+                                }
+                                let raw_item = self.EmitExpr(expr: a0_opt.value, expected: elem_ty)
+                                let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
+                                let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+                                let eslot = self.FreshReg()
+                                self.EmitAlloca(s: eslot + " = alloca " + ell)
+                                self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
+                                let old_recv = self.FreshReg()
+                                self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
+                                self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
+                                let nxt = self.FreshReg()
+                                self.EmitInst(s: nxt + " = call ptr @gr_rt_list_push(ptr " + old_recv + ", ptr " + eslot + ")")
+                                self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
+                                self.EmitDropVal(val: item)
+                                return true
+                            },
+                            "set" => {
+                                let a0_opt = args.get(0)
+                                let a1_opt = args.get(1)
+                                if a0_opt is None {
+                                    return false
+                                }
+                                if a1_opt is None {
+                                    return false
+                                }
+                                let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                                let raw_item = self.EmitExpr(expr: a1_opt.value, expected: elem_ty)
+                                let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
+                                let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+                                let eslot = self.FreshReg()
+                                self.EmitAlloca(s: eslot + " = alloca " + ell)
+                                self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
+                                let old_recv = self.FreshReg()
+                                self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
+                                self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
+                                let nxt = self.FreshReg()
+                                self.EmitInst(s: nxt + " = call ptr @gr_rt_list_set(ptr " + old_recv + ", i64 " + idx.reg + ", ptr " + eslot + ")")
+                                self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
+                                self.EmitDropVal(val: item)
+                                return true
+                            },
+                            _ => { return false }
                         }
-                        if method == "set" {
-                            let a0_opt = args.get(0)
-                            let a1_opt = args.get(1)
-                            if a0_opt is None {
-                                return false
-                            }
-                            if a1_opt is None {
-                                return false
-                            }
-                            let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
-                            let raw_item = self.EmitExpr(expr: a1_opt.value, expected: elem_ty)
-                            let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
-                            let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
-                            let eslot = self.FreshReg()
-                            self.EmitAlloca(s: eslot + " = alloca " + ell)
-                            self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
-                            let old_recv = self.FreshReg()
-                            self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
-                            self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
-                            let nxt = self.FreshReg()
-                            self.EmitInst(s: nxt + " = call ptr @gr_rt_list_set(ptr " + old_recv + ", i64 " + idx.reg + ", ptr " + eslot + ")")
-                            self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
-                            self.EmitDropVal(val: item)
-                            return true
-                        }
-                        return false
                     },
                     Ty::Map { key: kt_raw, val: vt_raw } => {
                         let key_ty = StripRef(ty: kt_raw)
                         let val_ty = StripRef(ty: vt_raw)
-                        if method == "set" || method == "insert" {
-                            let a0_opt = args.get(0)
-                            let a1_opt = args.get(1)
-                            if a0_opt is None {
-                                return false
-                            }
-                            if a1_opt is None {
-                                return false
-                            }
-                            let raw_k = self.EmitExpr(expr: a0_opt.value, expected: key_ty)
-                            let kv = self.CoerceToExpected(val: raw_k, expected: key_ty)
-                            let raw_v = self.EmitExpr(expr: a1_opt.value, expected: val_ty)
-                            let vv = self.CoerceToExpected(val: raw_v, expected: val_ty)
-                            let kll = TyToLlvm(ty: key_ty, symbols: self.symbols)
-                            let vll = TyToLlvm(ty: val_ty, symbols: self.symbols)
-                            let kslot = self.FreshReg()
-                            let vslot = self.FreshReg()
-                            self.EmitAlloca(s: kslot + " = alloca " + kll)
-                            self.EmitAlloca(s: vslot + " = alloca " + vll)
-                            self.EmitInst(s: "store " + kll + " " + kv.reg + ", ptr " + kslot)
-                            self.EmitInst(s: "store " + vll + " " + vv.reg + ", ptr " + vslot)
-                            let old_recv = self.FreshReg()
-                            self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
-                            self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
-                            let nxt = self.FreshReg()
-                            self.EmitInst(s: nxt + " = call ptr @gr_rt_map_set(ptr " + old_recv + ", ptr " + kslot + ", ptr " + vslot + ")")
-                            self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
-                            self.EmitDropVal(val: kv)
-                            self.EmitDropVal(val: vv)
-                            return true
+                        match method {
+                            "set" | "insert" => {
+                                let a0_opt = args.get(0)
+                                let a1_opt = args.get(1)
+                                if a0_opt is None {
+                                    return false
+                                }
+                                if a1_opt is None {
+                                    return false
+                                }
+                                let raw_k = self.EmitExpr(expr: a0_opt.value, expected: key_ty)
+                                let kv = self.CoerceToExpected(val: raw_k, expected: key_ty)
+                                let raw_v = self.EmitExpr(expr: a1_opt.value, expected: val_ty)
+                                let vv = self.CoerceToExpected(val: raw_v, expected: val_ty)
+                                let kll = TyToLlvm(ty: key_ty, symbols: self.symbols)
+                                let vll = TyToLlvm(ty: val_ty, symbols: self.symbols)
+                                let kslot = self.FreshReg()
+                                let vslot = self.FreshReg()
+                                self.EmitAlloca(s: kslot + " = alloca " + kll)
+                                self.EmitAlloca(s: vslot + " = alloca " + vll)
+                                self.EmitInst(s: "store " + kll + " " + kv.reg + ", ptr " + kslot)
+                                self.EmitInst(s: "store " + vll + " " + vv.reg + ", ptr " + vslot)
+                                let old_recv = self.FreshReg()
+                                self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
+                                self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
+                                let nxt = self.FreshReg()
+                                self.EmitInst(s: nxt + " = call ptr @gr_rt_map_set(ptr " + old_recv + ", ptr " + kslot + ", ptr " + vslot + ")")
+                                self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
+                                self.EmitDropVal(val: kv)
+                                self.EmitDropVal(val: vv)
+                                return true
+                            },
+                            "remove" => {
+                                let a0_opt = args.get(0)
+                                if a0_opt is None {
+                                    return false
+                                }
+                                let raw_k = self.EmitExpr(expr: a0_opt.value, expected: key_ty)
+                                let kv = self.CoerceToExpected(val: raw_k, expected: key_ty)
+                                let kll = TyToLlvm(ty: key_ty, symbols: self.symbols)
+                                let kslot = self.FreshReg()
+                                self.EmitAlloca(s: kslot + " = alloca " + kll)
+                                self.EmitInst(s: "store " + kll + " " + kv.reg + ", ptr " + kslot)
+                                let old_recv = self.FreshReg()
+                                self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
+                                self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
+                                let nxt = self.FreshReg()
+                                self.EmitInst(s: nxt + " = call ptr @gr_rt_map_remove(ptr " + old_recv + ", ptr " + kslot + ")")
+                                self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
+                                self.EmitDropVal(val: kv)
+                                return true
+                            },
+                            _ => { return false }
                         }
-                        if method == "remove" {
-                            let a0_opt = args.get(0)
-                            if a0_opt is None {
-                                return false
-                            }
-                            let raw_k = self.EmitExpr(expr: a0_opt.value, expected: key_ty)
-                            let kv = self.CoerceToExpected(val: raw_k, expected: key_ty)
-                            let kll = TyToLlvm(ty: key_ty, symbols: self.symbols)
-                            let kslot = self.FreshReg()
-                            self.EmitAlloca(s: kslot + " = alloca " + kll)
-                            self.EmitInst(s: "store " + kll + " " + kv.reg + ", ptr " + kslot)
-                            let old_recv = self.FreshReg()
-                            self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
-                            self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
-                            let nxt = self.FreshReg()
-                            self.EmitInst(s: nxt + " = call ptr @gr_rt_map_remove(ptr " + old_recv + ", ptr " + kslot + ")")
-                            self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
-                            self.EmitDropVal(val: kv)
-                            return true
-                        }
-                        return false
                     },
                     Ty::Set(et_raw) => {
                         let elem_ty = StripRef(ty: et_raw)
-                        if method == "insert" || method == "remove" {
-                            let a0_opt = args.get(0)
-                            if a0_opt is None {
-                                return false
-                            }
-                            let raw_k = self.EmitExpr(expr: a0_opt.value, expected: elem_ty)
-                            let kv = self.CoerceToExpected(val: raw_k, expected: elem_ty)
-                            let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
-                            let kslot = self.FreshReg()
-                            self.EmitAlloca(s: kslot + " = alloca " + ell)
-                            self.EmitInst(s: "store " + ell + " " + kv.reg + ", ptr " + kslot)
-                            let old_recv = self.FreshReg()
-                            self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
-                            self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
-                            let nxt = self.FreshReg()
-                            if method == "insert" {
-                                self.EmitInst(s: nxt + " = call ptr @gr_rt_map_set(ptr " + old_recv + ", ptr " + kslot + ", ptr null)")
-                            } else {
-                                self.EmitInst(s: nxt + " = call ptr @gr_rt_map_remove(ptr " + old_recv + ", ptr " + kslot + ")")
-                            }
-                            self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
-                            self.EmitDropVal(val: kv)
-                            return true
+                        match method {
+                            "insert" | "remove" => {
+                                let a0_opt = args.get(0)
+                                if a0_opt is None {
+                                    return false
+                                }
+                                let raw_k = self.EmitExpr(expr: a0_opt.value, expected: elem_ty)
+                                let kv = self.CoerceToExpected(val: raw_k, expected: elem_ty)
+                                let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+                                let kslot = self.FreshReg()
+                                self.EmitAlloca(s: kslot + " = alloca " + ell)
+                                self.EmitInst(s: "store " + ell + " " + kv.reg + ", ptr " + kslot)
+                                let old_recv = self.FreshReg()
+                                self.EmitInst(s: old_recv + " = load ptr, ptr " + cur_ptr)
+                                self.EmitInst(s: "store ptr null, ptr " + cur_ptr)
+                                let nxt = self.FreshReg()
+                                match method {
+                                    "insert" => {
+                                        self.EmitInst(s: nxt + " = call ptr @gr_rt_map_set(ptr " + old_recv + ", ptr " + kslot + ", ptr null)")
+                                    },
+                                    _ => {
+                                        self.EmitInst(s: nxt + " = call ptr @gr_rt_map_remove(ptr " + old_recv + ", ptr " + kslot + ")")
+                                    }
+                                }
+                                self.EmitInst(s: "store ptr " + nxt + ", ptr " + cur_ptr)
+                                self.EmitDropVal(val: kv)
+                                return true
+                            },
+                            _ => { return false }
                         }
-                        return false
                     },
                     _ => { return false }
                 }
@@ -3486,11 +3453,7 @@ on LlvmCodegen {
                         let pay_ptr = self.FreshReg()
                         self.EmitInst(s: pay_ptr + " = getelementptr inbounds %enum." + enum_name + ", ptr " + scrut_slot + ", i32 0, i32 1")
                         let vtype = "%enum." + enum_name + "." + variant
-                        let mut i = 0
-                        let n = bindings.len()
-                        @max(n + 1)
-                        while i < n {
-                            let bname = bindings.get(i) ?? "_"
+                        for bname, i in bindings {
                             if bname != "_" {
                                 let raw_t = ts.get(i) ?? Ty::Int
                                 let fty = self.ResolveTy(ty: raw_t)
@@ -3515,7 +3478,6 @@ on LlvmCodegen {
                                 self.EmitInst(s: "store " + fll + " " + loaded + ", ptr " + bslot)
                                 self.DefineVar(name: bname, ptr_reg: bslot, ty: fty, is_ptr_param: false)
                             }
-                            i += 1
                         }
                     },
                     _ => {}
@@ -3682,50 +3644,71 @@ on LlvmCodegen {
                 return self.EmitExpr(expr: inner, expected: expected)
             },
             Expr::Unary { op, expr: inner } => {
-                if op == "-" {
-                    match inner {
-                        Expr::IntLit(raw) => {
-                            let mut target = InferIntLitTy(raw: raw)
-                            if !IntLitHasSuffix(raw: raw) {
-                                if expected is None {
-                                    // default Int
-                                } else {
-                                    let exp_u = UnwrapOptionalTy(ty: StripRef(ty: expected))
-                                    if TyIsInteger(ty: exp_u) {
-                                        target = exp_u
+                match op {
+                    "-" => {
+                        match inner {
+                            Expr::IntLit(raw) => {
+                                let mut target = InferIntLitTy(raw: raw)
+                                if !IntLitHasSuffix(raw: raw) {
+                                    if expected is None {
+                                        // default Int
+                                    } else {
+                                        let exp_u = UnwrapOptionalTy(ty: StripRef(ty: expected))
+                                        if TyIsInteger(ty: exp_u) {
+                                            target = exp_u
+                                        }
                                     }
                                 }
-                            }
-                            let c = IntLitToLlvmConst(raw: raw, negated: true, target_ty: target)
-                            return LlvmVal { reg: c, ty: target }
-                        },
-                        _ => {}
+                                let c = IntLitToLlvmConst(raw: raw, negated: true, target_ty: target)
+                                return LlvmVal { reg: c, ty: target }
+                            },
+                            _ => {}
+                        }
+                        let iv = self.EmitExpr(expr: inner, expected: expected)
+                        let ill = TyToLlvm(ty: iv.ty, symbols: self.symbols)
+                        if TyIsFloat(ty: iv.ty) {
+                            let r = self.FreshReg()
+                            self.EmitInst(s: r + " = fneg " + ill + " " + iv.reg)
+                            return LlvmVal { reg: r, ty: iv.ty }
+                        }
+                        let min_s = TySignedMinStr(ty: iv.ty)
+                        let is_min = self.FreshReg()
+                        self.EmitInst(s: is_min + " = icmp eq " + ill + " " + iv.reg + ", " + min_s)
+                        self.EmitPanicBranch(cond_i1: is_min, msg: "integer overflow in unary '-'")
+                        let r = self.FreshReg()
+                        self.EmitInst(s: r + " = sub " + ill + " 0, " + iv.reg)
+                        return LlvmVal { reg: r, ty: iv.ty }
+                    },
+                    "!" => {
+                        let iv = self.EmitExpr(expr: inner, expected: expected)
+                        let r = self.FreshReg()
+                        self.EmitInst(s: r + " = xor i1 " + iv.reg + ", true")
+                        return LlvmVal { reg: r, ty: Ty::Bool }
+                    },
+                    "~" => {
+                        let iv = self.EmitExpr(expr: inner, expected: expected)
+                        let ill = TyToLlvm(ty: iv.ty, symbols: self.symbols)
+                        let r = self.FreshReg()
+                        self.EmitInst(s: r + " = xor " + ill + " " + iv.reg + ", -1")
+                        return LlvmVal { reg: r, ty: iv.ty }
+                    },
+                    _ => {
+                        let iv = self.EmitExpr(expr: inner, expected: expected)
+                        let ill = TyToLlvm(ty: iv.ty, symbols: self.symbols)
+                        if TyIsFloat(ty: iv.ty) {
+                            let r = self.FreshReg()
+                            self.EmitInst(s: r + " = fneg " + ill + " " + iv.reg)
+                            return LlvmVal { reg: r, ty: iv.ty }
+                        }
+                        let min_s = TySignedMinStr(ty: iv.ty)
+                        let is_min = self.FreshReg()
+                        self.EmitInst(s: is_min + " = icmp eq " + ill + " " + iv.reg + ", " + min_s)
+                        self.EmitPanicBranch(cond_i1: is_min, msg: "integer overflow in unary '-'")
+                        let r = self.FreshReg()
+                        self.EmitInst(s: r + " = sub " + ill + " 0, " + iv.reg)
+                        return LlvmVal { reg: r, ty: iv.ty }
                     }
                 }
-                let iv = self.EmitExpr(expr: inner, expected: expected)
-                let ill = TyToLlvm(ty: iv.ty, symbols: self.symbols)
-                if op == "!" {
-                    let r = self.FreshReg()
-                    self.EmitInst(s: r + " = xor i1 " + iv.reg + ", true")
-                    return LlvmVal { reg: r, ty: Ty::Bool }
-                }
-                if op == "~" {
-                    let r = self.FreshReg()
-                    self.EmitInst(s: r + " = xor " + ill + " " + iv.reg + ", -1")
-                    return LlvmVal { reg: r, ty: iv.ty }
-                }
-                if TyIsFloat(ty: iv.ty) {
-                    let r = self.FreshReg()
-                    self.EmitInst(s: r + " = fneg " + ill + " " + iv.reg)
-                    return LlvmVal { reg: r, ty: iv.ty }
-                }
-                let min_s = TySignedMinStr(ty: iv.ty)
-                let is_min = self.FreshReg()
-                self.EmitInst(s: is_min + " = icmp eq " + ill + " " + iv.reg + ", " + min_s)
-                self.EmitPanicBranch(cond_i1: is_min, msg: "integer overflow in unary '-'")
-                let r = self.FreshReg()
-                self.EmitInst(s: r + " = sub " + ill + " 0, " + iv.reg)
-                return LlvmVal { reg: r, ty: iv.ty }
             },
             Expr::Cast { expr: inner, ty } => {
                 let dst = self.ResolveTy(ty: LowerTypeExpr(te: ty))
@@ -3733,94 +3716,98 @@ on LlvmCodegen {
                 return self.EmitCast(src: src_v, dst_ty: dst)
             },
             Expr::Binary { op, left, right } => {
-                if op == "&&" {
-                    let res_slot = self.FreshReg()
-                    self.EmitAlloca(s: res_slot + " = alloca i1")
-                    self.EmitInst(s: "store i1 false, ptr " + res_slot)
-                    let lv = self.EmitExpr(expr: left, expected: Ty::Bool)
-                    let rhs_lbl = self.FreshLbl(prefix: "and.rhs")
-                    let end_lbl = self.FreshLbl(prefix: "and.end")
-                    self.EmitTerm(s: "br i1 " + lv.reg + ", label %" + rhs_lbl + ", label %" + end_lbl)
-                    self.EmitLabel(lbl: rhs_lbl)
-                    let tmark = self.owned_slots.len()
-                    let rv = self.EmitExpr(expr: right, expected: Ty::Bool)
-                    self.PopTempMark(mark: tmark)
-                    self.EmitInst(s: "store i1 " + rv.reg + ", ptr " + res_slot)
-                    self.EmitTerm(s: "br label %" + end_lbl)
-                    self.EmitLabel(lbl: end_lbl)
-                    let out = self.FreshReg()
-                    self.EmitInst(s: out + " = load i1, ptr " + res_slot)
-                    return LlvmVal { reg: out, ty: Ty::Bool }
-                }
-                if op == "||" {
-                    let res_slot = self.FreshReg()
-                    self.EmitAlloca(s: res_slot + " = alloca i1")
-                    self.EmitInst(s: "store i1 true, ptr " + res_slot)
-                    let lv = self.EmitExpr(expr: left, expected: Ty::Bool)
-                    let rhs_lbl = self.FreshLbl(prefix: "or.rhs")
-                    let end_lbl = self.FreshLbl(prefix: "or.end")
-                    self.EmitTerm(s: "br i1 " + lv.reg + ", label %" + end_lbl + ", label %" + rhs_lbl)
-                    self.EmitLabel(lbl: rhs_lbl)
-                    let tmark = self.owned_slots.len()
-                    let rv = self.EmitExpr(expr: right, expected: Ty::Bool)
-                    self.PopTempMark(mark: tmark)
-                    self.EmitInst(s: "store i1 " + rv.reg + ", ptr " + res_slot)
-                    self.EmitTerm(s: "br label %" + end_lbl)
-                    self.EmitLabel(lbl: end_lbl)
-                    let out = self.FreshReg()
-                    self.EmitInst(s: out + " = load i1, ptr " + res_slot)
-                    return LlvmVal { reg: out, ty: Ty::Bool }
-                }
-                if op == "??" {
-                    let lv = self.EmitExpr(expr: left, expected: None)
-                    let opt_ll = TyToLlvm(ty: lv.ty, symbols: self.symbols)
-                    let mut inner_ty = Ty::Int
-                    match StripRef(ty: lv.ty) {
-                        Ty::Optional(it) => { inner_ty = StripRef(ty: it) },
-                        _ => {}
+                match op {
+                    "&&" => {
+                        let res_slot = self.FreshReg()
+                        self.EmitAlloca(s: res_slot + " = alloca i1")
+                        self.EmitInst(s: "store i1 false, ptr " + res_slot)
+                        let lv = self.EmitExpr(expr: left, expected: Ty::Bool)
+                        let rhs_lbl = self.FreshLbl(prefix: "and.rhs")
+                        let end_lbl = self.FreshLbl(prefix: "and.end")
+                        self.EmitTerm(s: "br i1 " + lv.reg + ", label %" + rhs_lbl + ", label %" + end_lbl)
+                        self.EmitLabel(lbl: rhs_lbl)
+                        let tmark = self.owned_slots.len()
+                        let rv = self.EmitExpr(expr: right, expected: Ty::Bool)
+                        self.PopTempMark(mark: tmark)
+                        self.EmitInst(s: "store i1 " + rv.reg + ", ptr " + res_slot)
+                        self.EmitTerm(s: "br label %" + end_lbl)
+                        self.EmitLabel(lbl: end_lbl)
+                        let out = self.FreshReg()
+                        self.EmitInst(s: out + " = load i1, ptr " + res_slot)
+                        return LlvmVal { reg: out, ty: Ty::Bool }
+                    },
+                    "||" => {
+                        let res_slot = self.FreshReg()
+                        self.EmitAlloca(s: res_slot + " = alloca i1")
+                        self.EmitInst(s: "store i1 true, ptr " + res_slot)
+                        let lv = self.EmitExpr(expr: left, expected: Ty::Bool)
+                        let rhs_lbl = self.FreshLbl(prefix: "or.rhs")
+                        let end_lbl = self.FreshLbl(prefix: "or.end")
+                        self.EmitTerm(s: "br i1 " + lv.reg + ", label %" + end_lbl + ", label %" + rhs_lbl)
+                        self.EmitLabel(lbl: rhs_lbl)
+                        let tmark = self.owned_slots.len()
+                        let rv = self.EmitExpr(expr: right, expected: Ty::Bool)
+                        self.PopTempMark(mark: tmark)
+                        self.EmitInst(s: "store i1 " + rv.reg + ", ptr " + res_slot)
+                        self.EmitTerm(s: "br label %" + end_lbl)
+                        self.EmitLabel(lbl: end_lbl)
+                        let out = self.FreshReg()
+                        self.EmitInst(s: out + " = load i1, ptr " + res_slot)
+                        return LlvmVal { reg: out, ty: Ty::Bool }
+                    },
+                    "??" => {
+                        let lv = self.EmitExpr(expr: left, expected: None)
+                        let opt_ll = TyToLlvm(ty: lv.ty, symbols: self.symbols)
+                        let mut inner_ty = Ty::Int
+                        match StripRef(ty: lv.ty) {
+                            Ty::Optional(it) => { inner_ty = StripRef(ty: it) },
+                            _ => {}
+                        }
+                        let inner_ll = TyToLlvm(ty: inner_ty, symbols: self.symbols)
+                        let res_slot = self.FreshReg()
+                        self.EmitAlloca(s: res_slot + " = alloca " + inner_ll)
+                        let has = self.FreshReg()
+                        self.EmitInst(s: has + " = extractvalue " + opt_ll + " " + lv.reg + ", 0")
+                        let some_lbl = self.FreshLbl(prefix: "coal.some")
+                        let none_lbl = self.FreshLbl(prefix: "coal.none")
+                        let end_lbl = self.FreshLbl(prefix: "coal.end")
+                        self.EmitTerm(s: "br i1 " + has + ", label %" + some_lbl + ", label %" + none_lbl)
+                        self.EmitLabel(lbl: some_lbl)
+                        let extracted = self.FreshReg()
+                        self.EmitInst(s: extracted + " = extractvalue " + opt_ll + " " + lv.reg + ", 1")
+                        self.EmitInst(s: "store " + inner_ll + " " + extracted + ", ptr " + res_slot)
+                        self.EmitTerm(s: "br label %" + end_lbl)
+                        self.EmitLabel(lbl: none_lbl)
+                        let tmark = self.owned_slots.len()
+                        let raw_rv = self.EmitExpr(expr: right, expected: inner_ty)
+                        let rv = self.CoerceToExpected(val: raw_rv, expected: inner_ty)
+                        self.PopTempMark(mark: tmark)
+                        self.EmitInst(s: "store " + inner_ll + " " + rv.reg + ", ptr " + res_slot)
+                        self.EmitTerm(s: "br label %" + end_lbl)
+                        self.EmitLabel(lbl: end_lbl)
+                        let out = self.FreshReg()
+                        self.EmitInst(s: out + " = load " + inner_ll + ", ptr " + res_slot)
+                        return LlvmVal { reg: out, ty: inner_ty }
+                    },
+                    "<<" | ">>" => {
+                        let lv = self.EmitExpr(expr: left, expected: expected)
+                        let rv = self.EmitExpr(expr: right, expected: None)
+                        return self.EmitBinaryOp(op: op, lhs: lv, rhs: rv)
+                    },
+                    _ => {
+                        let l_untyped = IsUntypedNumeric(expr: left)
+                        let r_untyped = IsUntypedNumeric(expr: right)
+                        if l_untyped && !r_untyped {
+                            let rv = self.EmitExpr(expr: right, expected: expected)
+                            let lv = self.EmitExpr(expr: left, expected: rv.ty)
+                            return self.EmitBinaryOp(op: op, lhs: lv, rhs: rv)
+                        }
+                        let lv = self.EmitExpr(expr: left, expected: expected)
+                        let rv_exp: Ty? = if r_untyped then lv.ty else expected
+                        let rv = self.EmitExpr(expr: right, expected: rv_exp)
+                        return self.EmitBinaryOp(op: op, lhs: lv, rhs: rv)
                     }
-                    let inner_ll = TyToLlvm(ty: inner_ty, symbols: self.symbols)
-                    let res_slot = self.FreshReg()
-                    self.EmitAlloca(s: res_slot + " = alloca " + inner_ll)
-                    let has = self.FreshReg()
-                    self.EmitInst(s: has + " = extractvalue " + opt_ll + " " + lv.reg + ", 0")
-                    let some_lbl = self.FreshLbl(prefix: "coal.some")
-                    let none_lbl = self.FreshLbl(prefix: "coal.none")
-                    let end_lbl = self.FreshLbl(prefix: "coal.end")
-                    self.EmitTerm(s: "br i1 " + has + ", label %" + some_lbl + ", label %" + none_lbl)
-                    self.EmitLabel(lbl: some_lbl)
-                    let extracted = self.FreshReg()
-                    self.EmitInst(s: extracted + " = extractvalue " + opt_ll + " " + lv.reg + ", 1")
-                    self.EmitInst(s: "store " + inner_ll + " " + extracted + ", ptr " + res_slot)
-                    self.EmitTerm(s: "br label %" + end_lbl)
-                    self.EmitLabel(lbl: none_lbl)
-                    let tmark = self.owned_slots.len()
-                    let raw_rv = self.EmitExpr(expr: right, expected: inner_ty)
-                    let rv = self.CoerceToExpected(val: raw_rv, expected: inner_ty)
-                    self.PopTempMark(mark: tmark)
-                    self.EmitInst(s: "store " + inner_ll + " " + rv.reg + ", ptr " + res_slot)
-                    self.EmitTerm(s: "br label %" + end_lbl)
-                    self.EmitLabel(lbl: end_lbl)
-                    let out = self.FreshReg()
-                    self.EmitInst(s: out + " = load " + inner_ll + ", ptr " + res_slot)
-                    return LlvmVal { reg: out, ty: inner_ty }
                 }
-                if op == "<<" || op == ">>" {
-                    let lv = self.EmitExpr(expr: left, expected: expected)
-                    let rv = self.EmitExpr(expr: right, expected: None)
-                    return self.EmitBinaryOp(op: op, lhs: lv, rhs: rv)
-                }
-                let l_untyped = IsUntypedNumeric(expr: left)
-                let r_untyped = IsUntypedNumeric(expr: right)
-                if l_untyped && !r_untyped {
-                    let rv = self.EmitExpr(expr: right, expected: expected)
-                    let lv = self.EmitExpr(expr: left, expected: rv.ty)
-                    return self.EmitBinaryOp(op: op, lhs: lv, rhs: rv)
-                }
-                let lv = self.EmitExpr(expr: left, expected: expected)
-                let rv_exp: Ty? = if r_untyped then lv.ty else expected
-                let rv = self.EmitExpr(expr: right, expected: rv_exp)
-                return self.EmitBinaryOp(op: op, lhs: lv, rhs: rv)
             },
             Expr::Field { base, field } => {
                 let bp = self.TryEmitLvaluePlacePtr(expr: base)
@@ -4191,15 +4178,8 @@ on LlvmCodegen {
                     let vslot = self.FreshReg()
                     self.EmitAlloca(s: kslot + " = alloca " + kll)
                     self.EmitAlloca(s: vslot + " = alloca " + vll)
-                    let mut i = 0
-                    let n = ks.len()
-                    @max(n + 1)
-                    while i < n {
-                        let kitem = ks.get(i)
+                    for kitem, i in ks {
                         let vitem = vs.get(i)
-                        if kitem is None {
-                            break
-                        }
                         if vitem is None {
                             break
                         }
@@ -4210,7 +4190,6 @@ on LlvmCodegen {
                         mreg = nxt
                         self.EmitDropVal(val: kitem)
                         self.EmitDropVal(val: vitem)
-                        i += 1
                     }
                 }
                 return LlvmVal { reg: mreg, ty: Ty::Map { key: kt, val: vt } }
@@ -4392,129 +4371,140 @@ on LlvmCodegen {
 
         // String +, ==, !=, <, <=, >, >=
         if TyEquals(a: ty, b: Ty::String) {
-            if op == "+" {
-                let r = self.FreshReg()
-                self.EmitInst(s: r + " = call ptr @gr_rt_str_concat(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
-                self.EmitDropVal(val: lhs)
-                self.EmitDropVal(val: rhs)
-                return LlvmVal { reg: r, ty: Ty::String }
+            match op {
+                "+" => {
+                    let r = self.FreshReg()
+                    self.EmitInst(s: r + " = call ptr @gr_rt_str_concat(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
+                    self.EmitDropVal(val: lhs)
+                    self.EmitDropVal(val: rhs)
+                    return LlvmVal { reg: r, ty: Ty::String }
+                },
+                "==" => {
+                    let r = self.FreshReg()
+                    self.EmitInst(s: r + " = call i1 @gr_rt_str_eq(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
+                    self.EmitDropVal(val: lhs)
+                    self.EmitDropVal(val: rhs)
+                    return LlvmVal { reg: r, ty: Ty::Bool }
+                },
+                "!=" => {
+                    let eq = self.FreshReg()
+                    let r = self.FreshReg()
+                    self.EmitInst(s: eq + " = call i1 @gr_rt_str_eq(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
+                    self.EmitInst(s: r + " = xor i1 " + eq + ", true")
+                    self.EmitDropVal(val: lhs)
+                    self.EmitDropVal(val: rhs)
+                    return LlvmVal { reg: r, ty: Ty::Bool }
+                },
+                _ => {
+                    let c = self.FreshReg()
+                    let r = self.FreshReg()
+                    let pred = match op {
+                        "<" => "slt",
+                        "<=" => "sle",
+                        ">" => "sgt",
+                        _ => "sge"
+                    }
+                    self.EmitInst(s: c + " = call i32 @gr_rt_str_cmp(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
+                    self.EmitInst(s: r + " = icmp " + pred + " i32 " + c + ", 0")
+                    self.EmitDropVal(val: lhs)
+                    self.EmitDropVal(val: rhs)
+                    return LlvmVal { reg: r, ty: Ty::Bool }
+                }
             }
-            if op == "==" {
-                let r = self.FreshReg()
-                self.EmitInst(s: r + " = call i1 @gr_rt_str_eq(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
-                self.EmitDropVal(val: lhs)
-                self.EmitDropVal(val: rhs)
-                return LlvmVal { reg: r, ty: Ty::Bool }
-            }
-            if op == "!=" {
-                let eq = self.FreshReg()
-                let r = self.FreshReg()
-                self.EmitInst(s: eq + " = call i1 @gr_rt_str_eq(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
-                self.EmitInst(s: r + " = xor i1 " + eq + ", true")
-                self.EmitDropVal(val: lhs)
-                self.EmitDropVal(val: rhs)
-                return LlvmVal { reg: r, ty: Ty::Bool }
-            }
-            let c = self.FreshReg()
-            let r = self.FreshReg()
-            let pred = match op {
-                "<" => "slt",
-                "<=" => "sle",
-                ">" => "sgt",
-                _ => "sge"
-            }
-            self.EmitInst(s: c + " = call i32 @gr_rt_str_cmp(ptr " + lhs.reg + ", ptr " + rhs.reg + ")")
-            self.EmitInst(s: r + " = icmp " + pred + " i32 " + c + ", 0")
-            self.EmitDropVal(val: lhs)
-            self.EmitDropVal(val: rhs)
-            return LlvmVal { reg: r, ty: Ty::Bool }
         }
 
         let is_flt = TyIsFloat(ty: ty)
         let is_uns = TyIsUnsignedInt(ty: ty)
 
-        if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
-            let r = self.FreshReg()
-            if is_flt {
-                let fpred = match op {
-                    "==" => "oeq",
-                    "!=" => "une",
-                    "<" => "olt",
-                    "<=" => "ole",
-                    ">" => "ogt",
-                    _ => "oge"
+        match op {
+            "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                let r = self.FreshReg()
+                if is_flt {
+                    let fpred = match op {
+                        "==" => "oeq",
+                        "!=" => "une",
+                        "<" => "olt",
+                        "<=" => "ole",
+                        ">" => "ogt",
+                        _ => "oge"
+                    }
+                    self.EmitInst(s: r + " = fcmp " + fpred + " " + ll + " " + lhs.reg + ", " + rhs.reg)
+                    return LlvmVal { reg: r, ty: Ty::Bool }
                 }
-                self.EmitInst(s: r + " = fcmp " + fpred + " " + ll + " " + lhs.reg + ", " + rhs.reg)
+                let ipred = match op {
+                    "==" => "eq",
+                    "!=" => "ne",
+                    "<" => if is_uns then "ult" else "slt",
+                    "<=" => if is_uns then "ule" else "sle",
+                    ">" => if is_uns then "ugt" else "sgt",
+                    _ => if is_uns then "uge" else "sge"
+                }
+                self.EmitInst(s: r + " = icmp " + ipred + " " + ll + " " + lhs.reg + ", " + rhs.reg)
                 return LlvmVal { reg: r, ty: Ty::Bool }
-            }
-            let ipred = match op {
-                "==" => "eq",
-                "!=" => "ne",
-                "<" => if is_uns then "ult" else "slt",
-                "<=" => if is_uns then "ule" else "sle",
-                ">" => if is_uns then "ugt" else "sgt",
-                _ => if is_uns then "uge" else "sge"
-            }
-            self.EmitInst(s: r + " = icmp " + ipred + " " + ll + " " + lhs.reg + ", " + rhs.reg)
-            return LlvmVal { reg: r, ty: Ty::Bool }
-        }
+            },
+            "&" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = and " + ll + " " + lhs.reg + ", " + rhs.reg)
+                return LlvmVal { reg: r, ty: ty }
+            },
+            "|" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = or " + ll + " " + lhs.reg + ", " + rhs.reg)
+                return LlvmVal { reg: r, ty: ty }
+            },
+            "^" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = xor " + ll + " " + lhs.reg + ", " + rhs.reg)
+                return LlvmVal { reg: r, ty: ty }
+            },
+            "<<" | ">>" => {
+                let w = TyBitWidth(ty: ty)
+                let rw = TyBitWidth(ty: rhs.ty)
+                let rll = TyToLlvm(ty: rhs.ty, symbols: self.symbols)
+                let mut sh64 = rhs.reg
+                if rw < 64 {
+                    let ext = self.FreshReg()
+                    let ext_op = if TyIsUnsignedInt(ty: rhs.ty) then "zext" else "sext"
+                    self.EmitInst(s: ext + " = " + ext_op + " " + rll + " " + rhs.reg + " to i64")
+                    sh64 = ext
+                }
+                let oob = self.FreshReg()
+                if TyIsUnsignedInt(ty: rhs.ty) {
+                    self.EmitInst(s: oob + " = icmp uge i64 " + sh64 + ", " + w.to_string())
+                } else {
+                    let neg = self.FreshReg()
+                    let hi = self.FreshReg()
+                    self.EmitInst(s: neg + " = icmp slt i64 " + sh64 + ", 0")
+                    self.EmitInst(s: hi + " = icmp sge i64 " + sh64 + ", " + w.to_string())
+                    self.EmitInst(s: oob + " = or i1 " + neg + ", " + hi)
+                }
+                self.EmitPanicBranch(cond_i1: oob, msg: "shift count out of range")
 
-        if op == "&" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = and " + ll + " " + lhs.reg + ", " + rhs.reg)
-            return LlvmVal { reg: r, ty: ty }
-        }
-        if op == "|" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = or " + ll + " " + lhs.reg + ", " + rhs.reg)
-            return LlvmVal { reg: r, ty: ty }
-        }
-        if op == "^" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = xor " + ll + " " + lhs.reg + ", " + rhs.reg)
-            return LlvmVal { reg: r, ty: ty }
-        }
-
-        if op == "<<" || op == ">>" {
-            let w = TyBitWidth(ty: ty)
-            let rw = TyBitWidth(ty: rhs.ty)
-            let rll = TyToLlvm(ty: rhs.ty, symbols: self.symbols)
-            let mut sh64 = rhs.reg
-            if rw < 64 {
-                let ext = self.FreshReg()
-                let ext_op = if TyIsUnsignedInt(ty: rhs.ty) then "zext" else "sext"
-                self.EmitInst(s: ext + " = " + ext_op + " " + rll + " " + rhs.reg + " to i64")
-                sh64 = ext
-            }
-            let oob = self.FreshReg()
-            if TyIsUnsignedInt(ty: rhs.ty) {
-                self.EmitInst(s: oob + " = icmp uge i64 " + sh64 + ", " + w.to_string())
-            } else {
-                let neg = self.FreshReg()
-                let hi = self.FreshReg()
-                self.EmitInst(s: neg + " = icmp slt i64 " + sh64 + ", 0")
-                self.EmitInst(s: hi + " = icmp sge i64 " + sh64 + ", " + w.to_string())
-                self.EmitInst(s: oob + " = or i1 " + neg + ", " + hi)
-            }
-            self.EmitPanicBranch(cond_i1: oob, msg: "shift count out of range")
-
-            let mut sh_amt = sh64
-            if w < 64 {
-                let tr = self.FreshReg()
-                self.EmitInst(s: tr + " = trunc i64 " + sh64 + " to " + ll)
-                sh_amt = tr
-            }
-            let r = self.FreshReg()
-            let sh_inst = if op == "<<" then "shl" else (if is_uns then "lshr" else "ashr")
-            self.EmitInst(s: r + " = " + sh_inst + " " + ll + " " + lhs.reg + ", " + sh_amt)
-            return LlvmVal { reg: r, ty: ty }
+                let mut sh_amt = sh64
+                if w < 64 {
+                    let tr = self.FreshReg()
+                    self.EmitInst(s: tr + " = trunc i64 " + sh64 + " to " + ll)
+                    sh_amt = tr
+                }
+                let r = self.FreshReg()
+                let sh_inst = match op {
+                    "<<" => "shl",
+                    _ => if is_uns then "lshr" else "ashr"
+                }
+                self.EmitInst(s: r + " = " + sh_inst + " " + ll + " " + lhs.reg + ", " + sh_amt)
+                return LlvmVal { reg: r, ty: ty }
+            },
+            _ => {}
         }
 
         if is_flt {
-            if op == "/" {
-                let is_zero = self.FreshReg()
-                self.EmitInst(s: is_zero + " = fcmp oeq " + ll + " " + rhs.reg + ", 0.0")
-                self.EmitPanicBranch(cond_i1: is_zero, msg: "division by zero")
+            match op {
+                "/" => {
+                    let is_zero = self.FreshReg()
+                    self.EmitInst(s: is_zero + " = fcmp oeq " + ll + " " + rhs.reg + ", 0.0")
+                    self.EmitPanicBranch(cond_i1: is_zero, msg: "division by zero")
+                },
+                _ => {}
             }
             let finst = match op {
                 "+" => "fadd",
@@ -4528,40 +4518,50 @@ on LlvmCodegen {
             return LlvmVal { reg: r, ty: ty }
         }
 
-        if op == "+" || op == "-" || op == "*" {
-            let prefix = if is_uns then "u" else "s"
-            let opname = match op {
-                "+" => "add",
-                "-" => "sub",
-                _ => "mul"
+        match op {
+            "+" | "-" | "*" => {
+                let prefix = if is_uns then "u" else "s"
+                let opname = match op {
+                    "+" => "add",
+                    "-" => "sub",
+                    _ => "mul"
+                }
+                let intr = "@llvm." + prefix + opname + ".with.overflow." + ll
+                let pair = self.FreshReg()
+                let val = self.FreshReg()
+                let ovf = self.FreshReg()
+                self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + lhs.reg + ", " + ll + " " + rhs.reg + ")")
+                self.EmitInst(s: val + " = extractvalue { " + ll + ", i1 } " + pair + ", 0")
+                self.EmitInst(s: ovf + " = extractvalue { " + ll + ", i1 } " + pair + ", 1")
+                self.EmitPanicBranch(cond_i1: ovf, msg: "integer overflow in '" + op + "'")
+                return LlvmVal { reg: val, ty: ty }
+            },
+            _ => {
+                let is_zero = self.FreshReg()
+                self.EmitInst(s: is_zero + " = icmp eq " + ll + " " + rhs.reg + ", 0")
+                let zmsg = match op {
+                    "/" => "division by zero",
+                    _ => "modulo by zero"
+                }
+                self.EmitPanicBranch(cond_i1: is_zero, msg: zmsg)
+                if !is_uns {
+                    let is_min = self.FreshReg()
+                    let is_m1 = self.FreshReg()
+                    let div_ovf = self.FreshReg()
+                    self.EmitInst(s: is_min + " = icmp eq " + ll + " " + lhs.reg + ", " + TySignedMinStr(ty: ty))
+                    self.EmitInst(s: is_m1 + " = icmp eq " + ll + " " + rhs.reg + ", -1")
+                    self.EmitInst(s: div_ovf + " = and i1 " + is_min + ", " + is_m1)
+                    self.EmitPanicBranch(cond_i1: div_ovf, msg: "integer overflow in '" + op + "'")
+                }
+                let r = self.FreshReg()
+                let dinst = match op {
+                    "/" => if is_uns then "udiv" else "sdiv",
+                    _ => if is_uns then "urem" else "srem"
+                }
+                self.EmitInst(s: r + " = " + dinst + " " + ll + " " + lhs.reg + ", " + rhs.reg)
+                return LlvmVal { reg: r, ty: ty }
             }
-            let intr = "@llvm." + prefix + opname + ".with.overflow." + ll
-            let pair = self.FreshReg()
-            let val = self.FreshReg()
-            let ovf = self.FreshReg()
-            self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + lhs.reg + ", " + ll + " " + rhs.reg + ")")
-            self.EmitInst(s: val + " = extractvalue { " + ll + ", i1 } " + pair + ", 0")
-            self.EmitInst(s: ovf + " = extractvalue { " + ll + ", i1 } " + pair + ", 1")
-            self.EmitPanicBranch(cond_i1: ovf, msg: "integer overflow in '" + op + "'")
-            return LlvmVal { reg: val, ty: ty }
         }
-
-        let is_zero = self.FreshReg()
-        self.EmitInst(s: is_zero + " = icmp eq " + ll + " " + rhs.reg + ", 0")
-        self.EmitPanicBranch(cond_i1: is_zero, msg: if op == "/" then "division by zero" else "modulo by zero")
-        if !is_uns {
-            let is_min = self.FreshReg()
-            let is_m1 = self.FreshReg()
-            let div_ovf = self.FreshReg()
-            self.EmitInst(s: is_min + " = icmp eq " + ll + " " + lhs.reg + ", " + TySignedMinStr(ty: ty))
-            self.EmitInst(s: is_m1 + " = icmp eq " + ll + " " + rhs.reg + ", -1")
-            self.EmitInst(s: div_ovf + " = and i1 " + is_min + ", " + is_m1)
-            self.EmitPanicBranch(cond_i1: div_ovf, msg: "integer overflow in '" + op + "'")
-        }
-        let r = self.FreshReg()
-        let dinst = if op == "/" then (if is_uns then "udiv" else "sdiv") else (if is_uns then "urem" else "srem")
-        self.EmitInst(s: r + " = " + dinst + " " + ll + " " + lhs.reg + ", " + rhs.reg)
-        return LlvmVal { reg: r, ty: ty }
     }
 
     // ── Explicit `as` Casts ───────────────────────────────────
@@ -4837,11 +4837,9 @@ on LlvmCodegen {
         // 3. Concrete function or associated method
         let ll_fn = MangleLlvmCallee(callee: callee)
         let msig = self.symbols.methods.get(callee)
-        let mut sig_opt: FnSym? = None
+        let mut sig_opt: FnSym? = msig
         if msig is None {
             sig_opt = self.symbols.fns.get(callee)
-        } else {
-            sig_opt = msig
         }
         if sig_opt is None {
             return LlvmVal { reg: "0", ty: Ty::Int }
@@ -4886,14 +4884,15 @@ on LlvmCodegen {
                     }
                 } else {
                     let arg_strs = self.EmitOrderedCallArgsWithSubst(sig: msig_opt, call_args: call_args, subst: Map {})
-                    let mut all_args: [String] = []
+                    let mut recv_arg = ""
                     if msig_opt.receiver_mode == ReceiverMode::MutSelf || msig_opt.receiver_mode == ReceiverMode::RefSelf {
                         let ptr_r = self.EmitPlacePtr(expr: receiver, fallback_ty: recv_ty_opt)
-                        all_args = all_args.push("ptr " + ptr_r)
+                        recv_arg = "ptr " + ptr_r
                     } else {
                         let rv = self.EmitExpr(expr: receiver, expected: recv_ty_opt)
-                        all_args = all_args.push(TyToLlvm(ty: rv.ty, symbols: self.symbols) + " " + rv.reg)
+                        recv_arg = TyToLlvm(ty: rv.ty, symbols: self.symbols) + " " + rv.reg
                     }
+                    let mut all_args: [String] = [recv_arg]
                     for a in arg_strs {
                         all_args = all_args.push(a)
                     }
@@ -4912,15 +4911,21 @@ on LlvmCodegen {
         }
 
         // 2. Builtin methods on String, Char, List, Map, Set, and integer overflow control
-        if method == "to_string" {
-            let rv = self.EmitExpr(expr: receiver, expected: None)
-            return self.EmitToString(val: rv)
-        }
-        if method == "to_owned" {
-            return self.EmitExpr(expr: receiver, expected: None)
+        match method {
+            "to_string" => {
+                let rv = self.EmitExpr(expr: receiver, expected: None)
+                return self.EmitToString(val: rv)
+            },
+            "to_owned" => {
+                return self.EmitExpr(expr: receiver, expected: None)
+            },
+            _ => {}
         }
 
-        let is_consuming = method == "push" || method == "set" || method == "insert" || method == "remove"
+        let is_consuming = match method {
+            "push" | "set" | "insert" | "remove" => true,
+            _ => false
+        }
         let mut rv = LlvmVal { reg: "0", ty: Ty::Int }
         let mut drop_recv = false
         if is_consuming {
@@ -4998,20 +5003,12 @@ on LlvmCodegen {
             param_set = param_set.insert(tp)
         }
         let mut subst: Map<String, Ty> = Map {}
-        let mut fi = 0
-        let fn_len = base_s.fields.len()
-        @max(fn_len + 1)
-        while fi < fn_len {
-            let bf = base_s.fields.get(fi)
+        for bf, fi in base_s.fields {
             let mf = mono_s.fields.get(fi)
-            if bf is None {
-                break
-            }
             if mf is None {
                 break
             }
             subst = InferTypeParamBindings(param_ty: bf.ty, actual_ty: mf.ty, param_names: param_set, acc: subst, symbols: self.symbols)
-            fi += 1
         }
         let owner_ty = Ty::Named(mono_struct)
         let mono_ll = "@gr_m_" + mono_struct + "__" + method
@@ -5019,14 +5016,15 @@ on LlvmCodegen {
 
         let sig = LowerFnSig(f: gm_opt, owner_ty: owner_ty)
         let arg_strs = self.EmitOrderedCallArgsWithSubst(sig: sig, call_args: call_args, subst: subst)
-        let mut all_args: [String] = []
+        let mut recv_arg = ""
         if sig.receiver_mode == ReceiverMode::MutSelf || sig.receiver_mode == ReceiverMode::RefSelf {
             let ptr_r = self.EmitPlacePtr(expr: receiver, fallback_ty: owner_ty)
-            all_args = all_args.push("ptr " + ptr_r)
+            recv_arg = "ptr " + ptr_r
         } else {
             let rv = self.EmitExpr(expr: receiver, expected: owner_ty)
-            all_args = all_args.push(TyToLlvm(ty: rv.ty, symbols: self.symbols) + " " + rv.reg)
+            recv_arg = TyToLlvm(ty: rv.ty, symbols: self.symbols) + " " + rv.reg
         }
+        let mut all_args: [String] = [recv_arg]
         for a in arg_strs {
             all_args = all_args.push(a)
         }
@@ -5098,120 +5096,137 @@ on LlvmCodegen {
     }
 
     query EmitStringMethod(recv: LlvmVal, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
-        if method == "len" || method == "char_len" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i64 @gr_rt_str_len(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Int }
-        }
-        if method == "byte_len" || method == "len_bytes" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i64 @gr_rt_str_byte_len(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Int }
-        }
-        if method == "is_empty" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i1 @gr_rt_str_is_empty(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Bool }
-        }
-        if method == "trim" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_str_trim(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::String }
-        }
-        if method == "chars" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_str_chars(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::List(Ty::Char) }
-        }
-        if method == "lines" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_str_lines(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::List(Ty::String) }
+        match method {
+            "len" | "char_len" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i64 @gr_rt_str_len(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Int }
+            },
+            "byte_len" | "len_bytes" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i64 @gr_rt_str_byte_len(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Int }
+            },
+            "is_empty" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 @gr_rt_str_is_empty(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            },
+            "trim" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_str_trim(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::String }
+            },
+            "chars" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_str_chars(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::List(Ty::Char) }
+            },
+            "lines" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_str_lines(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::List(Ty::String) }
+            },
+            _ => {}
         }
         let a0_opt = call_args.get(0)
         if a0_opt is None {
             return recv
         }
-        if method == "char_at" || method == "char_at_byte" {
-            let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
-            let out_slot = self.FreshReg()
-            self.EmitAlloca(s: out_slot + " = alloca i32")
-            self.EmitInst(s: "store i32 0, ptr " + out_slot)
-            let cfn = if method == "char_at" then "@gr_rt_str_char_at" else "@gr_rt_str_char_at_byte"
-            let ok = self.FreshReg()
-            let ch = self.FreshReg()
-            let o1 = self.FreshReg()
-            let o2 = self.FreshReg()
-            self.EmitInst(s: ok + " = call i1 " + cfn + "(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + out_slot + ")")
-            self.EmitInst(s: ch + " = load i32, ptr " + out_slot)
-            self.EmitInst(s: o1 + " = insertvalue { i1, i32 } zeroinitializer, i1 " + ok + ", 0")
-            self.EmitInst(s: o2 + " = insertvalue { i1, i32 } " + o1 + ", i32 " + ch + ", 1")
-            return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Char) }
-        }
-        if method == "byte_at" || method == "next_char_offset" {
-            let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
-            let out_slot = self.FreshReg()
-            self.EmitAlloca(s: out_slot + " = alloca i64")
-            self.EmitInst(s: "store i64 0, ptr " + out_slot)
-            let cfn = if method == "byte_at" then "@gr_rt_str_byte_at" else "@gr_rt_str_next_char_offset"
-            let ok = self.FreshReg()
-            let v = self.FreshReg()
-            let o1 = self.FreshReg()
-            let o2 = self.FreshReg()
-            self.EmitInst(s: ok + " = call i1 " + cfn + "(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + out_slot + ")")
-            self.EmitInst(s: v + " = load i64, ptr " + out_slot)
-            self.EmitInst(s: o1 + " = insertvalue { i1, i64 } zeroinitializer, i1 " + ok + ", 0")
-            self.EmitInst(s: o2 + " = insertvalue { i1, i64 } " + o1 + ", i64 " + v + ", 1")
-            return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Int) }
-        }
-        if method == "contains" || method == "starts_with" || method == "ends_with" {
-            let arg = self.EmitExpr(expr: a0_opt.value, expected: Ty::String)
-            let cfn = match method {
-                "contains" => "@gr_rt_str_contains",
-                "starts_with" => "@gr_rt_str_starts_with",
-                _ => "@gr_rt_str_ends_with"
-            }
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i1 " + cfn + "(ptr " + recv.reg + ", ptr " + arg.reg + ")")
-            self.EmitDropVal(val: arg)
-            return LlvmVal { reg: r, ty: Ty::Bool }
-        }
-        if method == "split" {
-            let sep = self.EmitExpr(expr: a0_opt.value, expected: Ty::String)
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_str_split(ptr " + recv.reg + ", ptr " + sep.reg + ")")
-            self.EmitDropVal(val: sep)
-            return LlvmVal { reg: r, ty: Ty::List(Ty::String) }
+        match method {
+            "char_at" | "char_at_byte" => {
+                let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                let out_slot = self.FreshReg()
+                self.EmitAlloca(s: out_slot + " = alloca i32")
+                self.EmitInst(s: "store i32 0, ptr " + out_slot)
+                let cfn = match method {
+                    "char_at" => "@gr_rt_str_char_at",
+                    _ => "@gr_rt_str_char_at_byte"
+                }
+                let ok = self.FreshReg()
+                let ch = self.FreshReg()
+                let o1 = self.FreshReg()
+                let o2 = self.FreshReg()
+                self.EmitInst(s: ok + " = call i1 " + cfn + "(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + out_slot + ")")
+                self.EmitInst(s: ch + " = load i32, ptr " + out_slot)
+                self.EmitInst(s: o1 + " = insertvalue { i1, i32 } zeroinitializer, i1 " + ok + ", 0")
+                self.EmitInst(s: o2 + " = insertvalue { i1, i32 } " + o1 + ", i32 " + ch + ", 1")
+                return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Char) }
+            },
+            "byte_at" | "next_char_offset" => {
+                let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                let out_slot = self.FreshReg()
+                self.EmitAlloca(s: out_slot + " = alloca i64")
+                self.EmitInst(s: "store i64 0, ptr " + out_slot)
+                let cfn = match method {
+                    "byte_at" => "@gr_rt_str_byte_at",
+                    _ => "@gr_rt_str_next_char_offset"
+                }
+                let ok = self.FreshReg()
+                let v = self.FreshReg()
+                let o1 = self.FreshReg()
+                let o2 = self.FreshReg()
+                self.EmitInst(s: ok + " = call i1 " + cfn + "(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + out_slot + ")")
+                self.EmitInst(s: v + " = load i64, ptr " + out_slot)
+                self.EmitInst(s: o1 + " = insertvalue { i1, i64 } zeroinitializer, i1 " + ok + ", 0")
+                self.EmitInst(s: o2 + " = insertvalue { i1, i64 } " + o1 + ", i64 " + v + ", 1")
+                return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Int) }
+            },
+            "contains" | "starts_with" | "ends_with" => {
+                let arg = self.EmitExpr(expr: a0_opt.value, expected: Ty::String)
+                let cfn = match method {
+                    "contains" => "@gr_rt_str_contains",
+                    "starts_with" => "@gr_rt_str_starts_with",
+                    _ => "@gr_rt_str_ends_with"
+                }
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 " + cfn + "(ptr " + recv.reg + ", ptr " + arg.reg + ")")
+                self.EmitDropVal(val: arg)
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            },
+            "split" => {
+                let sep = self.EmitExpr(expr: a0_opt.value, expected: Ty::String)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_str_split(ptr " + recv.reg + ", ptr " + sep.reg + ")")
+                self.EmitDropVal(val: sep)
+                return LlvmVal { reg: r, ty: Ty::List(Ty::String) }
+            },
+            _ => {}
         }
         let a1_opt = call_args.get(1)
         if a1_opt is None {
             return recv
         }
-        if method == "slice_chars" || method == "slice_ref" {
-            let st = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
-            let en = self.EmitExpr(expr: a1_opt.value, expected: Ty::Int)
-            let cfn = if method == "slice_chars" then "@gr_rt_str_slice_chars" else "@gr_rt_str_slice_ref"
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr " + cfn + "(ptr " + recv.reg + ", i64 " + st.reg + ", i64 " + en.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::String }
+        match method {
+            "slice_chars" | "slice_ref" => {
+                let st = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                let en = self.EmitExpr(expr: a1_opt.value, expected: Ty::Int)
+                let cfn = match method {
+                    "slice_chars" => "@gr_rt_str_slice_chars",
+                    _ => "@gr_rt_str_slice_ref"
+                }
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr " + cfn + "(ptr " + recv.reg + ", i64 " + st.reg + ", i64 " + en.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::String }
+            },
+            "slice_bytes" => {
+                let st = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                let en = self.EmitExpr(expr: a1_opt.value, expected: Ty::Int)
+                let out_slot = self.FreshReg()
+                self.EmitAlloca(s: out_slot + " = alloca ptr")
+                self.EmitInst(s: "store ptr null, ptr " + out_slot)
+                let ok = self.FreshReg()
+                let sp = self.FreshReg()
+                let o1 = self.FreshReg()
+                let o2 = self.FreshReg()
+                self.EmitInst(s: ok + " = call i1 @gr_rt_str_slice_bytes(ptr " + recv.reg + ", i64 " + st.reg + ", i64 " + en.reg + ", ptr " + out_slot + ")")
+                self.EmitInst(s: sp + " = load ptr, ptr " + out_slot)
+                self.EmitInst(s: o1 + " = insertvalue { i1, ptr } zeroinitializer, i1 " + ok + ", 0")
+                self.EmitInst(s: o2 + " = insertvalue { i1, ptr } " + o1 + ", ptr " + sp + ", 1")
+                return LlvmVal { reg: o2, ty: Ty::Optional(Ty::String) }
+            },
+            _ => { return recv }
         }
-        if method == "slice_bytes" {
-            let st = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
-            let en = self.EmitExpr(expr: a1_opt.value, expected: Ty::Int)
-            let out_slot = self.FreshReg()
-            self.EmitAlloca(s: out_slot + " = alloca ptr")
-            self.EmitInst(s: "store ptr null, ptr " + out_slot)
-            let ok = self.FreshReg()
-            let sp = self.FreshReg()
-            let o1 = self.FreshReg()
-            let o2 = self.FreshReg()
-            self.EmitInst(s: ok + " = call i1 @gr_rt_str_slice_bytes(ptr " + recv.reg + ", i64 " + st.reg + ", i64 " + en.reg + ", ptr " + out_slot + ")")
-            self.EmitInst(s: sp + " = load ptr, ptr " + out_slot)
-            self.EmitInst(s: o1 + " = insertvalue { i1, ptr } zeroinitializer, i1 " + ok + ", 0")
-            self.EmitInst(s: o2 + " = insertvalue { i1, ptr } " + o1 + ", ptr " + sp + ", 1")
-            return LlvmVal { reg: o2, ty: Ty::Optional(Ty::String) }
-        }
-        return recv
     }
 
     query EmitCharMethod(recv: LlvmVal, method: String) on mut Self -> LlvmVal {
@@ -5258,84 +5273,95 @@ on LlvmCodegen {
     }
 
     query EmitListMethod(recv: LlvmVal, elem_ty: Ty, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
-        if method == "len" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i64 @gr_rt_list_len(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Int }
-        }
-        if method == "is_empty" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i1 @gr_rt_list_is_empty(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Bool }
-        }
-        if method == "first" || method == "last" {
-            let cfn = if method == "first" then "@gr_rt_list_first_ptr" else "@gr_rt_list_last_ptr"
-            let p = self.FreshReg()
-            self.EmitInst(s: p + " = call ptr " + cfn + "(ptr " + recv.reg + ")")
-            return self.EmitNullablePtrToOptional(ptr_reg: p, elem_ty: elem_ty)
+        match method {
+            "len" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i64 @gr_rt_list_len(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Int }
+            },
+            "is_empty" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 @gr_rt_list_is_empty(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            },
+            "first" | "last" => {
+                let cfn = match method {
+                    "first" => "@gr_rt_list_first_ptr",
+                    _ => "@gr_rt_list_last_ptr"
+                }
+                let p = self.FreshReg()
+                self.EmitInst(s: p + " = call ptr " + cfn + "(ptr " + recv.reg + ")")
+                return self.EmitNullablePtrToOptional(ptr_reg: p, elem_ty: elem_ty)
+            },
+            _ => {}
         }
         let a0_opt = call_args.get(0)
         if a0_opt is None {
             return recv
         }
-        if method == "get" {
-            let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
-            let p = self.FreshReg()
-            self.EmitInst(s: p + " = call ptr @gr_rt_list_get_ptr(ptr " + recv.reg + ", i64 " + idx.reg + ")")
-            return self.EmitNullablePtrToOptional(ptr_reg: p, elem_ty: elem_ty)
+        match method {
+            "get" => {
+                let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                let p = self.FreshReg()
+                self.EmitInst(s: p + " = call ptr @gr_rt_list_get_ptr(ptr " + recv.reg + ", i64 " + idx.reg + ")")
+                return self.EmitNullablePtrToOptional(ptr_reg: p, elem_ty: elem_ty)
+            },
+            "push" => {
+                let raw_item = self.EmitExpr(expr: a0_opt.value, expected: elem_ty)
+                let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
+                let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+                let eslot = self.FreshReg()
+                self.EmitAlloca(s: eslot + " = alloca " + ell)
+                self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_list_push(ptr " + recv.reg + ", ptr " + eslot + ")")
+                self.EmitDropVal(val: item)
+                return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
+            },
+            "set" => {
+                let a1_opt = call_args.get(1)
+                if a1_opt is None {
+                    return recv
+                }
+                let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                let raw_item = self.EmitExpr(expr: a1_opt.value, expected: elem_ty)
+                let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
+                let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
+                let eslot = self.FreshReg()
+                self.EmitAlloca(s: eslot + " = alloca " + ell)
+                self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_list_set(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + eslot + ")")
+                self.EmitDropVal(val: item)
+                return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
+            },
+            _ => { return recv }
         }
-        if method == "push" {
-            let raw_item = self.EmitExpr(expr: a0_opt.value, expected: elem_ty)
-            let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
-            let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
-            let eslot = self.FreshReg()
-            self.EmitAlloca(s: eslot + " = alloca " + ell)
-            self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_list_push(ptr " + recv.reg + ", ptr " + eslot + ")")
-            self.EmitDropVal(val: item)
-            return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
-        }
-        if method == "set" {
-            let a1_opt = call_args.get(1)
-            if a1_opt is None {
-                return recv
-            }
-            let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
-            let raw_item = self.EmitExpr(expr: a1_opt.value, expected: elem_ty)
-            let item = self.CoerceToExpected(val: raw_item, expected: elem_ty)
-            let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
-            let eslot = self.FreshReg()
-            self.EmitAlloca(s: eslot + " = alloca " + ell)
-            self.EmitInst(s: "store " + ell + " " + item.reg + ", ptr " + eslot)
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_list_set(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + eslot + ")")
-            self.EmitDropVal(val: item)
-            return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
-        }
-        return recv
     }
 
     query EmitMapMethod(recv: LlvmVal, key_ty: Ty, val_ty: Ty, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
-        if method == "len" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i64 @gr_rt_map_len(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Int }
-        }
-        if method == "is_empty" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i1 @gr_rt_map_is_empty(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Bool }
-        }
-        if method == "keys" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_map_keys(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::List(key_ty) }
-        }
-        if method == "values" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_map_values(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::List(val_ty) }
+        match method {
+            "len" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i64 @gr_rt_map_len(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Int }
+            },
+            "is_empty" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 @gr_rt_map_is_empty(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            },
+            "keys" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_map_keys(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::List(key_ty) }
+            },
+            "values" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_map_values(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::List(val_ty) }
+            },
+            _ => {}
         }
         let a0_opt = call_args.get(0)
         if a0_opt is None {
@@ -5348,78 +5374,88 @@ on LlvmCodegen {
         self.EmitAlloca(s: kslot + " = alloca " + kll)
         self.EmitInst(s: "store " + kll + " " + kv.reg + ", ptr " + kslot)
 
-        if method == "has" || method == "contains_key" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i1 @gr_rt_map_has(ptr " + recv.reg + ", ptr " + kslot + ")")
-            self.EmitDropVal(val: kv)
-            return LlvmVal { reg: r, ty: Ty::Bool }
-        }
-        if method == "get" {
-            let p = self.FreshReg()
-            self.EmitInst(s: p + " = call ptr @gr_rt_map_get_ptr(ptr " + recv.reg + ", ptr " + kslot + ")")
-            let out = self.EmitNullablePtrToOptional(ptr_reg: p, elem_ty: val_ty)
-            self.EmitDropVal(val: kv)
-            return out
-        }
-        if method == "remove" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_map_remove(ptr " + recv.reg + ", ptr " + kslot + ")")
-            self.EmitDropVal(val: kv)
-            return LlvmVal { reg: r, ty: Ty::Map { key: key_ty, val: val_ty } }
-        }
-        if method == "set" || method == "insert" {
-            let a1_opt = call_args.get(1)
-            if a1_opt is None {
+        match method {
+            "has" | "contains_key" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 @gr_rt_map_has(ptr " + recv.reg + ", ptr " + kslot + ")")
+                self.EmitDropVal(val: kv)
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            },
+            "get" => {
+                let p = self.FreshReg()
+                self.EmitInst(s: p + " = call ptr @gr_rt_map_get_ptr(ptr " + recv.reg + ", ptr " + kslot + ")")
+                let out = self.EmitNullablePtrToOptional(ptr_reg: p, elem_ty: val_ty)
+                self.EmitDropVal(val: kv)
+                return out
+            },
+            "remove" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_map_remove(ptr " + recv.reg + ", ptr " + kslot + ")")
+                self.EmitDropVal(val: kv)
+                return LlvmVal { reg: r, ty: Ty::Map { key: key_ty, val: val_ty } }
+            },
+            "set" | "insert" => {
+                let a1_opt = call_args.get(1)
+                if a1_opt is None {
+                    self.EmitDropVal(val: kv)
+                    return recv
+                }
+                let raw_v = self.EmitExpr(expr: a1_opt.value, expected: val_ty)
+                let vv = self.CoerceToExpected(val: raw_v, expected: val_ty)
+                let vll = TyToLlvm(ty: val_ty, symbols: self.symbols)
+                let vslot = self.FreshReg()
+                self.EmitAlloca(s: vslot + " = alloca " + vll)
+                self.EmitInst(s: "store " + vll + " " + vv.reg + ", ptr " + vslot)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_map_set(ptr " + recv.reg + ", ptr " + kslot + ", ptr " + vslot + ")")
+                self.EmitDropVal(val: kv)
+                self.EmitDropVal(val: vv)
+                return LlvmVal { reg: r, ty: Ty::Map { key: key_ty, val: val_ty } }
+            },
+            _ => {
                 self.EmitDropVal(val: kv)
                 return recv
             }
-            let raw_v = self.EmitExpr(expr: a1_opt.value, expected: val_ty)
-            let vv = self.CoerceToExpected(val: raw_v, expected: val_ty)
-            let vll = TyToLlvm(ty: val_ty, symbols: self.symbols)
-            let vslot = self.FreshReg()
-            self.EmitAlloca(s: vslot + " = alloca " + vll)
-            self.EmitInst(s: "store " + vll + " " + vv.reg + ", ptr " + vslot)
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_map_set(ptr " + recv.reg + ", ptr " + kslot + ", ptr " + vslot + ")")
-            self.EmitDropVal(val: kv)
-            self.EmitDropVal(val: vv)
-            return LlvmVal { reg: r, ty: Ty::Map { key: key_ty, val: val_ty } }
         }
-        self.EmitDropVal(val: kv)
-        return recv
     }
 
     query EmitSetMethod(recv: LlvmVal, elem_ty: Ty, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
-        if method == "len" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i64 @gr_rt_map_len(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Int }
-        }
-        if method == "is_empty" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i1 @gr_rt_map_is_empty(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Bool }
-        }
-        if method == "to_list" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_map_keys(ptr " + recv.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
+        match method {
+            "len" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i64 @gr_rt_map_len(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Int }
+            },
+            "is_empty" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 @gr_rt_map_is_empty(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            },
+            "to_list" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_map_keys(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
+            },
+            _ => {}
         }
         let a0_opt = call_args.get(0)
         if a0_opt is None {
             return recv
         }
-        if method == "union" || method == "intersect" || method == "diff" {
-            let other = self.EmitExpr(expr: a0_opt.value, expected: Ty::Set(elem_ty))
-            let cfn = match method {
-                "union" => "@gr_rt_set_union",
-                "intersect" => "@gr_rt_set_intersect",
-                _ => "@gr_rt_set_diff"
-            }
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr " + cfn + "(ptr " + recv.reg + ", ptr " + other.reg + ")")
-            self.EmitDropVal(val: other)
-            return LlvmVal { reg: r, ty: Ty::Set(elem_ty) }
+        match method {
+            "union" | "intersect" | "diff" => {
+                let other = self.EmitExpr(expr: a0_opt.value, expected: Ty::Set(elem_ty))
+                let cfn = match method {
+                    "union" => "@gr_rt_set_union",
+                    "intersect" => "@gr_rt_set_intersect",
+                    _ => "@gr_rt_set_diff"
+                }
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr " + cfn + "(ptr " + recv.reg + ", ptr " + other.reg + ")")
+                self.EmitDropVal(val: other)
+                return LlvmVal { reg: r, ty: Ty::Set(elem_ty) }
+            },
+            _ => {}
         }
         let ell = TyToLlvm(ty: elem_ty, symbols: self.symbols)
         let raw_k = self.EmitExpr(expr: a0_opt.value, expected: elem_ty)
@@ -5427,26 +5463,30 @@ on LlvmCodegen {
         let kslot = self.FreshReg()
         self.EmitAlloca(s: kslot + " = alloca " + ell)
         self.EmitInst(s: "store " + ell + " " + kv.reg + ", ptr " + kslot)
-        if method == "has" || method == "contains" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i1 @gr_rt_map_has(ptr " + recv.reg + ", ptr " + kslot + ")")
-            self.EmitDropVal(val: kv)
-            return LlvmVal { reg: r, ty: Ty::Bool }
+        match method {
+            "has" | "contains" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 @gr_rt_map_has(ptr " + recv.reg + ", ptr " + kslot + ")")
+                self.EmitDropVal(val: kv)
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            },
+            "insert" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_map_set(ptr " + recv.reg + ", ptr " + kslot + ", ptr null)")
+                self.EmitDropVal(val: kv)
+                return LlvmVal { reg: r, ty: Ty::Set(elem_ty) }
+            },
+            "remove" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_map_remove(ptr " + recv.reg + ", ptr " + kslot + ")")
+                self.EmitDropVal(val: kv)
+                return LlvmVal { reg: r, ty: Ty::Set(elem_ty) }
+            },
+            _ => {
+                self.EmitDropVal(val: kv)
+                return recv
+            }
         }
-        if method == "insert" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_map_set(ptr " + recv.reg + ", ptr " + kslot + ", ptr null)")
-            self.EmitDropVal(val: kv)
-            return LlvmVal { reg: r, ty: Ty::Set(elem_ty) }
-        }
-        if method == "remove" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call ptr @gr_rt_map_remove(ptr " + recv.reg + ", ptr " + kslot + ")")
-            self.EmitDropVal(val: kv)
-            return LlvmVal { reg: r, ty: Ty::Set(elem_ty) }
-        }
-        self.EmitDropVal(val: kv)
-        return recv
     }
 
     query EmitIntOverflowMethod(recv: LlvmVal, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
@@ -5459,83 +5499,85 @@ on LlvmCodegen {
         }
         let rhs = self.EmitExpr(expr: a0_opt.value, expected: ty)
 
-        if method == "wrapping_add" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = add " + ll + " " + recv.reg + ", " + rhs.reg)
-            return LlvmVal { reg: r, ty: ty }
-        }
-        if method == "wrapping_sub" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = sub " + ll + " " + recv.reg + ", " + rhs.reg)
-            return LlvmVal { reg: r, ty: ty }
-        }
-        if method == "wrapping_mul" {
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = mul " + ll + " " + recv.reg + ", " + rhs.reg)
-            return LlvmVal { reg: r, ty: ty }
-        }
-        if method == "saturating_add" {
-            let intr = if is_uns then ("@llvm.uadd.sat." + ll) else ("@llvm.sadd.sat." + ll)
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call " + ll + " " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
-            return LlvmVal { reg: r, ty: ty }
-        }
-        if method == "saturating_sub" {
-            let intr = if is_uns then ("@llvm.usub.sat." + ll) else ("@llvm.ssub.sat." + ll)
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call " + ll + " " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
-            return LlvmVal { reg: r, ty: ty }
-        }
-        if method == "saturating_mul" {
-            let intr = if is_uns then ("@llvm.umul.with.overflow." + ll) else ("@llvm.smul.with.overflow." + ll)
-            let pair = self.FreshReg()
-            let prod = self.FreshReg()
-            let ovf = self.FreshReg()
-            self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
-            self.EmitInst(s: prod + " = extractvalue { " + ll + ", i1 } " + pair + ", 0")
-            self.EmitInst(s: ovf + " = extractvalue { " + ll + ", i1 } " + pair + ", 1")
-            if is_uns {
+        match method {
+            "wrapping_add" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = add " + ll + " " + recv.reg + ", " + rhs.reg)
+                return LlvmVal { reg: r, ty: ty }
+            },
+            "wrapping_sub" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = sub " + ll + " " + recv.reg + ", " + rhs.reg)
+                return LlvmVal { reg: r, ty: ty }
+            },
+            "wrapping_mul" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = mul " + ll + " " + recv.reg + ", " + rhs.reg)
+                return LlvmVal { reg: r, ty: ty }
+            },
+            "saturating_add" => {
+                let intr = if is_uns then ("@llvm.uadd.sat." + ll) else ("@llvm.sadd.sat." + ll)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call " + ll + " " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
+                return LlvmVal { reg: r, ty: ty }
+            },
+            "saturating_sub" => {
+                let intr = if is_uns then ("@llvm.usub.sat." + ll) else ("@llvm.ssub.sat." + ll)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call " + ll + " " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
+                return LlvmVal { reg: r, ty: ty }
+            },
+            "saturating_mul" => {
+                let intr = if is_uns then ("@llvm.umul.with.overflow." + ll) else ("@llvm.smul.with.overflow." + ll)
+                let pair = self.FreshReg()
+                let prod = self.FreshReg()
+                let ovf = self.FreshReg()
+                self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
+                self.EmitInst(s: prod + " = extractvalue { " + ll + ", i1 } " + pair + ", 0")
+                self.EmitInst(s: ovf + " = extractvalue { " + ll + ", i1 } " + pair + ", 1")
+                if is_uns {
+                    let clamped = self.FreshReg()
+                    self.EmitInst(s: clamped + " = select i1 " + ovf + ", " + ll + " " + TyUnsignedMaxStr(ty: ty) + ", " + ll + " " + prod)
+                    return LlvmVal { reg: clamped, ty: ty }
+                }
+                let ln = self.FreshReg()
+                let rn = self.FreshReg()
+                let same = self.FreshReg()
+                let sat_bound = self.FreshReg()
                 let clamped = self.FreshReg()
-                self.EmitInst(s: clamped + " = select i1 " + ovf + ", " + ll + " " + TyUnsignedMaxStr(ty: ty) + ", " + ll + " " + prod)
+                self.EmitInst(s: ln + " = icmp slt " + ll + " " + recv.reg + ", 0")
+                self.EmitInst(s: rn + " = icmp slt " + ll + " " + rhs.reg + ", 0")
+                self.EmitInst(s: same + " = icmp eq i1 " + ln + ", " + rn)
+                self.EmitInst(s: sat_bound + " = select i1 " + same + ", " + ll + " " + TySignedMaxStr(ty: ty) + ", " + ll + " " + TySignedMinStr(ty: ty))
+                self.EmitInst(s: clamped + " = select i1 " + ovf + ", " + ll + " " + sat_bound + ", " + ll + " " + prod)
                 return LlvmVal { reg: clamped, ty: ty }
-            }
-            let ln = self.FreshReg()
-            let rn = self.FreshReg()
-            let same = self.FreshReg()
-            let sat_bound = self.FreshReg()
-            let clamped = self.FreshReg()
-            self.EmitInst(s: ln + " = icmp slt " + ll + " " + recv.reg + ", 0")
-            self.EmitInst(s: rn + " = icmp slt " + ll + " " + rhs.reg + ", 0")
-            self.EmitInst(s: same + " = icmp eq i1 " + ln + ", " + rn)
-            self.EmitInst(s: sat_bound + " = select i1 " + same + ", " + ll + " " + TySignedMaxStr(ty: ty) + ", " + ll + " " + TySignedMinStr(ty: ty))
-            self.EmitInst(s: clamped + " = select i1 " + ovf + ", " + ll + " " + sat_bound + ", " + ll + " " + prod)
-            return LlvmVal { reg: clamped, ty: ty }
+            },
+            "checked_add" | "checked_sub" | "checked_mul" => {
+                let prefix = if is_uns then "u" else "s"
+                let opname = match method {
+                    "checked_add" => "add",
+                    "checked_sub" => "sub",
+                    _ => "mul"
+                }
+                let intr = "@llvm." + prefix + opname + ".with.overflow." + ll
+                let pair = self.FreshReg()
+                let val = self.FreshReg()
+                let ovf = self.FreshReg()
+                let ok = self.FreshReg()
+                let opt_ty = Ty::Optional(ty)
+                let opt_ll = "{ i1, " + ll + " }"
+                let o1 = self.FreshReg()
+                let o2 = self.FreshReg()
+                self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
+                self.EmitInst(s: val + " = extractvalue { " + ll + ", i1 } " + pair + ", 0")
+                self.EmitInst(s: ovf + " = extractvalue { " + ll + ", i1 } " + pair + ", 1")
+                self.EmitInst(s: ok + " = xor i1 " + ovf + ", true")
+                self.EmitInst(s: o1 + " = insertvalue " + opt_ll + " zeroinitializer, i1 " + ok + ", 0")
+                self.EmitInst(s: o2 + " = insertvalue " + opt_ll + " " + o1 + ", " + ll + " " + val + ", 1")
+                return LlvmVal { reg: o2, ty: opt_ty }
+            },
+            _ => { return recv }
         }
-        if method == "checked_add" || method == "checked_sub" || method == "checked_mul" {
-            let prefix = if is_uns then "u" else "s"
-            let opname = match method {
-                "checked_add" => "add",
-                "checked_sub" => "sub",
-                _ => "mul"
-            }
-            let intr = "@llvm." + prefix + opname + ".with.overflow." + ll
-            let pair = self.FreshReg()
-            let val = self.FreshReg()
-            let ovf = self.FreshReg()
-            let ok = self.FreshReg()
-            let opt_ty = Ty::Optional(ty)
-            let opt_ll = "{ i1, " + ll + " }"
-            let o1 = self.FreshReg()
-            let o2 = self.FreshReg()
-            self.EmitInst(s: pair + " = call { " + ll + ", i1 } " + intr + "(" + ll + " " + recv.reg + ", " + ll + " " + rhs.reg + ")")
-            self.EmitInst(s: val + " = extractvalue { " + ll + ", i1 } " + pair + ", 0")
-            self.EmitInst(s: ovf + " = extractvalue { " + ll + ", i1 } " + pair + ", 1")
-            self.EmitInst(s: ok + " = xor i1 " + ovf + ", true")
-            self.EmitInst(s: o1 + " = insertvalue " + opt_ll + " zeroinitializer, i1 " + ok + ", 0")
-            self.EmitInst(s: o2 + " = insertvalue " + opt_ll + " " + o1 + ", " + ll + " " + val + ", 1")
-            return LlvmVal { reg: o2, ty: opt_ty }
-        }
-        return recv
     }
 
     query PeekReceiverType(receiver: Expr) on ref Self -> Ty? {

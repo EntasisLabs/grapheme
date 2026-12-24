@@ -130,18 +130,13 @@ query BuildTargetTy(name: String, type_args: [TypeExpr]) -> Ty {
 
 query BuildSubstMap(param_names: [String], arg_tys: [Ty]) -> Map<String, Ty> {
     let mut subst: Map<String, Ty> = Map {}
-    let mut i = 0
-    let n = param_names.len()
-    @max(n + 1)
-    while i < n {
+    for pname, i in param_names {
         if i < arg_tys.len() {
-            let pname = param_names.get(i) ?? ""
             let aty = arg_tys.get(i) ?? Ty::Unknown
             if pname != "" {
                 subst = subst.set(pname, aty)
             }
         }
-        i += 1
     }
     return subst
 }
@@ -286,15 +281,9 @@ on TypeChecker {
         }
         let mut next: [Map<String, VarSym>] = []
         let limit = self.scopes.len() - 1
-        let mut i = 0
-        @max(limit + 1)
-        while i < limit {
-            let sc = self.scopes.get(i)
-            if sc is None {
-                break
-            }
-            next = next.push(sc)
-            i += 1
+        let empty: Map<String, VarSym> = Map {}
+        for i in 0..limit {
+            next = next.push(self.scopes.get(i) ?? empty)
         }
         self.scopes = next
     }
@@ -562,11 +551,7 @@ on TypeChecker {
             let mut self_ty = Ty::Any
             let rt_opt = sig.receiver_ty
             if rt_opt is None {
-                if owner_ty is None {
-                    self_ty = Ty::Any
-                } else {
-                    self_ty = owner_ty
-                }
+                self_ty = owner_ty ?? Ty::Any
             } else {
                 self_ty = StripRef(ty: rt_opt)
             }
@@ -620,14 +605,9 @@ on TypeChecker {
                                 span: span
                             )
                         }
-                        let mut i = 0
-                        let n = names.len()
-                        @max(n + 1)
-                        while i < n {
-                            let bname = names.get(i) ?? "_"
+                        for bname, i in names {
                             let ety = elems.get(i) ?? Ty::Unknown
                             self.DefineVar(name: bname, ty: ety, is_mut: false)
-                            i += 1
                         }
                     },
                     _ => {
@@ -659,75 +639,77 @@ on TypeChecker {
                 for fname in fields {
                     place_ty = self.ResolveFieldTy(base_ty: place_ty, field: fname, span: span)
                 }
-                if op == "=" {
-                    if !self.CheckExprAssignable(expected: place_ty, actual: rhs_ty, expr: value) {
-                        self.Emit(
-                            code: "type_mismatch",
-                            message: "cannot assign value of type " + TyToString(ty: rhs_ty) + " to target of type " + TyToString(ty: place_ty),
-                            span: span
-                        )
-                    }
-                } else if op == "<<=" || op == ">>=" {
-                    let base_p = StripRef(ty: place_ty)
-                    let base_r = StripRef(ty: rhs_ty)
-                    if !TyIsWildcard(ty: base_p) && !TyIsInteger(ty: base_p) {
-                        self.Emit(
-                            code: "type_mismatch",
-                            message: "compound operator '" + op + "' requires integer target",
-                            span: span
-                        )
-                    }
-                    if !TyIsWildcard(ty: base_r) && !TyIsInteger(ty: base_r) {
-                        self.Emit(
-                            code: "type_mismatch",
-                            message: "compound operator '" + op + "' requires integer shift amount",
-                            span: span
-                        )
-                    }
-                } else if op == "&=" || op == "|=" || op == "^=" {
-                    let base_p = StripRef(ty: place_ty)
-                    let base_r = StripRef(ty: rhs_ty)
-                    if !TyIsWildcard(ty: base_p) && !TyIsInteger(ty: base_p) {
-                        self.Emit(
-                            code: "type_mismatch",
-                            message: "compound operator '" + op + "' requires integer target",
-                            span: span
-                        )
-                    }
-                    if !TyIsWildcard(ty: base_p) && !TyIsWildcard(ty: base_r) {
-                        if !self.CheckExprAssignable(expected: base_p, actual: base_r, expr: value) {
+                match op {
+                    "=" => {
+                        if !self.CheckExprAssignable(expected: place_ty, actual: rhs_ty, expr: value) {
+                            self.Emit(
+                                code: "type_mismatch",
+                                message: "cannot assign value of type " + TyToString(ty: rhs_ty) + " to target of type " + TyToString(ty: place_ty),
+                                span: span
+                            )
+                        }
+                    },
+                    "<<=" | ">>=" => {
+                        let base_p = StripRef(ty: place_ty)
+                        let base_r = StripRef(ty: rhs_ty)
+                        if !TyIsWildcard(ty: base_p) && !TyIsInteger(ty: base_p) {
+                            self.Emit(
+                                code: "type_mismatch",
+                                message: "compound operator '" + op + "' requires integer target",
+                                span: span
+                            )
+                        }
+                        if !TyIsWildcard(ty: base_r) && !TyIsInteger(ty: base_r) {
+                            self.Emit(
+                                code: "type_mismatch",
+                                message: "compound operator '" + op + "' requires integer shift amount",
+                                span: span
+                            )
+                        }
+                    },
+                    "&=" | "|=" | "^=" => {
+                        let base_p = StripRef(ty: place_ty)
+                        let base_r = StripRef(ty: rhs_ty)
+                        if !TyIsWildcard(ty: base_p) && !TyIsInteger(ty: base_p) {
+                            self.Emit(
+                                code: "type_mismatch",
+                                message: "compound operator '" + op + "' requires integer target",
+                                span: span
+                            )
+                        }
+                        if !TyIsWildcard(ty: base_p) && !TyIsWildcard(ty: base_r) && !self.CheckExprAssignable(expected: base_p, actual: base_r, expr: value) {
                             self.Emit(
                                 code: "type_mismatch",
                                 message: "compound operator '" + op + "' requires matching integer operands",
                                 span: span
                             )
                         }
-                    }
-                } else if op == "+=" {
-                    let base_p = StripRef(ty: place_ty)
-                    let base_r = StripRef(ty: rhs_ty)
-                    if !TyIsWildcard(ty: base_p) && !TyIsWildcard(ty: base_r) {
-                        let ok_num = TyIsNumeric(ty: base_p) && self.CheckExprAssignable(expected: base_p, actual: base_r, expr: value)
-                        let ok_str = TyToString(ty: base_p) == "String" && TyToString(ty: base_r) == "String"
-                        if !ok_num && !ok_str {
+                    },
+                    "+=" => {
+                        let base_p = StripRef(ty: place_ty)
+                        let base_r = StripRef(ty: rhs_ty)
+                        if !TyIsWildcard(ty: base_p) && !TyIsWildcard(ty: base_r) {
+                            let ok_num = TyIsNumeric(ty: base_p) && self.CheckExprAssignable(expected: base_p, actual: base_r, expr: value)
+                            let ok_str = TyToString(ty: base_p) == "String" && TyToString(ty: base_r) == "String"
+                            if !ok_num && !ok_str {
+                                self.Emit(
+                                    code: "type_mismatch",
+                                    message: "operator '+=' requires matching numeric or String operands",
+                                    span: span
+                                )
+                            }
+                        }
+                    },
+                    _ => {
+                        let base_p = StripRef(ty: place_ty)
+                        let base_r = StripRef(ty: rhs_ty)
+                        if !TyIsWildcard(ty: base_p) && !TyIsNumeric(ty: base_p) {
                             self.Emit(
                                 code: "type_mismatch",
-                                message: "operator '+=' requires matching numeric or String operands",
+                                message: "compound operator '" + op + "' requires numeric target",
                                 span: span
                             )
-                        }
-                    }
-                } else {
-                    let base_p = StripRef(ty: place_ty)
-                    let base_r = StripRef(ty: rhs_ty)
-                    if !TyIsWildcard(ty: base_p) && !TyIsNumeric(ty: base_p) {
-                        self.Emit(
-                            code: "type_mismatch",
-                            message: "compound operator '" + op + "' requires numeric target",
-                            span: span
-                        )
-                    } else if !TyIsWildcard(ty: base_p) && !TyIsWildcard(ty: base_r) {
-                        if !self.CheckExprAssignable(expected: base_p, actual: base_r, expr: value) {
+                        } else if !TyIsWildcard(ty: base_p) && !TyIsWildcard(ty: base_r) && !self.CheckExprAssignable(expected: base_p, actual: base_r, expr: value) {
                             self.Emit(
                                 code: "type_mismatch",
                                 message: "compound operator '" + op + "' requires matching numeric operands",
@@ -836,14 +818,9 @@ on TypeChecker {
                     ForBinding::TupleBind(names) => {
                         match elem_ty {
                             Ty::Tuple(elems) => {
-                                let mut i = 0
-                                let n = names.len()
-                                @max(n + 1)
-                                while i < n {
-                                    let bname = names.get(i) ?? "_"
+                                for bname, i in names {
                                     let et = elems.get(i) ?? Ty::Unknown
                                     self.DefineVar(name: bname, ty: et, is_mut: false)
-                                    i += 1
                                 }
                             },
                             _ => {
@@ -1033,15 +1010,10 @@ on TypeChecker {
                 match v_opt.payload {
                     VariantPayloadSym::Tuple(ts) => {
                         let subst = self.EnumSubstFromScrut(enum_name: enum_name, scrut_ty: scrut_ty)
-                        let mut i = 0
-                        let n = bindings.len()
-                        @max(n + 1)
-                        while i < n {
-                            let bname = bindings.get(i) ?? "_"
+                        for bname, i in bindings {
                             let raw_t = ts.get(i) ?? Ty::Unknown
                             let resolved = SubstituteTy(ty: raw_t, subst: subst)
                             self.DefineVar(name: bname, ty: resolved, is_mut: false)
-                            i += 1
                         }
                     },
                     _ => {
@@ -1289,29 +1261,31 @@ on TypeChecker {
             },
             Expr::Unary { op, expr: inner } => {
                 let it = self.CheckExpr(expr: inner, span: span)
-                if op == "!" {
-                    if !self.CheckTypeAssignable(expected: Ty::Bool, actual: it) {
-                        self.Emit(code: "type_mismatch", message: "'!' expects Bool, found " + TyToString(ty: it), span: span)
-                    }
-                    return Ty::Bool
-                }
-                if op == "-" {
-                    if !TyIsWildcard(ty: it) {
-                        if TyIsUnsignedInt(ty: it) {
-                            self.Emit(code: "type_mismatch", message: "cannot apply unary '-' to unsigned type " + TyToString(ty: it), span: span)
-                        } else if !TyIsNumeric(ty: it) {
-                            self.Emit(code: "type_mismatch", message: "unary '-' expects signed numeric operand, found " + TyToString(ty: it), span: span)
+                match op {
+                    "!" => {
+                        if !self.CheckTypeAssignable(expected: Ty::Bool, actual: it) {
+                            self.Emit(code: "type_mismatch", message: "'!' expects Bool, found " + TyToString(ty: it), span: span)
                         }
-                    }
-                    return StripRef(ty: it)
+                        return Ty::Bool
+                    },
+                    "-" => {
+                        if !TyIsWildcard(ty: it) {
+                            if TyIsUnsignedInt(ty: it) {
+                                self.Emit(code: "type_mismatch", message: "cannot apply unary '-' to unsigned type " + TyToString(ty: it), span: span)
+                            } else if !TyIsNumeric(ty: it) {
+                                self.Emit(code: "type_mismatch", message: "unary '-' expects signed numeric operand, found " + TyToString(ty: it), span: span)
+                            }
+                        }
+                        return StripRef(ty: it)
+                    },
+                    "~" => {
+                        if !TyIsWildcard(ty: it) && !TyIsInteger(ty: it) {
+                            self.Emit(code: "type_mismatch", message: "unary '~' expects integer operand, found " + TyToString(ty: it), span: span)
+                        }
+                        return StripRef(ty: it)
+                    },
+                    _ => { return it }
                 }
-                if op == "~" {
-                    if !TyIsWildcard(ty: it) && !TyIsInteger(ty: it) {
-                        self.Emit(code: "type_mismatch", message: "unary '~' expects integer operand, found " + TyToString(ty: it), span: span)
-                    }
-                    return StripRef(ty: it)
-                }
-                return it
             },
             Expr::Cast { expr: inner, ty } => {
                 let src = self.CheckExpr(expr: inner, span: span)
@@ -1330,118 +1304,122 @@ on TypeChecker {
                 let rt = self.CheckExpr(expr: right, span: span)
                 let l_lit = self.IsUntypedNumericLiteral(expr: left)
                 let r_lit = self.IsUntypedNumericLiteral(expr: right)
-                if op == "??" {
-                    let lbase = StripRef(ty: lt)
-                    match lbase {
-                        Ty::Optional(inner) => {
-                            if !(r_lit && TyIsNumeric(ty: inner)) && !self.CheckTypeAssignable(expected: inner, actual: rt) {
+                match op {
+                    "??" => {
+                        let lbase = StripRef(ty: lt)
+                        match lbase {
+                            Ty::Optional(inner) => {
+                                if !(r_lit && TyIsNumeric(ty: inner)) && !self.CheckTypeAssignable(expected: inner, actual: rt) {
+                                    self.Emit(
+                                        code: "type_mismatch",
+                                        message: "'??' fallback type " + TyToString(ty: rt) + " incompatible with " + TyToString(ty: inner),
+                                        span: span
+                                    )
+                                }
+                                return inner
+                            },
+                            Ty::Any | Ty::Unknown | Ty::ErrorTy => { return rt },
+                            _ => {
                                 self.Emit(
-                                    code: "type_mismatch",
-                                    message: "'??' fallback type " + TyToString(ty: rt) + " incompatible with " + TyToString(ty: inner),
+                                    code: "non_optional_coalesce",
+                                    message: "'??' requires an optional left-hand operand, found " + TyToString(ty: lbase),
                                     span: span
                                 )
+                                return rt
                             }
-                            return inner
-                        },
-                        Ty::Any | Ty::Unknown | Ty::ErrorTy => { return rt },
-                        _ => {
+                        }
+                    },
+                    "&&" | "||" => {
+                        if !self.CheckTypeAssignable(expected: Ty::Bool, actual: lt) {
+                            self.Emit(code: "type_mismatch", message: "'" + op + "' expects Bool on left", span: span)
+                        }
+                        if !self.CheckTypeAssignable(expected: Ty::Bool, actual: rt) {
+                            self.Emit(code: "type_mismatch", message: "'" + op + "' expects Bool on right", span: span)
+                        }
+                        return Ty::Bool
+                    },
+                    "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                        return Ty::Bool
+                    },
+                    "<<" | ">>" => {
+                        let lb = StripRef(ty: lt)
+                        let rb = StripRef(ty: rt)
+                        if !TyIsWildcard(ty: lb) && !TyIsInteger(ty: lb) {
+                            self.Emit(code: "type_mismatch", message: "'" + op + "' expects integer left operand, found " + TyToString(ty: lb), span: span)
+                        }
+                        if !TyIsWildcard(ty: rb) && !TyIsInteger(ty: rb) {
+                            self.Emit(code: "type_mismatch", message: "'" + op + "' expects integer shift amount, found " + TyToString(ty: rb), span: span)
+                        }
+                        return lb
+                    },
+                    "&" | "|" | "^" => {
+                        let lb = StripRef(ty: lt)
+                        let rb = StripRef(ty: rt)
+                        if !TyIsWildcard(ty: lb) && !TyIsInteger(ty: lb) {
+                            self.Emit(code: "type_mismatch", message: "'" + op + "' expects integer operand, found " + TyToString(ty: lb), span: span)
+                        }
+                        if !TyIsWildcard(ty: rb) && !TyIsInteger(ty: rb) {
+                            self.Emit(code: "type_mismatch", message: "'" + op + "' expects integer operand, found " + TyToString(ty: rb), span: span)
+                        }
+                        if !TyIsWildcard(ty: lb) && !TyIsWildcard(ty: rb) && !l_lit && !r_lit && !TyEquals(a: lb, b: rb) {
+                            self.Emit(code: "type_mismatch", message: "cannot apply '" + op + "' to " + TyToString(ty: lb) + " and " + TyToString(ty: rb), span: span)
+                        }
+                        if l_lit && !r_lit && TyIsInteger(ty: rb) {
+                            return rb
+                        }
+                        return lb
+                    },
+                    "+" => {
+                        let lb = StripRef(ty: lt)
+                        let rb = StripRef(ty: rt)
+                        if !TyIsWildcard(ty: lb) && !TyIsWildcard(ty: rb) {
+                            if TyToString(ty: lb) == "String" && TyToString(ty: rb) == "String" {
+                                return Ty::String
+                            }
+                            if TyIsNumeric(ty: lb) && TyIsNumeric(ty: rb) {
+                                if !l_lit && !r_lit && !TyEquals(a: lb, b: rb) {
+                                    self.Emit(
+                                        code: "type_mismatch",
+                                        message: "cannot apply '+' to " + TyToString(ty: lb) + " and " + TyToString(ty: rb),
+                                        span: span
+                                    )
+                                }
+                                if l_lit && !r_lit {
+                                    return rb
+                                }
+                                return lb
+                            }
                             self.Emit(
-                                code: "non_optional_coalesce",
-                                message: "'??' requires an optional left-hand operand, found " + TyToString(ty: lbase),
+                                code: "type_mismatch",
+                                message: "cannot apply '+' to " + TyToString(ty: lb) + " and " + TyToString(ty: rb),
                                 span: span
                             )
-                            return rt
+                            return Ty::ErrorTy
                         }
-                    }
-                }
-                if op == "&&" || op == "||" {
-                    if !self.CheckTypeAssignable(expected: Ty::Bool, actual: lt) {
-                        self.Emit(code: "type_mismatch", message: "'" + op + "' expects Bool on left", span: span)
-                    }
-                    if !self.CheckTypeAssignable(expected: Ty::Bool, actual: rt) {
-                        self.Emit(code: "type_mismatch", message: "'" + op + "' expects Bool on right", span: span)
-                    }
-                    return Ty::Bool
-                }
-                if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
-                    return Ty::Bool
-                }
-                if op == "<<" || op == ">>" {
-                    let lb = StripRef(ty: lt)
-                    let rb = StripRef(ty: rt)
-                    if !TyIsWildcard(ty: lb) && !TyIsInteger(ty: lb) {
-                        self.Emit(code: "type_mismatch", message: "'" + op + "' expects integer left operand, found " + TyToString(ty: lb), span: span)
-                    }
-                    if !TyIsWildcard(ty: rb) && !TyIsInteger(ty: rb) {
-                        self.Emit(code: "type_mismatch", message: "'" + op + "' expects integer shift amount, found " + TyToString(ty: rb), span: span)
-                    }
-                    return lb
-                }
-                if op == "&" || op == "|" || op == "^" {
-                    let lb = StripRef(ty: lt)
-                    let rb = StripRef(ty: rt)
-                    if !TyIsWildcard(ty: lb) && !TyIsInteger(ty: lb) {
-                        self.Emit(code: "type_mismatch", message: "'" + op + "' expects integer operand, found " + TyToString(ty: lb), span: span)
-                    }
-                    if !TyIsWildcard(ty: rb) && !TyIsInteger(ty: rb) {
-                        self.Emit(code: "type_mismatch", message: "'" + op + "' expects integer operand, found " + TyToString(ty: rb), span: span)
-                    }
-                    if !TyIsWildcard(ty: lb) && !TyIsWildcard(ty: rb) && !l_lit && !r_lit && !TyEquals(a: lb, b: rb) {
-                        self.Emit(code: "type_mismatch", message: "cannot apply '" + op + "' to " + TyToString(ty: lb) + " and " + TyToString(ty: rb), span: span)
-                    }
-                    if l_lit && !r_lit && TyIsInteger(ty: rb) {
-                        return rb
-                    }
-                    return lb
-                }
-                if op == "+" {
-                    let lb = StripRef(ty: lt)
-                    let rb = StripRef(ty: rt)
-                    if !TyIsWildcard(ty: lb) && !TyIsWildcard(ty: rb) {
-                        if TyToString(ty: lb) == "String" && TyToString(ty: rb) == "String" {
-                            return Ty::String
+                        if TyIsWildcard(ty: lb) {
+                            return rb
                         }
-                        if TyIsNumeric(ty: lb) && TyIsNumeric(ty: rb) {
-                            if !l_lit && !r_lit && !TyEquals(a: lb, b: rb) {
-                                self.Emit(
-                                    code: "type_mismatch",
-                                    message: "cannot apply '+' to " + TyToString(ty: lb) + " and " + TyToString(ty: rb),
-                                    span: span
-                                )
-                            }
-                            if l_lit && !r_lit {
-                                return rb
-                            }
-                            return lb
+                        return lb
+                    },
+                    _ => {
+                        // `-`, `*`, `/`, `%`
+                        let lb = StripRef(ty: lt)
+                        let rb = StripRef(ty: rt)
+                        if !TyIsWildcard(ty: lb) && !TyIsNumeric(ty: lb) {
+                            self.Emit(code: "type_mismatch", message: "'" + op + "' expects numeric operand, found " + TyToString(ty: lb), span: span)
                         }
-                        self.Emit(
-                            code: "type_mismatch",
-                            message: "cannot apply '+' to " + TyToString(ty: lb) + " and " + TyToString(ty: rb),
-                            span: span
-                        )
-                        return Ty::ErrorTy
+                        if !TyIsWildcard(ty: rb) && !TyIsNumeric(ty: rb) {
+                            self.Emit(code: "type_mismatch", message: "'" + op + "' expects numeric operand, found " + TyToString(ty: rb), span: span)
+                        }
+                        if !TyIsWildcard(ty: lb) && !TyIsWildcard(ty: rb) && !l_lit && !r_lit && !TyEquals(a: lb, b: rb) {
+                            self.Emit(code: "type_mismatch", message: "cannot apply '" + op + "' to " + TyToString(ty: lb) + " and " + TyToString(ty: rb), span: span)
+                        }
+                        if l_lit && !r_lit && TyIsNumeric(ty: rb) {
+                            return rb
+                        }
+                        return lb
                     }
-                    if TyIsWildcard(ty: lb) {
-                        return rb
-                    }
-                    return lb
                 }
-                // `-`, `*`, `/`, `%`
-                let lb = StripRef(ty: lt)
-                let rb = StripRef(ty: rt)
-                if !TyIsWildcard(ty: lb) && !TyIsNumeric(ty: lb) {
-                    self.Emit(code: "type_mismatch", message: "'" + op + "' expects numeric operand, found " + TyToString(ty: lb), span: span)
-                }
-                if !TyIsWildcard(ty: rb) && !TyIsNumeric(ty: rb) {
-                    self.Emit(code: "type_mismatch", message: "'" + op + "' expects numeric operand, found " + TyToString(ty: rb), span: span)
-                }
-                if !TyIsWildcard(ty: lb) && !TyIsWildcard(ty: rb) && !l_lit && !r_lit && !TyEquals(a: lb, b: rb) {
-                    self.Emit(code: "type_mismatch", message: "cannot apply '" + op + "' to " + TyToString(ty: lb) + " and " + TyToString(ty: rb), span: span)
-                }
-                if l_lit && !r_lit && TyIsNumeric(ty: rb) {
-                    return rb
-                }
-                return lb
             },
             Expr::Move(inner) => {
                 return self.CheckExpr(expr: inner, span: span)
@@ -1561,36 +1539,21 @@ on TypeChecker {
                     for tp in s_opt.type_params {
                         tp_set = tp_set.insert(tp)
                     }
-                    let mut fi = 0
-                    let fn_len = fields.len()
-                    @max(fn_len + 1)
-                    while fi < fn_len {
-                        let f_opt = fields.get(fi)
+                    for f_opt, fi in fields {
                         let vty = field_vtys.get(fi) ?? Ty::Unknown
-                        if f_opt is None {
-                            break
-                        }
                         for sf in s_opt.fields {
                             if sf.name == f_opt.name {
                                 subst = UnifyTypeParams(pattern: sf.ty, actual: vty, tparams: tp_set, subst: subst)
                             }
                         }
-                        fi += 1
                     }
                     for tp in s_opt.type_params {
                         let resolved = subst.get(tp) ?? Ty::Unknown
                         lowered_args = lowered_args.push(resolved)
                     }
                 }
-                let mut fi2 = 0
-                let fn_len2 = fields.len()
-                @max(fn_len2 + 1)
-                while fi2 < fn_len2 {
-                    let f_opt = fields.get(fi2)
+                for f_opt, fi2 in fields {
                     let vty = field_vtys.get(fi2) ?? Ty::Unknown
-                    if f_opt is None {
-                        break
-                    }
                     let mut found_field = false
                     for sf in s_opt.fields {
                         if sf.name == f_opt.name {
@@ -1612,7 +1575,6 @@ on TypeChecker {
                             span: span
                         )
                     }
-                    fi2 += 1
                 }
                 if lowered_args.len() > 0 {
                     return Ty::Generic { name: name, args: lowered_args }
@@ -1792,15 +1754,8 @@ on TypeChecker {
             for tp in sig.type_params {
                 tp_set = tp_set.insert(tp)
             }
-            let mut ui = 0
-            let un = call_args.len()
-            @max(un + 1)
-            while ui < un {
-                let uarg_opt = call_args.get(ui)
+            for uarg_opt, ui in call_args {
                 let uaty = arg_tys.get(ui) ?? Ty::Unknown
-                if uarg_opt is None {
-                    break
-                }
                 let uaname = uarg_opt.name
                 if uaname is None {
                     let up_opt = sig.params.get(ui)
@@ -1816,18 +1771,10 @@ on TypeChecker {
                         }
                     }
                 }
-                ui += 1
             }
         }
-        let mut i = 0
-        let n = call_args.len()
-        @max(n + 1)
-        while i < n {
-            let arg_opt = call_args.get(i)
+        for arg_opt, i in call_args {
             let aty = arg_tys.get(i) ?? Ty::Unknown
-            if arg_opt is None {
-                break
-            }
             let aname = arg_opt.name
             if aname is None {
                 // positional arg
@@ -1859,7 +1806,6 @@ on TypeChecker {
                     }
                 }
             }
-            i += 1
         }
         return SubstituteTy(ty: sig.return_ty, subst: subst)
     }

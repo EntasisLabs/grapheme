@@ -323,12 +323,45 @@ on Env {
         self.break_labels = self.break_labels.push(b)
         self.cont_labels = self.cont_labels.push(c)
     }
+    query Declare(slot: Int, n: String) on mut Self {
+        self.names = self.names.set(slot, n)
+        self.states = self.states.set(slot, 0)
+        self.muts = self.muts.set(slot, false)
+    }
 }
 "#,
             );
             assert_eq!(
                 rule_names(&r7_bad),
                 vec!["parallel-state-collections", "parallel-state-collections"]
+            );
+
+            // 7b. same-key Maps that are distinct namespaces (never written in lockstep) are fine.
+            let r7_good = lint_source_via_stage0(
+                &engine,
+                &comp,
+                "r7_good.gr",
+                r#"
+struct Symbols {
+    structs: Map<String, Int>
+    enums: Map<String, Int>
+    fns: Map<String, Int>
+}
+query AddSymbol(syms: Symbols, kind: Int, name: String) -> Symbols {
+    let mut out = syms
+    match kind {
+        0 => { out.structs = out.structs.set(name, 1) },
+        1 => { out.enums = out.enums.set(name, 1) },
+        _ => { out.fns = out.fns.set(name, 1) }
+    }
+    return out
+}
+"#,
+            );
+            assert!(
+                rule_names(&r7_good).is_empty(),
+                "distinct-namespace maps must not be flagged, got {:?}",
+                rule_names(&r7_good)
             );
 
             // 8. stringly-typed-state
@@ -514,7 +547,7 @@ fn self_hosted_linter_passes_on_itself_with_zero_findings_and_zero_suppressions(
 }
 
 #[test]
-fn self_hosted_linter_audits_all_compiler_modules_cleanly() {
+fn self_hosted_linter_gates_all_compiler_modules_at_zero_findings() {
     std::thread::Builder::new()
         .name("lint-audit-compiler".to_string())
         .stack_size(32 * 1024 * 1024)
@@ -525,43 +558,51 @@ fn self_hosted_linter_audits_all_compiler_modules_cleanly() {
                 .compile_file_for_eval(root.join("compiler/lint.gr"))
                 .expect("compiler/lint.gr compiles");
 
-            let compiler_files = [
-                "compiler/span.gr",
-                "compiler/token.gr",
-                "compiler/lexer.gr",
-                "compiler/ast.gr",
-                "compiler/parser.gr",
-                "compiler/types.gr",
-                "compiler/check.gr",
-                "compiler/ownership.gr",
-                "compiler/mir.gr",
-                "compiler/llvm.gr",
-                "compiler/lint.gr",
-            ];
+            let mut compiler_files: Vec<String> = std::fs::read_dir(root.join("compiler"))
+                .expect("read compiler/")
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "gr"))
+                .map(|p| format!("compiler/{}", p.file_name().unwrap().to_string_lossy()))
+                .collect();
+            compiler_files.sort();
+            assert!(
+                compiler_files.len() >= 12,
+                "expected every self-hosted compiler module, got {compiler_files:?}"
+            );
             let mut by_rule: BTreeMap<String, usize> = BTreeMap::new();
-            let mut total = 0usize;
-            for rel in compiler_files {
+            let mut failures: Vec<String> = Vec::new();
+            for rel in &compiler_files {
                 let src = std::fs::read_to_string(root.join(rel)).expect("read compiler file");
+                assert!(
+                    !src.contains("// lint-allow-file"),
+                    "{rel}: file-wide lint suppressions are not allowed in the compiler"
+                );
                 let out = lint_source_via_stage0(&engine, &comp, rel, &src);
                 assert!(
                     out["parse_errors"].as_array().unwrap().is_empty(),
                     "parse errors in {rel}: {:#?}",
                     out["parse_errors"]
                 );
-                let findings = out["findings"].as_array().unwrap();
-                total += findings.len();
-                for f in findings {
+                for f in out["findings"].as_array().unwrap() {
                     let rule = f["rule"].as_str().unwrap().to_string();
-                    *by_rule.entry(rule).or_default() += 1;
+                    *by_rule.entry(rule.clone()).or_default() += 1;
+                    failures.push(format!(
+                        "{rel}:{}: [{rule}] {}",
+                        f["span"]["line"],
+                        f["message"].as_str().unwrap_or_default()
+                    ));
                 }
             }
             eprintln!(
-                "[RFC-0017 Compiler Audit] total={total} findings across {} files: {by_rule:#?}",
+                "[RFC-0017 Compiler Lint Gate] total={} findings across {} files: {by_rule:#?}",
+                failures.len(),
                 compiler_files.len()
             );
             assert!(
-                total > 0,
-                "expected real structural findings across compiler/*.gr prior to Phase 2 cleanup"
+                failures.is_empty(),
+                "compiler/*.gr must lint with 0 findings (RFC-0017 Phase 2 gate):\n{}",
+                failures.join("\n")
             );
         })
         .expect("spawn thread")

@@ -208,6 +208,33 @@ on Parser {
         return 0
     }
 
+    // ── Delimited List Helpers ────────────────────────────────
+    // A delimited list is parsed as: stop at the closing token (or end of
+    // input); otherwise parse an element; a `,` continues the list and any
+    // other token ends it. The closing token itself is consumed by the caller,
+    // which owns the context-specific error message.
+
+    // True while a list closed by `close` still has an element to parse.
+    query ListHasItem(close: TokenKind) on ref Self -> Bool {
+        return !self.Check(kind: close) && !self.AtEof()
+    }
+
+    // Consumes the `,` after a list element; true when another element follows
+    // before `close`.
+    query ListContinues(close: TokenKind) on mut Self -> Bool {
+        return self.Match(kind: TokenKind::Comma) && self.ListHasItem(close: close)
+    }
+
+    // `ListHasItem` for generic lists closed by `>` (which may be split from `>>`).
+    query GenericListHasItem() on ref Self -> Bool {
+        return !self.CheckGt() && !self.AtEof()
+    }
+
+    // `ListContinues` for generic lists closed by `>`.
+    query GenericListContinues() on mut Self -> Bool {
+        return self.Match(kind: TokenKind::Comma) && self.GenericListHasItem()
+    }
+
     // Pure lookahead: checks whether `<...>` starting at `self.pos` is a generic
     // argument list followed immediately by `::`, `(`, or `{`.
     query LookaheadIsGenericApp() on ref Self -> Bool {
@@ -223,24 +250,25 @@ on Parser {
             if k == TokenKind::Eof {
                 return false
             }
-            if k == TokenKind::Lt {
-                depth += 1
-            } else if k == TokenKind::Shl {
-                depth += 2
-            } else if k == TokenKind::Gt {
-                depth -= 1
-                if depth == 0 {
-                    let next_k = self.PeekKindAt(offset: offset + 1)
-                    return next_k == TokenKind::ColonColon || next_k == TokenKind::LParen || next_k == TokenKind::LBrace
-                }
-            } else if k == TokenKind::Shr {
-                depth -= 2
-                if depth <= 0 {
-                    let next_k = self.PeekKindAt(offset: offset + 1)
-                    return next_k == TokenKind::ColonColon || next_k == TokenKind::LParen || next_k == TokenKind::LBrace
-                }
-            } else if k == TokenKind::Semi || k == TokenKind::LBrace || k == TokenKind::RBrace || k == TokenKind::Eq {
-                return false
+            match k {
+                TokenKind::Lt => { depth += 1 },
+                TokenKind::Shl => { depth += 2 },
+                TokenKind::Gt => {
+                    depth -= 1
+                    if depth == 0 {
+                        let next_k = self.PeekKindAt(offset: offset + 1)
+                        return next_k == TokenKind::ColonColon || next_k == TokenKind::LParen || next_k == TokenKind::LBrace
+                    }
+                },
+                TokenKind::Shr => {
+                    depth -= 2
+                    if depth <= 0 {
+                        let next_k = self.PeekKindAt(offset: offset + 1)
+                        return next_k == TokenKind::ColonColon || next_k == TokenKind::LParen || next_k == TokenKind::LBrace
+                    }
+                },
+                TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Eq => { return false },
+                _ => {}
             }
             offset += 1
         }
@@ -271,18 +299,7 @@ on Parser {
         }
         if k == TokenKind::LParen {
             self.Advance()
-            let mut elems: [TypeExpr] = []
-            let bound = self.len - self.pos + 1
-            @max(bound)
-            loop {
-                if self.Check(kind: TokenKind::RParen) || self.AtEof() {
-                    break
-                }
-                elems = elems.push(self.ParseTypeExpr())
-                if !self.Match(kind: TokenKind::Comma) {
-                    break
-                }
-            }
+            let elems = self.ParseTypeExprList(close: TokenKind::RParen)
             self.Expect(kind: TokenKind::RParen, message: "expected ')' to close tuple type")
             return TypeExpr::Tuple(elems)
         }
@@ -309,22 +326,38 @@ on Parser {
             full_name = full_name + "::" + rhs.lexeme
         }
         if self.Match(kind: TokenKind::Lt) {
-            let mut args: [TypeExpr] = []
-            let bound = self.len - self.pos + 1
-            @max(bound)
-            loop {
-                if self.CheckGt() || self.AtEof() {
-                    break
-                }
-                args = args.push(self.ParseTypeExpr())
-                if !self.Match(kind: TokenKind::Comma) {
-                    break
-                }
-            }
+            let args = self.ParseTypeArgItems()
             self.ExpectGt(message: "expected '>' to close generic type arguments")
             return TypeExpr::Generic { name: full_name, args: args }
         }
         return TypeExpr::Named(full_name)
+    }
+
+    // Parses comma-separated type expressions up to (not including) `close`.
+    query ParseTypeExprList(close: TokenKind) on mut Self -> [TypeExpr] {
+        let mut items: [TypeExpr] = []
+        let mut more = self.ListHasItem(close: close)
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        while more {
+            items = items.push(self.ParseTypeExpr())
+            more = self.ListContinues(close: close)
+        }
+        return items
+    }
+
+    // Parses comma-separated generic type arguments after `<`, up to (not
+    // including) the closing `>`.
+    query ParseTypeArgItems() on mut Self -> [TypeExpr] {
+        let mut items: [TypeExpr] = []
+        let mut more = self.GenericListHasItem()
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        while more {
+            items = items.push(self.ParseTypeExpr())
+            more = self.GenericListContinues()
+        }
+        return items
     }
 
     query ParseTypeParams() on mut Self -> [TypeParam] {
@@ -332,12 +365,10 @@ on Parser {
         if !self.Match(kind: TokenKind::Lt) {
             return params
         }
+        let mut more_params = self.GenericListHasItem()
         let bound = self.len - self.pos + 1
         @max(bound)
-        loop {
-            if self.CheckGt() || self.AtEof() {
-                break
-            }
+        while more_params {
             let name_tok = self.ExpectIdent(message: "expected type parameter name")
             let mut bounds: [String] = []
             if self.Match(kind: TokenKind::Colon) {
@@ -348,17 +379,7 @@ on Parser {
                     let mut b_name = b_tok.lexeme
                     if self.Match(kind: TokenKind::Lt) {
                         // Consume generic contract bound args e.g. Into<U>
-                        let abound = self.len - self.pos + 1
-                        @max(abound)
-                        loop {
-                            if self.CheckGt() || self.AtEof() {
-                                break
-                            }
-                            let _arg = self.ParseTypeExpr()
-                            if !self.Match(kind: TokenKind::Comma) {
-                                break
-                            }
-                        }
+                        let _bound_args = self.ParseTypeArgItems()
                         self.ExpectGt(message: "expected '>' after bound type arguments")
                     }
                     bounds = bounds.push(b_name)
@@ -368,9 +389,7 @@ on Parser {
                 }
             }
             params = params.push(TypeParam { name: name_tok.lexeme, bounds: bounds })
-            if !self.Match(kind: TokenKind::Comma) {
-                break
-            }
+            more_params = self.GenericListContinues()
         }
         self.ExpectGt(message: "expected '>' to close type parameters")
         return params
@@ -381,17 +400,7 @@ on Parser {
         if !self.Match(kind: TokenKind::Lt) {
             return args
         }
-        let bound = self.len - self.pos + 1
-        @max(bound)
-        loop {
-            if self.CheckGt() || self.AtEof() {
-                break
-            }
-            args = args.push(self.ParseTypeExpr())
-            if !self.Match(kind: TokenKind::Comma) {
-                break
-            }
-        }
+        args = self.ParseTypeArgItems()
         self.ExpectGt(message: "expected '>' to close type arguments")
         return args
     }
@@ -401,12 +410,10 @@ on Parser {
     query ParseCallArgs() on mut Self -> [NamedArg] {
         let mut args: [NamedArg] = []
         self.Expect(kind: TokenKind::LParen, message: "expected '(' to start argument list")
+        let mut more = self.ListHasItem(close: TokenKind::RParen)
         let bound = self.len - self.pos + 1
         @max(bound)
-        loop {
-            if self.Check(kind: TokenKind::RParen) || self.AtEof() {
-                break
-            }
+        while more {
             // Named argument `ident: expr` vs positional `expr`
             if self.PeekKindAt(offset: 1) == TokenKind::Colon {
                 let k = self.PeekKind()
@@ -423,9 +430,7 @@ on Parser {
                 let val = self.ParseExpr(allow_struct: true)
                 args = args.push(NamedArg { name: None, value: val })
             }
-            if !self.Match(kind: TokenKind::Comma) {
-                break
-            }
+            more = self.ListContinues(close: TokenKind::RParen)
         }
         self.Expect(kind: TokenKind::RParen, message: "expected ')' to close argument list")
         return args
@@ -434,19 +439,15 @@ on Parser {
     query ParseFieldInits() on mut Self -> [FieldInit] {
         let mut fields: [FieldInit] = []
         self.Expect(kind: TokenKind::LBrace, message: "expected '{' to start field list")
+        let mut more = self.ListHasItem(close: TokenKind::RBrace)
         let bound = self.len - self.pos + 1
         @max(bound)
-        loop {
-            if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
-                break
-            }
+        while more {
             let fname = self.ExpectIdent(message: "expected field name")
             self.Expect(kind: TokenKind::Colon, message: "expected ':' after field name")
             let val = self.ParseExpr(allow_struct: true)
             fields = fields.push(FieldInit { name: fname.lexeme, value: val })
-            if !self.Match(kind: TokenKind::Comma) {
-                break
-            }
+            more = self.ListContinues(close: TokenKind::RBrace)
         }
         self.Expect(kind: TokenKind::RBrace, message: "expected '}' to close field list")
         return fields
@@ -515,29 +516,68 @@ on Parser {
         let bound = self.len - self.pos + 1
         @max(bound)
         loop {
-            let k = self.PeekKind()
-            if k == TokenKind::Dot {
-                self.Advance()
-                if self.Check(kind: TokenKind::IntLit) {
-                    let idx_tok = self.Advance()
-                    expr = Expr::TupleIndex { base: expr, index: idx_tok.lexeme }
-                } else {
-                    let member = self.ExpectIdent(message: "expected field or method name after '.'")
-                    if self.Check(kind: TokenKind::LParen) {
-                        let args = self.ParseCallArgs()
-                        expr = Expr::MethodCall { receiver: expr, method: member.lexeme, args: args }
+            match self.PeekKind() {
+                TokenKind::Dot => {
+                    self.Advance()
+                    if self.Check(kind: TokenKind::IntLit) {
+                        let idx_tok = self.Advance()
+                        expr = Expr::TupleIndex { base: expr, index: idx_tok.lexeme }
                     } else {
-                        expr = Expr::Field { base: expr, field: member.lexeme }
+                        let member = self.ExpectIdent(message: "expected field or method name after '.'")
+                        if self.Check(kind: TokenKind::LParen) {
+                            let args = self.ParseCallArgs()
+                            expr = Expr::MethodCall { receiver: expr, method: member.lexeme, args: args }
+                        } else {
+                            expr = Expr::Field { base: expr, field: member.lexeme }
+                        }
                     }
-                }
-            } else if k == TokenKind::Question {
-                self.Advance()
-                expr = Expr::Question(expr)
-            } else {
-                break
+                },
+                TokenKind::Question => {
+                    self.Advance()
+                    expr = Expr::Question(expr)
+                },
+                _ => { break }
             }
         }
         return expr
+    }
+
+    // Appends comma-separated expressions to `items` up to (not including) `close`.
+    query ParseExprListInto(items: [Expr], close: TokenKind) on mut Self -> [Expr] {
+        let mut out = items
+        let mut more = self.ListHasItem(close: close)
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        while more {
+            out = out.push(self.ParseExpr(allow_struct: true))
+            more = self.ListContinues(close: close)
+        }
+        return out
+    }
+
+    // Parses comma-separated identifiers up to (not including) `close`,
+    // reporting `message` for any element that is not an identifier.
+    query ParseIdentList(close: TokenKind, message: String) on mut Self -> [String] {
+        let mut names: [String] = []
+        let mut more = self.ListHasItem(close: close)
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        while more {
+            let n = self.ExpectIdent(message: message)
+            names = names.push(n.lexeme)
+            more = self.ListContinues(close: close)
+        }
+        return names
+    }
+
+    // Parses an optional `<sep> ident` rename after `name` (e.g. `field: binding`,
+    // `Symbol as Alias`); returns the rename when present, else `name`.
+    query ParseOptionalRename(name: String, sep: TokenKind, message: String) on mut Self -> String {
+        if self.Match(kind: sep) {
+            let alias = self.ExpectIdent(message: message)
+            return alias.lexeme
+        }
+        return name
     }
 
     query ParsePrimary(allow_struct: Bool) on mut Self -> Expr {
@@ -592,18 +632,8 @@ on Parser {
         }
         if k == TokenKind::LBracket {
             self.Advance()
-            let mut items: [Expr] = []
-            let bound = self.len - self.pos + 1
-            @max(bound)
-            loop {
-                if self.Check(kind: TokenKind::RBracket) || self.AtEof() {
-                    break
-                }
-                items = items.push(self.ParseExpr(allow_struct: true))
-                if !self.Match(kind: TokenKind::Comma) {
-                    break
-                }
-            }
+            let no_items: [Expr] = []
+            let items = self.ParseExprListInto(items: no_items, close: TokenKind::RBracket)
             self.Expect(kind: TokenKind::RBracket, message: "expected ']' to close list literal")
             return Expr::ListLit(items)
         }
@@ -611,18 +641,7 @@ on Parser {
             self.Advance()
             let first = self.ParseExpr(allow_struct: true)
             if self.Match(kind: TokenKind::Comma) {
-                let mut elems: [Expr] = [first]
-                let bound = self.len - self.pos + 1
-                @max(bound)
-                loop {
-                    if self.Check(kind: TokenKind::RParen) || self.AtEof() {
-                        break
-                    }
-                    elems = elems.push(self.ParseExpr(allow_struct: true))
-                    if !self.Match(kind: TokenKind::Comma) {
-                        break
-                    }
-                }
+                let elems = self.ParseExprListInto(items: [first], close: TokenKind::RParen)
                 self.Expect(kind: TokenKind::RParen, message: "expected ')' to close tuple literal")
                 return Expr::TupleLit(elems)
             }
@@ -636,19 +655,15 @@ on Parser {
             }
             self.Expect(kind: TokenKind::LBrace, message: "expected '{' after Map")
             let mut entries: [MapEntry] = []
+            let mut more = self.ListHasItem(close: TokenKind::RBrace)
             let bound = self.len - self.pos + 1
             @max(bound)
-            loop {
-                if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
-                    break
-                }
+            while more {
                 let mk = self.ParseExpr(allow_struct: true)
                 self.Expect(kind: TokenKind::Colon, message: "expected ':' in Map entry")
                 let mv = self.ParseExpr(allow_struct: true)
                 entries = entries.push(MapEntry { key: mk, value: mv })
-                if !self.Match(kind: TokenKind::Comma) {
-                    break
-                }
+                more = self.ListContinues(close: TokenKind::RBrace)
             }
             self.Expect(kind: TokenKind::RBrace, message: "expected '}' to close Map literal")
             return Expr::MapLit(entries)
@@ -659,18 +674,8 @@ on Parser {
                 let _targs = self.ParseTypeArgs()
             }
             self.Expect(kind: TokenKind::LBracket, message: "expected '[' after Set")
-            let mut items: [Expr] = []
-            let bound = self.len - self.pos + 1
-            @max(bound)
-            loop {
-                if self.Check(kind: TokenKind::RBracket) || self.AtEof() {
-                    break
-                }
-                items = items.push(self.ParseExpr(allow_struct: true))
-                if !self.Match(kind: TokenKind::Comma) {
-                    break
-                }
-            }
+            let no_items: [Expr] = []
+            let items = self.ParseExprListInto(items: no_items, close: TokenKind::RBracket)
             self.Expect(kind: TokenKind::RBracket, message: "expected ']' to close Set literal")
             return Expr::SetLit(items)
         }
@@ -822,19 +827,7 @@ on Parser {
         if self.Match(kind: TokenKind::ColonColon) {
             let var_tok = self.ExpectIdent(message: "expected variant name after '::'")
             if self.Match(kind: TokenKind::LParen) {
-                let mut bindings: [String] = []
-                let bound = self.len - self.pos + 1
-                @max(bound)
-                loop {
-                    if self.Check(kind: TokenKind::RParen) || self.AtEof() {
-                        break
-                    }
-                    let b = self.ExpectIdent(message: "expected binding name in variant pattern")
-                    bindings = bindings.push(b.lexeme)
-                    if !self.Match(kind: TokenKind::Comma) {
-                        break
-                    }
-                }
+                let bindings = self.ParseIdentList(close: TokenKind::RParen, message: "expected binding name in variant pattern")
                 self.Expect(kind: TokenKind::RParen, message: "expected ')' after variant bindings")
                 return MatchPattern::VariantTuple {
                     enum_name: name_tok.lexeme,
@@ -844,22 +837,14 @@ on Parser {
             }
             if self.Match(kind: TokenKind::LBrace) {
                 let mut fields: [RecordPatternField] = []
+                let mut more = self.ListHasItem(close: TokenKind::RBrace)
                 let bound = self.len - self.pos + 1
                 @max(bound)
-                loop {
-                    if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
-                        break
-                    }
+                while more {
                     let f = self.ExpectIdent(message: "expected field name in record pattern")
-                    let mut b_name = f.lexeme
-                    if self.Match(kind: TokenKind::Colon) {
-                        let b_tok = self.ExpectIdent(message: "expected binding name after ':'")
-                        b_name = b_tok.lexeme
-                    }
+                    let b_name = self.ParseOptionalRename(name: f.lexeme, sep: TokenKind::Colon, message: "expected binding name after ':'")
                     fields = fields.push(RecordPatternField { field: f.lexeme, binding: b_name })
-                    if !self.Match(kind: TokenKind::Comma) {
-                        break
-                    }
+                    more = self.ListContinues(close: TokenKind::RBrace)
                 }
                 self.Expect(kind: TokenKind::RBrace, message: "expected '}' after record variant pattern")
                 return MatchPattern::VariantRecord {
@@ -908,6 +893,24 @@ on Parser {
         return None
     }
 
+    query ParseIdentTuple(item_msg: String, close_msg: String) on mut Self -> [String] {
+        let mut names: [String] = []
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        loop {
+            if self.Check(kind: TokenKind::RParen) || self.AtEof() {
+                break
+            }
+            let n = self.ExpectIdent(message: item_msg)
+            names = names.push(n.lexeme)
+            if !self.Match(kind: TokenKind::Comma) {
+                break
+            }
+        }
+        self.Expect(kind: TokenKind::RParen, message: close_msg)
+        return names
+    }
+
     query ParseStmt() on mut Self -> Stmt {
         let tok = self.Peek()
         let sp = tok.span
@@ -916,20 +919,10 @@ on Parser {
         if k == TokenKind::KwLet {
             self.Advance()
             if self.Match(kind: TokenKind::LParen) {
-                let mut names: [String] = []
-                let bound = self.len - self.pos + 1
-                @max(bound)
-                loop {
-                    if self.Check(kind: TokenKind::RParen) || self.AtEof() {
-                        break
-                    }
-                    let n = self.ExpectIdent(message: "expected binding name in tuple let")
-                    names = names.push(n.lexeme)
-                    if !self.Match(kind: TokenKind::Comma) {
-                        break
-                    }
-                }
-                self.Expect(kind: TokenKind::RParen, message: "expected ')' after tuple let names")
+                let names = self.ParseIdentTuple(
+                    item_msg: "expected binding name in tuple let",
+                    close_msg: "expected ')' after tuple let names"
+                )
                 let mut ty_ann: TypeExpr? = None
                 if self.Match(kind: TokenKind::Colon) {
                     ty_ann = self.ParseTypeExpr()
@@ -1066,20 +1059,10 @@ on Parser {
             return ForBinding::RefBind(name.lexeme)
         }
         if self.Match(kind: TokenKind::LParen) {
-            let mut names: [String] = []
-            let bound = self.len - self.pos + 1
-            @max(bound)
-            loop {
-                if self.Check(kind: TokenKind::RParen) || self.AtEof() {
-                    break
-                }
-                let n = self.ExpectIdent(message: "expected tuple binding name in for loop")
-                names = names.push(n.lexeme)
-                if !self.Match(kind: TokenKind::Comma) {
-                    break
-                }
-            }
-            self.Expect(kind: TokenKind::RParen, message: "expected ')' after for tuple binding")
+            let names = self.ParseIdentTuple(
+                item_msg: "expected tuple binding name in for loop",
+                close_msg: "expected ')' after for tuple binding"
+            )
             return ForBinding::TupleBind(names)
         }
         let first = self.ExpectIdent(message: "expected loop variable name")
@@ -1205,13 +1188,7 @@ on Parser {
         return attrs
     }
 
-    query ParseStruct(attrs: [SignAttr]) on mut Self -> StructDef {
-        let sp = self.Peek().span
-        let is_ref = self.Match(kind: TokenKind::KwRef)
-        self.Expect(kind: TokenKind::KwStruct, message: "expected 'struct'")
-        let name_tok = self.ExpectIdent(message: "expected struct name")
-        let tparams = self.ParseTypeParams()
-        self.Expect(kind: TokenKind::LBrace, message: "expected '{' after struct name")
+    query ParseFieldDefs(name_msg: String, colon_msg: String) on mut Self -> [FieldDef] {
         let mut fields: [FieldDef] = []
         let bound = self.len - self.pos + 1
         @max(bound)
@@ -1219,12 +1196,26 @@ on Parser {
             if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
                 break
             }
-            let fname = self.ExpectIdent(message: "expected struct field name")
-            self.Expect(kind: TokenKind::Colon, message: "expected ':' after struct field name")
+            let fname = self.ExpectIdent(message: name_msg)
+            self.Expect(kind: TokenKind::Colon, message: colon_msg)
             let fty = self.ParseTypeExpr()
             fields = fields.push(FieldDef { name: fname.lexeme, ty: fty })
             self.Match(kind: TokenKind::Comma)
         }
+        return fields
+    }
+
+    query ParseStruct(attrs: [SignAttr]) on mut Self -> StructDef {
+        let sp = self.Peek().span
+        let is_ref = self.Match(kind: TokenKind::KwRef)
+        self.Expect(kind: TokenKind::KwStruct, message: "expected 'struct'")
+        let name_tok = self.ExpectIdent(message: "expected struct name")
+        let tparams = self.ParseTypeParams()
+        self.Expect(kind: TokenKind::LBrace, message: "expected '{' after struct name")
+        let fields = self.ParseFieldDefs(
+            name_msg: "expected struct field name",
+            colon_msg: "expected ':' after struct field name"
+        )
         self.Expect(kind: TokenKind::RBrace, message: "expected '}' to close struct")
         return StructDef {
             name: name_tok.lexeme,
@@ -1303,19 +1294,10 @@ on Parser {
         self.Expect(kind: TokenKind::KwError, message: "expected 'error'")
         let name_tok = self.ExpectIdent(message: "expected error type name")
         self.Expect(kind: TokenKind::LBrace, message: "expected '{' after error name")
-        let mut fields: [FieldDef] = []
-        let bound = self.len - self.pos + 1
-        @max(bound)
-        loop {
-            if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
-                break
-            }
-            let fname = self.ExpectIdent(message: "expected error field name")
-            self.Expect(kind: TokenKind::Colon, message: "expected ':' after error field name")
-            let fty = self.ParseTypeExpr()
-            fields = fields.push(FieldDef { name: fname.lexeme, ty: fty })
-            self.Match(kind: TokenKind::Comma)
-        }
+        let fields = self.ParseFieldDefs(
+            name_msg: "expected error field name",
+            colon_msg: "expected ':' after error field name"
+        )
         self.Expect(kind: TokenKind::RBrace, message: "expected '}' to close error definition")
         return ErrorDef { name: name_tok.lexeme, fields: fields, span: sp }
     }
@@ -1429,36 +1411,69 @@ on Parser {
                 break
             }
             let head = self.Advance()
+            let head_lex = head.lexeme
             let mut args: [String] = []
-            if head.lexeme == "pure" {
-                if self.Check(kind: TokenKind::Ident) && self.Peek().lexeme != "forbids" && self.Peek().lexeme != "terminates" && self.Peek().lexeme != "allows_only" && self.Peek().lexeme != "never_throws" && self.Peek().lexeme != "pure" {
-                    let target_m = self.Advance()
-                    args = args.push(target_m.lexeme)
-                }
-            } else if head.lexeme == "forbids" || head.lexeme == "allows_only" || head.lexeme == "throws_only" {
-                let cbound = self.len - self.pos + 1
-                @max(cbound)
-                loop {
-                    if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
-                        break
+            match head_lex {
+                "pure" => {
+                    if self.Check(kind: TokenKind::Ident) {
+                        let next_lex = self.Peek().lexeme
+                        match next_lex {
+                            "forbids" | "terminates" | "allows_only" | "never_throws" | "pure" => {},
+                            _ => {
+                                let target_m = self.Advance()
+                                args = args.push(target_m.lexeme)
+                            }
+                        }
                     }
-                    let cap = self.ExpectIdent(message: "expected capability or error name")
-                    let mut cap_name = cap.lexeme
-                    if self.Match(kind: TokenKind::Dot) {
-                        let op = self.ExpectIdent(message: "expected capability op after '.'")
-                        cap_name = cap_name + "." + op.lexeme
+                },
+                "forbids" | "allows_only" | "throws_only" => {
+                    let cbound = self.len - self.pos + 1
+                    @max(cbound)
+                    loop {
+                        if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
+                            break
+                        }
+                        let cap = self.ExpectIdent(message: "expected capability or error name")
+                        let mut cap_name = cap.lexeme
+                        if self.Match(kind: TokenKind::Dot) {
+                            let op = self.ExpectIdent(message: "expected capability op after '.'")
+                            cap_name = cap_name + "." + op.lexeme
+                        }
+                        args = args.push(cap_name)
+                        if !self.Match(kind: TokenKind::Comma) {
+                            break
+                        }
                     }
-                    args = args.push(cap_name)
-                    if !self.Match(kind: TokenKind::Comma) {
-                        break
-                    }
-                }
+                },
+                _ => {}
             }
             clauses = clauses.push(ProofClause { kind: head.lexeme, args: args })
             self.Match(kind: TokenKind::Semi)
         }
         self.Expect(kind: TokenKind::RBrace, message: "expected '}' to close proof block")
         return clauses
+    }
+
+    query ParseMethodBlock(context: String) on mut Self -> [FnDef] {
+        let mut methods: [FnDef] = []
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        loop {
+            if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
+                break
+            }
+            let k = self.PeekKind()
+            match k {
+                TokenKind::KwQuery | TokenKind::KwMutation | TokenKind::KwTask => {
+                    methods = methods.push(self.ParseFn(allow_bodyless: false))
+                },
+                _ => {
+                    self.RecordError(message: "unexpected token '" + self.Peek().lexeme + "' in " + context)
+                    self.Advance()
+                }
+            }
+        }
+        return methods
     }
 
     query ParseContract() on mut Self -> ContractDef {
@@ -1488,17 +1503,21 @@ on Parser {
                 break
             }
             let k = self.PeekKind()
-            if k == TokenKind::KwQuery || k == TokenKind::KwMutation || k == TokenKind::KwTask {
-                methods = methods.push(self.ParseFn(allow_bodyless: true))
-            } else if k == TokenKind::KwProof {
-                self.Advance()
-                let parsed = self.ParseProofClauses()
-                for cl in parsed {
-                    proof_clauses = proof_clauses.push(cl)
+            match k {
+                TokenKind::KwQuery | TokenKind::KwMutation | TokenKind::KwTask => {
+                    methods = methods.push(self.ParseFn(allow_bodyless: true))
+                },
+                TokenKind::KwProof => {
+                    self.Advance()
+                    let parsed = self.ParseProofClauses()
+                    for cl in parsed {
+                        proof_clauses = proof_clauses.push(cl)
+                    }
+                },
+                _ => {
+                    self.RecordError(message: "unexpected token '" + self.Peek().lexeme + "' in contract body")
+                    self.Advance()
                 }
-            } else {
-                self.RecordError(message: "unexpected token '" + self.Peek().lexeme + "' in contract body")
-                self.Advance()
             }
         }
         self.Expect(kind: TokenKind::RBrace, message: "expected '}' to close contract")
@@ -1521,21 +1540,7 @@ on Parser {
         let tname = self.ExpectIdent(message: "expected target type name after 'for'")
         let targs = self.ParseTypeArgs()
         self.Expect(kind: TokenKind::LBrace, message: "expected '{' after sign header")
-        let mut methods: [FnDef] = []
-        let bound = self.len - self.pos + 1
-        @max(bound)
-        loop {
-            if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
-                break
-            }
-            let k = self.PeekKind()
-            if k == TokenKind::KwQuery || k == TokenKind::KwMutation || k == TokenKind::KwTask {
-                methods = methods.push(self.ParseFn(allow_bodyless: false))
-            } else {
-                self.RecordError(message: "unexpected token '" + self.Peek().lexeme + "' in sign block")
-                self.Advance()
-            }
-        }
+        let methods = self.ParseMethodBlock(context: "sign block")
         self.Expect(kind: TokenKind::RBrace, message: "expected '}' to close sign block")
         return SignDef {
             contract_name: cname.lexeme,
@@ -1566,21 +1571,7 @@ on Parser {
             }
         }
         self.Expect(kind: TokenKind::LBrace, message: "expected '{' after on block header")
-        let mut methods: [FnDef] = []
-        let bound = self.len - self.pos + 1
-        @max(bound)
-        loop {
-            if self.Check(kind: TokenKind::RBrace) || self.AtEof() {
-                break
-            }
-            let k = self.PeekKind()
-            if k == TokenKind::KwQuery || k == TokenKind::KwMutation || k == TokenKind::KwTask {
-                methods = methods.push(self.ParseFn(allow_bodyless: false))
-            } else {
-                self.RecordError(message: "unexpected token '" + self.Peek().lexeme + "' in on block")
-                self.Advance()
-            }
-        }
+        let methods = self.ParseMethodBlock(context: "on block")
         self.Expect(kind: TokenKind::RBrace, message: "expected '}' to close on block")
         return OnBlockDef {
             target_name: tname.lexeme,
@@ -1619,36 +1610,41 @@ on Parser {
                 break
             }
             let k = self.PeekKind()
-            if k == TokenKind::KwLet {
-                self.Advance()
-                let vname = self.ExpectIdent(message: "expected binding name in test let")
-                self.Expect(kind: TokenKind::Eq, message: "expected '=' in test let")
-                if self.Match(kind: TokenKind::KwRun) {
+            match k {
+                TokenKind::KwLet => {
+                    self.Advance()
+                    let vname = self.ExpectIdent(message: "expected binding name in test let")
+                    self.Expect(kind: TokenKind::Eq, message: "expected '=' in test let")
+                    if self.Match(kind: TokenKind::KwRun) {
+                        let target_fn = self.ExpectIdent(message: "expected target executable after 'run'")
+                        let mut args: [NamedArg] = []
+                        if self.Check(kind: TokenKind::LParen) {
+                            args = self.ParseCallArgs()
+                        }
+                        stmts = stmts.push(TestStmt::TestRun { name: vname.lexeme, target: target_fn.lexeme, args: args })
+                    } else {
+                        let val = self.ParseExpr(allow_struct: true)
+                        stmts = stmts.push(TestStmt::TestLet { name: vname.lexeme, value: val })
+                    }
+                },
+                TokenKind::KwRun => {
+                    self.Advance()
                     let target_fn = self.ExpectIdent(message: "expected target executable after 'run'")
                     let mut args: [NamedArg] = []
                     if self.Check(kind: TokenKind::LParen) {
                         args = self.ParseCallArgs()
                     }
-                    stmts = stmts.push(TestStmt::TestRun { name: vname.lexeme, target: target_fn.lexeme, args: args })
-                } else {
-                    let val = self.ParseExpr(allow_struct: true)
-                    stmts = stmts.push(TestStmt::TestLet { name: vname.lexeme, value: val })
+                    stmts = stmts.push(TestStmt::TestRun { name: "", target: target_fn.lexeme, args: args })
+                },
+                TokenKind::KwAssert => {
+                    self.Advance()
+                    let cond = self.ParseExpr(allow_struct: true)
+                    stmts = stmts.push(TestStmt::TestAssert { cond: cond })
+                },
+                _ => {
+                    let other = self.Advance()
+                    stmts = stmts.push(TestStmt::TestOther(other.lexeme))
                 }
-            } else if k == TokenKind::KwRun {
-                self.Advance()
-                let target_fn = self.ExpectIdent(message: "expected target executable after 'run'")
-                let mut args: [NamedArg] = []
-                if self.Check(kind: TokenKind::LParen) {
-                    args = self.ParseCallArgs()
-                }
-                stmts = stmts.push(TestStmt::TestRun { name: "", target: target_fn.lexeme, args: args })
-            } else if k == TokenKind::KwAssert {
-                self.Advance()
-                let cond = self.ParseExpr(allow_struct: true)
-                stmts = stmts.push(TestStmt::TestAssert { cond: cond })
-            } else {
-                let other = self.Advance()
-                stmts = stmts.push(TestStmt::TestOther(other.lexeme))
             }
             self.Match(kind: TokenKind::Semi)
         }
