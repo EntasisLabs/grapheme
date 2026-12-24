@@ -42,6 +42,7 @@ fn make_program(
             loop_config: None,
             blocks,
             store: None,
+            database: None,
             from_states: BTreeMap::new(),
             span: None,
             throws: Vec::new(),
@@ -55,12 +56,14 @@ fn make_program(
         consts: Vec::new(),
         themes: Vec::new(),
         named_styles: Vec::new(),
+        databases: Vec::new(),
     }
 }
 
 fn assert_mir_err(mir: &MirProgram, expected_code: &str) {
-    let err = verifier::verify_mir(mir, &CapabilityPolicy::default())
-        .expect_err(&format!("expected verify_mir to reject with {expected_code}"));
+    let err = verifier::verify_mir(mir, &CapabilityPolicy::default()).expect_err(&format!(
+        "expected verify_mir to reject with {expected_code}"
+    ));
     let msg = err.to_string();
     assert!(
         msg.contains(expected_code),
@@ -109,7 +112,8 @@ query ControlFlow(flag: Bool, n: Int, mode: Mode) -> Int throws ParseError {
 }
 "#;
 
-    let compiled = compile(source).expect("control-flow program should compile and pass CFG MIR verification");
+    let compiled =
+        compile(source).expect("control-flow program should compile and pass CFG MIR verification");
 
     let may_fail = compiled
         .mir
@@ -117,7 +121,10 @@ query ControlFlow(flag: Bool, n: Int, mode: Mode) -> Int throws ParseError {
         .iter()
         .find(|f| f.name == "MayFail")
         .expect("MayFail MIR");
-    assert!(may_fail.blocks.len() >= 3, "MayFail should have multi-block CFG");
+    assert!(
+        may_fail.blocks.len() >= 3,
+        "MayFail should have multi-block CFG"
+    );
     assert!(
         may_fail
             .blocks
@@ -145,10 +152,14 @@ query ControlFlow(flag: Bool, n: Int, mode: Mode) -> Int throws ParseError {
         cf.blocks.len()
     );
     // Verify `while` loop emits an explicit back-edge `Goto { target }` to a lower block ID.
-    let has_back_edge = cf.blocks.iter().any(|b| {
-        matches!(b.terminator, MirTerminator::Goto { target } if target < b.id)
-    });
-    assert!(has_back_edge, "while loop must emit explicit CFG back-edge Goto");
+    let has_back_edge = cf
+        .blocks
+        .iter()
+        .any(|b| matches!(b.terminator, MirTerminator::Goto { target } if target < b.id));
+    assert!(
+        has_back_edge,
+        "while loop must emit explicit CFG back-edge Goto"
+    );
     assert!(
         cf.blocks
             .iter()
@@ -254,10 +265,7 @@ fn malformed_mir_branch_join_maybe_moved_rejected_on_use_but_allowed_on_conditio
             },
             MirBlock {
                 id: 1,
-                instructions: vec![
-                    MirInst::Move { dst: 1, src: 0 },
-                    MirInst::Drop { slot: 1 },
-                ],
+                instructions: vec![MirInst::Move { dst: 1, src: 0 }, MirInst::Drop { slot: 1 }],
                 terminator: MirTerminator::Goto { target: 3 },
             },
             MirBlock {
@@ -294,10 +302,7 @@ fn malformed_mir_branch_join_maybe_moved_rejected_on_use_but_allowed_on_conditio
             },
             MirBlock {
                 id: 1,
-                instructions: vec![
-                    MirInst::Move { dst: 1, src: 0 },
-                    MirInst::Drop { slot: 1 },
-                ],
+                instructions: vec![MirInst::Move { dst: 1, src: 0 }, MirInst::Drop { slot: 1 }],
                 terminator: MirTerminator::Goto { target: 3 },
             },
             MirBlock {
@@ -339,10 +344,7 @@ fn malformed_mir_loop_back_edge_use_after_move_rejected() {
             },
             MirBlock {
                 id: 2,
-                instructions: vec![
-                    MirInst::Move { dst: 1, src: 0 },
-                    MirInst::Drop { slot: 1 },
-                ],
+                instructions: vec![MirInst::Move { dst: 1, src: 0 }, MirInst::Drop { slot: 1 }],
                 terminator: MirTerminator::Goto { target: 1 },
             },
             MirBlock {
@@ -608,10 +610,7 @@ fn malformed_mir_leaks_unreleased_borrows_invalid_release_and_escapes_rejected()
     // 6. Reference escape: returning a borrow of param `b` when contract only anchors `on a`
     let wrong_anchor = make_program(
         "WrongAnchor",
-        vec![
-            make_param("a", false, false),
-            make_param("b", false, false),
-        ],
+        vec![make_param("a", false, false), make_param("b", false, false)],
         vec!["a"],
         vec![MirBlock {
             id: 0,
@@ -798,7 +797,10 @@ query Dummy() -> Int {
         assert_eq!(hs.fields[2].offset, 16); // code: Char (4 bytes)
         let label_offset = if abi == TargetAbi::Native64 { 24 } else { 20 };
         assert_eq!(hs.fields[3].offset, label_offset); // label: String (ptr_size)
-        assert_eq!(header.size, if abi == TargetAbi::Native64 { 32 } else { 24 });
+        assert_eq!(
+            header.size,
+            if abi == TargetAbi::Native64 { 32 } else { 24 }
+        );
         assert!(header.needs_drop);
         assert_eq!(hs.drop_order, vec!["label"]);
 
@@ -813,7 +815,9 @@ query Dummy() -> Int {
         assert!(matches!(ref_str.repr, LayoutRepr::FatRefView { .. }));
 
         let ref_header = engine
-            .layout_type(&TypeRef::Ref(Box::new(TypeRef::Named("Header".to_string()))))
+            .layout_type(&TypeRef::Ref(Box::new(TypeRef::Named(
+                "Header".to_string(),
+            ))))
             .unwrap();
         assert_eq!(ref_header.size, ptr);
         assert_eq!(ref_header.align, ptr);

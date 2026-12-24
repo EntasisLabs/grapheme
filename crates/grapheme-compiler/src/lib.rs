@@ -8,6 +8,7 @@ mod capability_catalog;
 mod catalog;
 pub mod compiler_api;
 pub mod contracts;
+mod databases;
 mod edges;
 pub mod error;
 mod expr_types;
@@ -76,12 +77,14 @@ pub fn compile_to_artifact(
             .iter()
             .filter_map(|def| match def {
                 Definition::Query(q)
-                    if !crate::stores::is_store_bound(&ast, q.signature.as_ref()) =>
+                    if !crate::stores::is_store_bound(&ast, q.signature.as_ref())
+                        && !crate::databases::is_database_bound(&ast, q.signature.as_ref()) =>
                 {
                     Some(format!("query {}", q.name))
                 }
                 Definition::Mutation(m)
-                    if !crate::stores::is_store_bound(&ast, m.signature.as_ref()) =>
+                    if !crate::stores::is_store_bound(&ast, m.signature.as_ref())
+                        && !crate::databases::is_database_bound(&ast, m.signature.as_ref()) =>
                 {
                     Some(format!("mutation {}", m.name))
                 }
@@ -2657,7 +2660,10 @@ query BadEffect {
 }
 "#;
         let err = compile(effectful).unwrap_err().to_string();
-        assert!(err.contains("is not pure"), "expected non-pure error, got: {err}");
+        assert!(
+            err.contains("is not pure"),
+            "expected non-pure error, got: {err}"
+        );
 
         let unknown = r#"
 import core from "grapheme/core"
@@ -2668,6 +2674,9 @@ query BadUnknown {
 }
 "#;
         let err2 = compile(unknown).unwrap_err().to_string();
-        assert!(err2.contains("unknown op"), "expected unknown op error, got: {err2}");
+        assert!(
+            err2.contains("unknown op"),
+            "expected unknown op error, got: {err2}"
+        );
     }
 }

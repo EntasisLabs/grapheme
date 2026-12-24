@@ -1089,6 +1089,12 @@ impl RuntimeEngine {
                         | MirInst::Drop { .. } => {
                             continue;
                         }
+                        MirInst::DataQuery { .. } | MirInst::DataMutation { .. } => {
+                            return Err(GraphemeError::RuntimeError(
+                                "relational data plans require a DataDriver runtime (Phase 2)"
+                                    .to_string(),
+                            ));
+                        }
                         MirInst::Call {
                             module,
                             op,
@@ -2456,6 +2462,7 @@ mod tests {
             }),
             loop_config: None,
             store: None,
+            database: None,
             from_states: Default::default(),
             span: None,
             throws: vec![],
@@ -2477,6 +2484,7 @@ mod tests {
             consts: vec![],
             themes: vec![],
             named_styles: vec![],
+            databases: vec![],
         };
 
         let artifact = build_artifact_from_mir(&mir, Some("Main")).expect("artifact builds");
@@ -2531,10 +2539,11 @@ mod tests {
                 intent_config: None,
                 loop_config: None,
                 store: None,
+                database: None,
                 from_states: Default::default(),
                 span: None,
                 throws: vec![],
-            return_on: vec![],
+                return_on: vec![],
                 blocks: vec![MirBlock {
                     id: 0,
                     instructions: vec![],
@@ -2549,6 +2558,7 @@ mod tests {
             consts: vec![],
             themes: vec![],
             named_styles: vec![],
+            databases: vec![],
         };
 
         let artifact = build_artifact_from_mir(&mir, Some("Main")).expect("artifact builds");
@@ -3318,6 +3328,7 @@ mod tests {
             intent_config: None,
             loop_config: None,
             store: None,
+            database: None,
             from_states: Default::default(),
             span: None,
             throws: vec![],
@@ -3338,6 +3349,7 @@ mod tests {
             consts: vec![],
             themes: vec![],
             named_styles: vec![],
+            databases: vec![],
         };
         let artifact = build_artifact_from_mir(&mir, Some("NeedsHost")).expect("artifact");
         let stage_a = build_aot_from_artifact(&artifact).expect("stage_a");
@@ -3459,6 +3471,7 @@ mod tests {
             intent_config: None,
             loop_config: None,
             store: None,
+            database: None,
             from_states: Default::default(),
             span: None,
             throws: vec![],
@@ -3479,6 +3492,7 @@ mod tests {
             consts: vec![],
             themes: vec![],
             named_styles: vec![],
+            databases: vec![],
         };
         let artifact = build_artifact_from_mir(&mir, Some("NeedsHost")).expect("artifact");
         let stage_a = build_aot_from_artifact(&artifact).expect("stage_a");
@@ -3562,6 +3576,7 @@ mod tests {
                 merge,
             }),
             store: None,
+            database: None,
             from_states: Default::default(),
             span: None,
             throws: vec![],
@@ -3583,6 +3598,7 @@ mod tests {
             consts: vec![],
             themes: vec![],
             named_styles: vec![],
+            databases: vec![],
         };
 
         build_artifact_from_mir(&mir, Some("Main")).expect("artifact builds")

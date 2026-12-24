@@ -39,6 +39,7 @@ fn mangle_type_atom(ty: &TypeRef) -> String {
         TypeRef::Optional(inner) => format!("Opt_{}", mangle_type_atom(inner)),
         TypeRef::Ref(inner) => format!("Ref_{}", mangle_type_atom(inner)),
         TypeRef::Set(inner) => format!("Set_Of_{}", mangle_type_atom(inner)),
+        TypeRef::Id(inner) => format!("Id_Of_{}", mangle_type_atom(inner)),
         TypeRef::Map(k, v) => format!("Map_Of_{}_To_{}", mangle_type_atom(k), mangle_type_atom(v)),
         TypeRef::Tuple(elems) => {
             let inner: Vec<String> = elems.iter().map(mangle_type_atom).collect();
@@ -109,6 +110,7 @@ pub fn subst_type_ref(ty: &TypeRef, subst: &HashMap<String, TypeRef>) -> TypeRef
             Box::new(subst_type_ref(v, subst)),
         ),
         TypeRef::Set(inner) => TypeRef::Set(Box::new(subst_type_ref(inner, subst))),
+        TypeRef::Id(inner) => TypeRef::Id(Box::new(subst_type_ref(inner, subst))),
         TypeRef::Tuple(elems) => {
             TypeRef::Tuple(elems.iter().map(|e| subst_type_ref(e, subst)).collect())
         }
@@ -174,6 +176,11 @@ fn unify_type_ref(
         }
         TypeRef::Set(p_inner) => {
             if let TypeRef::Set(c_inner) = concrete {
+                unify_type_ref(p_inner, c_inner, param_names, subst);
+            }
+        }
+        TypeRef::Id(p_inner) => {
+            if let TypeRef::Id(c_inner) = concrete {
                 unify_type_ref(p_inner, c_inner, param_names, subst);
             }
         }
@@ -282,9 +289,11 @@ fn reject_generic_type_ref(ty: &TypeRef) -> Result<(), GraphemeError> {
         TypeRef::Generic { name, .. } => Err(GraphemeError::type_error(format!(
             "error[wrong_type_arity]: type '{name}' is not generic and takes 0 type arguments"
         ))),
-        TypeRef::List(i) | TypeRef::Set(i) | TypeRef::Optional(i) | TypeRef::Ref(i) => {
-            reject_generic_type_ref(i)
-        }
+        TypeRef::List(i)
+        | TypeRef::Set(i)
+        | TypeRef::Id(i)
+        | TypeRef::Optional(i)
+        | TypeRef::Ref(i) => reject_generic_type_ref(i),
         TypeRef::Map(k, v) => {
             reject_generic_type_ref(k)?;
             reject_generic_type_ref(v)
@@ -680,6 +689,7 @@ impl<'a> Monomorphizer<'a> {
         ctx: &str,
     ) -> Result<(), GraphemeError> {
         match ty {
+            TypeRef::Id(entity) => self.validate_type_ref_in_scope(entity, scope, ctx),
             TypeRef::Map(k, v) => {
                 self.require_type_satisfies_in_scope(k, &TypeBound::Key, scope, ctx, "Map key")?;
                 self.validate_type_ref_in_scope(k, scope, ctx)?;
@@ -1452,6 +1462,7 @@ impl<'a> Monomorphizer<'a> {
             TypeRef::Set(i) => Ok(TypeRef::Set(Box::new(
                 self.monomorphize_type_ref(i, depth)?,
             ))),
+            TypeRef::Id(i) => Ok(TypeRef::Id(Box::new(self.monomorphize_type_ref(i, depth)?))),
             TypeRef::Map(k, v) => Ok(TypeRef::Map(
                 Box::new(self.monomorphize_type_ref(k, depth)?),
                 Box::new(self.monomorphize_type_ref(v, depth)?),
@@ -1780,6 +1791,7 @@ impl<'a> Monomorphizer<'a> {
             TypeRef::Optional(i) | TypeRef::List(i) | TypeRef::Set(i) => {
                 self.is_concrete_eq(i, visited)
             }
+            TypeRef::Id(_) => true,
             TypeRef::Map(k, v) => {
                 self.is_concrete_eq(k, visited) && self.is_concrete_eq(v, visited)
             }
@@ -3040,6 +3052,7 @@ impl<'a> Monomorphizer<'a> {
             TypeRef::Optional(i) => TypeRef::Optional(Box::new(self.expand_origin_type(i))),
             TypeRef::Ref(i) => TypeRef::Ref(Box::new(self.expand_origin_type(i))),
             TypeRef::Set(i) => TypeRef::Set(Box::new(self.expand_origin_type(i))),
+            TypeRef::Id(i) => TypeRef::Id(Box::new(self.expand_origin_type(i))),
             TypeRef::Map(k, v) => TypeRef::Map(
                 Box::new(self.expand_origin_type(k)),
                 Box::new(self.expand_origin_type(v)),
@@ -3362,9 +3375,11 @@ fn type_ref_uses_params(ty: &TypeRef, scope: &HashMap<String, Vec<TypeBound>>) -
         TypeRef::Generic { args, .. } | TypeRef::Tuple(args) => {
             args.iter().any(|a| type_ref_uses_params(a, scope))
         }
-        TypeRef::List(i) | TypeRef::Set(i) | TypeRef::Optional(i) | TypeRef::Ref(i) => {
-            type_ref_uses_params(i, scope)
-        }
+        TypeRef::List(i)
+        | TypeRef::Set(i)
+        | TypeRef::Id(i)
+        | TypeRef::Optional(i)
+        | TypeRef::Ref(i) => type_ref_uses_params(i, scope),
         TypeRef::Map(k, v) => type_ref_uses_params(k, scope) || type_ref_uses_params(v, scope),
         TypeRef::Scalar(_) => false,
     }

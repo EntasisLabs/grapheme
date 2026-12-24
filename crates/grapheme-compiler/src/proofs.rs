@@ -439,7 +439,9 @@ fn collect_transitive_calls(
                         | MirInst::Borrow { .. }
                         | MirInst::AggregateBorrow { .. }
                         | MirInst::ReleaseBorrow { .. }
-                        | MirInst::Drop { .. } => {}
+                        | MirInst::Drop { .. }
+                        | MirInst::DataQuery { .. }
+                        | MirInst::DataMutation { .. } => {}
                     }
                 }
             }
@@ -3914,7 +3916,9 @@ fn sym_exec_mir(
                     | MirInst::Borrow { .. }
                     | MirInst::AggregateBorrow { .. }
                     | MirInst::ReleaseBorrow { .. }
-                    | MirInst::Drop { .. } => {
+                    | MirInst::Drop { .. }
+                    | MirInst::DataQuery { .. }
+                    | MirInst::DataMutation { .. } => {
                         next_paths.push((cur_env, cur_res));
                     }
                 }

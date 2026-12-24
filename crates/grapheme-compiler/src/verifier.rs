@@ -255,6 +255,7 @@ pub(crate) fn verify_hir_with_lints_mode_catalogs(
                 .iter()
                 .map(|error_def| error_def.name.clone()),
         )
+        .chain(hir.databases.iter().map(|db| db.name.clone()))
         .chain(crate::statements::builtin_type_names().map(str::to_string))
         .collect::<HashSet<_>>();
 
@@ -276,7 +277,11 @@ pub(crate) fn verify_hir_with_lints_mode_catalogs(
             ));
         }
 
-        if def.pipelines.is_empty() && def.statements.is_empty() {
+        if def.pipelines.is_empty()
+            && def.statements.is_empty()
+            && def.data_query.is_none()
+            && def.data_mutation.is_none()
+        {
             return Err(GraphemeError::VerificationError(format!(
                 "definition '{}' has no pipeline",
                 def.name
@@ -764,6 +769,7 @@ fn verify_type_ref_known(
         TypeRef::List(inner)
         | TypeRef::Optional(inner)
         | TypeRef::Set(inner)
+        | TypeRef::Id(inner)
         | TypeRef::Ref(inner) => {
             verify_type_ref_known(inner, known_type_names, imported_type_namespaces, context)?
         }
@@ -2004,9 +2010,8 @@ fn type_ref_to_arg_type(
     struct_fields_by_name: &HashMap<String, HashSet<String>>,
 ) -> Option<ArgType> {
     match ty {
-        TypeRef::Scalar(crate::ast::ScalarKind::String | crate::ast::ScalarKind::Char) => {
-            Some(ArgType::String)
-        }
+        TypeRef::Scalar(crate::ast::ScalarKind::String | crate::ast::ScalarKind::Char)
+        | TypeRef::Id(_) => Some(ArgType::String),
         TypeRef::Scalar(
             crate::ast::ScalarKind::Int
             | crate::ast::ScalarKind::Float

@@ -36,6 +36,8 @@ pub enum Type {
     Map(Box<Type>, Box<Type>),
     /// Deterministic ordered set `Set<T>`.
     Set(Box<Type>),
+    /// Nominal phantom-typed entity identifier `Id<T>` (RFC-0018).
+    Id(Box<Type>),
     /// Fixed-length heterogeneous tuple `(A, B, ...)`.
     Tuple(Vec<Type>),
     /// Scoped zero-copy read borrow `ref T` (RFC-0009).
@@ -90,6 +92,7 @@ impl Type {
                 Box::new(Type::from_type_ref(v)),
             ),
             TypeRef::Set(elem) => Type::Set(Box::new(Type::from_type_ref(elem))),
+            TypeRef::Id(entity) => Type::Id(Box::new(Type::from_type_ref(entity))),
             TypeRef::Tuple(elems) => Type::Tuple(elems.iter().map(Type::from_type_ref).collect()),
             TypeRef::Optional(inner) => Type::optional(Type::from_type_ref(inner)),
             TypeRef::Ref(inner) => Type::Ref(Box::new(Type::from_type_ref(inner))),
@@ -113,6 +116,7 @@ impl Type {
             Type::List(inner) => TypeRef::List(Box::new(inner.to_type_ref())),
             Type::Map(k, v) => TypeRef::Map(Box::new(k.to_type_ref()), Box::new(v.to_type_ref())),
             Type::Set(elem) => TypeRef::Set(Box::new(elem.to_type_ref())),
+            Type::Id(entity) => TypeRef::Id(Box::new(entity.to_type_ref())),
             Type::Tuple(elems) => TypeRef::Tuple(elems.iter().map(Type::to_type_ref).collect()),
             Type::Ref(inner) => TypeRef::Ref(Box::new(inner.to_type_ref())),
             Type::Named(name) => TypeRef::Named(name.clone()),
@@ -239,6 +243,7 @@ impl fmt::Display for Type {
             Type::List(inner) => write!(f, "[{inner}]"),
             Type::Map(k, v) => write!(f, "Map<{k}, {v}>"),
             Type::Set(elem) => write!(f, "Set<{elem}>"),
+            Type::Id(entity) => write!(f, "Id<{entity}>"),
             Type::Tuple(elems) => {
                 f.write_str("(")?;
                 for (i, elem) in elems.iter().enumerate() {
@@ -281,7 +286,7 @@ pub fn is_keyable(ty: &Type, is_unit_enum: impl Fn(&str) -> bool) -> bool {
 
 fn is_keyable_ref(ty: &Type, is_unit_enum: &impl Fn(&str) -> bool) -> bool {
     match ty {
-        Type::String | Type::Int | Type::Bool | Type::Char => true,
+        Type::String | Type::Int | Type::Bool | Type::Char | Type::Id(_) => true,
         Type::Sized(kind) => kind.is_integer(),
         Type::Named(name) => is_unit_enum(name),
         Type::Tuple(elems) => elems.iter().all(|e| is_keyable_ref(e, is_unit_enum)),
@@ -365,6 +370,7 @@ pub fn is_assignable(got: &Type, expected: &Type) -> bool {
         (Type::List(g), Type::List(e)) => is_assignable(g, e),
         (Type::Map(gk, gv), Type::Map(ek, ev)) => is_assignable(gk, ek) && is_assignable(gv, ev),
         (Type::Set(g), Type::Set(e)) => is_assignable(g, e),
+        (Type::Id(g), Type::Id(e)) => g == e,
         (Type::Tuple(g), Type::Tuple(e)) => {
             g.len() == e.len() && g.iter().zip(e.iter()).all(|(gi, ei)| is_assignable(gi, ei))
         }
@@ -407,6 +413,7 @@ pub fn merge_branch_types(left: &Type, right: &Type) -> Type {
             Box::new(merge_branch_types(av, bv)),
         ),
         (Type::Set(a), Type::Set(b)) => Type::Set(Box::new(merge_branch_types(a, b))),
+        (Type::Id(a), Type::Id(b)) if a == b => Type::Id(a.clone()),
         (Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() => Type::Tuple(
             a.iter()
                 .zip(b.iter())

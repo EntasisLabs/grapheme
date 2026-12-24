@@ -180,6 +180,9 @@ fn parse_program(pair: Pair<Rule>, state: &mut ParseState) -> Result<Program, Gr
                         definitions.push(Definition::StateMachine(parse_state_machine_def(def)?))
                     }
                     Rule::store_def => definitions.push(Definition::Store(parse_store_def(def)?)),
+                    Rule::database_def => {
+                        definitions.push(Definition::Database(parse_database_def(def)?))
+                    }
                     Rule::const_def => definitions.push(Definition::Const(parse_const_def(def)?)),
                     Rule::theme_def => definitions.push(Definition::Theme(parse_theme_def(def)?)),
                     Rule::style_def => {
@@ -1702,6 +1705,14 @@ fn parse_type_ref(pair: Pair<Rule>) -> Result<TypeRef, GraphemeError> {
             })?;
             TypeRef::Scalar(kind)
         }
+        Rule::id_type => {
+            let entity_pair = base_pair
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::type_ref)
+                .unwrap();
+            let entity_ty = parse_type_ref(entity_pair)?;
+            TypeRef::Id(Box::new(entity_ty))
+        }
         Rule::map_type => {
             let mut type_args = base_pair
                 .into_inner()
@@ -1823,6 +1834,7 @@ fn parse_query(pair: Pair<Rule>, state: &mut ParseState) -> Result<QueryDef, Gra
         directives: header.directives,
         pipelines: header.pipelines,
         statements: header.statements,
+        data_query: header.data_query,
     })
 }
 
@@ -1839,6 +1851,7 @@ fn parse_mutation(pair: Pair<Rule>, state: &mut ParseState) -> Result<MutationDe
         directives: header.directives,
         pipelines: header.pipelines,
         statements: header.statements,
+        data_mutation: header.data_mutation,
     })
 }
 
@@ -1942,6 +1955,8 @@ struct OperationBody {
     directives: Vec<Directive>,
     pipelines: Vec<Pipeline>,
     statements: Vec<Stmt>,
+    data_query: Option<DataQueryBody>,
+    data_mutation: Option<DataMutationBody>,
 }
 
 /// Shared body parser for query/mutation/task/iterator/subscription.
@@ -1956,6 +1971,8 @@ fn parse_operation_body<'a>(
     let mut directives = vec![];
     let mut pipelines = vec![];
     let mut statements = vec![];
+    let mut data_query = None;
+    let mut data_mutation = None;
 
     for p in inner {
         match p.as_rule() {
@@ -1993,6 +2010,8 @@ fn parse_operation_body<'a>(
             Rule::pipeline => pipelines.push(parse_pipeline(p, state)?),
             Rule::expr_body => pipelines.push(parse_expr_body(p)?),
             Rule::stmt_list => statements = parse_stmt_list(p)?,
+            Rule::data_query_body => data_query = Some(parse_data_query_body(p)?),
+            Rule::data_mutation_body => data_mutation = Some(parse_data_mutation_body(p)?),
             _ => {}
         }
     }
@@ -2005,6 +2024,257 @@ fn parse_operation_body<'a>(
         directives,
         pipelines,
         statements,
+        data_query,
+        data_mutation,
+    })
+}
+
+fn parse_database_def(pair: Pair<Rule>) -> Result<DatabaseDef, GraphemeError> {
+    let span = Some(source_pos(&pair));
+    let mut inner = pair.into_inner();
+    let mut name = String::new();
+    let mut tables = Vec::new();
+    let mut relations = Vec::new();
+
+    for p in inner.by_ref() {
+        match p.as_rule() {
+            Rule::ident if name.is_empty() => name = p.as_str().to_string(),
+            Rule::database_table => {
+                let tspan = Some(source_pos(&p));
+                let mut ti = p
+                    .into_inner()
+                    .filter(|x| matches!(x.as_rule(), Rule::ident | Rule::qualified_ident));
+                let table_name = ti.next().unwrap().as_str().to_string();
+                let row_type = ti.next().unwrap().as_str().to_string();
+                let key_field = ti.next().unwrap().as_str().to_string();
+                tables.push(DatabaseTableDef {
+                    name: table_name,
+                    row_type,
+                    key_field,
+                    span: tspan,
+                });
+            }
+            Rule::database_relation => {
+                let rspan = Some(source_pos(&p));
+                let mut ri = p.into_inner().filter(|x| x.as_rule() == Rule::ident);
+                let from_table = ri.next().unwrap().as_str().to_string();
+                let from_column = ri.next().unwrap().as_str().to_string();
+                let to_table = ri.next().unwrap().as_str().to_string();
+                let to_column = ri.next().unwrap().as_str().to_string();
+                relations.push(DatabaseRelationDef {
+                    from_table,
+                    from_column,
+                    to_table,
+                    to_column,
+                    span: rspan,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    Ok(DatabaseDef {
+        name,
+        tables,
+        relations,
+        span,
+    })
+}
+
+fn parse_data_assign_block(pair: Pair<Rule>) -> Result<Vec<(String, Value)>, GraphemeError> {
+    let mut fields = Vec::new();
+    for item in pair.into_inner() {
+        if item.as_rule() == Rule::data_assign {
+            let mut ai = item.into_inner();
+            let k = ai.next().unwrap().as_str().to_string();
+            let v = parse_value(ai.next().unwrap())?;
+            fields.push((k, v));
+        }
+    }
+    Ok(fields)
+}
+
+fn parse_data_query_body(pair: Pair<Rule>) -> Result<DataQueryBody, GraphemeError> {
+    let span = Some(source_pos(&pair));
+    let mut alias = String::new();
+    let mut table = String::new();
+    let mut joins = Vec::new();
+    let mut filter = None;
+    let mut order_by = Vec::new();
+    let mut skip = None;
+    let mut take = None;
+    let mut select = None;
+
+    for p in pair.into_inner() {
+        match p.as_rule() {
+            Rule::ident => {
+                if alias.is_empty() {
+                    alias = p.as_str().to_string();
+                } else {
+                    table = p.as_str().to_string();
+                }
+            }
+            Rule::data_join_clause => {
+                let jspan = Some(source_pos(&p));
+                let mut kind = DataJoinKind::Inner;
+                let mut j_alias = String::new();
+                let mut j_table = String::new();
+                let mut on = None;
+                for jp in p.into_inner() {
+                    match jp.as_rule() {
+                        Rule::data_join_kind => {
+                            if jp.into_inner().any(|k| k.as_rule() == Rule::kw_left) {
+                                kind = DataJoinKind::Left;
+                            }
+                        }
+                        Rule::ident => {
+                            if j_alias.is_empty() {
+                                j_alias = jp.as_str().to_string();
+                            } else {
+                                j_table = jp.as_str().to_string();
+                            }
+                        }
+                        Rule::value => on = Some(parse_value(jp)?),
+                        _ => {}
+                    }
+                }
+                joins.push(DataJoinClause {
+                    kind,
+                    alias: j_alias,
+                    table: j_table,
+                    on: on.ok_or_else(|| {
+                        GraphemeError::parse_error("join clause missing 'on' condition")
+                    })?,
+                    span: jspan,
+                });
+            }
+            Rule::data_where_clause => {
+                let val_pair = p.into_inner().find(|x| x.as_rule() == Rule::value).unwrap();
+                filter = Some(parse_value(val_pair)?);
+            }
+            Rule::data_order_clause => {
+                for item in p.into_inner() {
+                    if item.as_rule() == Rule::data_order_item {
+                        let mut expr = None;
+                        let mut dir = DataSortDir::Asc;
+                        for op in item.into_inner() {
+                            match op.as_rule() {
+                                Rule::value => expr = Some(parse_value(op)?),
+                                Rule::data_sort_dir => {
+                                    if op.into_inner().any(|d| d.as_rule() == Rule::kw_desc) {
+                                        dir = DataSortDir::Desc;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(expr) = expr {
+                            order_by.push(DataOrderItem { expr, dir });
+                        }
+                    }
+                }
+            }
+            Rule::data_skip_clause => {
+                let val_pair = p.into_inner().find(|x| x.as_rule() == Rule::value).unwrap();
+                skip = Some(parse_value(val_pair)?);
+            }
+            Rule::data_take_clause => {
+                let val_pair = p.into_inner().find(|x| x.as_rule() == Rule::value).unwrap();
+                take = Some(parse_value(val_pair)?);
+            }
+            Rule::data_select_clause => {
+                for sp in p.into_inner() {
+                    match sp.as_rule() {
+                        Rule::data_struct_select => {
+                            let mut si = sp.into_inner();
+                            let type_name = si.next().unwrap().as_str().to_string();
+                            let fields = parse_data_assign_block(si.next().unwrap())?;
+                            select = Some(DataSelect::Struct { type_name, fields });
+                        }
+                        Rule::value => {
+                            select = Some(DataSelect::Value(parse_value(sp)?));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(DataQueryBody {
+        alias,
+        table,
+        joins,
+        filter,
+        order_by,
+        skip,
+        take,
+        select: select.ok_or_else(|| {
+            GraphemeError::parse_error("relational query missing 'select' clause")
+        })?,
+        span,
+    })
+}
+
+fn parse_data_returning(pair: Pair<Rule>) -> DataReturning {
+    for p in pair.into_inner() {
+        if p.as_rule() == Rule::data_returning_mode {
+            for m in p.into_inner() {
+                return match m.as_rule() {
+                    Rule::kw_one => DataReturning::One,
+                    Rule::kw_many => DataReturning::Many,
+                    Rule::kw_count => DataReturning::Count,
+                    _ => DataReturning::None,
+                };
+            }
+        }
+    }
+    DataReturning::None
+}
+
+fn parse_data_mutation_body(pair: Pair<Rule>) -> Result<DataMutationBody, GraphemeError> {
+    let span = Some(source_pos(&pair));
+    let inner_body = pair.into_inner().next().unwrap();
+    let kind = match inner_body.as_rule() {
+        Rule::data_insert_body => DataMutationKind::Insert,
+        Rule::data_update_body => DataMutationKind::Update,
+        Rule::data_delete_body => DataMutationKind::Delete,
+        other => {
+            return Err(GraphemeError::parse_error(format!(
+                "unexpected relational mutation rule: {other:?}"
+            )));
+        }
+    };
+    let mut table = String::new();
+    let mut filter = None;
+    let mut assignments = Vec::new();
+    let mut returning = None;
+
+    for p in inner_body.into_inner() {
+        match p.as_rule() {
+            Rule::ident if table.is_empty() => table = p.as_str().to_string(),
+            Rule::data_where_clause => {
+                let val_pair = p.into_inner().find(|x| x.as_rule() == Rule::value).unwrap();
+                filter = Some(parse_value(val_pair)?);
+            }
+            Rule::data_assign_block => {
+                assignments = parse_data_assign_block(p)?;
+            }
+            Rule::data_returning_clause => {
+                returning = Some(parse_data_returning(p));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(DataMutationBody {
+        kind,
+        table,
+        filter,
+        assignments,
+        returning,
+        span,
     })
 }
 

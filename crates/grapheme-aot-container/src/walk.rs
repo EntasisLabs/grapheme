@@ -147,6 +147,15 @@ fn execute_function(
                     | MirInst::AggregateBorrow { .. }
                     | MirInst::ReleaseBorrow { .. }
                     | MirInst::Drop { .. } => {}
+                    MirInst::DataQuery { .. } | MirInst::DataMutation { .. } => {
+                        return Err(WalkError {
+                            code: "UNSUPPORTED_DATA_PLAN".to_string(),
+                            message: "relational data plans require a DataDriver runtime"
+                                .to_string(),
+                            capability: Some("db".to_string()),
+                            step_index: state.steps,
+                        });
+                    }
                     MirInst::Call {
                         module,
                         op,

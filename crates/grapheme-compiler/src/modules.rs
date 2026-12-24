@@ -711,6 +711,7 @@ fn collect_exports(definitions: &[Definition], prefix: &str) -> HashMap<String, 
             Definition::Error(d) => add(&d.name, SymbolKind::Type),
             Definition::StateMachine(d) => add(&d.name, SymbolKind::Type),
             Definition::Store(d) => add(&d.name, SymbolKind::Store),
+            Definition::Database(d) => add(&d.name, SymbolKind::Store),
             Definition::Const(d) => add(&d.name, SymbolKind::Const),
             Definition::Theme(d) => add(&d.name, SymbolKind::Theme),
             Definition::NamedStyle(d) => add(&d.name, SymbolKind::Style),
@@ -1099,6 +1100,14 @@ fn rewrite_module_definitions(
                 }
                 out.push(Definition::Store(st));
             }
+            Definition::Database(db) => {
+                let mut db: crate::ast::DatabaseDef = db.clone();
+                db.name = mangle(&db.name);
+                for table in &mut db.tables {
+                    table.row_type = scope.resolve_name_if_present(&table.row_type, module_id)?;
+                }
+                out.push(Definition::Database(db));
+            }
             Definition::Const(c) => {
                 let mut c = c.clone();
                 c.name = mangle(&c.name);
@@ -1473,6 +1482,7 @@ fn rewrite_type_ref(
             Box::new(rewrite_type_ref(*v, scope, module_id)?),
         ),
         TypeRef::Set(elem) => TypeRef::Set(Box::new(rewrite_type_ref(*elem, scope, module_id)?)),
+        TypeRef::Id(entity) => TypeRef::Id(Box::new(rewrite_type_ref(*entity, scope, module_id)?)),
         TypeRef::Tuple(elems) => TypeRef::Tuple(
             elems
                 .into_iter()

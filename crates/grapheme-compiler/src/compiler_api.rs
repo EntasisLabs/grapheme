@@ -180,12 +180,14 @@ fn glyph_entrypoint(
             .iter()
             .filter_map(|def| match def {
                 Definition::Query(q)
-                    if !crate::stores::is_store_bound(ast, q.signature.as_ref()) =>
+                    if !crate::stores::is_store_bound(ast, q.signature.as_ref())
+                        && !crate::databases::is_database_bound(ast, q.signature.as_ref()) =>
                 {
                     Some((format!("query {}", q.name), q.name.clone()))
                 }
                 Definition::Mutation(m)
-                    if !crate::stores::is_store_bound(ast, m.signature.as_ref()) =>
+                    if !crate::stores::is_store_bound(ast, m.signature.as_ref())
+                        && !crate::databases::is_database_bound(ast, m.signature.as_ref()) =>
                 {
                     Some((format!("mutation {}", m.name), m.name.clone()))
                 }
