@@ -106,8 +106,8 @@ fn self_hosted_lexer_tokenizes_all_compiler_gr_files_with_exact_span_fidelity() 
 
     for rel in ["compiler/span.gr", "compiler/token.gr", "compiler/lexer.gr"] {
         let full = root.join(rel);
-        let src = std::fs::read_to_string(&full)
-            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let src =
+            std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
         let output = engine
             .eval_statement_op(&compilation, "Tokenize", &json!({ "source": src }))
             .unwrap_or_else(|e| panic!("self-hosted Tokenize failed on {rel}:\n{e}"));
@@ -197,8 +197,28 @@ $session
         ]
     );
 
-    // Malformed input recovery: lone '&', unknown '~', unterminated char, unterminated string
-    let broken = "& ~ 'abc\n\"unterminated";
+    // RFC-0014 bitwise/shift tokens & hex/binary/suffixed numeric literals
+    let bits_src = "& ^ ~ << >> &= |= ^= <<= >>= 0xFF_00u32 0b1010_0101u8 1.5f32";
+    let bits_out = engine
+        .eval_statement_op(&compilation, "Tokenize", &json!({ "source": bits_src }))
+        .expect("RFC-0014 bitwise/literal tokenization succeeds");
+    assert_eq!(bits_out["errors"].as_array().unwrap().len(), 0);
+    let bit_kinds: Vec<&str> = bits_out["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        bit_kinds,
+        vec![
+            "Amp", "Caret", "Tilde", "Shl", "Shr", "AmpEq", "PipeEq", "CaretEq", "ShlEq", "ShrEq",
+            "IntLit", "IntLit", "FloatLit", "Eof",
+        ]
+    );
+
+    // Malformed input recovery: unknown '\', unknown '`', unterminated char, unterminated string
+    let broken = "\\ ` 'abc\n\"unterminated";
     let err_out = engine
         .eval_statement_op(&compilation, "Tokenize", &json!({ "source": broken }))
         .expect("malformed input should recover without panicking");

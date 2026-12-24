@@ -1000,10 +1000,7 @@ fn lower_args(args: &[(String, Value)]) -> JsonValue {
     lower_args_with_unit_enums(args, &empty)
 }
 
-fn lower_args_with_unit_enums(
-    args: &[(String, Value)],
-    unit_enums: &HashSet<String>,
-) -> JsonValue {
+fn lower_args_with_unit_enums(args: &[(String, Value)], unit_enums: &HashSet<String>) -> JsonValue {
     let mut object = Map::new();
     for (k, v) in args {
         object.insert(k.clone(), value_to_json_with_unit_enums(v, unit_enums));
@@ -1181,7 +1178,14 @@ pub(crate) fn value_to_json_with_unit_enums(
     };
     match value {
         Value::Int(v) => JsonValue::from(*v),
+        Value::UInt(v) => JsonValue::from(*v),
+        Value::SizedInt { bits, kind } => {
+            serde_json::json!({ "$expr": { "op": "int.sized", "args": [kind.as_str(), bits.to_string()] } })
+        }
         Value::Float(v) => JsonValue::from(*v),
+        Value::SizedFloat { value, kind } => {
+            serde_json::json!({ "$expr": { "op": "float.sized", "args": [kind.as_str(), value] } })
+        }
         Value::Bool(v) => JsonValue::from(*v),
         Value::None => JsonValue::Null,
         Value::String(v) => JsonValue::from(v.clone()),
@@ -1291,6 +1295,13 @@ fn expr_to_json_with_unit_enums(
         crate::ast::ValueExpr::Binary(op, left, right) => {
             (op.as_str(), vec![operand(left), operand(right)])
         }
+        crate::ast::ValueExpr::Cast { expr, target_ty } => (
+            "cast",
+            vec![
+                operand(expr),
+                JsonValue::from(crate::types::type_ref_label(target_ty)),
+            ],
+        ),
         crate::ast::ValueExpr::If(cond, then, otherwise) => {
             ("if", vec![operand(cond), operand(then), operand(otherwise)])
         }

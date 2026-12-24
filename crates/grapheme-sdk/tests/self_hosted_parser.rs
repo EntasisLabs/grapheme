@@ -67,17 +67,7 @@ fn unescape_gr_body(inner: &str) -> String {
 // ── Stage 0 Rust AST -> Canonical JSON Tree ──────────────────────────────────
 
 fn canonical_rust_scalar(k: ScalarKind) -> &'static str {
-    match k {
-        ScalarKind::String => "String",
-        ScalarKind::Int => "Int",
-        ScalarKind::Float => "Float",
-        ScalarKind::Bool => "Bool",
-        ScalarKind::Char => "Char",
-        ScalarKind::Bytes => "Bytes",
-        ScalarKind::None => "None",
-        ScalarKind::Any => "Any",
-        ScalarKind::Json => "Json",
-    }
+    k.as_str()
 }
 
 fn canonical_rust_type(ty: &TypeRef) -> Json {
@@ -165,6 +155,7 @@ fn canonical_rust_unary_op(op: UnaryOp) -> &'static str {
     match op {
         UnaryOp::Not => "!",
         UnaryOp::Neg => "-",
+        UnaryOp::BitNot => "~",
     }
 }
 
@@ -175,7 +166,22 @@ fn canonical_rust_binary_op(op: BinaryOp) -> &'static str {
 fn canonical_rust_value_as_expr(val: &Value) -> Json {
     match val {
         Value::Int(i) => json!({ "kind": "Int", "value": i }),
+        Value::UInt(u) => json!({ "kind": "Int", "value": u }),
+        Value::SizedInt { bits, kind } => json!({
+            "kind": "Int",
+            "value": if kind.is_unsigned_int() {
+                Json::from(kind.normalize_bits(*bits))
+            } else {
+                Json::from(kind.normalize_bits(*bits) as i64)
+            },
+            "suffix": kind.as_str(),
+        }),
         Value::Float(f) => json!({ "kind": "Float", "value": f }),
+        Value::SizedFloat { value, kind } => json!({
+            "kind": "Float",
+            "value": value,
+            "suffix": kind.as_str(),
+        }),
         Value::Bool(b) => json!({ "kind": "Bool", "value": b }),
         Value::None => json!({ "kind": "None" }),
         Value::String(s) => json!({ "kind": "String", "value": s }),
@@ -256,6 +262,11 @@ fn canonical_rust_value_as_expr(val: &Value) -> Json {
                 "op": canonical_rust_binary_op(*op),
                 "left": canonical_rust_value_as_expr(l),
                 "right": canonical_rust_value_as_expr(r),
+            }),
+            ValueExpr::Cast { expr, target_ty } => json!({
+                "kind": "Cast",
+                "expr": canonical_rust_value_as_expr(expr),
+                "ty": canonical_rust_type(target_ty),
             }),
             ValueExpr::If(c, t, e) => json!({
                 "kind": "IfExpr",
@@ -389,6 +400,11 @@ fn canonical_rust_sexpr(expr: &SExpr) -> Json {
             "op": canonical_rust_binary_op(*op),
             "left": canonical_rust_sexpr(left),
             "right": canonical_rust_sexpr(right),
+        }),
+        SExpr::Cast { expr, target_ty } => json!({
+            "kind": "Cast",
+            "expr": canonical_rust_sexpr(expr),
+            "ty": canonical_rust_type(target_ty),
         }),
         SExpr::List(items) => json!({
             "kind": "List",
@@ -1184,18 +1200,60 @@ fn canonical_gr_fields(v: &Json) -> Vec<Json> {
         .collect()
 }
 
+fn parse_gr_int_lit(raw: &str) -> Json {
+    let clean = raw.replace('_', "");
+    let suffixes = [
+        "usize", "isize", "u16", "u32", "u64", "u8", "i16", "i32", "i64", "i8",
+    ];
+    let (body, suffix) = suffixes
+        .iter()
+        .find_map(|s| clean.strip_suffix(s).map(|b| (b, Some(*s))))
+        .unwrap_or((clean.as_str(), None));
+    let val: u64 = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).expect("valid hex IntLit")
+    } else if let Some(bin) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+        u64::from_str_radix(bin, 2).expect("valid bin IntLit")
+    } else {
+        body.parse::<u64>().expect("valid dec IntLit")
+    };
+    if let Some(suf) = suffix {
+        let kind = grapheme_compiler::ast::ScalarKind::from_name(suf).expect("valid suffix");
+        json!({
+            "kind": "Int",
+            "value": if kind.is_unsigned_int() {
+                Json::from(kind.normalize_bits(val))
+            } else {
+                Json::from(kind.normalize_bits(val) as i64)
+            },
+            "suffix": suf,
+        })
+    } else if val <= i64::MAX as u64 {
+        json!({ "kind": "Int", "value": val as i64 })
+    } else {
+        json!({ "kind": "Int", "value": val })
+    }
+}
+
 fn canonical_gr_expr(v: &Json) -> Json {
     let variant = v["$variant"].as_str().expect("Expr $variant");
     match variant {
         "IntLit" => {
             let raw = v["$values"][0].as_str().expect("IntLit string");
-            let parsed: i64 = raw.replace('_', "").parse().expect("valid i64 IntLit");
-            json!({ "kind": "Int", "value": parsed })
+            parse_gr_int_lit(raw)
         }
         "FloatLit" => {
             let raw = v["$values"][0].as_str().expect("FloatLit string");
-            let parsed: f64 = raw.replace('_', "").parse().expect("valid f64 FloatLit");
-            json!({ "kind": "Float", "value": parsed })
+            let clean = raw.replace('_', "");
+            if let Some(body) = clean.strip_suffix("f32") {
+                let parsed: f64 = body.parse().expect("valid f32 FloatLit");
+                json!({ "kind": "Float", "value": parsed, "suffix": "f32" })
+            } else if let Some(body) = clean.strip_suffix("f64") {
+                let parsed: f64 = body.parse().expect("valid f64 FloatLit");
+                json!({ "kind": "Float", "value": parsed, "suffix": "f64" })
+            } else {
+                let parsed: f64 = clean.parse().expect("valid f64 FloatLit");
+                json!({ "kind": "Float", "value": parsed })
+            }
         }
         "StringLit" => {
             let raw = v["$values"][0].as_str().expect("StringLit string");
@@ -1214,18 +1272,25 @@ fn canonical_gr_expr(v: &Json) -> Json {
             let inner = canonical_gr_expr(&v["expr"]);
             if op == "-"
                 && inner["kind"].as_str() == Some("Int")
+                && inner.get("suffix").is_none()
                 && let Some(n) = inner["value"].as_i64()
             {
                 return json!({ "kind": "Int", "value": -n });
             }
             if op == "-"
                 && inner["kind"].as_str() == Some("Float")
+                && inner.get("suffix").is_none()
                 && let Some(f) = inner["value"].as_f64()
             {
                 return json!({ "kind": "Float", "value": -f });
             }
             json!({ "kind": "Unary", "op": op, "expr": inner })
         }
+        "Cast" => json!({
+            "kind": "Cast",
+            "expr": canonical_gr_expr(&v["expr"]),
+            "ty": canonical_gr_type(&v["ty"]),
+        }),
         "Binary" => json!({
             "kind": "Binary",
             "op": v["op"],
@@ -1525,6 +1590,42 @@ fn canonical_gr_stmt(v: &Json) -> Json {
                 "/=" => json!({
                     "kind": "Binary",
                     "op": "/",
+                    "left": canonical_gr_place(target, &fields),
+                    "right": rhs,
+                }),
+                "%=" => json!({
+                    "kind": "Binary",
+                    "op": "%",
+                    "left": canonical_gr_place(target, &fields),
+                    "right": rhs,
+                }),
+                "&=" => json!({
+                    "kind": "Binary",
+                    "op": "&",
+                    "left": canonical_gr_place(target, &fields),
+                    "right": rhs,
+                }),
+                "|=" => json!({
+                    "kind": "Binary",
+                    "op": "|",
+                    "left": canonical_gr_place(target, &fields),
+                    "right": rhs,
+                }),
+                "^=" => json!({
+                    "kind": "Binary",
+                    "op": "^",
+                    "left": canonical_gr_place(target, &fields),
+                    "right": rhs,
+                }),
+                "<<=" => json!({
+                    "kind": "Binary",
+                    "op": "<<",
+                    "left": canonical_gr_place(target, &fields),
+                    "right": rhs,
+                }),
+                ">>=" => json!({
+                    "kind": "Binary",
+                    "op": ">>",
                     "left": canonical_gr_place(target, &fields),
                     "right": rhs,
                 }),
@@ -2316,4 +2417,64 @@ query Prec() -> Int {
         !errs.is_empty(),
         "expected structured ParseError on malformed syntax"
     );
+}
+
+#[test]
+fn self_hosted_parser_matches_rust_on_rfc0014_sized_primitives() {
+    std::thread::Builder::new()
+        .name("rfc0014-parser-equiv".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let parser_path = repo_root().join("compiler/parser.gr");
+            let engine = GraphemeEngine::builder().build();
+            let compilation = engine
+                .compile_file_for_eval(&parser_path)
+                .expect("compiler/parser.gr compiles");
+
+            let src = r#"
+struct Packet {
+    flags: u8
+    length: u16
+    checksum: u32
+    offset: usize
+    temp: f32
+    nested: Map<String, Set<u8>>
+}
+
+query BitPack(r: u8, g: u8, b: u8) -> u32 {
+    let mut out: u32 = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    let mask = 0xFF_00u32 & ~0b0000_1111u32
+    let x = 1u8 as u16 + 2u16
+    out |= 0xFF00_0000u32
+    out &= mask
+    out ^= 0b1010_0101u32
+    out <<= 1
+    out >>= 1
+    let f = 1.5f32
+    return out
+}
+"#;
+            let rust_ast = parser::parse(src)
+                .unwrap_or_else(|e| panic!("Stage 0 Rust parser failed on RFC-0014 snippet:\n{e}"));
+            let gr_output = engine
+                .eval_statement_op(&compilation, "Parse", &json!({ "source": src }))
+                .unwrap_or_else(|e| {
+                    panic!("Stage 1 Grapheme Parse failed on RFC-0014 snippet:\n{e}")
+                });
+
+            let errors = gr_output["errors"]
+                .as_array()
+                .expect("ParseOutput.errors array");
+            assert!(
+                errors.is_empty(),
+                "Stage 1 Grapheme parser reported errors on RFC-0014 snippet:\n{errors:#?}"
+            );
+
+            let expected_tree = canonicalize_rust_program(&rust_ast);
+            let actual_tree = canonicalize_self_hosted_program(&gr_output);
+            assert_json_tree_eq("rfc0014.gr", "program", &expected_tree, &actual_tree);
+        })
+        .expect("spawn rfc0014-parser-equiv thread")
+        .join()
+        .expect("rfc0014-parser-equiv thread panicked");
 }

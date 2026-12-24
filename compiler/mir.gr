@@ -1418,6 +1418,9 @@ on CfgLowerer {
             Expr::Unary { op, expr: inner } => {
                 self.LowerExprEffects(expr: inner)
             },
+            Expr::Cast { expr: inner, ty } => {
+                self.LowerExprEffects(expr: inner)
+            },
             Expr::Binary { op, left, right } => {
                 self.LowerExprEffects(expr: left)
                 self.LowerExprEffects(expr: right)

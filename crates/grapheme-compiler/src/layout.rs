@@ -65,15 +65,25 @@ pub enum LayoutRepr {
     /// Zero-sized type (`None`, empty tuple, 0/1-variant unit enum).
     Zst,
     /// Fixed-width scalar (`Bool`, `Char`, `Int`, `Float`).
-    Scalar { kind: ScalarKind },
+    Scalar {
+        kind: ScalarKind,
+    },
     /// Single non-null RC pointer to a heap-allocated COW buffer or boxed recursive ADT node.
-    CowHandle { pointee: String },
+    CowHandle {
+        pointee: String,
+    },
     /// Two-word fat pointer `(ptr, len)` for `ref String`, `ref Bytes`, and `ref [T]`.
-    FatRefView { elem: String },
+    FatRefView {
+        elem: String,
+    },
     /// One-word thin pointer `(ptr)` for `ref T` (sized types).
-    ThinRef { target: String },
+    ThinRef {
+        target: String,
+    },
     /// Niche-optimized `T?` storing `None` as a null pointer (`size == inner.size`).
-    OptionalNiche { inner: Box<TypeLayout> },
+    OptionalNiche {
+        inner: Box<TypeLayout>,
+    },
     /// Tagged `T?` storing `{ tag: u8, pad, payload: T }`.
     OptionalTagged {
         payload_offset: u64,
@@ -195,9 +205,17 @@ impl<'a> LayoutEngine<'a> {
     pub fn new(hir: &'a HirProgram, abi: TargetAbi) -> Self {
         Self {
             abi,
-            structs: hir.struct_defs.iter().map(|s| (s.name.as_str(), s)).collect(),
+            structs: hir
+                .struct_defs
+                .iter()
+                .map(|s| (s.name.as_str(), s))
+                .collect(),
             enums: hir.enum_defs.iter().map(|e| (e.name.as_str(), e)).collect(),
-            errors: hir.error_defs.iter().map(|e| (e.name.as_str(), e)).collect(),
+            errors: hir
+                .error_defs
+                .iter()
+                .map(|e| (e.name.as_str(), e))
+                .collect(),
         }
     }
 
@@ -356,23 +374,43 @@ impl<'a> LayoutEngine<'a> {
                         has_null_niche: false,
                         repr: LayoutRepr::Zst,
                     },
-                    ScalarKind::Bool => TypeLayout {
+                    ScalarKind::Bool | ScalarKind::U8 | ScalarKind::I8 => TypeLayout {
                         size: 1,
                         align: 1,
                         needs_drop: false,
                         has_null_niche: false,
                         repr: LayoutRepr::Scalar { kind: *kind },
                     },
-                    ScalarKind::Char => TypeLayout {
-                        size: 4,
-                        align: 4,
+                    ScalarKind::U16 | ScalarKind::I16 => TypeLayout {
+                        size: 2,
+                        align: 2,
                         needs_drop: false,
                         has_null_niche: false,
                         repr: LayoutRepr::Scalar { kind: *kind },
                     },
-                    ScalarKind::Int | ScalarKind::Float => TypeLayout {
+                    ScalarKind::Char | ScalarKind::U32 | ScalarKind::I32 | ScalarKind::F32 => {
+                        TypeLayout {
+                            size: 4,
+                            align: 4,
+                            needs_drop: false,
+                            has_null_niche: false,
+                            repr: LayoutRepr::Scalar { kind: *kind },
+                        }
+                    }
+                    ScalarKind::Int
+                    | ScalarKind::Float
+                    | ScalarKind::U64
+                    | ScalarKind::I64
+                    | ScalarKind::F64 => TypeLayout {
                         size: 8,
                         align: 8,
+                        needs_drop: false,
+                        has_null_niche: false,
+                        repr: LayoutRepr::Scalar { kind: *kind },
+                    },
+                    ScalarKind::USize | ScalarKind::ISize => TypeLayout {
+                        size: self.abi.ptr_size(),
+                        align: self.abi.ptr_align(),
                         needs_drop: false,
                         has_null_niche: false,
                         repr: LayoutRepr::Scalar { kind: *kind },

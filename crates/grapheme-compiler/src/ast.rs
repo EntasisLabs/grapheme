@@ -11,7 +11,20 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Int(i64),
+    /// Untyped integer literal exceeding `i64::MAX` (e.g. `0xFFFF_FFFF_FFFF_FFFF`).
+    UInt(u64),
+    /// Explicitly suffixed sized integer literal (e.g. `255u8`, `-7i16`, `0xFFu32`).
+    /// `bits` stores the canonical 64-bit representation (zero-extended for unsigned, sign-extended for signed).
+    SizedInt {
+        bits: u64,
+        kind: ScalarKind,
+    },
     Float(f64),
+    /// Explicitly suffixed sized float literal (`1.5f32`, `3.14f64`).
+    SizedFloat {
+        value: f64,
+        kind: ScalarKind,
+    },
     Bool(bool),
     #[serde(alias = "Null")]
     None,
@@ -105,6 +118,10 @@ impl LengthUnit {
 pub enum ValueExpr {
     Unary(UnaryOp, Value),
     Binary(BinaryOp, Value, Value),
+    Cast {
+        expr: Box<Value>,
+        target_ty: TypeRef,
+    },
     If(Value, Value, Value),
     MethodCall {
         receiver: Box<Value>,
@@ -121,6 +138,7 @@ pub enum ValueExpr {
 pub enum UnaryOp {
     Not,
     Neg,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +148,11 @@ pub enum BinaryOp {
     Mul,
     Div,
     Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,
@@ -146,6 +169,7 @@ impl UnaryOp {
         match self {
             UnaryOp::Not => "!",
             UnaryOp::Neg => "neg",
+            UnaryOp::BitNot => "~",
         }
     }
 }
@@ -158,6 +182,11 @@ impl BinaryOp {
             "*" => BinaryOp::Mul,
             "/" => BinaryOp::Div,
             "%" => BinaryOp::Rem,
+            "&" => BinaryOp::BitAnd,
+            "|" => BinaryOp::BitOr,
+            "^" => BinaryOp::BitXor,
+            "<<" => BinaryOp::Shl,
+            ">>" => BinaryOp::Shr,
             "==" => BinaryOp::Eq,
             "!=" => BinaryOp::Ne,
             "<" => BinaryOp::Lt,
@@ -178,6 +207,11 @@ impl BinaryOp {
             BinaryOp::Mul => "*",
             BinaryOp::Div => "/",
             BinaryOp::Rem => "%",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+            BinaryOp::Shl => "<<",
+            BinaryOp::Shr => ">>",
             BinaryOp::Eq => "==",
             BinaryOp::Ne => "!=",
             BinaryOp::Lt => "<",
@@ -282,6 +316,208 @@ pub enum ScalarKind {
     None,
     Any,
     Json,
+    U8,
+    U16,
+    U32,
+    U64,
+    USize,
+    I8,
+    I16,
+    I32,
+    I64,
+    ISize,
+    F32,
+    F64,
+}
+
+impl ScalarKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "String" => Self::String,
+            "Int" => Self::Int,
+            "Float" => Self::Float,
+            "Bool" => Self::Bool,
+            "Char" => Self::Char,
+            "Bytes" => Self::Bytes,
+            "None" => Self::None,
+            "Any" => Self::Any,
+            "Json" => Self::Json,
+            "u8" => Self::U8,
+            "u16" => Self::U16,
+            "u32" => Self::U32,
+            "u64" => Self::U64,
+            "usize" => Self::USize,
+            "i8" => Self::I8,
+            "i16" => Self::I16,
+            "i32" => Self::I32,
+            "i64" => Self::I64,
+            "isize" => Self::ISize,
+            "f32" => Self::F32,
+            "f64" => Self::F64,
+            _ => return None,
+        })
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::String => "String",
+            Self::Int => "Int",
+            Self::Float => "Float",
+            Self::Bool => "Bool",
+            Self::Char => "Char",
+            Self::Bytes => "Bytes",
+            Self::None => "None",
+            Self::Any => "Any",
+            Self::Json => "Json",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::USize => "usize",
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::ISize => "isize",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        }
+    }
+
+    pub const fn is_signed_int(self) -> bool {
+        matches!(
+            self,
+            Self::Int | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::ISize
+        )
+    }
+
+    pub const fn is_unsigned_int(self) -> bool {
+        matches!(
+            self,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::USize
+        )
+    }
+
+    pub const fn is_integer(self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
+    }
+
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::Float | Self::F32 | Self::F64)
+    }
+
+    pub const fn is_numeric(self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
+    /// True if `self` and `other` represent the exact same numeric/scalar type
+    /// (including canonical aliases `Int == i64` and `Float == f64`).
+    pub const fn equivalent_to(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Int, Self::I64)
+                | (Self::I64, Self::Int)
+                | (Self::Float, Self::F64)
+                | (Self::F64, Self::Float)
+        ) || (self as u8 == other as u8)
+    }
+
+    /// Bit width on the default 64-bit native execution model (`usize`/`isize` = 64).
+    pub const fn bit_width(self) -> Option<u32> {
+        Some(match self {
+            Self::U8 | Self::I8 => 8,
+            Self::U16 | Self::I16 => 16,
+            Self::U32 | Self::I32 | Self::F32 => 32,
+            Self::U64
+            | Self::USize
+            | Self::I64
+            | Self::ISize
+            | Self::Int
+            | Self::F64
+            | Self::Float => 64,
+            _ => return None,
+        })
+    }
+
+    /// Inclusive `(min, max)` bounds for integer scalar kinds.
+    pub const fn int_bounds(self) -> Option<(i128, i128)> {
+        Some(match self {
+            Self::U8 => (0, u8::MAX as i128),
+            Self::U16 => (0, u16::MAX as i128),
+            Self::U32 => (0, u32::MAX as i128),
+            Self::U64 | Self::USize => (0, u64::MAX as i128),
+            Self::I8 => (i8::MIN as i128, i8::MAX as i128),
+            Self::I16 => (i16::MIN as i128, i16::MAX as i128),
+            Self::I32 => (i32::MIN as i128, i32::MAX as i128),
+            Self::I64 | Self::ISize | Self::Int => (i64::MIN as i128, i64::MAX as i128),
+            _ => return None,
+        })
+    }
+
+    pub const fn fits_int(self, value: i128) -> bool {
+        match self.int_bounds() {
+            Some((lo, hi)) => value >= lo && value <= hi,
+            None => false,
+        }
+    }
+
+    /// Truncates/masks `bits` to this integer type's exact width and sign-extends signed types to 64 bits.
+    pub const fn normalize_bits(self, bits: u64) -> u64 {
+        match self {
+            Self::U8 => (bits as u8) as u64,
+            Self::U16 => (bits as u16) as u64,
+            Self::U32 => (bits as u32) as u64,
+            Self::U64 | Self::USize => bits,
+            Self::I8 => (bits as i8) as i64 as u64,
+            Self::I16 => (bits as i16) as i64 as u64,
+            Self::I32 => (bits as i32) as i64 as u64,
+            Self::I64 | Self::ISize | Self::Int => bits,
+            _ => bits,
+        }
+    }
+
+    /// Interprets normalized 64-bit representation as an exact mathematical `i128` value.
+    pub const fn bits_to_i128(self, bits: u64) -> i128 {
+        if self.is_unsigned_int() {
+            self.normalize_bits(bits) as i128
+        } else {
+            (self.normalize_bits(bits) as i64) as i128
+        }
+    }
+
+    /// Truncates a mathematical `i128` value to two's-complement normalized 64-bit representation.
+    pub const fn i128_to_bits_trunc(self, value: i128) -> u64 {
+        self.normalize_bits(value as u64)
+    }
+
+    /// Formats normalized bits as decimal string matching signedness.
+    pub fn format_bits(self, bits: u64) -> String {
+        if self.is_unsigned_int() {
+            self.normalize_bits(bits).to_string()
+        } else {
+            (self.normalize_bits(bits) as i64).to_string()
+        }
+    }
+
+    /// True if `self as target` is a valid RFC-0014 primitive cast.
+    pub const fn can_cast_to(self, target: Self) -> bool {
+        if self.equivalent_to(target) {
+            return true;
+        }
+        if self.is_numeric() && target.is_numeric() {
+            return true;
+        }
+        if matches!(self, Self::Char) && target.is_integer() {
+            return true;
+        }
+        if matches!(self, Self::U8) && matches!(target, Self::Char) {
+            return true;
+        }
+        if matches!(self, Self::Bool) && target.is_integer() {
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -798,6 +1034,11 @@ pub enum SExpr {
     Question(Box<SExpr>),
     Unary(UnaryOp, Box<SExpr>),
     Binary(BinaryOp, Box<SExpr>, Box<SExpr>),
+    /// Explicit type cast: `expr as Type` (RFC-0014).
+    Cast {
+        expr: Box<SExpr>,
+        target_ty: TypeRef,
+    },
     List(Vec<SExpr>),
     Tuple(Vec<SExpr>),
     TupleIndex {
@@ -1109,6 +1350,10 @@ pub enum TestExpr {
         op: BinaryOp,
         left: Box<TestExpr>,
         right: Box<TestExpr>,
+    },
+    Cast {
+        expr: Box<TestExpr>,
+        target_ty: TypeRef,
     },
     If {
         cond: Box<TestExpr>,

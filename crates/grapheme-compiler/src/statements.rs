@@ -1159,7 +1159,48 @@ impl FnCheck<'_> {
                 let (lit_ty, key) = match val {
                     Value::Char(c) => (Type::Char, format!("char:{c:?}")),
                     Value::String(s) => (Type::String, format!("str:{s:?}")),
-                    Value::Int(n) => (Type::Int, format!("int:{n}")),
+                    Value::Int(n) => {
+                        if let Some(sk) = scrutinee_inner.scalar_kind()
+                            && sk.is_integer()
+                        {
+                            let Some((lo, hi)) = sk.int_bounds() else {
+                                unreachable!()
+                            };
+                            let v = *n as i128;
+                            if v < lo || v > hi {
+                                return Err(GraphemeError::type_error(format!(
+                                    "error[int_literal_out_of_range]: integer literal '{n}' is out of range for {} ({lo}..={hi})",
+                                    sk.as_str()
+                                )));
+                            }
+                            (scrutinee_inner.clone(), format!("int:{v}"))
+                        } else {
+                            (Type::Int, format!("int:{n}"))
+                        }
+                    }
+                    Value::UInt(u) => {
+                        if let Some(sk) = scrutinee_inner.scalar_kind()
+                            && sk.is_integer()
+                        {
+                            let Some((lo, hi)) = sk.int_bounds() else {
+                                unreachable!()
+                            };
+                            let v = *u as i128;
+                            if v < lo || v > hi {
+                                return Err(GraphemeError::type_error(format!(
+                                    "error[int_literal_out_of_range]: integer literal '{u}' is out of range for {} ({lo}..={hi})",
+                                    sk.as_str()
+                                )));
+                            }
+                            (scrutinee_inner.clone(), format!("int:{v}"))
+                        } else {
+                            (Type::Sized(ScalarKind::U64), format!("int:{u}"))
+                        }
+                    }
+                    Value::SizedInt { bits, kind } => (
+                        Type::Sized(*kind),
+                        format!("int:{}", kind.bits_to_i128(*bits)),
+                    ),
                     Value::Bool(b) => {
                         if *b {
                             state.seen_bool_true = true;
@@ -1439,10 +1480,8 @@ impl FnCheck<'_> {
                 {
                     for (binding, elem_ref) in bindings.iter().zip(elem_types.iter()) {
                         if binding != "_" {
-                            extras.push((
-                                binding.clone(),
-                                Ty::plain(Type::from_type_ref(elem_ref)),
-                            ));
+                            extras
+                                .push((binding.clone(), Ty::plain(Type::from_type_ref(elem_ref))));
                         }
                     }
                 }
@@ -1749,10 +1788,63 @@ impl FnCheck<'_> {
                 let ty = self.eval(inner, Use::Value)?;
                 unary(*op, &ty)
             }
+            SExpr::Cast { expr, target_ty } => {
+                self.cx.known_type(target_ty)?;
+                let target = Type::from_type_ref(target_ty);
+                let src = self.eval(expr, Use::Value)?;
+                let valid = matches!(src.success, Type::Any | Type::Json | Type::Never)
+                    || matches!(target, Type::Any | Type::Json)
+                    || match (src.success.scalar_kind(), target.scalar_kind()) {
+                        (Some(sk), Some(tk)) => sk.can_cast_to(tk),
+                        _ => false,
+                    };
+                if !valid {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[invalid_cast]: cannot cast {} to {target}",
+                        src.render()
+                    )));
+                }
+                Ok(Ty::plain(target))
+            }
             SExpr::Binary(op, left, right) => {
-                let left = self.eval(left, Use::Value)?;
-                let right = self.eval(right, Use::Value)?;
-                binary(*op, &left, &right)
+                let is_untyped_num = |e: &SExpr| {
+                    matches!(
+                        e,
+                        SExpr::Value(Value::Int(_) | Value::UInt(_) | Value::Float(_))
+                    )
+                };
+                let (l_ty, r_ty) = if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+                    let l = self.eval(left, Use::Value)?;
+                    let r = self.eval(right, Use::Value)?;
+                    (l, r)
+                } else if is_untyped_num(left) && !is_untyped_num(right) {
+                    let r = self.eval(right, Use::Value)?;
+                    let l = if r.success.is_numeric() {
+                        self.eval_expected(left, Use::Value, Some(&r.success))?
+                    } else {
+                        self.eval(left, Use::Value)?
+                    };
+                    (l, r)
+                } else {
+                    let l = self.eval(left, Use::Value)?;
+                    let expected_rhs = if matches!(op, BinaryOp::Coalesce) {
+                        l.success.unwrap_optional()
+                    } else if l.success.is_numeric() {
+                        Some(&l.success)
+                    } else {
+                        None
+                    };
+                    let r = if is_untyped_num(right)
+                        && let Some(exp) = expected_rhs
+                        && exp.is_numeric()
+                    {
+                        self.eval_expected(right, Use::Value, Some(exp))?
+                    } else {
+                        self.eval(right, Use::Value)?
+                    };
+                    (l, r)
+                };
+                binary(*op, &l_ty, &r_ty)
             }
             SExpr::List(items) => {
                 let mut element: Option<Type> = None;
@@ -2071,6 +2163,82 @@ impl FnCheck<'_> {
             other => other,
         });
         match (expr, unwrapped_expected) {
+            (SExpr::Value(Value::Int(n)), Some(target_ty))
+                if target_ty.scalar_kind().is_some_and(ScalarKind::is_integer) =>
+            {
+                let sk = target_ty.scalar_kind().unwrap();
+                let (lo, hi) = sk.int_bounds().unwrap();
+                let v = *n as i128;
+                if v < lo || v > hi {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[int_literal_out_of_range]: integer literal '{n}' is out of range for {} ({lo}..={hi})",
+                        sk.as_str()
+                    )));
+                }
+                return Ok(Ty::plain(target_ty.clone()));
+            }
+            (SExpr::Value(Value::UInt(u)), Some(target_ty))
+                if target_ty.scalar_kind().is_some_and(ScalarKind::is_integer) =>
+            {
+                let sk = target_ty.scalar_kind().unwrap();
+                let (lo, hi) = sk.int_bounds().unwrap();
+                let v = *u as i128;
+                if v < lo || v > hi {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[int_literal_out_of_range]: integer literal '{u}' is out of range for {} ({lo}..={hi})",
+                        sk.as_str()
+                    )));
+                }
+                return Ok(Ty::plain(target_ty.clone()));
+            }
+            (SExpr::Value(Value::Float(_)), Some(target_ty))
+                if target_ty.scalar_kind().is_some_and(ScalarKind::is_float) =>
+            {
+                return Ok(Ty::plain(target_ty.clone()));
+            }
+            (SExpr::List(items), Some(Type::List(elem_expected))) => {
+                let mut element: Option<Type> = None;
+                for item in items {
+                    let ty = self.eval_expected(item, Use::Value, Some(elem_expected.as_ref()))?;
+                    if self.cx.contains_ref_type(&ty.success) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[ref_escape]: list literal cannot store borrowed value of type {}",
+                            ty.render()
+                        )));
+                    }
+                    element = Some(match element {
+                        None => ty.success,
+                        Some(current) => merge_branch_types(&current, &ty.success),
+                    });
+                }
+                return Ok(Ty::plain(Type::List(Box::new(
+                    element.unwrap_or_else(|| (**elem_expected).clone()),
+                ))));
+            }
+            (
+                SExpr::If {
+                    cond,
+                    then_expr,
+                    else_expr,
+                },
+                Some(_),
+            ) => {
+                let cond_ty = self.eval(cond, Use::Value)?;
+                if !matches!(cond_ty.success, Type::Bool | Type::Any | Type::Json) {
+                    return Err(GraphemeError::type_error(format!(
+                        "error[type_mismatch]: if condition expects Bool, found {}",
+                        cond_ty.render()
+                    )));
+                }
+                let then_ty = self.eval_expected(then_expr, use_, expected)?;
+                let else_ty = self.eval_expected(else_expr, use_, expected)?;
+                let mut errors = then_ty.errors;
+                errors.extend(else_ty.errors);
+                return Ok(Ty {
+                    success: merge_branch_types(&then_ty.success, &else_ty.success),
+                    errors,
+                });
+            }
             (
                 SExpr::Map {
                     key_ty,
@@ -2691,7 +2859,40 @@ impl FnCheck<'_> {
                     recv.render()
                 ))),
             },
-            Type::Int | Type::Float | Type::Bool => match method {
+            ty if ty.is_integer() => match method {
+                "to_string" => {
+                    check_arity(0)?;
+                    Ok(Ty::plain(Type::String))
+                }
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+                | "saturating_sub" | "saturating_mul" => {
+                    check_arity(1)?;
+                    let rhs = self.eval_expected(arg_exprs[0], Use::Value, Some(ty))?;
+                    if !is_assignable(&rhs.success, ty) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: '{method}' expects {ty}, found {}",
+                            rhs.render()
+                        )));
+                    }
+                    Ok(Ty::plain(ty.clone()))
+                }
+                "checked_add" | "checked_sub" | "checked_mul" => {
+                    check_arity(1)?;
+                    let rhs = self.eval_expected(arg_exprs[0], Use::Value, Some(ty))?;
+                    if !is_assignable(&rhs.success, ty) {
+                        return Err(GraphemeError::type_error(format!(
+                            "error[type_mismatch]: '{method}' expects {ty}, found {}",
+                            rhs.render()
+                        )));
+                    }
+                    Ok(Ty::plain(Type::optional(ty.clone())))
+                }
+                _ => Err(GraphemeError::type_error(format!(
+                    "error[unknown_method]: type '{}' has no method '{method}'",
+                    recv.render()
+                ))),
+            },
+            ty if ty.is_float() || matches!(ty, Type::Bool) => match method {
                 "to_string" => {
                     check_arity(0)?;
                     Ok(Ty::plain(Type::String))
@@ -2723,10 +2924,9 @@ impl FnCheck<'_> {
         let param_spec: (&[(&str, Type)], Type) = match (ns, method) {
             ("char", "to_int") => (&[("c", Type::Char)], Type::Int),
             ("char", "from_int") => (&[("n", Type::Int)], Type::optional(Type::Char)),
-            (
-                "char",
-                "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace",
-            ) => (&[("c", Type::Char)], Type::Bool),
+            ("char", "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace") => {
+                (&[("c", Type::Char)], Type::Bool)
+            }
             ("char", "to_string") => (&[("c", Type::Char)], Type::String),
             ("bytes", "empty") => (&[], Type::Bytes),
             ("bytes", "from_utf8") => (&[("s", Type::String)], Type::Bytes),
@@ -2737,7 +2937,10 @@ impl FnCheck<'_> {
             ),
             ("bytes", "len") => (&[("b", Type::Bytes)], Type::Int),
             ("bytes", "is_empty") => (&[("b", Type::Bytes)], Type::Bool),
-            ("bytes", "get") => (&[("b", Type::Bytes), ("index", Type::Int)], Type::optional(Type::Int)),
+            ("bytes", "get") => (
+                &[("b", Type::Bytes), ("index", Type::Int)],
+                Type::optional(Type::Int),
+            ),
             ("bytes", "slice") => (
                 &[("b", Type::Bytes), ("start", Type::Int), ("end", Type::Int)],
                 Type::Bytes,
@@ -2757,11 +2960,19 @@ impl FnCheck<'_> {
                 Type::optional(Type::Int),
             ),
             ("str", "slice_bytes") => (
-                &[("s", Type::String), ("start", Type::Int), ("end", Type::Int)],
+                &[
+                    ("s", Type::String),
+                    ("start", Type::Int),
+                    ("end", Type::Int),
+                ],
                 Type::optional(Type::String),
             ),
             ("str", "starts_with_at") => (
-                &[("s", Type::String), ("offset", Type::Int), ("prefix", Type::String)],
+                &[
+                    ("s", Type::String),
+                    ("offset", Type::Int),
+                    ("prefix", Type::String),
+                ],
                 Type::Bool,
             ),
             _ => {
@@ -2871,7 +3082,10 @@ impl FnCheck<'_> {
     fn eval_value(&self, value: &Value) -> Result<Ty, GraphemeError> {
         match value {
             Value::Int(_) => Ok(Ty::plain(Type::Int)),
+            Value::UInt(_) => Ok(Ty::plain(Type::Sized(ScalarKind::U64))),
+            Value::SizedInt { kind, .. } => Ok(Ty::plain(Type::Sized(*kind))),
             Value::Float(_) => Ok(Ty::plain(Type::Float)),
+            Value::SizedFloat { kind, .. } => Ok(Ty::plain(Type::Sized(*kind))),
             Value::Bool(_) => Ok(Ty::plain(Type::Bool)),
             Value::String(_) => Ok(Ty::plain(Type::String)),
             Value::Char(_) => Ok(Ty::plain(Type::Char)),
@@ -3077,14 +3291,35 @@ fn unary(op: UnaryOp, ty: &Ty) -> Result<Ty, GraphemeError> {
             }
         }
         UnaryOp::Neg => {
-            if matches!(
-                ty.success,
-                Type::Int | Type::Float | Type::Any | Type::Json
-            ) {
+            if matches!(ty.success, Type::Int | Type::Float | Type::Any | Type::Json)
+                || ty
+                    .success
+                    .scalar_kind()
+                    .is_some_and(|k| k.is_signed_int() || k.is_float())
+            {
+                Ok(Ty::plain(ty.success.clone()))
+            } else if ty
+                .success
+                .scalar_kind()
+                .is_some_and(ScalarKind::is_unsigned_int)
+            {
+                Err(GraphemeError::type_error(format!(
+                    "error[type_mismatch]: cannot apply unary '-' to unsigned type {}",
+                    ty.render()
+                )))
+            } else {
+                Err(GraphemeError::type_error(format!(
+                    "error[type_mismatch]: '-' expects a signed number, found {}",
+                    ty.render()
+                )))
+            }
+        }
+        UnaryOp::BitNot => {
+            if matches!(ty.success, Type::Any | Type::Json) || ty.success.is_integer() {
                 Ok(Ty::plain(ty.success.clone()))
             } else {
                 Err(GraphemeError::type_error(format!(
-                    "error[type_mismatch]: '-' expects a number, found {}",
+                    "error[type_mismatch]: '~' expects an integer type, found {}",
                     ty.render()
                 )))
             }
@@ -3109,6 +3344,21 @@ fn binary(op: BinaryOp, left: &Ty, right: &Ty) -> Result<Ty, GraphemeError> {
             }
         }
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            if !flexible
+                && let (Some(lk), Some(rk)) =
+                    (left.success.scalar_kind(), right.success.scalar_kind())
+                && lk.is_numeric()
+                && rk.is_numeric()
+            {
+                let numeric_compat = lk.equivalent_to(rk)
+                    || matches!(
+                        (&left.success, &right.success),
+                        (Type::Int, Type::Float) | (Type::Float, Type::Int)
+                    );
+                if !numeric_compat {
+                    return Err(op_error(op, left, right));
+                }
+            }
             Type::Bool
         }
         BinaryOp::Add
@@ -3120,9 +3370,42 @@ fn binary(op: BinaryOp, left: &Ty, right: &Ty) -> Result<Ty, GraphemeError> {
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
             match (&left.success, &right.success) {
                 (Type::Int, Type::Int) => Type::Int,
+                (Type::Int, Type::Sized(ScalarKind::I64))
+                | (Type::Sized(ScalarKind::I64), Type::Int) => Type::Int,
+                (Type::Float, Type::Sized(ScalarKind::F64))
+                | (Type::Sized(ScalarKind::F64), Type::Float) => Type::Float,
                 (Type::Int | Type::Float, Type::Int | Type::Float) => Type::Float,
+                (Type::Sized(a), Type::Sized(b)) if a.equivalent_to(*b) && a.is_numeric() => {
+                    Type::Sized(*a)
+                }
                 (Type::Any | Type::Json, _) | (_, Type::Any | Type::Json) => Type::Any,
                 _ => return Err(op_error(op, left, right)),
+            }
+        }
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+            match (&left.success, &right.success) {
+                (Type::Int, Type::Int) => Type::Int,
+                (Type::Int, Type::Sized(ScalarKind::I64))
+                | (Type::Sized(ScalarKind::I64), Type::Int) => Type::Int,
+                (Type::Sized(a), Type::Sized(b)) if a.equivalent_to(*b) && a.is_integer() => {
+                    Type::Sized(*a)
+                }
+                (Type::Any | Type::Json, t) | (t, Type::Any | Type::Json) if t.is_integer() => {
+                    t.clone()
+                }
+                (Type::Any | Type::Json, Type::Any | Type::Json) => Type::Any,
+                _ => return Err(op_error(op, left, right)),
+            }
+        }
+        BinaryOp::Shl | BinaryOp::Shr => {
+            let lhs_ok =
+                matches!(left.success, Type::Any | Type::Json) || left.success.is_integer();
+            let rhs_ok =
+                matches!(right.success, Type::Any | Type::Json) || right.success.is_integer();
+            if lhs_ok && rhs_ok {
+                left.success.clone()
+            } else {
+                return Err(op_error(op, left, right));
             }
         }
     };
@@ -3235,5 +3518,3 @@ fn place_root_name(expr: &SExpr) -> Option<&str> {
         _ => None,
     }
 }
-
-

@@ -29,17 +29,7 @@ pub fn mangle_name(base: &str, args: &[TypeRef]) -> String {
 
 fn mangle_type_atom(ty: &TypeRef) -> String {
     match ty {
-        TypeRef::Scalar(k) => match k {
-            ScalarKind::String => "String".to_string(),
-            ScalarKind::Int => "Int".to_string(),
-            ScalarKind::Float => "Float".to_string(),
-            ScalarKind::Bool => "Bool".to_string(),
-            ScalarKind::Char => "Char".to_string(),
-            ScalarKind::Bytes => "Bytes".to_string(),
-            ScalarKind::None => "None".to_string(),
-            ScalarKind::Any => "Any".to_string(),
-            ScalarKind::Json => "Json".to_string(),
-        },
+        TypeRef::Scalar(k) => k.as_str().to_string(),
         TypeRef::Named(n) => n.replace("::", "_"),
         TypeRef::Generic { name, args } => {
             let inner: Vec<String> = args.iter().map(mangle_type_atom).collect();
@@ -49,11 +39,7 @@ fn mangle_type_atom(ty: &TypeRef) -> String {
         TypeRef::Optional(inner) => format!("Opt_{}", mangle_type_atom(inner)),
         TypeRef::Ref(inner) => format!("Ref_{}", mangle_type_atom(inner)),
         TypeRef::Set(inner) => format!("Set_Of_{}", mangle_type_atom(inner)),
-        TypeRef::Map(k, v) => format!(
-            "Map_Of_{}_To_{}",
-            mangle_type_atom(k),
-            mangle_type_atom(v)
-        ),
+        TypeRef::Map(k, v) => format!("Map_Of_{}_To_{}", mangle_type_atom(k), mangle_type_atom(v)),
         TypeRef::Tuple(elems) => {
             let inner: Vec<String> = elems.iter().map(mangle_type_atom).collect();
             format!("Tuple{}_{}", elems.len(), inner.join("_And_"))
@@ -145,27 +131,28 @@ fn unify_type_ref(
     param_names: &HashSet<&str>,
     subst: &mut HashMap<String, TypeRef>,
 ) {
-    if matches!(concrete, TypeRef::Scalar(ScalarKind::Any | ScalarKind::None)) {
+    if matches!(
+        concrete,
+        TypeRef::Scalar(ScalarKind::Any | ScalarKind::None)
+    ) {
         // `None` or `Any` alone cannot pin down an unconstrained type parameter.
         return;
     }
     match pattern {
-        TypeRef::Named(name) if param_names.contains(name.as_str()) => {
-            match subst.get(name) {
-                None => {
-                    subst.insert(name.clone(), concrete.clone());
-                }
-                Some(TypeRef::Scalar(ScalarKind::Int))
-                    if matches!(concrete, TypeRef::Scalar(ScalarKind::Float)) =>
-                {
-                    subst.insert(name.clone(), concrete.clone());
-                }
-                Some(TypeRef::Scalar(ScalarKind::Any)) => {
-                    subst.insert(name.clone(), concrete.clone());
-                }
-                _ => {}
+        TypeRef::Named(name) if param_names.contains(name.as_str()) => match subst.get(name) {
+            None => {
+                subst.insert(name.clone(), concrete.clone());
             }
-        }
+            Some(TypeRef::Scalar(ScalarKind::Int))
+                if matches!(concrete, TypeRef::Scalar(ScalarKind::Float)) =>
+            {
+                subst.insert(name.clone(), concrete.clone());
+            }
+            Some(TypeRef::Scalar(ScalarKind::Any)) => {
+                subst.insert(name.clone(), concrete.clone());
+            }
+            _ => {}
+        },
         TypeRef::Ref(p_inner) => {
             let c_inner = match concrete {
                 TypeRef::Ref(inner) => inner.as_ref(),
@@ -230,7 +217,10 @@ pub fn check_and_monomorphize(
 ) -> Result<bool, GraphemeError> {
     let has_generics = hir.struct_defs.iter().any(|s| !s.type_params.is_empty())
         || hir.enum_defs.iter().any(|e| !e.type_params.is_empty())
-        || hir.executable_defs.iter().any(|f| !f.type_params.is_empty());
+        || hir
+            .executable_defs
+            .iter()
+            .any(|f| !f.type_params.is_empty());
 
     if !has_generics && !contracts.active {
         // Still reject bogus generic type arguments applied to non-generic types/calls!
@@ -450,6 +440,7 @@ fn reject_generic_in_sexpr(expr: &SExpr) -> Result<(), GraphemeError> {
         | SExpr::TupleIndex { tuple: base, .. }
         | SExpr::Question(base)
         | SExpr::Unary(_, base)
+        | SExpr::Cast { expr: base, .. }
         | SExpr::Move(base)
         | SExpr::Ref(base)
         | SExpr::MutArg(base) => reject_generic_in_sexpr(base),
@@ -615,7 +606,11 @@ impl<'a> Monomorphizer<'a> {
 
     // ── Phase 1: Definition-site generic validation ───────────
 
-    fn validate_type_param_bounds(&self, params: &[TypeParam], ctx: &str) -> Result<(), GraphemeError> {
+    fn validate_type_param_bounds(
+        &self,
+        params: &[TypeParam],
+        ctx: &str,
+    ) -> Result<(), GraphemeError> {
         for tp in params {
             for b in &tp.bounds {
                 if !self.contracts.is_known_bound(b) {
@@ -740,7 +735,8 @@ impl<'a> Monomorphizer<'a> {
                 Ok(())
             }
             TypeRef::Named(name) => {
-                if self.generic_structs.contains_key(name) || self.generic_enums.contains_key(name) {
+                if self.generic_structs.contains_key(name) || self.generic_enums.contains_key(name)
+                {
                     return Err(GraphemeError::type_error(format!(
                         "error[wrong_type_arity]: {ctx} references generic type '{name}' without type arguments"
                     )));
@@ -808,9 +804,7 @@ impl<'a> Monomorphizer<'a> {
         let ctx = format!("operation '{fn_name}'");
         for stmt in stmts {
             match stmt {
-                Stmt::Let {
-                    name, ty, expr, ..
-                } => {
+                Stmt::Let { name, ty, expr, .. } => {
                     if let Some(t) = ty {
                         self.validate_type_ref_in_scope(t, scope, &ctx)?;
                     }
@@ -1012,8 +1006,12 @@ impl<'a> Monomorphizer<'a> {
                 let it = self.check_sexpr_bounds(inner, env, scope, fn_name)?;
                 match op {
                     UnaryOp::Not => Ok(TypeRef::Scalar(ScalarKind::Bool)),
-                    UnaryOp::Neg => Ok(it),
+                    UnaryOp::Neg | UnaryOp::BitNot => Ok(it),
                 }
+            }
+            SExpr::Cast { expr, target_ty } => {
+                self.check_sexpr_bounds(expr, env, scope, fn_name)?;
+                Ok(target_ty.clone())
             }
             SExpr::Move(inner) | SExpr::MutArg(inner) => {
                 self.check_sexpr_bounds(inner, env, scope, fn_name)
@@ -1470,7 +1468,8 @@ impl<'a> Monomorphizer<'a> {
                 self.monomorphize_type_ref(i, depth)?,
             ))),
             TypeRef::Named(name) => {
-                if self.generic_structs.contains_key(name) || self.generic_enums.contains_key(name) {
+                if self.generic_structs.contains_key(name) || self.generic_enums.contains_key(name)
+                {
                     return Err(GraphemeError::type_error(format!(
                         "error[wrong_type_arity]: generic type '{name}' requires type arguments"
                     )));
@@ -1499,11 +1498,7 @@ impl<'a> Monomorphizer<'a> {
         let concrete_args = concrete_args.as_slice();
 
         if let Some(template) = self.generic_structs.get(name).cloned() {
-            self.validate_instantiation_args(
-                &template.name,
-                &template.type_params,
-                concrete_args,
-            )?;
+            self.validate_instantiation_args(&template.name, &template.type_params, concrete_args)?;
             let mangled = mangle_name(&template.name, concrete_args);
             if self.concrete_structs.contains_key(&mangled) {
                 return Ok(mangled);
@@ -1511,8 +1506,10 @@ impl<'a> Monomorphizer<'a> {
             self.bump_specialization_count(&mangled)?;
 
             let subst = build_subst(&template.type_params, concrete_args);
-            self.origin_map
-                .insert(mangled.clone(), (template.name.clone(), concrete_args.to_vec()));
+            self.origin_map.insert(
+                mangled.clone(),
+                (template.name.clone(), concrete_args.to_vec()),
+            );
             if template.is_ref {
                 self.ref_structs.insert(mangled.clone());
             }
@@ -1550,11 +1547,7 @@ impl<'a> Monomorphizer<'a> {
         }
 
         if let Some(template) = self.generic_enums.get(name).cloned() {
-            self.validate_instantiation_args(
-                &template.name,
-                &template.type_params,
-                concrete_args,
-            )?;
+            self.validate_instantiation_args(&template.name, &template.type_params, concrete_args)?;
             let mangled = mangle_name(&template.name, concrete_args);
             if self.concrete_enums.contains_key(&mangled) {
                 return Ok(mangled);
@@ -1562,8 +1555,10 @@ impl<'a> Monomorphizer<'a> {
             self.bump_specialization_count(&mangled)?;
 
             let subst = build_subst(&template.type_params, concrete_args);
-            self.origin_map
-                .insert(mangled.clone(), (template.name.clone(), concrete_args.to_vec()));
+            self.origin_map.insert(
+                mangled.clone(),
+                (template.name.clone(), concrete_args.to_vec()),
+            );
             // Insert placeholder BEFORE recursing so recursive ADTs like `enum Tree<T> { Branch(Tree<T>, Tree<T>) }` terminate!
             self.concrete_enums.insert(
                 mangled.clone(),
@@ -1638,11 +1633,7 @@ impl<'a> Monomorphizer<'a> {
                 "error[wrong_type_arity]: operation '{name}' is not generic"
             )));
         };
-        self.validate_instantiation_args(
-            &template.name,
-            &template.type_params,
-            concrete_args,
-        )?;
+        self.validate_instantiation_args(&template.name, &template.type_params, concrete_args)?;
         let mangled = mangle_name(&template.name, concrete_args);
         if self.concrete_execs.contains_key(&mangled) {
             return Ok(mangled);
@@ -1757,9 +1748,12 @@ impl<'a> Monomorphizer<'a> {
 
     fn is_concrete_key(&self, ty: &TypeRef) -> bool {
         match ty {
-            TypeRef::Scalar(
-                ScalarKind::String | ScalarKind::Int | ScalarKind::Bool | ScalarKind::Char,
-            ) => true,
+            TypeRef::Scalar(k)
+                if matches!(k, ScalarKind::String | ScalarKind::Bool | ScalarKind::Char)
+                    || k.is_integer() =>
+            {
+                true
+            }
             TypeRef::Named(name) => self.is_concrete_unit_enum(name),
             TypeRef::Tuple(elems) => elems.iter().all(|e| self.is_concrete_key(e)),
             _ => false,
@@ -1768,13 +1762,12 @@ impl<'a> Monomorphizer<'a> {
 
     fn is_concrete_ord(&self, ty: &TypeRef) -> bool {
         match ty {
-            TypeRef::Scalar(
-                ScalarKind::String
-                | ScalarKind::Int
-                | ScalarKind::Float
-                | ScalarKind::Bool
-                | ScalarKind::Char,
-            ) => true,
+            TypeRef::Scalar(k)
+                if matches!(k, ScalarKind::String | ScalarKind::Bool | ScalarKind::Char)
+                    || k.is_numeric() =>
+            {
+                true
+            }
             TypeRef::Named(name) => self.is_concrete_unit_enum(name),
             TypeRef::Tuple(elems) => elems.iter().all(|e| self.is_concrete_ord(e)),
             _ => false,
@@ -1800,7 +1793,10 @@ impl<'a> Monomorphizer<'a> {
                     return true;
                 }
                 if let Some(s) = self.concrete_structs.get(name) {
-                    return s.fields.iter().all(|f| self.is_concrete_eq(&f.type_ref, visited));
+                    return s
+                        .fields
+                        .iter()
+                        .all(|f| self.is_concrete_eq(&f.type_ref, visited));
                 }
                 if let Some(e) = self.concrete_enums.get(name) {
                     return e.variants.iter().all(|v| match &v.kind {
@@ -1840,9 +1836,7 @@ impl<'a> Monomorphizer<'a> {
     ) -> Result<(), GraphemeError> {
         for stmt in stmts {
             match stmt {
-                Stmt::Let {
-                    name, ty, expr, ..
-                } => {
+                Stmt::Let { name, ty, expr, .. } => {
                     if let Some(t) = ty {
                         *t = self.monomorphize_type_ref(t, depth)?;
                     }
@@ -2113,8 +2107,13 @@ impl<'a> Monomorphizer<'a> {
                 let it = self.monomorphize_sexpr(inner, env, None, depth)?;
                 match op {
                     UnaryOp::Not => Ok(TypeRef::Scalar(ScalarKind::Bool)),
-                    UnaryOp::Neg => Ok(it),
+                    UnaryOp::Neg | UnaryOp::BitNot => Ok(it),
                 }
+            }
+            SExpr::Cast { expr, target_ty } => {
+                self.monomorphize_sexpr(expr, env, None, depth)?;
+                *target_ty = self.monomorphize_type_ref(target_ty, depth)?;
+                Ok(target_ty.clone())
             }
             SExpr::Binary(op, l, r) => {
                 let lt = self.monomorphize_sexpr(l, env, None, depth)?;
@@ -2261,14 +2260,14 @@ impl<'a> Monomorphizer<'a> {
                     && let Some(callee) = self.generic_execs.get(name.as_str()).cloned()
                 {
                     // If explicit type args were supplied, build expected arg types right away so nested literals infer too!
-                    let pre_subst: Option<HashMap<String, TypeRef>> =
-                        if !mono_explicit_args.is_empty()
-                            && mono_explicit_args.len() == callee.type_params.len()
-                        {
-                            Some(build_subst(&callee.type_params, &mono_explicit_args))
-                        } else {
-                            None
-                        };
+                    let pre_subst: Option<HashMap<String, TypeRef>> = if !mono_explicit_args
+                        .is_empty()
+                        && mono_explicit_args.len() == callee.type_params.len()
+                    {
+                        Some(build_subst(&callee.type_params, &mono_explicit_args))
+                    } else {
+                        None
+                    };
 
                     let mut arg_tys = HashMap::new();
                     for (arg_name, arg_expr) in args.iter_mut() {
@@ -2365,7 +2364,9 @@ impl<'a> Monomorphizer<'a> {
                 }
 
                 // Case 1: Generic enum record variant `Enum::Variant { ... }`
-                if let Some((enum_name, variant)) = name.split_once("::").map(|(e, v)| (e.to_string(), v.to_string()))
+                if let Some((enum_name, variant)) = name
+                    .split_once("::")
+                    .map(|(e, v)| (e.to_string(), v.to_string()))
                     && self.generic_enums.contains_key(&enum_name)
                 {
                     let mut field_tys = Vec::with_capacity(fields.len());
@@ -2376,7 +2377,13 @@ impl<'a> Monomorphizer<'a> {
                     let concrete_args = if !mono_explicit.is_empty() {
                         mono_explicit
                     } else {
-                        self.infer_generic_enum_args(&enum_name, &variant, &[], &field_tys, expected)?
+                        self.infer_generic_enum_args(
+                            &enum_name,
+                            &variant,
+                            &[],
+                            &field_tys,
+                            expected,
+                        )?
                     };
                     let mangled = self.instantiate_type(&enum_name, &concrete_args, depth + 1)?;
                     *name = format!("{mangled}::{variant}");
@@ -2396,7 +2403,8 @@ impl<'a> Monomorphizer<'a> {
                     } else {
                         self.infer_generic_struct_args(&template, &field_tys, expected)?
                     };
-                    let mangled = self.instantiate_type(&template.name, &concrete_args, depth + 1)?;
+                    let mangled =
+                        self.instantiate_type(&template.name, &concrete_args, depth + 1)?;
                     *name = mangled.clone();
                     type_args.clear();
                     return Ok(TypeRef::Named(mangled));
@@ -2550,13 +2558,9 @@ impl<'a> Monomorphizer<'a> {
         // Built-in scalar Display/Debug/Clone convenience when calling `.Format()`/`.Inspect()`/`.Clone()` on primitives.
         if matches!(
             crate::contracts::unwrap_ref(&rty),
-            TypeRef::Scalar(
-                ScalarKind::String
-                    | ScalarKind::Int
-                    | ScalarKind::Float
-                    | ScalarKind::Bool
-                    | ScalarKind::Char
-            )
+            TypeRef::Scalar(k)
+                if matches!(k, ScalarKind::String | ScalarKind::Bool | ScalarKind::Char)
+                    || k.is_numeric()
         ) && args_clone.is_empty()
         {
             if matches!(method_name.as_str(), "Format" | "Inspect") {
@@ -3070,7 +3074,8 @@ impl<'a> Monomorphizer<'a> {
             return Ok(build_subst(&callee.type_params, explicit));
         }
 
-        let param_names: HashSet<&str> = callee.type_params.iter().map(|p| p.name.as_str()).collect();
+        let param_names: HashSet<&str> =
+            callee.type_params.iter().map(|p| p.name.as_str()).collect();
         let mut subst = HashMap::new();
         for p in &callee.params {
             if let Some(at) = arg_tys.get(&p.name) {
@@ -3257,12 +3262,7 @@ impl<'a> Monomorphizer<'a> {
         }
     }
 
-    fn variant_tuple_types(
-        &self,
-        scr_ty: &TypeRef,
-        pat_enum: &str,
-        variant: &str,
-    ) -> Vec<TypeRef> {
+    fn variant_tuple_types(&self, scr_ty: &TypeRef, pat_enum: &str, variant: &str) -> Vec<TypeRef> {
         match scr_ty {
             TypeRef::Named(name) => {
                 if let Some(e) = self.concrete_enums.get(name)
@@ -3382,7 +3382,10 @@ fn infer_plain_value_type(v: &Value) -> TypeRef {
         Value::String(_) => TypeRef::Scalar(ScalarKind::String),
         Value::Char(_) => TypeRef::Scalar(ScalarKind::Char),
         Value::Int(_) => TypeRef::Scalar(ScalarKind::Int),
+        Value::UInt(_) => TypeRef::Scalar(ScalarKind::U64),
+        Value::SizedInt { kind, .. } => TypeRef::Scalar(*kind),
         Value::Float(_) => TypeRef::Scalar(ScalarKind::Float),
+        Value::SizedFloat { kind, .. } => TypeRef::Scalar(*kind),
         Value::Bool(_) => TypeRef::Scalar(ScalarKind::Bool),
         Value::None => TypeRef::Scalar(ScalarKind::None),
         Value::List(items) => {
@@ -3430,23 +3433,57 @@ fn is_builtin_method(recv: &TypeRef, method: &str) -> bool {
     match unwrap_ref_and_opt(recv) {
         TypeRef::List(_) => matches!(
             method,
-            "len" | "is_empty" | "contains" | "get" | "first" | "last" | "push" | "set" | "slice"
-                | "concat" | "reverse"
+            "len"
+                | "is_empty"
+                | "contains"
+                | "get"
+                | "first"
+                | "last"
+                | "push"
+                | "set"
+                | "slice"
+                | "concat"
+                | "reverse"
         ),
         TypeRef::Map(_, _) => matches!(
             method,
-            "len" | "is_empty" | "has" | "contains_key" | "get" | "set" | "remove" | "keys"
-                | "values" | "entries"
+            "len"
+                | "is_empty"
+                | "has"
+                | "contains_key"
+                | "get"
+                | "set"
+                | "remove"
+                | "keys"
+                | "values"
+                | "entries"
         ),
         TypeRef::Set(_) => matches!(
             method,
-            "len" | "is_empty" | "has" | "contains" | "insert" | "remove" | "union"
-                | "intersection" | "difference" | "to_list"
+            "len"
+                | "is_empty"
+                | "has"
+                | "contains"
+                | "insert"
+                | "remove"
+                | "union"
+                | "intersection"
+                | "difference"
+                | "to_list"
         ),
         TypeRef::Scalar(ScalarKind::String) => matches!(
             method,
-            "len" | "len_bytes" | "byte_at" | "char_at" | "char_at_byte" | "next_char_offset"
-                | "slice_bytes" | "slice_chars" | "slice_ref" | "to_bytes" | "to_string"
+            "len"
+                | "len_bytes"
+                | "byte_at"
+                | "char_at"
+                | "char_at_byte"
+                | "next_char_offset"
+                | "slice_bytes"
+                | "slice_chars"
+                | "slice_ref"
+                | "to_bytes"
+                | "to_string"
                 | "is_empty"
         ),
         TypeRef::Scalar(ScalarKind::Bytes) => matches!(
@@ -3455,10 +3492,27 @@ fn is_builtin_method(recv: &TypeRef, method: &str) -> bool {
         ),
         TypeRef::Scalar(ScalarKind::Char) => matches!(
             method,
-            "to_int" | "is_ascii_digit" | "is_ascii_alpha" | "is_ascii_alnum" | "is_whitespace"
+            "to_int"
+                | "is_ascii_digit"
+                | "is_ascii_alpha"
+                | "is_ascii_alnum"
+                | "is_whitespace"
                 | "to_string"
         ),
-        TypeRef::Scalar(ScalarKind::Int | ScalarKind::Float | ScalarKind::Bool) => {
+        TypeRef::Scalar(k) if k.is_integer() => matches!(
+            method,
+            "to_string"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "checked_add"
+                | "checked_sub"
+                | "checked_mul"
+        ),
+        TypeRef::Scalar(k) if k.is_float() || matches!(k, ScalarKind::Bool) => {
             method == "to_string"
         }
         _ => false,
@@ -3526,7 +3580,16 @@ fn infer_method_return_type(recv: &TypeRef, method: &str, _args: &[TypeRef]) -> 
             }
             _ => TypeRef::Scalar(ScalarKind::Any),
         },
-        TypeRef::Scalar(ScalarKind::Int | ScalarKind::Float | ScalarKind::Bool) => match method {
+        TypeRef::Scalar(k) if k.is_integer() => match method {
+            "to_string" => TypeRef::Scalar(ScalarKind::String),
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+            | "saturating_sub" | "saturating_mul" => TypeRef::Scalar(*k),
+            "checked_add" | "checked_sub" | "checked_mul" => {
+                TypeRef::Optional(Box::new(TypeRef::Scalar(*k)))
+            }
+            _ => TypeRef::Scalar(ScalarKind::Any),
+        },
+        TypeRef::Scalar(k) if k.is_float() || matches!(k, ScalarKind::Bool) => match method {
             "to_string" => TypeRef::Scalar(ScalarKind::String),
             _ => TypeRef::Scalar(ScalarKind::Any),
         },
@@ -3753,6 +3816,10 @@ fn subst_sexpr(expr: &mut SExpr, subst: &HashMap<String, TypeRef>) {
         | SExpr::Move(base)
         | SExpr::Ref(base)
         | SExpr::MutArg(base) => subst_sexpr(base, subst),
+        SExpr::Cast { expr, target_ty } => {
+            subst_sexpr(expr, subst);
+            *target_ty = subst_type_ref(target_ty, subst);
+        }
         SExpr::Binary(_, l, r) => {
             subst_sexpr(l, subst);
             subst_sexpr(r, subst);

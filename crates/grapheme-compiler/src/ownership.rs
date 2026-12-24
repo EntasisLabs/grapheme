@@ -12,9 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::ast::{
-    Cond, ForBinding, ForIterable, MatchArm, MatchPattern, SExpr, Stmt, TypeRef,
-};
+use crate::ast::{Cond, ForBinding, ForIterable, MatchArm, MatchPattern, SExpr, Stmt, TypeRef};
 use crate::error::{GraphemeError, SpanGuard};
 use crate::hir::{HirExecutable, HirProgram};
 
@@ -963,11 +961,13 @@ impl<'a> OwnershipChecker<'a> {
                 // Directly evaluated only inside eval_call; fallback evaluates inner.
                 self.eval_expr(inner)
             }
+            SExpr::Cast { expr: inner, .. } => {
+                self.eval_expr(inner)?;
+                Ok(Vec::new())
+            }
             SExpr::Call {
                 module, name, args, ..
-            } => {
-                self.eval_call(module.as_deref(), name, args)
-            }
+            } => self.eval_call(module.as_deref(), name, args),
             SExpr::Struct { fields, .. } => {
                 let mut edges = Vec::new();
                 for (_, val) in fields {
@@ -1403,6 +1403,7 @@ fn collect_expr_refs(expr: &SExpr, out: &mut HashSet<String>) {
         | SExpr::TupleIndex { tuple: base, .. }
         | SExpr::Question(base)
         | SExpr::Unary(_, base)
+        | SExpr::Cast { expr: base, .. }
         | SExpr::Move(base)
         | SExpr::Ref(base)
         | SExpr::MutArg(base) => collect_expr_refs(base, out),

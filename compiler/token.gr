@@ -93,10 +93,17 @@ enum TokenKind {
     GtEq,
     AmpAmp,
     PipePipe,
+    Shl,
+    Shr,
     PlusEq,
     MinusEq,
     StarEq,
     SlashEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
 
     // Delimiters & single-character operators
     LParen,
@@ -120,6 +127,9 @@ enum TokenKind {
     Bang,
     Question,
     Pipe,
+    Amp,
+    Caret,
+    Tilde,
     At,
     Hash,
 

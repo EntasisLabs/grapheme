@@ -1267,7 +1267,10 @@ impl Ctx<'_> {
     ) -> Result<JsonValue, GraphemeError> {
         let mut json = match value {
             Value::Int(_)
+            | Value::UInt(_)
+            | Value::SizedInt { .. }
             | Value::Float(_)
+            | Value::SizedFloat { .. }
             | Value::Bool(_)
             | Value::None
             | Value::String(_)
@@ -1335,7 +1338,9 @@ impl Ctx<'_> {
                 }
                 serde_json::json!({ "$expr": { "op": "map.from", "args": args } })
             }
-            Value::Set { items: set_items, .. } => {
+            Value::Set {
+                items: set_items, ..
+            } => {
                 let mut args = Vec::with_capacity(set_items.len());
                 for item in set_items {
                     args.push(self.lower_value_raw(key, item, items)?);
@@ -1647,10 +1652,7 @@ impl Ctx<'_> {
             None => match value {
                 Value::Symbol(name) if symbol_fits(self.enums, name, expected) => Ok(()),
                 Value::Symbol(name)
-                    if !matches!(
-                        expected,
-                        TypeRef::Named(_) | TypeRef::Optional(_)
-                    ) =>
+                    if !matches!(expected, TypeRef::Named(_) | TypeRef::Optional(_)) =>
                 {
                     Err(self.error(
                         key,
@@ -1669,7 +1671,10 @@ impl Ctx<'_> {
     fn value_type(&self, value: &Value, items: &[Bind]) -> Result<Option<TypeRef>, GraphemeError> {
         match value {
             Value::Int(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Int))),
+            Value::UInt(_) => Ok(Some(TypeRef::Scalar(ScalarKind::U64))),
+            Value::SizedInt { kind, .. } => Ok(Some(TypeRef::Scalar(*kind))),
             Value::Float(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Float))),
+            Value::SizedFloat { kind, .. } => Ok(Some(TypeRef::Scalar(*kind))),
             Value::Bool(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Bool))),
             Value::String(_) => Ok(Some(TypeRef::Scalar(ScalarKind::String))),
             Value::Char(_) => Ok(Some(TypeRef::Scalar(ScalarKind::Char))),
@@ -1703,7 +1708,11 @@ impl Ctx<'_> {
                 Ok(Some(TypeRef::Tuple(elem_tys)))
             }
             Value::Variant { enum_name, .. } => Ok(Some(TypeRef::Named(enum_name.clone()))),
-            Value::Map { .. } | Value::Set { .. } | Value::Object(_) | Value::Expr(_) | Value::Length(_) => Ok(None),
+            Value::Map { .. }
+            | Value::Set { .. }
+            | Value::Object(_)
+            | Value::Expr(_)
+            | Value::Length(_) => Ok(None),
         }
     }
 
@@ -2003,6 +2012,13 @@ impl Ctx<'_> {
             ValueExpr::Binary(op, left, right) => {
                 (op.as_str(), vec![operand(left)?, operand(right)?])
             }
+            ValueExpr::Cast { expr, target_ty } => (
+                "cast",
+                vec![
+                    operand(expr)?,
+                    JsonValue::from(crate::types::type_ref_label(target_ty)),
+                ],
+            ),
             ValueExpr::If(cond, then_value, else_value) => (
                 "if",
                 vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
@@ -2063,14 +2079,18 @@ impl Ctx<'_> {
                 self.require_known_type(k, what)?;
                 self.require_known_type(v, what)?;
                 crate::types::validate_type_ref_keyability(ty, &|name| {
-                    self.enums.iter().any(|e| e.name == name && e.is_unit_only())
+                    self.enums
+                        .iter()
+                        .any(|e| e.name == name && e.is_unit_only())
                 })
                 .map_err(|msg| self.decl(msg))
             }
             TypeRef::Set(elem) => {
                 self.require_known_type(elem, what)?;
                 crate::types::validate_type_ref_keyability(ty, &|name| {
-                    self.enums.iter().any(|e| e.name == name && e.is_unit_only())
+                    self.enums
+                        .iter()
+                        .any(|e| e.name == name && e.is_unit_only())
                 })
                 .map_err(|msg| self.decl(msg))
             }
@@ -2377,7 +2397,10 @@ fn closed_value(
 ) -> Result<JsonValue, GraphemeError> {
     match value {
         Value::Int(_)
+        | Value::UInt(_)
+        | Value::SizedInt { .. }
         | Value::Float(_)
+        | Value::SizedFloat { .. }
         | Value::Bool(_)
         | Value::None
         | Value::String(_)
@@ -2509,6 +2532,13 @@ fn closed_value(
                 ValueExpr::Binary(op, left, right) => {
                     (op.as_str(), vec![operand(left)?, operand(right)?])
                 }
+                ValueExpr::Cast { expr, target_ty } => (
+                    "cast",
+                    vec![
+                        operand(expr)?,
+                        JsonValue::from(crate::types::type_ref_label(target_ty)),
+                    ],
+                ),
                 ValueExpr::If(cond, then_value, else_value) => (
                     "if",
                     vec![operand(cond)?, operand(then_value)?, operand(else_value)?],
@@ -2569,7 +2599,10 @@ fn scalar_fits(expected: &PropType, actual: &str) -> bool {
 fn describe_value(value: &Value) -> String {
     match value {
         Value::Int(_) => "Int".to_string(),
+        Value::UInt(_) => "u64".to_string(),
+        Value::SizedInt { kind, .. } => kind.as_str().to_string(),
         Value::Float(_) => "Float".to_string(),
+        Value::SizedFloat { kind, .. } => kind.as_str().to_string(),
         Value::Bool(_) => "Bool".to_string(),
         Value::None => "None".to_string(),
         Value::String(_) => "String".to_string(),

@@ -143,18 +143,16 @@ pub fn verify_program(artifact: &CompilationArtifact, filter: Option<&str>) -> V
                     }
                 }
                 if !proved_ensures.is_empty() {
-                    let params: Vec<String> = hir_fn
-                        .params
-                        .iter()
-                        .map(|p| p.name.clone())
-                        .collect();
-                    let entry = contracts
-                        .entry(hir_fn.name.clone())
-                        .or_insert_with(|| FunctionContract {
-                            params,
-                            requires: requires.clone(),
-                            ensures: Vec::new(),
-                        });
+                    let params: Vec<String> =
+                        hir_fn.params.iter().map(|p| p.name.clone()).collect();
+                    let entry =
+                        contracts
+                            .entry(hir_fn.name.clone())
+                            .or_insert_with(|| FunctionContract {
+                                params,
+                                requires: requires.clone(),
+                                ensures: Vec::new(),
+                            });
                     // Only merge ensures from the same precondition set to stay sound.
                     if entry.requires.len() == requires.len() {
                         for e in proved_ensures {
@@ -603,6 +601,7 @@ fn collect_sexpr_calls<'a>(
         | SExpr::TupleIndex { tuple: base, .. }
         | SExpr::Question(base)
         | SExpr::Unary(_, base)
+        | SExpr::Cast { expr: base, .. }
         | SExpr::Move(base)
         | SExpr::Ref(base)
         | SExpr::MutArg(base) => {
@@ -1279,6 +1278,7 @@ fn collect_sexpr_internal_callees<'a>(
         | SExpr::TupleIndex { tuple: base, .. }
         | SExpr::Question(base)
         | SExpr::Unary(_, base)
+        | SExpr::Cast { expr: base, .. }
         | SExpr::Move(base)
         | SExpr::Ref(base)
         | SExpr::MutArg(base) => {
@@ -2321,12 +2321,12 @@ fn eval_linear_value(env: &SymEnv, val: &Value, enums: &HashSet<String>) -> Opti
             ValueExpr::Unary(UnaryOp::Neg, inner) => {
                 Some(eval_linear_value(env, inner, enums)?.neg())
             }
-            ValueExpr::Binary(BinaryOp::Add, l, r) => Some(
-                eval_linear_value(env, l, enums)?.add(&eval_linear_value(env, r, enums)?),
-            ),
-            ValueExpr::Binary(BinaryOp::Sub, l, r) => Some(
-                eval_linear_value(env, l, enums)?.sub(&eval_linear_value(env, r, enums)?),
-            ),
+            ValueExpr::Binary(BinaryOp::Add, l, r) => {
+                Some(eval_linear_value(env, l, enums)?.add(&eval_linear_value(env, r, enums)?))
+            }
+            ValueExpr::Binary(BinaryOp::Sub, l, r) => {
+                Some(eval_linear_value(env, l, enums)?.sub(&eval_linear_value(env, r, enums)?))
+            }
             ValueExpr::Binary(BinaryOp::Mul, l, r) => {
                 let lf = eval_linear_value(env, l, enums)?;
                 let rf = eval_linear_value(env, r, enums)?;
@@ -2374,6 +2374,10 @@ fn rewrite_value_to_old(val: &Value, enums: &HashSet<String>) -> Value {
                 rewrite_value_to_old(l, enums),
                 rewrite_value_to_old(r, enums),
             ),
+            ValueExpr::Cast { expr, target_ty } => ValueExpr::Cast {
+                expr: Box::new(rewrite_value_to_old(expr, enums)),
+                target_ty: target_ty.clone(),
+            },
             ValueExpr::If(c, t, e) => ValueExpr::If(
                 rewrite_value_to_old(c, enums),
                 rewrite_value_to_old(t, enums),
@@ -2456,11 +2460,7 @@ fn substitute_proof_expr(
     }
 }
 
-fn substitute_value(
-    val: &Value,
-    subst: &HashMap<String, Value>,
-    enums: &HashSet<String>,
-) -> Value {
+fn substitute_value(val: &Value, subst: &HashMap<String, Value>, enums: &HashSet<String>) -> Value {
     match val {
         Value::Variable(v) => {
             let key = v.strip_prefix("state.").unwrap_or(v);
@@ -2478,6 +2478,10 @@ fn substitute_value(
                 substitute_value(l, subst, enums),
                 substitute_value(r, subst, enums),
             ),
+            ValueExpr::Cast { expr, target_ty } => ValueExpr::Cast {
+                expr: Box::new(substitute_value(expr, subst, enums)),
+                target_ty: target_ty.clone(),
+            },
             ValueExpr::If(c, t, e) => ValueExpr::If(
                 substitute_value(c, subst, enums),
                 substitute_value(t, subst, enums),
@@ -2567,10 +2571,14 @@ fn var_name_of_value(val: &Value, enums: &HashSet<String>) -> Option<String> {
 fn eval_sym_value(env: &SymEnv, val: &Value, enums: &HashSet<String>) -> SymVal {
     match val {
         Value::Int(i) => SymVal::Int(IntInterval::exact(*i as i128)),
+        Value::UInt(u) => SymVal::Int(IntInterval::exact(*u as i128)),
+        Value::SizedInt { bits, kind } => SymVal::Int(IntInterval::exact(kind.bits_to_i128(*bits))),
         Value::Bool(b) => SymVal::Bool(Some(*b)),
         Value::String(s) => SymVal::Str(StrDom::Exact(s.clone())),
         Value::None => SymVal::Null,
-        Value::Float(_) => SymVal::Unknown("floating-point arithmetic".to_string()),
+        Value::Float(_) | Value::SizedFloat { .. } => {
+            SymVal::Unknown("floating-point arithmetic".to_string())
+        }
         Value::Variable(v) => {
             let key = v.strip_prefix("state.").unwrap_or(v);
             env.get(key)
@@ -2602,6 +2610,7 @@ fn eval_sym_value(env: &SymEnv, val: &Value, enums: &HashSet<String>) -> SymVal 
 
 fn eval_sym_value_expr(env: &SymEnv, expr: &ValueExpr, enums: &HashSet<String>) -> SymVal {
     match expr {
+        ValueExpr::Cast { .. } => SymVal::Unknown("explicit cast".to_string()),
         ValueExpr::Unary(op, expr) => {
             let v = eval_sym_value(env, expr, enums);
             match (op, v) {
@@ -3490,7 +3499,9 @@ fn apply_callee_contract(
     contracts: &HashMap<String, FunctionContract>,
 ) -> Result<(SymEnv, SymVal, Option<String>, Option<LinearForm>), String> {
     let Some(contract) = contracts.get(callee_name) else {
-        return Err(format!("call '{callee_name}' has no verified proof contract"));
+        return Err(format!(
+            "call '{callee_name}' has no verified proof contract"
+        ));
     };
 
     let mut subst: HashMap<String, Value> = HashMap::new();
@@ -3612,8 +3623,14 @@ fn sym_eval_sexpr(
                         arg_vals.insert(k.clone(), v);
                     }
                 }
-                match apply_callee_contract(artifact, name, &arg_vals, env.clone(), enums, contracts)
-                {
+                match apply_callee_contract(
+                    artifact,
+                    name,
+                    &arg_vals,
+                    env.clone(),
+                    enums,
+                    contracts,
+                ) {
                     Ok(res) => return vec![res],
                     Err(reason) => return vec![(env, SymVal::Unknown(reason), None, None)],
                 }
@@ -5092,7 +5109,10 @@ proof QuadUnsafeContract on QuadrupleUnsafe {
 
         // Filtering to QuadSafeContract still succeeds because contracts are built across all proofs!
         let filtered = verify_program(&artifact, Some("QuadSafeContract"));
-        assert!(filtered.passed, "filtered QuadSafeContract should pass: {filtered:#?}");
+        assert!(
+            filtered.passed,
+            "filtered QuadSafeContract should pass: {filtered:#?}"
+        );
         assert_eq!(filtered.total_proofs, 1);
     }
 }

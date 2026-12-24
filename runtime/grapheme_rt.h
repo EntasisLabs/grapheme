@@ -16,7 +16,17 @@ typedef enum {
     GR_LIST = 7,
     GR_MAP = 8,
     GR_SET = 9,
-    GR_OBJ = 10
+    GR_OBJ = 10,
+    GR_U8 = 11,
+    GR_U16 = 12,
+    GR_U32 = 13,
+    GR_U64 = 14,
+    GR_USIZE = 15,
+    GR_I8 = 16,
+    GR_I16 = 17,
+    GR_I32 = 18,
+    GR_ISIZE = 19,
+    GR_F32 = 20
 } GrTag;
 
 typedef struct GrStr GrStr;
@@ -29,7 +39,9 @@ typedef struct {
     union {
         bool b;
         int64_t i;
+        uint64_t u;
         double f;
+        float f32;
         uint32_t ch;
         GrStr *str;
         GrList *list;
@@ -115,12 +127,23 @@ static inline GrVal gr_float(double f) {
     return v;
 }
 
+static inline GrVal gr_f32(float f) {
+    GrVal v;
+    v.tag = GR_F32;
+    v.as.f32 = f;
+    return v;
+}
+
 static inline GrVal gr_char(uint32_t ch) {
     GrVal v;
     v.tag = GR_CHAR;
     v.as.ch = ch;
     return v;
 }
+
+GrVal gr_sized_int(GrTag tag, uint64_t bits);
+GrVal gr_coerce_sized(GrVal v, GrTag target);
+GrVal gr_cast(GrVal v, GrTag target);
 
 GrVal gr_retain(GrVal v);
 void gr_dec_rc(GrVal v);
@@ -219,6 +242,12 @@ GrVal gr_gt(GrVal a, GrVal b);
 GrVal gr_ge(GrVal a, GrVal b);
 GrVal gr_not(GrVal a);
 GrVal gr_neg(GrVal a);
+GrVal gr_bit_not(GrVal a);
+GrVal gr_bit_and(GrVal a, GrVal b);
+GrVal gr_bit_or(GrVal a, GrVal b);
+GrVal gr_bit_xor(GrVal a, GrVal b);
+GrVal gr_shl(GrVal a, GrVal b);
+GrVal gr_shr(GrVal a, GrVal b);
 
 static inline bool gr_truthy(GrVal v) {
     return v.tag == GR_BOOL && v.as.b;

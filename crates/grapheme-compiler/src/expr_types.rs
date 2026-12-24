@@ -94,8 +94,18 @@ impl ExprTypeContext<'_> {
         match type_ref {
             TypeRef::Scalar(kind) => match kind {
                 ScalarKind::String => Ty::Str,
-                ScalarKind::Int => Ty::Int,
-                ScalarKind::Float => Ty::Float,
+                ScalarKind::Int
+                | ScalarKind::U8
+                | ScalarKind::U16
+                | ScalarKind::U32
+                | ScalarKind::U64
+                | ScalarKind::USize
+                | ScalarKind::I8
+                | ScalarKind::I16
+                | ScalarKind::I32
+                | ScalarKind::I64
+                | ScalarKind::ISize => Ty::Int,
+                ScalarKind::Float | ScalarKind::F32 | ScalarKind::F64 => Ty::Float,
                 ScalarKind::Bool => Ty::Bool,
                 ScalarKind::Char => Ty::Char,
                 ScalarKind::Bytes => Ty::Bytes,
@@ -492,9 +502,9 @@ impl ExprTypeContext<'_> {
     fn comparable(&self, left: &Ty, right: &Ty, op: &str) -> Result<(), String> {
         match (left, right) {
             (Ty::Unknown, _) | (_, Ty::Unknown) => Ok(()),
-            (Ty::None, Ty::None)
-            | (Ty::Optional(_), Ty::None)
-            | (Ty::None, Ty::Optional(_)) => Ok(()),
+            (Ty::None, Ty::None) | (Ty::Optional(_), Ty::None) | (Ty::None, Ty::Optional(_)) => {
+                Ok(())
+            }
             (Ty::Optional(a), Ty::Optional(b)) => self.comparable(a, b, op),
             (Ty::Optional(a), b) | (b, Ty::Optional(a)) => self.comparable(a, b, op),
             (Ty::Enum(name), Ty::Lit(literal)) | (Ty::Lit(literal), Ty::Enum(name)) => {

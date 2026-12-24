@@ -356,3 +356,151 @@ fn stage2_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
         .join()
         .expect("bootstrap thread panicked");
 }
+
+#[test]
+fn self_hosted_codegen_executes_rfc0014_sized_primitives_natively() {
+    std::thread::Builder::new()
+        .name("rfc0014-native-exec".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let root = repo_root();
+            let codegen_path = root.join("compiler/codegen.gr");
+            let engine = GraphemeEngine::builder().build();
+            let compilation = engine
+                .compile_file_for_eval(&codegen_path)
+                .expect("compiler/codegen.gr compiles");
+
+            let program_src = r#"
+struct Rgb {
+    r: u8
+    g: u8
+    b: u8
+}
+
+query PackRgb(c: Rgb) -> u32 {
+    return ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32)
+}
+
+query Main() -> String {
+    let px = Rgb { r: 0x12, g: 0x34, b: 0x56 }
+    let packed = PackRgb(c: px)
+
+    // Bitwise, binary literals, compound ops, logical vs arithmetic right shift
+    let mut flags: u8 = 0b0000_0001
+    flags |= 0b0000_0100
+    flags <<= 1
+    flags ^= 0b0000_0010
+    flags &= 0b0000_1111
+    let inv = ~0b0000_1111u8
+    let neg_shift: i8 = -16i8 >> 2
+    let u_shift: u8 = 0x80u8 >> 2
+
+    // Casts: narrowing, sign reinterpret, saturating float->int, Char/u8, Bool->u8
+    let trunc = 0x1234u16 as u8
+    let neg_byte = -1i8 as u8
+    let sat_u8 = 999.9 as u8
+    let ascii_a = 'A' as u8
+    let back_ch = ascii_a as Char
+    let b_one = true as u8
+
+    // Overflow control methods + f32
+    let w_add = 250u8.wrapping_add(10)
+    let s_sub = 5u8.saturating_sub(20)
+    let c_ovf = 255u8.checked_add(1) ?? 0
+    let c_ok = 200u8.checked_add(50) ?? 0
+    let min_i8: i8 = -128i8
+    let f: f32 = 1.5f32 + 2.5f32
+
+    return packed.to_string()
+        + ":" + flags.to_string()
+        + ":" + inv.to_string()
+        + ":" + neg_shift.to_string()
+        + ":" + u_shift.to_string()
+        + ":" + trunc.to_string()
+        + ":" + neg_byte.to_string()
+        + ":" + sat_u8.to_string()
+        + ":" + back_ch.to_string()
+        + ":" + b_one.to_string()
+        + ":" + w_add.to_string()
+        + ":" + s_sub.to_string()
+        + ":" + c_ovf.to_string()
+        + ":" + c_ok.to_string()
+        + ":" + min_i8.to_string()
+        + ":" + (f as i32).to_string()
+}
+"#;
+
+            let out = engine
+                .eval_statement_op(
+                    &compilation,
+                    "CompileSourceToC",
+                    &json!({ "source": program_src, "main_mode": "run:Main" }),
+                )
+                .expect("CompileSourceToC succeeds for RFC-0014 program");
+
+            assert!(
+                out["parse_errors"].as_array().unwrap().is_empty(),
+                "parse_errors: {:#?}",
+                out["parse_errors"]
+            );
+            assert!(
+                out["type_errors"].as_array().unwrap().is_empty(),
+                "type_errors: {:#?}",
+                out["type_errors"]
+            );
+            assert!(
+                out["ownership_errors"].as_array().unwrap().is_empty(),
+                "ownership_errors: {:#?}",
+                out["ownership_errors"]
+            );
+
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "grapheme_rfc0014_native_exec_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+            let c_path = tmp_dir.join("rfc0014.c");
+            let bin_path = tmp_dir.join("rfc0014");
+            std::fs::write(&c_path, out["c_source"].as_str().expect("c_source"))
+                .expect("write rfc0014.c");
+
+            compile_c_binary(&root, &c_path, &bin_path);
+
+            let run = Command::new(&bin_path)
+                .output()
+                .expect("execute compiled native RFC-0014 binary");
+            assert!(
+                run.status.success(),
+                "native RFC-0014 binary failed: {}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            // packed = 0x123456 = 1193046
+            // flags: 1 | 4 = 5; << 1 = 10 (0b1010); ^ 2 = 8 (0b1000); & 0xF = 8
+            // inv = ~0x0F = 0xF0 = 240
+            // neg_shift = -16 >> 2 = -4
+            // u_shift = 0x80 >> 2 = 32
+            // trunc = 0x34 = 52
+            // neg_byte = 255
+            // sat_u8 = 255
+            // back_ch = 'A'
+            // b_one = 1
+            // w_add = 4
+            // s_sub = 0
+            // c_ovf = 0
+            // c_ok = 250
+            // min_i8 = -128
+            // f as i32 = 4
+            assert_eq!(
+                stdout.trim(),
+                "1193046:8:240:-4:32:52:255:255:A:1:4:0:0:250:-128:4"
+            );
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        })
+        .expect("spawn rfc0014-native-exec thread")
+        .join()
+        .expect("rfc0014-native-exec thread panicked");
+}

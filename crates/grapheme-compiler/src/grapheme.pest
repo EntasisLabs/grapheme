@@ -18,9 +18,16 @@ string_lit = @{ "\"" ~ (("\\" ~ ANY) | (!("\"" | "\\") ~ ANY))* ~ "\"" }
 char_escape = _{ "\\" ~ ("u{" ~ ASCII_HEX_DIGIT{1, 6} ~ "}" | ANY) }
 char_lit = @{ "'" ~ (char_escape | (!("'" | "\\" | "\n" | "\r") ~ ANY))* ~ "'" }
 
-int_lit = @{ "-"? ~ ASCII_DIGIT+ }
+int_suffix = @{ ("usize" | "isize" | "u16" | "u32" | "u64" | "u8" | "i16" | "i32" | "i64" | "i8") ~ !(ASCII_ALPHANUMERIC | "_") }
+float_suffix = @{ ("f32" | "f64") ~ !(ASCII_ALPHANUMERIC | "_") }
 
-float_lit = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ }
+hex_lit = _{ ("0x" | "0X") ~ ASCII_HEX_DIGIT ~ (ASCII_HEX_DIGIT | "_")* }
+bin_lit = _{ ("0b" | "0B") ~ ("0" | "1") ~ ("0" | "1" | "_")* }
+dec_lit = _{ ASCII_DIGIT ~ (ASCII_DIGIT | "_")* }
+
+int_lit = @{ "-"? ~ (hex_lit | bin_lit | dec_lit) ~ int_suffix? }
+
+float_lit = @{ "-"? ~ (dec_lit ~ "." ~ dec_lit ~ float_suffix? | dec_lit ~ float_suffix) }
 
 bool_lit = { "true" | "false" }
 
@@ -42,7 +49,7 @@ compare_op = { "==" | ">=" | "<=" | ">" | "<" }
 // ── Values ───────────────────────────────────────────────────
 
 // A value is a literal, a reference, or a pure expression over them.
-// Precedence, loosest first: if/then/else, ??, ||, &&, comparison, + -, * / %, unary ! -, postfix .method().
+// Precedence, loosest first: if/then/else, ??, ||, &&, comparison, |, ^, &, << >>, + -, * / %, as, unary ! - ~, postfix .method().
 value = { if_value | coalesce_value }
 
 kw_if   = @{ "if" ~ !(ASCII_ALPHANUMERIC | "_") }
@@ -54,9 +61,14 @@ if_value = { kw_if ~ value ~ kw_then ~ value ~ kw_else ~ value }
 coalesce_value = { or_value ~ (coalesce_op ~ or_value)* }
 or_value       = { and_value ~ (or_op ~ and_value)* }
 and_value      = { cmp_value ~ (and_op ~ cmp_value)* }
-cmp_value      = { add_value ~ (value_cmp_op ~ add_value)? }
+cmp_value      = { bitor_value ~ (value_cmp_op ~ bitor_value)? }
+bitor_value    = { bitxor_value ~ (bitor_op ~ bitxor_value)* }
+bitxor_value   = { bitand_value ~ (bitxor_op ~ bitand_value)* }
+bitand_value   = { shift_value ~ (bitand_op ~ shift_value)* }
+shift_value    = { add_value ~ (shift_op ~ add_value)* }
 add_value      = { mul_value ~ (add_op ~ mul_value)* }
-mul_value      = { unary_value ~ (mul_op ~ unary_value)* }
+mul_value      = { cast_value ~ (mul_op ~ cast_value)* }
+cast_value     = { unary_value ~ (kw_as ~ type_ref)* }
 unary_value    = { unary_op* ~ postfix_value }
 
 value_method_args = { "(" ~ (value ~ ("," ~ value)* ~ ","?)? ~ ")" }
@@ -67,10 +79,14 @@ postfix_value     = { primary_value ~ (value_method_call | value_tuple_index)* }
 coalesce_op  = { "??" }
 or_op        = { "||" }
 and_op       = { "&&" }
-value_cmp_op = { "==" | "!=" | ">=" | "<=" | ">" | "<" }
+value_cmp_op = { "==" | "!=" | ">=" | "<=" | ">" ~ !">" | "<" ~ !"<" }
+bitor_op     = { "|" ~ !("|" | ">" | "=") }
+bitxor_op    = { "^" ~ !"=" }
+bitand_op    = { "&" ~ !("&" | "=") }
+shift_op     = { "<<" ~ !"=" | ">>" ~ !"=" }
 add_op       = { "+" | "-" ~ !">" }
 mul_op       = { "*" | "/" | "%" }
-unary_op     = { "!" ~ !"=" | "-" }
+unary_op     = { "!" ~ !"=" | "-" | "~" }
 
 variant_path         = @{ ident ~ "::" ~ ident }
 variant_tuple_value  = { variant_path ~ "(" ~ (value ~ ("," ~ value)* ~ ","?)? ~ ")" }
@@ -135,7 +151,11 @@ directive = { "@" ~ ident ~ (arg_list | object_value)? }
 
 // ── Type System ───────────────────────────────────────────────
 
-scalar_type = @{ ("String" | "Int" | "Float" | "Bool" | "Char" | "Bytes" | "None" | "Any" | "Json") ~ !(ASCII_ALPHANUMERIC | "_") }
+scalar_type = @{
+    ( "String" | "Int" | "Float" | "Bool" | "Char" | "Bytes" | "None" | "Any" | "Json"
+    | "usize" | "isize" | "u16" | "u32" | "u64" | "u8" | "i16" | "i32" | "i64" | "i8" | "f32" | "f64" )
+    ~ !(ASCII_ALPHANUMERIC | "_")
+}
 
 map_type = { kw_map ~ "<" ~ type_ref ~ "," ~ type_ref ~ ">" }
 
@@ -518,14 +538,19 @@ stmt_match_expr = { kw_match_stmt ~ stmt_coalesce_expr ~ "{" ~ match_arm+ ~ "}" 
 stmt_coalesce_expr = { stmt_or_expr ~ (coalesce_op ~ stmt_or_expr)* }
 stmt_or_expr       = { stmt_and_expr ~ (or_op ~ stmt_and_expr)* }
 stmt_and_expr      = { stmt_cmp_expr ~ (and_op ~ stmt_cmp_expr)* }
-stmt_cmp_expr      = { stmt_add_expr ~ (value_cmp_op ~ stmt_add_expr)? }
+stmt_cmp_expr      = { stmt_bitor_expr ~ (value_cmp_op ~ stmt_bitor_expr)? }
+stmt_bitor_expr    = { stmt_bitxor_expr ~ (bitor_op ~ stmt_bitxor_expr)* }
+stmt_bitxor_expr   = { stmt_bitand_expr ~ (bitxor_op ~ stmt_bitand_expr)* }
+stmt_bitand_expr   = { stmt_shift_expr ~ (bitand_op ~ stmt_shift_expr)* }
+stmt_shift_expr    = { stmt_add_expr ~ (shift_op ~ stmt_add_expr)* }
 stmt_add_expr      = { stmt_mul_expr ~ (add_op ~ stmt_mul_expr)* }
-stmt_mul_expr      = { stmt_unary_expr ~ (mul_op ~ stmt_unary_expr)* }
+stmt_mul_expr      = { stmt_cast_expr ~ (mul_op ~ stmt_cast_expr)* }
+stmt_cast_expr     = { stmt_unary_expr ~ (kw_as ~ type_ref)* }
 stmt_move_expr  = { kw_move ~ stmt_postfix }
 stmt_ref_expr   = { kw_ref ~ stmt_postfix }
 stmt_mut_arg    = { kw_mut ~ stmt_postfix }
 stmt_unary_expr = { stmt_move_expr | stmt_ref_expr | stmt_mut_arg | stmt_unary_op* ~ stmt_postfix }
-stmt_unary_op   = { "!" ~ !"=" | "-" }
+stmt_unary_op   = { "!" ~ !"=" | "-" | "~" }
 
 stmt_question = @{ "?" ~ !"?" }
 
@@ -600,7 +625,7 @@ let_stmt = { kw_let ~ kw_mut? ~ ident ~ (":" ~ type_ref)? ~ "=" ~ stmt_expr }
 
 assign_target = { ident ~ ("." ~ ident)* }
 
-assign_op = { "+=" | "-=" | "*=" | "/=" | "=" ~ !"=" }
+assign_op = { "+=" | "-=" | "*=" | "/=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "=" ~ !"=" }
 
 assign_stmt = { assign_target ~ assign_op ~ stmt_expr }
 
@@ -856,9 +881,14 @@ test_if_expr = { kw_if ~ test_expr ~ kw_then ~ test_expr ~ kw_else ~ test_expr }
 test_coalesce_expr = { test_or_expr ~ (coalesce_op ~ test_or_expr)* }
 test_or_expr = { test_and_expr ~ (or_op ~ test_and_expr)* }
 test_and_expr = { test_cmp_expr ~ (and_op ~ test_cmp_expr)* }
-test_cmp_expr = { test_add_expr ~ (value_cmp_op ~ test_add_expr)? }
+test_cmp_expr = { test_bitor_expr ~ (value_cmp_op ~ test_bitor_expr)? }
+test_bitor_expr = { test_bitxor_expr ~ (bitor_op ~ test_bitxor_expr)* }
+test_bitxor_expr = { test_bitand_expr ~ (bitxor_op ~ test_bitand_expr)* }
+test_bitand_expr = { test_shift_expr ~ (bitand_op ~ test_shift_expr)* }
+test_shift_expr = { test_add_expr ~ (shift_op ~ test_add_expr)* }
 test_add_expr = { test_mul_expr ~ (add_op ~ test_mul_expr)* }
-test_mul_expr = { test_unary_expr ~ (mul_op ~ test_unary_expr)* }
+test_mul_expr = { test_cast_expr ~ (mul_op ~ test_cast_expr)* }
+test_cast_expr = { test_unary_expr ~ (kw_as ~ type_ref)* }
 test_unary_expr = { unary_op* ~ test_postfix }
 test_method_args = { "(" ~ (test_expr ~ ("," ~ test_expr)* ~ ","?)? ~ ")" }
 test_method_call = { "." ~ ident ~ test_method_args }
