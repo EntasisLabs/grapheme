@@ -47,6 +47,7 @@ use std::process::{self, Command};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod dev;
+mod lint;
 mod mount;
 mod pkg;
 mod verify_test;
@@ -466,6 +467,7 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
         && args[1] != "dev"
         && args[1] != "verify"
         && args[1] != "test"
+        && args[1] != "lint"
         && (args[1].ends_with(".gr") || Path::new(&args[1]).is_file())
     {
         return emit_parse(&args[1], DiscoveryOutputMode::Yaml);
@@ -475,6 +477,7 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
         "parse" => emit_parse_cmd(&args[2..]),
         "compile" => emit_compile_cmd(&args[2..]),
         "build" => emit_build_cmd(&args[2..]),
+        "lint" => lint::lint_command(&args[2..]),
         "plugins" => emit_plugins(&args),
         "examples" => emit_examples_cmd(&args[2..]),
         "run" => {
@@ -3834,6 +3837,9 @@ fn print_usage() {
     );
     eprintln!(
         "  grapheme test [<file.gr|dir> ...] [--filter <pattern>] [--tests-only|--proofs-only] [--catalog file.json] [--json]"
+    );
+    eprintln!(
+        "  grapheme lint [<file.gr|dir> ...] [--format text|json] [--deny warnings] [--rule <id>]"
     );
     eprintln!("  grapheme modules [--yaml|--json]");
     eprintln!(
