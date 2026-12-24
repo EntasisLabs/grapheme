@@ -1,0 +1,2324 @@
+// Self-Hosted Grapheme Linter (RFC-0017)
+//
+// AST-based structural linter written in Grapheme itself.
+// Covers three rule families (10 rules):
+//   - control-flow:    prefer-match-if-chain, prefer-coalesce-optional, collapsible-if
+//   - loops:           manual-index-loop, manual-list-rebuild-loop, repeated-loop-skeleton
+//   - state-lifecycle: parallel-state-collections, stringly-typed-state,
+//                      flat-phase-state-reset, unbalanced-lifecycle-pair
+
+import { Span } from "./span.gr"
+import {
+    TypeExpr, FieldDef, NamedArg, FieldInit, MapEntry, Expr,
+    MatchPattern, MatchArm, ForBinding, ForIterable, IfCond, Stmt,
+    ReceiverMode, FnDef, StructDef, EnumDef, OnBlockDef, SignDef,
+    TopDecl, Program, ParseError, ParseOutput
+} from "./ast.gr"
+import { Parse } from "./parser.gr"
+
+// ── Public Data Types ─────────────────────────────────────────
+
+enum LintSeverity {
+    Warning,
+    Error
+}
+
+enum LintCategory {
+    ControlFlow,
+    Loops,
+    StateLifecycle
+}
+
+enum LintRule {
+    PreferMatchIfChain,
+    PreferCoalesceOptional,
+    CollapsibleIf,
+    ManualIndexLoop,
+    ManualListRebuildLoop,
+    RepeatedLoopSkeleton,
+    ParallelStateCollections,
+    StringlyTypedState,
+    FlatPhaseStateReset,
+    UnbalancedLifecyclePair
+}
+
+struct LintFinding {
+    file: String
+    rule: String
+    category: String
+    severity: String
+    message: String
+    suggestion: String
+    span: Span
+}
+
+struct LintFileInput {
+    file: String
+    source: String
+}
+
+struct LintOutput {
+    file: String
+    findings: [LintFinding]
+    parse_errors: [ParseError]
+}
+
+struct LintReport {
+    files_checked: Int
+    total_findings: Int
+    parse_error_count: Int
+    findings: [LintFinding]
+    parse_errors: [ParseError]
+}
+
+// ── Rule Metadata ─────────────────────────────────────────────
+
+query RuleId(rule: LintRule) -> String {
+    match rule {
+        LintRule::PreferMatchIfChain => { return "prefer-match-if-chain" },
+        LintRule::PreferCoalesceOptional => { return "prefer-coalesce-optional" },
+        LintRule::CollapsibleIf => { return "collapsible-if" },
+        LintRule::ManualIndexLoop => { return "manual-index-loop" },
+        LintRule::ManualListRebuildLoop => { return "manual-list-rebuild-loop" },
+        LintRule::RepeatedLoopSkeleton => { return "repeated-loop-skeleton" },
+        LintRule::ParallelStateCollections => { return "parallel-state-collections" },
+        LintRule::StringlyTypedState => { return "stringly-typed-state" },
+        LintRule::FlatPhaseStateReset => { return "flat-phase-state-reset" },
+        LintRule::UnbalancedLifecyclePair => { return "unbalanced-lifecycle-pair" }
+    }
+}
+
+query RuleCategory(rule: LintRule) -> LintCategory {
+    match rule {
+        LintRule::PreferMatchIfChain
+        | LintRule::PreferCoalesceOptional
+        | LintRule::CollapsibleIf => {
+            return LintCategory::ControlFlow
+        },
+        LintRule::ManualIndexLoop
+        | LintRule::ManualListRebuildLoop
+        | LintRule::RepeatedLoopSkeleton => {
+            return LintCategory::Loops
+        },
+        LintRule::ParallelStateCollections
+        | LintRule::StringlyTypedState
+        | LintRule::FlatPhaseStateReset
+        | LintRule::UnbalancedLifecyclePair => {
+            return LintCategory::StateLifecycle
+        }
+    }
+}
+
+query CategoryName(cat: LintCategory) -> String {
+    match cat {
+        LintCategory::ControlFlow => { return "control-flow" },
+        LintCategory::Loops => { return "loops" },
+        LintCategory::StateLifecycle => { return "state-lifecycle" }
+    }
+}
+
+query SeverityName(sev: LintSeverity) -> String {
+    match sev {
+        LintSeverity::Warning => { return "warning" },
+        LintSeverity::Error => { return "error" }
+    }
+}
+
+// ── Byte-Safe String & Suppression Comment Parsing ────────────
+
+enum CommentScanState {
+    Code,
+    InString,
+    InStringEscape,
+    InChar,
+    InCharEscape,
+    SawSlash
+}
+
+query JoinSep(items: [String], sep: String) -> String {
+    let mut out = ""
+    for item, i in items {
+        if i > 0 {
+            out = out + sep
+        }
+        out = out + item
+    }
+    return out
+}
+
+query IsWsChar(ch: Char) -> Bool {
+    match ch {
+        ' ' | '\t' | '\r' | '\n' => { return true },
+        _ => { return false }
+    }
+}
+
+query TrimSpaces(s: String) -> String {
+    let n = s.len_bytes()
+    let mut start = 0
+    @max(n + 1)
+    while start < n {
+        let ch_opt = s.char_at_byte(start)
+        if ch_opt is None {
+            break
+        }
+        if !IsWsChar(ch: ch_opt) {
+            break
+        }
+        start = s.next_char_offset(start) ?? n
+    }
+    let mut end = n
+    let mut pos = start
+    @max(n + 1)
+    while pos < n {
+        let ch_opt = s.char_at_byte(pos)
+        if ch_opt is None {
+            break
+        }
+        let next = s.next_char_offset(pos) ?? n
+        if !IsWsChar(ch: ch_opt) {
+            end = next
+        }
+        pos = next
+    }
+    if start >= end {
+        return ""
+    }
+    return s.slice_bytes(start, end) ?? ""
+}
+
+query HasPrefix(s: String, prefix: String) -> Bool {
+    let plen = prefix.len_bytes()
+    if s.len_bytes() < plen {
+        return false
+    }
+    let head = s.slice_bytes(0, plen) ?? ""
+    return head == prefix
+}
+
+query StripPrefix(s: String, prefix: String) -> String? {
+    let plen = prefix.len_bytes()
+    let slen = s.len_bytes()
+    if slen < plen {
+        return None
+    }
+    let head = s.slice_bytes(0, plen) ?? ""
+    if head == prefix {
+        return s.slice_bytes(plen, slen)
+    }
+    return None
+}
+
+query SplitRuleList(raw: String) -> [String] {
+    let n = raw.len_bytes()
+    let mut out: [String] = []
+    let mut pos = 0
+    let mut tok_start = 0
+    @max(n + 1)
+    while pos < n {
+        let ch_opt = raw.char_at_byte(pos)
+        if ch_opt is None {
+            break
+        }
+        let next = raw.next_char_offset(pos) ?? n
+        match ch_opt {
+            ',' | ' ' | '\t' | '\r' | '\n' | ';' => {
+                if pos > tok_start {
+                    let seg = raw.slice_bytes(tok_start, pos) ?? ""
+                    let piece = TrimSpaces(s: seg)
+                    if piece != "" {
+                        out = out.push(piece)
+                    }
+                }
+                tok_start = next
+            },
+            _ => {}
+        }
+        pos = next
+    }
+    if n > tok_start {
+        let seg = raw.slice_bytes(tok_start, n) ?? ""
+        let tail = TrimSpaces(s: seg)
+        if tail != "" {
+            out = out.push(tail)
+        }
+    }
+    return out
+}
+
+query FindLineComment(line: String) -> String? {
+    let n = line.len_bytes()
+    let mut pos = 0
+    let mut state = CommentScanState::Code
+    @max(n + 1)
+    while pos < n {
+        let ch_opt = line.char_at_byte(pos)
+        if ch_opt is None {
+            break
+        }
+        let next = line.next_char_offset(pos) ?? n
+        match state {
+            CommentScanState::Code => {
+                match ch_opt {
+                    '"' => { state = CommentScanState::InString },
+                    '\'' => { state = CommentScanState::InChar },
+                    '/' => { state = CommentScanState::SawSlash },
+                    _ => {}
+                }
+            },
+            CommentScanState::SawSlash => {
+                match ch_opt {
+                    '/' => {
+                        let rest = line.slice_bytes(next, n) ?? ""
+                        return TrimSpaces(s: rest)
+                    },
+                    '"' => { state = CommentScanState::InString },
+                    '\'' => { state = CommentScanState::InChar },
+                    _ => { state = CommentScanState::Code }
+                }
+            },
+            CommentScanState::InString => {
+                match ch_opt {
+                    '\\' => { state = CommentScanState::InStringEscape },
+                    '"' => { state = CommentScanState::Code },
+                    _ => {}
+                }
+            },
+            CommentScanState::InStringEscape => {
+                state = CommentScanState::InString
+            },
+            CommentScanState::InChar => {
+                match ch_opt {
+                    '\\' => { state = CommentScanState::InCharEscape },
+                    '\'' => { state = CommentScanState::Code },
+                    _ => {}
+                }
+            },
+            CommentScanState::InCharEscape => {
+                state = CommentScanState::InChar
+            }
+        }
+        pos = next
+    }
+    return None
+}
+
+struct LintSuppressions {
+    file_allows: Set<String>
+    line_allows: Map<Int, Set<String>>
+}
+
+on LintSuppressions {
+    query Parse(source: String) -> LintSuppressions {
+        let mut file_allows: Set<String> = Set []
+        let mut line_allows: Map<Int, Set<String>> = Map {}
+        let n = source.len_bytes()
+        let mut pos = 0
+        let mut line_start = 0
+        let mut line_num = 1
+
+        @max(n + 2)
+        while pos <= n {
+            let mut is_eol = pos == n
+            let mut next = pos + 1
+            if pos < n {
+                let ch_opt = source.char_at_byte(pos)
+                if ch_opt is None {
+                    is_eol = true
+                } else {
+                    next = source.next_char_offset(pos) ?? n
+                    if ch_opt == '\n' {
+                        is_eol = true
+                    }
+                }
+            }
+            if is_eol {
+                let line_str = source.slice_bytes(line_start, pos) ?? ""
+                let comment_opt = FindLineComment(line: line_str)
+                if comment_opt is None {
+                    // no comment
+                } else {
+                    let file_rest = StripPrefix(s: comment_opt, prefix: "lint-allow-file:")
+                    if file_rest is None {
+                        let line_rest = StripPrefix(s: comment_opt, prefix: "lint-allow:")
+                        if line_rest is None {
+                            // regular comment
+                        } else {
+                            let rules = SplitRuleList(raw: line_rest)
+                            let empty_set: Set<String> = Set []
+                            let mut cur: Set<String> = line_allows.get(line_num) ?? empty_set
+                            let mut nxt: Set<String> = line_allows.get(line_num + 1) ?? empty_set
+                            for r in rules {
+                                cur = cur.insert(r)
+                                nxt = nxt.insert(r)
+                            }
+                            line_allows = line_allows.set(line_num, cur)
+                            line_allows = line_allows.set(line_num + 1, nxt)
+                        }
+                    } else {
+                        for r in SplitRuleList(raw: file_rest) {
+                            file_allows = file_allows.insert(r)
+                        }
+                    }
+                }
+                line_num += 1
+                line_start = next
+                if pos == n {
+                    break
+                }
+            }
+            pos = next
+        }
+        return LintSuppressions {
+            file_allows: file_allows,
+            line_allows: line_allows
+        }
+    }
+
+    query IsAllowed(rule_id: String, line: Int) on ref Self -> Bool {
+        if self.file_allows.has("all") || self.file_allows.has(rule_id) {
+            return true
+        }
+        let set_opt = self.line_allows.get(line)
+        if set_opt is None {
+            return false
+        }
+        return set_opt.has("all") || set_opt.has(rule_id)
+    }
+}
+
+// ── AST Canonicalization & Classification Helpers ─────────────
+
+query ExprSubjectKey(expr: Expr) -> String? {
+    match expr {
+        Expr::Ident(name) => { return name },
+        Expr::Field { base, field } => {
+            let b_opt = ExprSubjectKey(expr: base)
+            if b_opt is None {
+                return None
+            }
+            return b_opt + "." + field
+        },
+        Expr::TupleIndex { base, index } => {
+            let b_opt = ExprSubjectKey(expr: base)
+            if b_opt is None {
+                return None
+            }
+            return b_opt + "." + index
+        },
+        Expr::Move(inner) => { return ExprSubjectKey(expr: inner) },
+        Expr::Ref(inner) => { return ExprSubjectKey(expr: inner) },
+        _ => { return None }
+    }
+}
+
+query IsMatchableConstExpr(expr: Expr) -> Bool {
+    match expr {
+        Expr::IntLit(_)
+        | Expr::FloatLit(_)
+        | Expr::StringLit(_)
+        | Expr::CharLit(_)
+        | Expr::BoolLit(_)
+        | Expr::NoneLit
+        | Expr::VariantUnit { enum_name: _, variant: _ } => {
+            return true
+        },
+        Expr::Unary { op, expr: inner } => {
+            match op {
+                "-" => { return IsMatchableConstExpr(expr: inner) },
+                _ => { return false }
+            }
+        },
+        _ => { return false }
+    }
+}
+
+query ExtractEqSubjectFromExpr(expr: Expr) -> String? {
+    match expr {
+        Expr::Binary { op, left, right } => {
+            match op {
+                "==" => {
+                    if IsMatchableConstExpr(expr: right) {
+                        return ExprSubjectKey(expr: left)
+                    }
+                    if IsMatchableConstExpr(expr: left) {
+                        return ExprSubjectKey(expr: right)
+                    }
+                    return None
+                },
+                "||" => {
+                    let l_opt = ExtractEqSubjectFromExpr(expr: left)
+                    if l_opt is None {
+                        return None
+                    }
+                    let r_opt = ExtractEqSubjectFromExpr(expr: right)
+                    if r_opt is None {
+                        return None
+                    }
+                    if l_opt == r_opt {
+                        return l_opt
+                    }
+                    return None
+                },
+                _ => { return None }
+            }
+        },
+        _ => { return None }
+    }
+}
+
+query ExtractEqSubject(cond: IfCond) -> String? {
+    match cond {
+        IfCond::BoolCond(e) => { return ExtractEqSubjectFromExpr(expr: e) },
+        _ => { return None }
+    }
+}
+
+query IsEmptyOrZeroExpr(expr: Expr) -> Bool {
+    match expr {
+        Expr::IntLit(raw) => { return raw == "0" },
+        Expr::BoolLit(b) => { return !b },
+        Expr::StringLit(raw) => { return raw == "\"\"" || raw == "" },
+        Expr::NoneLit => { return true },
+        Expr::ListLit(items) => { return items.is_empty() },
+        Expr::MapLit(entries) => { return entries.is_empty() },
+        Expr::SetLit(items) => { return items.is_empty() },
+        _ => { return false }
+    }
+}
+
+query TypeExprKey(ty: TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named(n) => { return n },
+        TypeExpr::Generic { name, args } => {
+            let mut parts: [String] = []
+            for a in args {
+                parts = parts.push(TypeExprKey(ty: a))
+            }
+            return name + "<" + JoinSep(items: parts, sep: ",") + ">"
+        },
+        TypeExpr::List(inner) => { return "[" + TypeExprKey(ty: inner) + "]" },
+        TypeExpr::Map { key, val } => {
+            return "Map<" + TypeExprKey(ty: key) + "," + TypeExprKey(ty: val) + ">"
+        },
+        TypeExpr::Set(inner) => { return "Set<" + TypeExprKey(ty: inner) + ">" },
+        TypeExpr::Tuple(elems) => {
+            let mut parts: [String] = []
+            for e in elems {
+                parts = parts.push(TypeExprKey(ty: e))
+            }
+            return "(" + JoinSep(items: parts, sep: ",") + ")"
+        },
+        TypeExpr::Optional(inner) => { return TypeExprKey(ty: inner) + "?" },
+        TypeExpr::Ref(inner) => { return "ref " + TypeExprKey(ty: inner) }
+    }
+}
+
+query ExprsStructurallySame(a: Expr, b: Expr) -> Bool {
+    let ka = ExprSubjectKey(expr: a)
+    if ka is None {
+        return false
+    }
+    let kb = ExprSubjectKey(expr: b)
+    if kb is None {
+        return false
+    }
+    return ka == kb
+}
+
+query IsStateHintName(name: String) -> Bool {
+    match name {
+        "mode" | "main_mode" | "state" | "status" | "phase" | "stage" | "kind" => {
+            return true
+        },
+        _ => { return false }
+    }
+}
+
+// ── Normalized Loop Skeleton Fingerprinting ───────────────────
+
+query ExprSkeleton(expr: Expr) -> String {
+    match expr {
+        Expr::IntLit(_) => { return "#i" },
+        Expr::FloatLit(_) => { return "#f" },
+        Expr::StringLit(_) => { return "#s" },
+        Expr::CharLit(_) => { return "#c" },
+        Expr::BoolLit(_) => { return "#b" },
+        Expr::NoneLit => { return "None" },
+        Expr::Ident(_) => { return "_" },
+        Expr::DollarVar(_) => { return "$" },
+        Expr::Unary { op, expr: inner } => {
+            return "(" + op + ExprSkeleton(expr: inner) + ")"
+        },
+        Expr::Binary { op, left, right } => {
+            return "(" + ExprSkeleton(expr: left) + op + ExprSkeleton(expr: right) + ")"
+        },
+        Expr::Cast { expr: inner, ty } => {
+            return "(" + ExprSkeleton(expr: inner) + " as " + TypeExprKey(ty: ty) + ")"
+        },
+        Expr::Move(inner) => { return "move(" + ExprSkeleton(expr: inner) + ")" },
+        Expr::Ref(inner) => { return "ref(" + ExprSkeleton(expr: inner) + ")" },
+        Expr::MutArg(inner) => { return "mut(" + ExprSkeleton(expr: inner) + ")" },
+        Expr::Field { base, field } => {
+            return ExprSkeleton(expr: base) + "." + field
+        },
+        Expr::TupleIndex { base, index } => {
+            return ExprSkeleton(expr: base) + "." + index
+        },
+        Expr::Question(inner) => { return ExprSkeleton(expr: inner) + "?" },
+        Expr::Call { callee, type_args: _, args } => {
+            return callee + "(" + args.len().to_string() + ")"
+        },
+        Expr::MethodCall { receiver, method, args } => {
+            return ExprSkeleton(expr: receiver) + "." + method + "(" + args.len().to_string() + ")"
+        },
+        Expr::StructLit { name, type_args: _, fields } => {
+            return name + "{" + fields.len().to_string() + "}"
+        },
+        Expr::VariantUnit { enum_name, variant } => {
+            return enum_name + "::" + variant
+        },
+        Expr::VariantTuple { enum_name, type_args: _, variant, args } => {
+            return enum_name + "::" + variant + "(" + args.len().to_string() + ")"
+        },
+        Expr::VariantRecord { enum_name, type_args: _, variant, fields } => {
+            return enum_name + "::" + variant + "{" + fields.len().to_string() + "}"
+        },
+        Expr::ListLit(items) => { return "[" + items.len().to_string() + "]" },
+        Expr::TupleLit(items) => { return "T(" + items.len().to_string() + ")" },
+        Expr::MapLit(entries) => { return "M{" + entries.len().to_string() + "}" },
+        Expr::SetLit(items) => { return "S[" + items.len().to_string() + "]" },
+        Expr::MatchExpr { scrutinee, arms } => {
+            return "match(" + ExprSkeleton(expr: scrutinee) + "," + arms.len().to_string() + ")"
+        },
+        Expr::IfExpr { cond, then_expr, else_expr } => {
+            return "if(" + ExprSkeleton(expr: cond) + "?" + ExprSkeleton(expr: then_expr) + ":" + ExprSkeleton(expr: else_expr) + ")"
+        },
+        Expr::ErrorExpr => { return "<err>" }
+    }
+}
+
+query IfCondSkeleton(cond: IfCond) -> String {
+    match cond {
+        IfCond::BoolCond(e) => { return ExprSkeleton(expr: e) },
+        IfCond::IsNone(e) => { return ExprSkeleton(expr: e) + " is None" },
+        IfCond::IsType { expr, ty_name, binding: _ } => {
+            return ExprSkeleton(expr: expr) + " is " + ty_name
+        }
+    }
+}
+
+query StmtsSkeleton(stmts: [Stmt]) -> String {
+    let mut parts: [String] = []
+    for st in stmts {
+        parts = parts.push(StmtSkeleton(stmt: st))
+    }
+    return JoinSep(items: parts, sep: ";")
+}
+
+query MatchPatternSkeleton(pat: MatchPattern) -> String {
+    match pat {
+        MatchPattern::Wildcard => { return "_" },
+        MatchPattern::NonePat => { return "None" },
+        MatchPattern::LitChar(_) => { return "#c" },
+        MatchPattern::LitString(_) => { return "#s" },
+        MatchPattern::LitInt(_) => { return "#i" },
+        MatchPattern::LitBool(_) => { return "#b" },
+        MatchPattern::VariantUnit { enum_name, variant } => {
+            return enum_name + "::" + variant
+        },
+        MatchPattern::VariantTuple { enum_name, variant, bindings } => {
+            return enum_name + "::" + variant + "(" + bindings.len().to_string() + ")"
+        },
+        MatchPattern::VariantRecord { enum_name, variant, fields } => {
+            return enum_name + "::" + variant + "{" + fields.len().to_string() + "}"
+        },
+        MatchPattern::TypeBind { ty_name, binding: _ } => {
+            return "is:" + ty_name
+        },
+        MatchPattern::Or(pats) => {
+            let mut parts: [String] = []
+            for p in pats {
+                parts = parts.push(MatchPatternSkeleton(pat: p))
+            }
+            return JoinSep(items: parts, sep: "|")
+        }
+    }
+}
+
+query MatchArmsSkeleton(arms: [MatchArm]) -> String {
+    let mut parts: [String] = []
+    for arm in arms {
+        let p_skel = MatchPatternSkeleton(pat: arm.pattern)
+        let mut b_skel = StmtsSkeleton(stmts: arm.block)
+        if !arm.is_block {
+            let ae = arm.expr
+            if ae is None {
+                // empty
+            } else {
+                b_skel = ExprSkeleton(expr: ae)
+            }
+        }
+        parts = parts.push(p_skel + "=>" + b_skel)
+    }
+    return JoinSep(items: parts, sep: ",")
+}
+
+query StmtSkeleton(stmt: Stmt) -> String {
+    match stmt {
+        Stmt::Let { name: _, is_mut, ty: _, value, span: _ } => {
+            let prefix = if is_mut then "letm=" else "let="
+            return prefix + ExprSkeleton(expr: value)
+        },
+        Stmt::LetTuple { names, ty: _, value, span: _ } => {
+            return "lett(" + names.len().to_string() + ")=" + ExprSkeleton(expr: value)
+        },
+        Stmt::Assign { target: _, fields, op, value, span: _ } => {
+            let mut fpath = "_"
+            for f in fields {
+                fpath = fpath + "." + f
+            }
+            return fpath + op + ExprSkeleton(expr: value)
+        },
+        Stmt::While { cond, max: _, body, span: _ } => {
+            return "while(" + ExprSkeleton(expr: cond) + "){" + StmtsSkeleton(stmts: body) + "}"
+        },
+        Stmt::Loop { max: _, body, span: _ } => {
+            return "loop{" + StmtsSkeleton(stmts: body) + "}"
+        },
+        Stmt::For { binding: _, iterable, body, span: _ } => {
+            let mut ik = ""
+            match iterable {
+                ForIterable::Collection(e) => {
+                    ik = ExprSkeleton(expr: e)
+                },
+                ForIterable::Range { start, end, inclusive } => {
+                    let dot = if inclusive then "..=" else ".."
+                    ik = ExprSkeleton(expr: start) + dot + ExprSkeleton(expr: end)
+                }
+            }
+            return "for(" + ik + "){" + StmtsSkeleton(stmts: body) + "}"
+        },
+        Stmt::Break(_) => { return "break" },
+        Stmt::Continue(_) => { return "continue" },
+        Stmt::If { cond, then_body, else_body, has_else, span: _ } => {
+            let base = "if(" + IfCondSkeleton(cond: cond) + "){" + StmtsSkeleton(stmts: then_body) + "}"
+            if has_else {
+                return base + "else{" + StmtsSkeleton(stmts: else_body) + "}"
+            }
+            return base
+        },
+        Stmt::Match { scrutinee, arms, span: _ } => {
+            return "match(" + ExprSkeleton(expr: scrutinee) + "){" + MatchArmsSkeleton(arms: arms) + "}"
+        },
+        Stmt::Return { value, span: _ } => {
+            if value is None {
+                return "ret"
+            }
+            return "ret:" + ExprSkeleton(expr: value)
+        },
+        Stmt::Fail { name, fields, span: _ } => {
+            return "fail:" + name + "{" + fields.len().to_string() + "}"
+        },
+        Stmt::Assert { cond, message: _, span: _ } => {
+            return "assert(" + ExprSkeleton(expr: cond) + ")"
+        },
+        Stmt::ExprStmt { expr, span: _ } => {
+            return ExprSkeleton(expr: expr)
+        }
+    }
+}
+
+query StmtsWeight(stmts: [Stmt]) -> Int {
+    let mut w = 0
+    for st in stmts {
+        w += StmtWeight(stmt: st)
+    }
+    return w
+}
+
+query StmtWeight(stmt: Stmt) -> Int {
+    match stmt {
+        Stmt::While { cond: _, max: _, body, span: _ } => {
+            return 2 + StmtsWeight(stmts: body)
+        },
+        Stmt::Loop { max: _, body, span: _ } => {
+            return 2 + StmtsWeight(stmts: body)
+        },
+        Stmt::For { binding: _, iterable: _, body, span: _ } => {
+            return 2 + StmtsWeight(stmts: body)
+        },
+        Stmt::If { cond: _, then_body, else_body, has_else, span: _ } => {
+            let mut w = 2 + StmtsWeight(stmts: then_body)
+            if has_else {
+                w += StmtsWeight(stmts: else_body)
+            }
+            return w
+        },
+        Stmt::Match { scrutinee: _, arms, span: _ } => {
+            let mut w = 2
+            for arm in arms {
+                w += 1 + StmtsWeight(stmts: arm.block)
+            }
+            return w
+        },
+        _ => { return 1 }
+    }
+}
+
+// ── Manual Loop Pattern Helpers ───────────────────────────────
+
+query IsIdentPlusOne(left: Expr, right: Expr, var_name: String) -> Bool {
+    match left {
+        Expr::Ident(ln) => {
+            if ln != var_name {
+                return false
+            }
+            match right {
+                Expr::IntLit(rv) => { return rv == "1" },
+                _ => { return false }
+            }
+        },
+        _ => { return false }
+    }
+}
+
+query BodyIncrementsVarByOne(stmts: [Stmt], var_name: String) -> Bool {
+    for st in stmts {
+        match st {
+            Stmt::Assign { target, fields, op, value, span: _ } => {
+                if target == var_name && fields.is_empty() {
+                    match op {
+                        "+=" => {
+                            match value {
+                                Expr::IntLit(raw) => {
+                                    if raw == "1" {
+                                        return true
+                                    }
+                                },
+                                _ => {}
+                            }
+                        },
+                        "=" => {
+                            match value {
+                                Expr::Binary { op: bop, left, right } => {
+                                    match bop {
+                                        "+" => {
+                                            if IsIdentPlusOne(left: left, right: right, var_name: var_name) {
+                                                return true
+                                            }
+                                        },
+                                        _ => {}
+                                    }
+                                },
+                                _ => {}
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    return false
+}
+
+query ExprUsesIndexGet(expr: Expr, idx_var: String) -> Bool {
+    match expr {
+        Expr::MethodCall { receiver: _, method, args } => {
+            match method {
+                "get" => {
+                    if args.len() == 1 {
+                        let a0 = args.get(0)
+                        if a0 is None {
+                            // unreachable
+                        } else {
+                            match a0.value {
+                                Expr::Ident(n) => {
+                                    if n == idx_var {
+                                        return true
+                                    }
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+            for a in args {
+                if ExprUsesIndexGet(expr: a.value, idx_var: idx_var) {
+                    return true
+                }
+            }
+            return false
+        },
+        Expr::Binary { op: _, left, right } => {
+            return ExprUsesIndexGet(expr: left, idx_var: idx_var)
+                || ExprUsesIndexGet(expr: right, idx_var: idx_var)
+        },
+        Expr::Unary { op: _, expr: inner } => { return ExprUsesIndexGet(expr: inner, idx_var: idx_var) },
+        Expr::Move(inner) => { return ExprUsesIndexGet(expr: inner, idx_var: idx_var) },
+        Expr::Ref(inner) => { return ExprUsesIndexGet(expr: inner, idx_var: idx_var) },
+        Expr::MutArg(inner) => { return ExprUsesIndexGet(expr: inner, idx_var: idx_var) },
+        Expr::Question(inner) => { return ExprUsesIndexGet(expr: inner, idx_var: idx_var) },
+        Expr::Cast { expr: inner, ty: _ } => { return ExprUsesIndexGet(expr: inner, idx_var: idx_var) },
+        Expr::Field { base: inner, field: _ } => { return ExprUsesIndexGet(expr: inner, idx_var: idx_var) },
+        Expr::TupleIndex { base: inner, index: _ } => { return ExprUsesIndexGet(expr: inner, idx_var: idx_var) },
+        Expr::Call { callee: _, type_args: _, args } => {
+            for a in args {
+                if ExprUsesIndexGet(expr: a.value, idx_var: idx_var) {
+                    return true
+                }
+            }
+            return false
+        },
+        _ => { return false }
+    }
+}
+
+query StmtsUseIndexGet(stmts: [Stmt], idx_var: String) -> Bool {
+    for st in stmts {
+        match st {
+            Stmt::Let { name: _, is_mut: _, ty: _, value, span: _ } => {
+                if ExprUsesIndexGet(expr: value, idx_var: idx_var) {
+                    return true
+                }
+            },
+            Stmt::LetTuple { names: _, ty: _, value, span: _ } => {
+                if ExprUsesIndexGet(expr: value, idx_var: idx_var) {
+                    return true
+                }
+            },
+            Stmt::Assign { target: _, fields: _, op: _, value, span: _ } => {
+                if ExprUsesIndexGet(expr: value, idx_var: idx_var) {
+                    return true
+                }
+            },
+            Stmt::ExprStmt { expr: value, span: _ } => {
+                if ExprUsesIndexGet(expr: value, idx_var: idx_var) {
+                    return true
+                }
+            },
+            Stmt::If { cond, then_body, else_body, has_else, span: _ } => {
+                let mut cond_hit = false
+                match cond {
+                    IfCond::BoolCond(e) => { cond_hit = ExprUsesIndexGet(expr: e, idx_var: idx_var) },
+                    IfCond::IsNone(e) => { cond_hit = ExprUsesIndexGet(expr: e, idx_var: idx_var) },
+                    IfCond::IsType { expr: e, ty_name: _, binding: _ } => {
+                        cond_hit = ExprUsesIndexGet(expr: e, idx_var: idx_var)
+                    }
+                }
+                if cond_hit || StmtsUseIndexGet(stmts: then_body, idx_var: idx_var) {
+                    return true
+                }
+                if has_else && StmtsUseIndexGet(stmts: else_body, idx_var: idx_var) {
+                    return true
+                }
+            },
+            _ => {}
+        }
+    }
+    return false
+}
+
+query ExtractSimplePushTarget(stmt: Stmt) -> String? {
+    match stmt {
+        Stmt::Assign { target, fields, op, value, span: _ } => {
+            match op {
+                "=" => {
+                    let mut lhs = target
+                    for f in fields {
+                        lhs = lhs + "." + f
+                    }
+                    match value {
+                        Expr::MethodCall { receiver, method, args } => {
+                            match method {
+                                "push" => {
+                                    let rk = ExprSubjectKey(expr: receiver)
+                                    if rk is None {
+                                        return None
+                                    }
+                                    if rk == lhs && args.len() == 1 {
+                                        let a0 = args.get(0)
+                                        if a0 is None {
+                                            return None
+                                        }
+                                        match a0.value {
+                                            Expr::Ident(_) | Expr::Move(_) => {
+                                                return lhs
+                                            },
+                                            _ => {}
+                                        }
+                                    }
+                                },
+                                _ => {}
+                            }
+                        },
+                        _ => {}
+                    }
+                },
+                _ => {}
+            }
+            return None
+        },
+        _ => { return None }
+    }
+}
+
+query ExtractTrivialListRebuildTarget(stmts: [Stmt]) -> String? {
+    if stmts.is_empty() || stmts.len() > 5 {
+        return None
+    }
+    let mut push_target: String? = None
+    for st in stmts {
+        let pushed = ExtractSimplePushTarget(stmt: st)
+        if pushed is None {
+            match st {
+                Stmt::Let { name: _, is_mut, ty: _, value, span: _ } => {
+                    if is_mut {
+                        return None
+                    }
+                    match value {
+                        Expr::MethodCall { receiver: _, method, args } => {
+                            match method {
+                                "get" => {
+                                    if args.len() != 1 {
+                                        return None
+                                    }
+                                },
+                                _ => { return None }
+                            }
+                        },
+                        _ => { return None }
+                    }
+                },
+                Stmt::If { cond, then_body, else_body: _, has_else, span: _ } => {
+                    if has_else || then_body.len() != 1 {
+                        return None
+                    }
+                    match cond {
+                        IfCond::IsNone(_) => {},
+                        _ => { return None }
+                    }
+                    let s0 = then_body.get(0)
+                    if s0 is None {
+                        return None
+                    }
+                    match s0 {
+                        Stmt::Break(_) => {},
+                        _ => { return None }
+                    }
+                },
+                Stmt::Assign { target: _, fields, op, value, span: _ } => {
+                    if !fields.is_empty() {
+                        return None
+                    }
+                    match op {
+                        "+=" => {
+                            match value {
+                                Expr::IntLit(raw) => {
+                                    if raw != "1" {
+                                        return None
+                                    }
+                                },
+                                _ => { return None }
+                            }
+                        },
+                        _ => { return None }
+                    }
+                },
+                _ => { return None }
+            }
+        } else {
+            push_target = pushed
+        }
+    }
+    return push_target
+}
+
+// ── Lifecycle Pair Classifier ─────────────────────────────────
+
+enum LifecycleDir {
+    Open,
+    Close
+}
+
+struct LifecycleCall {
+    dir: LifecycleDir
+    receiver: String
+    pair_key: String
+    method: String
+}
+
+query ClassifyLifecycleMethod(method: String) -> (LifecycleDir, String)? {
+    let pairs: [(String, String, String)] = [
+        ("Push", "Pop", "Push/Pop"),
+        ("Enter", "Exit", "Enter/Exit"),
+        ("Begin", "End", "Begin/End"),
+        ("Open", "Close", "Open/Close"),
+        ("Acquire", "Release", "Acquire/Release"),
+        ("Lock", "Unlock", "Lock/Unlock")
+    ]
+    for p in pairs {
+        let open_rest = StripPrefix(s: method, prefix: p.0)
+        if open_rest is None {
+            // not open
+        } else if open_rest != "" {
+            return (LifecycleDir::Open, p.2 + ":" + open_rest)
+        }
+        let close_rest = StripPrefix(s: method, prefix: p.1)
+        if close_rest is None {
+            // not close
+        } else if close_rest != "" {
+            return (LifecycleDir::Close, p.2 + ":" + close_rest)
+        }
+    }
+    return None
+}
+
+query IsLifecycleMethodName(method: String) -> Bool {
+    let cls = ClassifyLifecycleMethod(method: method)
+    if cls is None {
+        return false
+    }
+    return true
+}
+
+query ExtractStmtLifecycleCall(stmt: Stmt) -> LifecycleCall? {
+    match stmt {
+        Stmt::ExprStmt { expr, span: _ } => {
+            match expr {
+                Expr::MethodCall { receiver, method, args: _ } => {
+                    let rk = ExprSubjectKey(expr: receiver)
+                    if rk is None {
+                        return None
+                    }
+                    let cls = ClassifyLifecycleMethod(method: method)
+                    if cls is None {
+                        return None
+                    }
+                    return LifecycleCall {
+                        dir: cls.0,
+                        receiver: rk,
+                        pair_key: rk + "::" + cls.1,
+                        method: method
+                    }
+                },
+                _ => { return None }
+            }
+        },
+        _ => { return None }
+    }
+}
+
+query FindUnbalancedEarlyExitRange(
+    stmts: [Stmt],
+    start_idx: Int,
+    end_idx: Int,
+    pair_key: String,
+    inside_inner_loop: Bool
+) -> Span? {
+    let mut closed_before_exit = false
+    for idx in start_idx..end_idx {
+        let st_opt = stmts.get(idx)
+        if st_opt is None {
+            break
+        }
+        let lc = ExtractStmtLifecycleCall(stmt: st_opt)
+        if lc is None {
+            // not a lifecycle call
+        } else {
+            match lc.dir {
+                LifecycleDir::Close => {
+                    if lc.pair_key == pair_key {
+                        closed_before_exit = true
+                    }
+                },
+                LifecycleDir::Open => {}
+            }
+        }
+        if closed_before_exit {
+            continue
+        }
+        match st_opt {
+            Stmt::Return { value: _, span } => { return span },
+            Stmt::Fail { name: _, fields: _, span } => { return span },
+            Stmt::Break(span) => {
+                if !inside_inner_loop {
+                    return span
+                }
+            },
+            Stmt::Continue(span) => {
+                if !inside_inner_loop {
+                    return span
+                }
+            },
+            Stmt::If { cond: _, then_body, else_body, has_else, span: _ } => {
+                let t_hit = FindUnbalancedEarlyExit(
+                    stmts: then_body,
+                    pair_key: pair_key,
+                    inside_inner_loop: inside_inner_loop
+                )
+                if t_hit is None {
+                    if has_else {
+                        let e_hit = FindUnbalancedEarlyExit(
+                            stmts: else_body,
+                            pair_key: pair_key,
+                            inside_inner_loop: inside_inner_loop
+                        )
+                        if e_hit is None {
+                            // balanced
+                        } else {
+                            return e_hit
+                        }
+                    }
+                } else {
+                    return t_hit
+                }
+            },
+            Stmt::Match { scrutinee: _, arms, span: _ } => {
+                for arm in arms {
+                    let a_hit = FindUnbalancedEarlyExit(
+                        stmts: arm.block,
+                        pair_key: pair_key,
+                        inside_inner_loop: inside_inner_loop
+                    )
+                    if a_hit is None {
+                        // balanced
+                    } else {
+                        return a_hit
+                    }
+                }
+            },
+            Stmt::While { cond: _, max: _, body, span: _ } => {
+                let l_hit = FindUnbalancedEarlyExit(stmts: body, pair_key: pair_key, inside_inner_loop: true)
+                if l_hit is None {
+                    // balanced
+                } else {
+                    return l_hit
+                }
+            },
+            Stmt::Loop { max: _, body, span: _ } => {
+                let l_hit = FindUnbalancedEarlyExit(stmts: body, pair_key: pair_key, inside_inner_loop: true)
+                if l_hit is None {
+                    // balanced
+                } else {
+                    return l_hit
+                }
+            },
+            Stmt::For { binding: _, iterable: _, body, span: _ } => {
+                let l_hit = FindUnbalancedEarlyExit(stmts: body, pair_key: pair_key, inside_inner_loop: true)
+                if l_hit is None {
+                    // balanced
+                } else {
+                    return l_hit
+                }
+            },
+            _ => {}
+        }
+    }
+    return None
+}
+
+query FindUnbalancedEarlyExit(stmts: [Stmt], pair_key: String, inside_inner_loop: Bool) -> Span? {
+    return FindUnbalancedEarlyExitRange(
+        stmts: stmts,
+        start_idx: 0,
+        end_idx: stmts.len(),
+        pair_key: pair_key,
+        inside_inner_loop: inside_inner_loop
+    )
+}
+
+// ── Stringly-Typed State Collectors ───────────────────────────
+
+struct StringCmpRecord {
+    literals: Set<String>
+    first_span: Span
+}
+
+query RecordStringCmp(
+    acc: Map<String, StringCmpRecord>,
+    subj: String,
+    lit: String,
+    span: Span
+) -> Map<String, StringCmpRecord> {
+    if lit == "\"\"" || lit == "" {
+        return acc
+    }
+    let existing = acc.get(subj)
+    if existing is None {
+        let mut s: Set<String> = Set []
+        s = s.insert(lit)
+        return acc.set(subj, StringCmpRecord { literals: s, first_span: span })
+    }
+    let next_lits = existing.literals.insert(lit)
+    return acc.set(subj, StringCmpRecord {
+        literals: next_lits,
+        first_span: existing.first_span
+    })
+}
+
+query CollectExprStringCmps(
+    expr: Expr,
+    span: Span,
+    acc: Map<String, StringCmpRecord>
+) -> Map<String, StringCmpRecord> {
+    let mut cur = acc
+    match expr {
+        Expr::Binary { op, left, right } => {
+            match op {
+                "==" | "!=" => {
+                    match right {
+                        Expr::StringLit(lit) => {
+                            let sk = ExprSubjectKey(expr: left)
+                            if sk is None {
+                                // non-subject
+                            } else {
+                                cur = RecordStringCmp(acc: cur, subj: sk, lit: lit, span: span)
+                            }
+                        },
+                        _ => {}
+                    }
+                    match left {
+                        Expr::StringLit(lit) => {
+                            let sk = ExprSubjectKey(expr: right)
+                            if sk is None {
+                                // non-subject
+                            } else {
+                                cur = RecordStringCmp(acc: cur, subj: sk, lit: lit, span: span)
+                            }
+                        },
+                        _ => {}
+                    }
+                },
+                _ => {}
+            }
+            cur = CollectExprStringCmps(expr: left, span: span, acc: cur)
+            cur = CollectExprStringCmps(expr: right, span: span, acc: cur)
+        },
+        Expr::Unary { op: _, expr: inner } => { cur = CollectExprStringCmps(expr: inner, span: span, acc: cur) },
+        Expr::Move(inner) => { cur = CollectExprStringCmps(expr: inner, span: span, acc: cur) },
+        Expr::Ref(inner) => { cur = CollectExprStringCmps(expr: inner, span: span, acc: cur) },
+        Expr::MutArg(inner) => { cur = CollectExprStringCmps(expr: inner, span: span, acc: cur) },
+        Expr::Question(inner) => { cur = CollectExprStringCmps(expr: inner, span: span, acc: cur) },
+        Expr::Cast { expr: inner, ty: _ } => { cur = CollectExprStringCmps(expr: inner, span: span, acc: cur) },
+        Expr::Field { base: inner, field: _ } => { cur = CollectExprStringCmps(expr: inner, span: span, acc: cur) },
+        Expr::TupleIndex { base: inner, index: _ } => { cur = CollectExprStringCmps(expr: inner, span: span, acc: cur) },
+        Expr::Call { callee: _, type_args: _, args } => {
+            for a in args {
+                cur = CollectExprStringCmps(expr: a.value, span: span, acc: cur)
+            }
+        },
+        Expr::MethodCall { receiver, method: _, args } => {
+            cur = CollectExprStringCmps(expr: receiver, span: span, acc: cur)
+            for a in args {
+                cur = CollectExprStringCmps(expr: a.value, span: span, acc: cur)
+            }
+        },
+        Expr::IfExpr { cond, then_expr, else_expr } => {
+            cur = CollectExprStringCmps(expr: cond, span: span, acc: cur)
+            cur = CollectExprStringCmps(expr: then_expr, span: span, acc: cur)
+            cur = CollectExprStringCmps(expr: else_expr, span: span, acc: cur)
+        },
+        _ => {}
+    }
+    return cur
+}
+
+query CollectStmtsStringCmps(
+    stmts: [Stmt],
+    acc: Map<String, StringCmpRecord>
+) -> Map<String, StringCmpRecord> {
+    let mut cur = acc
+    for st in stmts {
+        match st {
+            Stmt::Let { name: _, is_mut: _, ty: _, value, span } => {
+                cur = CollectExprStringCmps(expr: value, span: span, acc: cur)
+            },
+            Stmt::LetTuple { names: _, ty: _, value, span } => {
+                cur = CollectExprStringCmps(expr: value, span: span, acc: cur)
+            },
+            Stmt::Assign { target: _, fields: _, op: _, value, span } => {
+                cur = CollectExprStringCmps(expr: value, span: span, acc: cur)
+            },
+            Stmt::ExprStmt { expr: value, span } => {
+                cur = CollectExprStringCmps(expr: value, span: span, acc: cur)
+            },
+            Stmt::Assert { cond: value, message: _, span } => {
+                cur = CollectExprStringCmps(expr: value, span: span, acc: cur)
+            },
+            Stmt::Return { value, span } => {
+                if value is None {
+                    // void return
+                } else {
+                    cur = CollectExprStringCmps(expr: value, span: span, acc: cur)
+                }
+            },
+            Stmt::If { cond, then_body, else_body, has_else, span } => {
+                match cond {
+                    IfCond::BoolCond(e) => { cur = CollectExprStringCmps(expr: e, span: span, acc: cur) },
+                    IfCond::IsNone(e) => { cur = CollectExprStringCmps(expr: e, span: span, acc: cur) },
+                    IfCond::IsType { expr: e, ty_name: _, binding: _ } => {
+                        cur = CollectExprStringCmps(expr: e, span: span, acc: cur)
+                    }
+                }
+                cur = CollectStmtsStringCmps(stmts: then_body, acc: cur)
+                if has_else {
+                    cur = CollectStmtsStringCmps(stmts: else_body, acc: cur)
+                }
+            },
+            Stmt::While { cond, max: _, body, span } => {
+                cur = CollectExprStringCmps(expr: cond, span: span, acc: cur)
+                cur = CollectStmtsStringCmps(stmts: body, acc: cur)
+            },
+            Stmt::Loop { max: _, body, span: _ } => {
+                cur = CollectStmtsStringCmps(stmts: body, acc: cur)
+            },
+            Stmt::For { binding: _, iterable: _, body, span: _ } => {
+                cur = CollectStmtsStringCmps(stmts: body, acc: cur)
+            },
+            Stmt::Match { scrutinee, arms, span } => {
+                cur = CollectExprStringCmps(expr: scrutinee, span: span, acc: cur)
+                for arm in arms {
+                    cur = CollectStmtsStringCmps(stmts: arm.block, acc: cur)
+                }
+            },
+            _ => {}
+        }
+    }
+    return cur
+}
+
+// ── Struct Field Analysis Helpers ─────────────────────────────
+
+query CollectMethodZeroResets(stmts: [Stmt]) -> Set<String> {
+    let mut resets: Set<String> = Set []
+    for st in stmts {
+        match st {
+            Stmt::Assign { target, fields, op, value, span: _ } => {
+                if target == "self" && fields.len() == 1 {
+                    match op {
+                        "=" => {
+                            if IsEmptyOrZeroExpr(expr: value) {
+                                let f0 = fields.get(0)
+                                if f0 is None {
+                                    // unreachable
+                                } else {
+                                    resets = resets.insert(f0)
+                                }
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    return resets
+}
+
+query CollectMethodListPushes(stmts: [Stmt], list_fields: Set<String>) -> Set<String> {
+    let mut pushed: Set<String> = Set []
+    for st in stmts {
+        match st {
+            Stmt::Assign { target, fields, op, value, span: _ } => {
+                if target == "self" && fields.len() == 1 {
+                    let f0 = fields.get(0)
+                    if f0 is None {
+                        // unreachable
+                    } else if list_fields.has(f0) {
+                        match op {
+                            "=" => {
+                                match value {
+                                    Expr::MethodCall { receiver: _, method, args: _ } => {
+                                        match method {
+                                            "push" => { pushed = pushed.insert(f0) },
+                                            _ => {}
+                                        }
+                                    },
+                                    _ => {}
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+    return pushed
+}
+
+// ── Optional Coalescing Pattern Helpers ───────────────────────
+
+query IsReturnOfSameExpr(stmt: Stmt, target: Expr) -> Bool {
+    match stmt {
+        Stmt::Return { value, span: _ } => {
+            if value is None {
+                return false
+            }
+            return ExprsStructurallySame(a: target, b: value)
+        },
+        _ => { return false }
+    }
+}
+
+query IsReturnWithValue(stmt: Stmt) -> Bool {
+    match stmt {
+        Stmt::Return { value, span: _ } => {
+            if value is None {
+                return false
+            }
+            return true
+        },
+        _ => { return false }
+    }
+}
+
+query ExtractAssignTargetName(stmt: Stmt) -> String? {
+    match stmt {
+        Stmt::Assign { target, fields, op, value: _, span: _ } => {
+            match op {
+                "=" => {
+                    let mut lhs = target
+                    for f in fields {
+                        lhs = lhs + "." + f
+                    }
+                    return lhs
+                },
+                _ => { return None }
+            }
+        },
+        _ => { return None }
+    }
+}
+
+query IsAssignOfSameExpr(stmt: Stmt, lhs_expected: String, expr_expected: Expr) -> Bool {
+    match stmt {
+        Stmt::Assign { target, fields, op, value, span: _ } => {
+            match op {
+                "=" => {
+                    let mut lhs = target
+                    for f in fields {
+                        lhs = lhs + "." + f
+                    }
+                    return lhs == lhs_expected && ExprsStructurallySame(a: expr_expected, b: value)
+                },
+                _ => { return false }
+            }
+        },
+        _ => { return false }
+    }
+}
+
+// ── Linter Engine ─────────────────────────────────────────────
+
+struct LoopSite {
+    skeleton: String
+    weight: Int
+    span: Span
+}
+
+struct FileLinter {
+    file: String
+    suppressions: LintSuppressions
+    findings: [LintFinding]
+    loop_sites: [LoopSite]
+}
+
+on FileLinter {
+    query New(file: String, source: String) -> FileLinter {
+        return FileLinter {
+            file: file,
+            suppressions: LintSuppressions::Parse(source: source),
+            findings: [],
+            loop_sites: []
+        }
+    }
+
+    query Emit(rule: LintRule, message: String, suggestion: String, span: Span) on mut Self {
+        let rule_id = RuleId(rule: rule)
+        if self.suppressions.IsAllowed(rule_id: rule_id, line: span.line) {
+            return
+        }
+        let cat = CategoryName(cat: RuleCategory(rule: rule))
+        let sev = SeverityName(sev: LintSeverity::Warning)
+        self.findings = self.findings.push(LintFinding {
+            file: self.file,
+            rule: rule_id,
+            category: cat,
+            severity: sev,
+            message: message,
+            suggestion: suggestion,
+            span: span
+        })
+    }
+
+    // ── Program-Level Pass ────────────────────────────────────
+
+    query LintProgram(program: Program) on mut Self {
+        let mut struct_defs: Map<String, StructDef> = Map {}
+        let mut on_methods: Map<String, [FnDef]> = Map {}
+
+        for decl in program.decls {
+            match decl {
+                TopDecl::StructDecl(sd) => {
+                    struct_defs = struct_defs.set(sd.name, sd)
+                    self.CheckStructParallelMaps(sd: sd)
+                },
+                TopDecl::FnDecl(fd) => {
+                    self.LintFnDef(fd: fd)
+                },
+                TopDecl::OnBlockDecl(ob) => {
+                    let empty_fns: [FnDef] = []
+                    let mut list: [FnDef] = on_methods.get(ob.target_name) ?? empty_fns
+                    for m in ob.methods {
+                        self.LintFnDef(fd: m)
+                        list = list.push(m)
+                    }
+                    on_methods = on_methods.set(ob.target_name, list)
+                },
+                TopDecl::SignDecl(sg) => {
+                    let empty_fns: [FnDef] = []
+                    let mut list: [FnDef] = on_methods.get(sg.target_name) ?? empty_fns
+                    for m in sg.methods {
+                        self.LintFnDef(fd: m)
+                        list = list.push(m)
+                    }
+                    on_methods = on_methods.set(sg.target_name, list)
+                },
+                TopDecl::ContractDecl(cd) => {
+                    for m in cd.methods {
+                        if m.has_body {
+                            self.LintFnDef(fd: m)
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        for (sname, sd) in struct_defs {
+            let methods_opt = on_methods.get(sname)
+            if methods_opt is None {
+                // pure data struct without methods
+            } else {
+                self.CheckStructLifecycleAndStacks(sd: sd, methods: methods_opt)
+            }
+        }
+
+        self.FinalizeRepeatedLoops()
+    }
+
+    // ── Rule 7: Parallel State Collections & Rule 9: Flat Phase Reset ─
+
+    query CheckStructParallelMaps(sd: StructDef) on mut Self {
+        let mut by_key: Map<String, [String]> = Map {}
+        for f in sd.fields {
+            match f.ty {
+                TypeExpr::Map { key, val: _ } => {
+                    let kstr = TypeExprKey(ty: key)
+                    let empty_names: [String] = []
+                    let mut names: [String] = by_key.get(kstr) ?? empty_names
+                    names = names.push(f.name)
+                    by_key = by_key.set(kstr, names)
+                },
+                _ => {}
+            }
+        }
+        for (kstr, names) in by_key {
+            if names.len() >= 3 {
+                let joined = JoinSep(items: names, sep: ", ")
+                self.Emit(
+                    rule: LintRule::ParallelStateCollections,
+                    message: "struct '" + sd.name + "' stores " + names.len().to_string()
+                        + " parallel Map<" + kstr + ", _> fields (" + joined + ")",
+                    suggestion: "combine into a single Map<" + kstr + ", EntryStruct> so state stays atomic",
+                    span: sd.span
+                )
+            }
+        }
+    }
+
+    query CheckStructLifecycleAndStacks(sd: StructDef, methods: [FnDef]) on mut Self {
+        let mut list_fields: Set<String> = Set []
+        let mut string_state_fields: Set<String> = Set []
+        for f in sd.fields {
+            match f.ty {
+                TypeExpr::List(_) => { list_fields = list_fields.insert(f.name) },
+                TypeExpr::Named(n) => {
+                    if n == "String" && IsStateHintName(name: f.name) {
+                        string_state_fields = string_state_fields.insert("self." + f.name)
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        let mut lockstep_methods: [String] = []
+        let mut lockstep_fields: Set<String> = Set []
+        let mut reset_methods: [String] = []
+        let mut reset_union: Set<String> = Set []
+        let mut self_str_cmps: Map<String, StringCmpRecord> = Map {}
+
+        for m in methods {
+            let pushed = CollectMethodListPushes(stmts: m.body, list_fields: list_fields)
+            if pushed.len() >= 2 && (HasPrefix(s: m.name, prefix: "Push") || pushed.len() >= 3) {
+                lockstep_methods = lockstep_methods.push(m.name)
+                for pf in pushed.to_list() {
+                    lockstep_fields = lockstep_fields.insert(pf)
+                }
+            }
+
+            let resets = CollectMethodZeroResets(stmts: m.body)
+            if resets.len() >= 4 && m.name != "New" {
+                reset_methods = reset_methods.push(m.name)
+                for rf in resets.to_list() {
+                    reset_union = reset_union.insert(rf)
+                }
+            }
+
+            self_str_cmps = CollectStmtsStringCmps(stmts: m.body, acc: self_str_cmps)
+        }
+
+        if lockstep_fields.len() >= 2 && !lockstep_methods.is_empty() {
+            let joined = JoinSep(items: lockstep_fields.to_list(), sep: ", ")
+            self.Emit(
+                rule: LintRule::ParallelStateCollections,
+                message: "struct '" + sd.name + "' pushes parallel list stacks (" + joined + ") in lockstep",
+                suggestion: "replace parallel stacks with a single typed frame stack `[Frame]`",
+                span: sd.span
+            )
+        }
+
+        if reset_methods.len() >= 2 {
+            let mlist = JoinSep(items: reset_methods, sep: ", ")
+            self.Emit(
+                rule: LintRule::FlatPhaseStateReset,
+                message: "struct '" + sd.name + "' bulk-resets " + reset_union.len().to_string()
+                    + " transient fields across " + reset_methods.len().to_string() + " methods (" + mlist + ")",
+                suggestion: "extract per-phase fields into a dedicated session struct or state-machine enum",
+                span: sd.span
+            )
+        }
+
+        for (subj, rec) in self_str_cmps {
+            if HasPrefix(s: subj, prefix: "self.") {
+                let threshold = if string_state_fields.has(subj) then 2 else 3
+                if rec.literals.len() >= threshold {
+                    self.Emit(
+                        rule: LintRule::StringlyTypedState,
+                        message: "field '" + subj + "' is compared against "
+                            + rec.literals.len().to_string() + " string literals",
+                        suggestion: "model '" + subj + "' as a typed enum and dispatch with `match`",
+                        span: rec.first_span
+                    )
+                }
+            }
+        }
+    }
+
+    // ── Function-Level Pass ───────────────────────────────────
+
+    query LintFnDef(fd: FnDef) on mut Self {
+        if !fd.has_body {
+            return
+        }
+        let mut state_hint_params: Set<String> = Set []
+        for p in fd.params {
+            if IsStateHintName(name: p.name) {
+                state_hint_params = state_hint_params.insert(p.name)
+            }
+        }
+        let empty_cmps: Map<String, StringCmpRecord> = Map {}
+        let cmps = CollectStmtsStringCmps(stmts: fd.body, acc: empty_cmps)
+        for (subj, rec) in cmps {
+            if !HasPrefix(s: subj, prefix: "self.") {
+                let threshold = if state_hint_params.has(subj) then 2 else 3
+                if rec.literals.len() >= threshold {
+                    self.Emit(
+                        rule: LintRule::StringlyTypedState,
+                        message: "'" + subj + "' is compared against "
+                            + rec.literals.len().to_string() + " string literals in '" + fd.name + "'",
+                        suggestion: "replace string tags with a typed enum or `match` expression",
+                        span: rec.first_span
+                    )
+                }
+            }
+        }
+
+        let is_lifecycle_helper = IsLifecycleMethodName(method: fd.name)
+        self.LintBlock(stmts: fd.body, is_lifecycle_helper: is_lifecycle_helper)
+    }
+
+    // ── Block & Statement Pass ────────────────────────────────
+
+    query LintBlock(stmts: [Stmt], is_lifecycle_helper: Bool) on mut Self {
+        let len_vars = self.CollectLenVars(stmts: stmts)
+        let fresh_empty_lists = self.CollectFreshEmptyLists(stmts: stmts)
+        self.CheckBlockLifecyclePairs(stmts: stmts, is_lifecycle_helper: is_lifecycle_helper)
+
+        for st, idx in stmts {
+            if idx + 1 < stmts.len() {
+                let next_opt = stmts.get(idx + 1)
+                if next_opt is None {
+                    // unreachable
+                } else {
+                    self.CheckGuardReturnCoalesce(first: st, second: next_opt)
+                }
+            }
+            self.LintStmt(stmt: st, len_vars: len_vars, fresh_empty_lists: fresh_empty_lists)
+        }
+    }
+
+    query CollectLenVars(stmts: [Stmt]) on ref Self -> Set<String> {
+        let mut out: Set<String> = Set []
+        for st in stmts {
+            match st {
+                Stmt::Let { name, is_mut: _, ty: _, value, span: _ } => {
+                    match value {
+                        Expr::MethodCall { receiver: _, method, args } => {
+                            match method {
+                                "len" => {
+                                    if args.is_empty() {
+                                        out = out.insert(name)
+                                    }
+                                },
+                                _ => {}
+                            }
+                        },
+                        _ => {}
+                    }
+                },
+                _ => {}
+            }
+        }
+        return out
+    }
+
+    query CollectFreshEmptyLists(stmts: [Stmt]) on ref Self -> Set<String> {
+        let mut out: Set<String> = Set []
+        for st in stmts {
+            match st {
+                Stmt::Let { name, is_mut, ty: _, value, span: _ } => {
+                    if is_mut {
+                        match value {
+                            Expr::ListLit(items) => {
+                                if items.is_empty() {
+                                    out = out.insert(name)
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+        return out
+    }
+
+    query CheckBlockLifecyclePairs(stmts: [Stmt], is_lifecycle_helper: Bool) on mut Self {
+        if is_lifecycle_helper {
+            return
+        }
+        for st, open_idx in stmts {
+            let lc = ExtractStmtLifecycleCall(stmt: st)
+            if lc is None {
+                continue
+            }
+            match lc.dir {
+                LifecycleDir::Open => {
+                    let mut open_span = Span::New(start: 0, end: 0, line: 0, col: 0)
+                    match st {
+                        Stmt::ExprStmt { expr: _, span } => { open_span = span },
+                        _ => {}
+                    }
+                    let mut close_idx = -1
+                    for cand_idx in (open_idx + 1)..stmts.len() {
+                        let c_opt = stmts.get(cand_idx)
+                        if c_opt is None {
+                            break
+                        }
+                        let clc = ExtractStmtLifecycleCall(stmt: c_opt)
+                        if clc is None {
+                            continue
+                        }
+                        match clc.dir {
+                            LifecycleDir::Close => {
+                                if clc.pair_key == lc.pair_key {
+                                    close_idx = cand_idx
+                                    break
+                                }
+                            },
+                            LifecycleDir::Open => {}
+                        }
+                    }
+
+                    if close_idx == -1 {
+                        self.Emit(
+                            rule: LintRule::UnbalancedLifecyclePair,
+                            message: "lifecycle call '" + lc.receiver + "." + lc.method
+                                + "()' has no matching close call in this block",
+                            suggestion: "pair open/close lifecycle transitions or encapsulate in a scoped helper",
+                            span: open_span
+                        )
+                    } else {
+                        let exit_span = FindUnbalancedEarlyExitRange(
+                            stmts: stmts,
+                            start_idx: open_idx + 1,
+                            end_idx: close_idx,
+                            pair_key: lc.pair_key,
+                            inside_inner_loop: false
+                        )
+                        if exit_span is None {
+                            // all paths balanced
+                        } else {
+                            self.Emit(
+                                rule: LintRule::UnbalancedLifecyclePair,
+                                message: "early exit bypasses matching close for '" + lc.receiver + "." + lc.method + "()'",
+                                suggestion: "release/pop the active lifecycle scope before exiting or isolate the inner body",
+                                span: exit_span
+                            )
+                        }
+                    }
+                },
+                LifecycleDir::Close => {}
+            }
+        }
+    }
+
+    query CheckGuardReturnCoalesce(first: Stmt, second: Stmt) on mut Self {
+        match first {
+            Stmt::If { cond, then_body, else_body: _, has_else, span } => {
+                if has_else || then_body.len() != 1 {
+                    return
+                }
+                match cond {
+                    IfCond::IsNone(expr) => {
+                        let t0 = then_body.get(0)
+                        if t0 is None {
+                            return
+                        }
+                        if IsReturnWithValue(stmt: t0) && IsReturnOfSameExpr(stmt: second, target: expr) {
+                            let name = ExprSubjectKey(expr: expr) ?? "value"
+                            self.Emit(
+                                rule: LintRule::PreferCoalesceOptional,
+                                message: "redundant `if " + name + " is None` guard before returning `" + name + "`",
+                                suggestion: "simplify to `return " + name + " ?? <fallback>`",
+                                span: span
+                            )
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+
+    query LintStmt(stmt: Stmt, len_vars: Set<String>, fresh_empty_lists: Set<String>) on mut Self {
+        match stmt {
+            Stmt::If { cond, then_body, else_body, has_else, span } => {
+                self.LintIfChain(
+                    cond: cond,
+                    then_body: then_body,
+                    else_body: else_body,
+                    has_else: has_else,
+                    span: span
+                )
+            },
+            Stmt::While { cond, max: _, body, span } => {
+                self.CheckManualIndexLoop(cond: cond, body: body, span: span, len_vars: len_vars)
+                let rebuild_target = ExtractTrivialListRebuildTarget(stmts: body)
+                if rebuild_target is None {
+                    // not a rebuild loop
+                } else {
+                    self.Emit(
+                        rule: LintRule::ManualListRebuildLoop,
+                        message: "manual `while` loop rebuilds '" + rebuild_target + "' element-by-element via `.push()`",
+                        suggestion: "extract a reusable list helper (`Slice`/`Pop`/`Concat`) instead of repeating push loops",
+                        span: span
+                    )
+                }
+                self.RecordLoop(stmt: stmt, body: body, span: span)
+                self.LintBlock(stmts: body, is_lifecycle_helper: false)
+            },
+            Stmt::For { binding: _, iterable: _, body, span } => {
+                let rebuild_target = ExtractTrivialListRebuildTarget(stmts: body)
+                if rebuild_target is None {
+                    // not a rebuild loop
+                } else if fresh_empty_lists.has(rebuild_target) {
+                    self.Emit(
+                        rule: LintRule::ManualListRebuildLoop,
+                        message: "manual `for` loop copies elements one-by-one into fresh list '" + rebuild_target + "'",
+                        suggestion: "reuse the source list directly or extract a shared list helper",
+                        span: span
+                    )
+                }
+                self.RecordLoop(stmt: stmt, body: body, span: span)
+                self.LintBlock(stmts: body, is_lifecycle_helper: false)
+            },
+            Stmt::Loop { max: _, body, span } => {
+                self.RecordLoop(stmt: stmt, body: body, span: span)
+                self.LintBlock(stmts: body, is_lifecycle_helper: false)
+            },
+            Stmt::Match { scrutinee: _, arms, span: _ } => {
+                for arm in arms {
+                    self.LintBlock(stmts: arm.block, is_lifecycle_helper: false)
+                }
+            },
+            _ => {}
+        }
+    }
+
+    // ── Rule 1, 2, 3: Control Flow Checks ─────────────────────
+
+    query LintIfChain(
+        cond: IfCond,
+        then_body: [Stmt],
+        else_body: [Stmt],
+        has_else: Bool,
+        span: Span
+    ) on mut Self {
+        // Rule 3: Collapsible nested `if` (only for BoolCond, never narrowing IsNone/IsType).
+        if !has_else && then_body.len() == 1 {
+            match cond {
+                IfCond::BoolCond(_) => {
+                    let inner_opt = then_body.get(0)
+                    if inner_opt is None {
+                        // unreachable
+                    } else {
+                        match inner_opt {
+                            Stmt::If { cond: inner_cond, then_body: _, else_body: _, has_else: inner_else, span: _ } => {
+                                if !inner_else {
+                                    match inner_cond {
+                                        IfCond::BoolCond(_) => {
+                                            self.Emit(
+                                                rule: LintRule::CollapsibleIf,
+                                                message: "nested `if` statements without `else` can be collapsed",
+                                                suggestion: "combine conditions with `&&` or use `match`",
+                                                span: span
+                                            )
+                                        },
+                                        _ => {}
+                                    }
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Rule 2a: `if x is None { return/assign d } else { return/assign x }`.
+        if has_else && then_body.len() == 1 && else_body.len() == 1 {
+            match cond {
+                IfCond::IsNone(expr) => {
+                    let t0 = then_body.get(0)
+                    let e0 = else_body.get(0)
+                    if t0 is None {
+                        // unreachable
+                    } else if e0 is None {
+                        // unreachable
+                    } else {
+                        let name = ExprSubjectKey(expr: expr) ?? "value"
+                        if IsReturnWithValue(stmt: t0) && IsReturnOfSameExpr(stmt: e0, target: expr) {
+                            self.Emit(
+                                rule: LintRule::PreferCoalesceOptional,
+                                message: "`if " + name + " is None` branch can use null-coalescing",
+                                suggestion: "simplify to `return " + name + " ?? <fallback>`",
+                                span: span
+                            )
+                        } else {
+                            let lhs_opt = ExtractAssignTargetName(stmt: t0)
+                            if lhs_opt is None {
+                                // not matching assign
+                            } else if IsAssignOfSameExpr(stmt: e0, lhs_expected: lhs_opt, expr_expected: expr) {
+                                self.Emit(
+                                    rule: LintRule::PreferCoalesceOptional,
+                                    message: "`if " + name + " is None` assignment can use null-coalescing",
+                                    suggestion: "simplify to `" + lhs_opt + " = " + name + " ?? <fallback>`",
+                                    span: span
+                                )
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+
+        // Rule 1: `if / else if` chain comparing the same scrutinee.
+        let mut chain_subject_counts: Map<String, Int> = Map {}
+        let mut branch_bodies: [[Stmt]] = []
+        branch_bodies = branch_bodies.push(then_body)
+
+        let s0 = ExtractEqSubject(cond: cond)
+        if s0 is None {
+            // non-equality head
+        } else {
+            chain_subject_counts = chain_subject_counts.set(s0, 1)
+        }
+
+        let mut cur_has_else = has_else
+        let mut cur_else = else_body
+        let mut is_chain = false
+
+        @max(64)
+        while cur_has_else && cur_else.len() == 1 {
+            let next_opt = cur_else.get(0)
+            if next_opt is None {
+                break
+            }
+            match next_opt {
+                Stmt::If { cond: nc, then_body: nt, else_body: ne, has_else: nh, span: _ } => {
+                    is_chain = true
+                    branch_bodies = branch_bodies.push(nt)
+                    let sn = ExtractEqSubject(cond: nc)
+                    if sn is None {
+                        // non-equality branch
+                    } else {
+                        let prev = chain_subject_counts.get(sn) ?? 0
+                        chain_subject_counts = chain_subject_counts.set(sn, prev + 1)
+                    }
+                    cur_has_else = nh
+                    cur_else = ne
+                },
+                _ => { break }
+            }
+        }
+
+        if cur_has_else && !cur_else.is_empty() {
+            branch_bodies = branch_bodies.push(cur_else)
+        }
+
+        if is_chain {
+            for (subj, count) in chain_subject_counts {
+                if count >= 2 {
+                    self.Emit(
+                        rule: LintRule::PreferMatchIfChain,
+                        message: "`if / else if` chain compares '" + subj + "' across "
+                            + count.to_string() + " branches",
+                        suggestion: "replace with `match " + subj + " { ... }`",
+                        span: span
+                    )
+                }
+            }
+        }
+
+        for blk in branch_bodies {
+            self.LintBlock(stmts: blk, is_lifecycle_helper: false)
+        }
+    }
+
+    // ── Rule 4: Manual Index Loop ─────────────────────────────
+
+    query CheckManualIndexLoop(cond: Expr, body: [Stmt], span: Span, len_vars: Set<String>) on mut Self {
+        match cond {
+            Expr::Binary { op, left, right } => {
+                match op {
+                    "<" => {
+                        match left {
+                            Expr::Ident(idx_var) => {
+                                let mut is_len_bound = false
+                                match right {
+                                    Expr::MethodCall { receiver: _, method, args } => {
+                                        match method {
+                                            "len" => { is_len_bound = args.is_empty() },
+                                            _ => {}
+                                        }
+                                    },
+                                    Expr::Ident(rn) => { is_len_bound = len_vars.has(rn) },
+                                    _ => {}
+                                }
+                                if is_len_bound
+                                    && BodyIncrementsVarByOne(stmts: body, var_name: idx_var)
+                                    && StmtsUseIndexGet(stmts: body, idx_var: idx_var)
+                                {
+                                    self.Emit(
+                                        rule: LintRule::ManualIndexLoop,
+                                        message: "manual index `while` loop increments '" + idx_var + "' to index with `.get(" + idx_var + ")`",
+                                        suggestion: "use `for item in collection` or `for item, " + idx_var + " in collection`",
+                                        span: span
+                                    )
+                                }
+                            },
+                            _ => {}
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+
+    // ── Rule 6: Repeated Loop Skeleton ────────────────────────
+
+    query RecordLoop(stmt: Stmt, body: [Stmt], span: Span) on mut Self {
+        let weight = StmtsWeight(stmts: body)
+        if weight < 4 {
+            return
+        }
+        let skel = StmtSkeleton(stmt: stmt)
+        self.loop_sites = self.loop_sites.push(LoopSite {
+            skeleton: skel,
+            weight: weight,
+            span: span
+        })
+    }
+
+    query FinalizeRepeatedLoops() on mut Self {
+        let sites = self.loop_sites
+        let mut counts: Map<String, Int> = Map {}
+        let mut first_line: Map<String, Int> = Map {}
+        for site in sites {
+            let prev = counts.get(site.skeleton) ?? 0
+            counts = counts.set(site.skeleton, prev + 1)
+            if prev == 0 {
+                first_line = first_line.set(site.skeleton, site.span.line)
+            }
+        }
+        let mut seen: Set<String> = Set []
+        for site in sites {
+            let total = counts.get(site.skeleton) ?? 0
+            let threshold = if site.weight >= 8 then 2 else 3
+            if total >= threshold {
+                if seen.has(site.skeleton) {
+                    let origin = first_line.get(site.skeleton) ?? 0
+                    self.Emit(
+                        rule: LintRule::RepeatedLoopSkeleton,
+                        message: "loop skeleton repeats " + total.to_string()
+                            + " times in this file (first seen at line " + origin.to_string() + ")",
+                        suggestion: "extract the repeated loop action into a shared helper query",
+                        span: site.span
+                    )
+                } else {
+                    seen = seen.insert(site.skeleton)
+                }
+            }
+        }
+    }
+}
+
+// ── Text & JSON Report Formatting ─────────────────────────────
+
+query EscapeJsonStr(s: String) -> String {
+    let n = s.len_bytes()
+    let mut out = ""
+    let mut pos = 0
+    @max(n + 1)
+    while pos < n {
+        let ch_opt = s.char_at_byte(pos)
+        if ch_opt is None {
+            break
+        }
+        let next = s.next_char_offset(pos) ?? n
+        match ch_opt {
+            '"' => { out = out + "\\\"" },
+            '\\' => { out = out + "\\\\" },
+            '\n' => { out = out + "\\n" },
+            '\r' => { out = out + "\\r" },
+            '\t' => { out = out + "\\t" },
+            _ => {
+                let piece = s.slice_bytes(pos, next) ?? ""
+                out = out + piece
+            }
+        }
+        pos = next
+    }
+    return out
+}
+
+query FormatLintReportText(report: LintReport) -> String {
+    let mut out = ""
+    for pe in report.parse_errors {
+        out = out + "error[parse-error] line " + pe.span.line.to_string()
+            + ":" + pe.span.col.to_string() + ": " + pe.message + "\n"
+    }
+    for f in report.findings {
+        out = out + f.file + ":" + f.span.line.to_string() + ":" + f.span.col.to_string()
+            + ": " + f.severity + "[" + f.rule + "] (" + f.category + "): " + f.message + "\n"
+            + "  help: " + f.suggestion + "\n"
+    }
+    out = out + "Checked " + report.files_checked.to_string() + " file(s): "
+        + report.total_findings.to_string() + " finding(s), "
+        + report.parse_error_count.to_string() + " parse error(s).\n"
+    return out
+}
+
+query FormatLintReportJson(report: LintReport) -> String {
+    let mut items: [String] = []
+    for f in report.findings {
+        let entry = "{\"file\":\"" + EscapeJsonStr(s: f.file)
+            + "\",\"rule\":\"" + EscapeJsonStr(s: f.rule)
+            + "\",\"category\":\"" + EscapeJsonStr(s: f.category)
+            + "\",\"severity\":\"" + EscapeJsonStr(s: f.severity)
+            + "\",\"message\":\"" + EscapeJsonStr(s: f.message)
+            + "\",\"suggestion\":\"" + EscapeJsonStr(s: f.suggestion)
+            + "\",\"line\":" + f.span.line.to_string()
+            + ",\"col\":" + f.span.col.to_string() + "}"
+        items = items.push(entry)
+    }
+    return "{\"files_checked\":" + report.files_checked.to_string()
+        + ",\"total_findings\":" + report.total_findings.to_string()
+        + ",\"parse_error_count\":" + report.parse_error_count.to_string()
+        + ",\"findings\":[" + JoinSep(items: items, sep: ",") + "]}"
+}
+
+// ── Public Entrypoints ────────────────────────────────────────
+
+query LintSource(file: String, source: String) -> LintOutput {
+    let parsed = Parse(source: source)
+    let mut linter = FileLinter::New(file: file, source: source)
+    linter.LintProgram(program: parsed.program)
+    return LintOutput {
+        file: file,
+        findings: linter.findings,
+        parse_errors: parsed.errors
+    }
+}
+
+query LintFiles(files: [LintFileInput]) -> LintReport {
+    let mut all_findings: [LintFinding] = []
+    let mut all_errors: [ParseError] = []
+    for item in files {
+        let res = LintSource(file: item.file, source: item.source)
+        for f in res.findings {
+            all_findings = all_findings.push(f)
+        }
+        for pe in res.parse_errors {
+            all_errors = all_errors.push(pe)
+        }
+    }
+    return LintReport {
+        files_checked: files.len(),
+        total_findings: all_findings.len(),
+        parse_error_count: all_errors.len(),
+        findings: all_findings,
+        parse_errors: all_errors
+    }
+}
+
+test SelfHostedLintSmoke {
+    let bad = run LintSource(
+        file: "smoke.gr",
+        source: "query Classify(k: Int) -> Int { if k == 1 { return 10 } else if k == 2 { return 20 } else { return 0 } }"
+    )
+    assert bad.parse_errors.len() == 0
+    assert bad.findings.len() == 1
+    let good = run LintSource(
+        file: "clean.gr",
+        source: "query Classify(k: Int) -> Int { match k { 1 => { return 10 }, 2 => { return 20 }, _ => { return 0 } } }"
+    )
+    assert good.parse_errors.len() == 0
+    assert good.findings.len() == 0
+}
