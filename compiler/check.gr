@@ -1744,6 +1744,18 @@ on TypeChecker {
                 }
                 let tt = self.CheckExpr(expr: then_expr, span: span)
                 let et = self.CheckExpr(expr: else_expr, span: span)
+                if TyEquals(a: tt, b: Ty::NoneTy) {
+                    match et {
+                        Ty::Optional(_) | Ty::NoneTy => { return et },
+                        _ => { return Ty::Optional(et) }
+                    }
+                }
+                if TyEquals(a: et, b: Ty::NoneTy) {
+                    match tt {
+                        Ty::Optional(_) | Ty::NoneTy => { return tt },
+                        _ => { return Ty::Optional(tt) }
+                    }
+                }
                 let t_to_e = self.CheckExprAssignable(expected: et, actual: tt, expr: then_expr)
                 let e_to_t = self.CheckExprAssignable(expected: tt, actual: et, expr: else_expr)
                 if !t_to_e && !e_to_t {

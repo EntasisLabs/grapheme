@@ -3267,10 +3267,22 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
     let mut output_mode = DiscoveryOutputMode::Yaml;
     let mut executable_kind_policy_mode = ExecutableKindPolicyMode::Compatibility;
     let mut element_catalog = None;
+    let mut llvm_entry: Option<String> = None;
     let mut i = consumed;
     while i < args.len() {
         if let Some(mode) = parse_structured_output_flag(&args[i]) {
             output_mode = mode;
+            i += 1;
+            continue;
+        }
+
+        if let Some(val) = args[i].strip_prefix("--emit=") {
+            emit_target = val.to_string();
+            i += 1;
+            continue;
+        }
+        if let Some(val) = args[i].strip_prefix("--entry=") {
+            llvm_entry = Some(val.to_string());
             i += 1;
             continue;
         }
@@ -3283,6 +3295,15 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
                     ));
                 }
                 emit_target = args[i + 1].clone();
+                i += 2;
+            }
+            "--entry" => {
+                if i + 1 >= args.len() {
+                    return Err(CompilerError::RuntimeError(
+                        "--entry requires a function name".to_string(),
+                    ));
+                }
+                llvm_entry = Some(args[i + 1].clone());
                 i += 2;
             }
             "--aot-stage" => {
@@ -3320,6 +3341,13 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
     }
 
     let source = read_source(&file_path)?;
+    if emit_target == "llvm" {
+        let main_mode = resolve_llvm_main_mode(&source, llvm_entry.as_deref());
+        let ir = compile_source_to_llvm_ir(&source, &main_mode)?;
+        print!("{ir}");
+        return Ok(());
+    }
+
     let (mounted_elements, mounted_capabilities) = discover_mounted_catalogs_for_file(&file_path)?;
     let compiler_options = CompilerOptions {
         compile_options: grapheme_compiler::CompileOptions {
@@ -3372,7 +3400,7 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
         }
         other => {
             return Err(CompilerError::RuntimeError(format!(
-                "unsupported emit target '{}'; expected ast|hir|mir|view-ir|artifact|aot",
+                "unsupported emit target '{}'; expected ast|hir|mir|view-ir|artifact|aot|llvm",
                 other
             )));
         }
@@ -3381,12 +3409,124 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
     Ok(())
 }
 
+fn locate_self_hosted_compiler_root() -> Result<PathBuf, CompilerError> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_root) = env::var("GRAPHEME_ROOT") {
+        candidates.push(PathBuf::from(env_root));
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let mut cur = Some(cwd.as_path());
+        while let Some(dir) = cur {
+            candidates.push(dir.to_path_buf());
+            cur = dir.parent();
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(dir) = cur {
+            candidates.push(dir.to_path_buf());
+            cur = dir.parent();
+        }
+    }
+    if let Some(workspace_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+    {
+        candidates.push(workspace_root.to_path_buf());
+    }
+    for cand in candidates {
+        if cand.join("compiler/llvm.gr").is_file()
+            && cand.join("runtime/grapheme_llvm_rt.c").is_file()
+        {
+            return Ok(cand);
+        }
+    }
+    Err(CompilerError::RuntimeError(
+        "could not locate self-hosted LLVM backend (compiler/llvm.gr and runtime/grapheme_llvm_rt.c); set GRAPHEME_ROOT"
+            .to_string(),
+    ))
+}
+
+fn resolve_llvm_main_mode(source: &str, entry: Option<&str>) -> String {
+    match entry {
+        Some("none") | Some("") => String::new(),
+        Some(name) => format!("run:{name}"),
+        None => {
+            if source.contains("query Main(") || source.contains("action Main(") {
+                "run:Main".to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+fn compile_source_to_llvm_ir(source: &str, main_mode: &str) -> Result<String, CompilerError> {
+    let root = locate_self_hosted_compiler_root()?;
+    let llvm_gr = root.join("compiler/llvm.gr");
+    let source_owned = source.to_string();
+    let mode_owned = main_mode.to_string();
+
+    std::thread::Builder::new()
+        .name("grapheme-llvm-emit".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || -> Result<String, CompilerError> {
+            let engine = GraphemeEngine::builder().build();
+            let comp = engine
+                .compile_file_for_eval(&llvm_gr)
+                .map_err(|e| CompilerError::RuntimeError(format!("load compiler/llvm.gr: {e}")))?;
+            let out = engine
+                .eval_statement_op(
+                    &comp,
+                    "CompileSourceToLlvm",
+                    &json!({ "source": source_owned, "main_mode": mode_owned }),
+                )
+                .map_err(|e| CompilerError::RuntimeError(format!("LLVM codegen failed: {e}")))?;
+
+            let mut errs: Vec<String> = Vec::new();
+            for key in ["parse_errors", "type_errors", "ownership_errors"] {
+                if let Some(arr) = out.get(key).and_then(JsonValue::as_array) {
+                    for diag in arr {
+                        let code = diag
+                            .get("code")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("error");
+                        let msg = diag
+                            .get("message")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("unknown diagnostic");
+                        errs.push(format!("{code}: {msg}"));
+                    }
+                }
+            }
+            if !errs.is_empty() {
+                return Err(CompilerError::RuntimeError(format!(
+                    "LLVM compilation failed:\n  {}",
+                    errs.join("\n  ")
+                )));
+            }
+            out.get("llvm_ir")
+                .and_then(JsonValue::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    CompilerError::RuntimeError(
+                        "LLVM codegen returned missing 'llvm_ir' field".to_string(),
+                    )
+                })
+        })
+        .map_err(|e| CompilerError::RuntimeError(format!("spawn LLVM compiler thread: {e}")))?
+        .join()
+        .map_err(|_| CompilerError::RuntimeError("LLVM compiler thread panicked".to_string()))?
+}
+
 fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
     let (file_path, consumed) = resolve_file_path_arg_or_project_main(args, "build")?;
+    let mut emit_target = "aot".to_string();
     let mut aot_stage = AotStageSelection::StageB;
     let mut output_mode = DiscoveryOutputMode::Json;
     let mut output_path: Option<PathBuf> = None;
     let mut element_catalog = None;
+    let mut llvm_entry: Option<String> = None;
     let mut i = consumed;
     while i < args.len() {
         if let Some(mode) = parse_structured_output_flag(&args[i]) {
@@ -3395,7 +3535,36 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
             continue;
         }
 
+        if let Some(val) = args[i].strip_prefix("--emit=") {
+            emit_target = val.to_string();
+            i += 1;
+            continue;
+        }
+        if let Some(val) = args[i].strip_prefix("--entry=") {
+            llvm_entry = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+
         match args[i].as_str() {
+            "--emit" => {
+                if i + 1 >= args.len() {
+                    return Err(CompilerError::RuntimeError(
+                        "--emit requires aot|llvm|native".to_string(),
+                    ));
+                }
+                emit_target = args[i + 1].clone();
+                i += 2;
+            }
+            "--entry" => {
+                if i + 1 >= args.len() {
+                    return Err(CompilerError::RuntimeError(
+                        "--entry requires a function name".to_string(),
+                    ));
+                }
+                llvm_entry = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--aot-stage" => {
                 if i + 1 >= args.len() {
                     return Err(CompilerError::RuntimeError(
@@ -3405,7 +3574,7 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
                 aot_stage = parse_aot_stage_selection(&args[i + 1])?;
                 i += 2;
             }
-            "--out" => {
+            "--out" | "-o" => {
                 if i + 1 >= args.len() {
                     return Err(CompilerError::RuntimeError(
                         "--out requires a path".to_string(),
@@ -3428,6 +3597,76 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
     }
 
     let source = read_source(&file_path)?;
+
+    if emit_target == "llvm" || emit_target == "native" {
+        let main_mode = resolve_llvm_main_mode(&source, llvm_entry.as_deref());
+        let ir = compile_source_to_llvm_ir(&source, &main_mode)?;
+        if emit_target == "llvm" {
+            let out_path = output_path.unwrap_or_else(|| PathBuf::from(format!("{file_path}.ll")));
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    CompilerError::RuntimeError(format!(
+                        "create output directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            fs::write(&out_path, ir).map_err(|e| {
+                CompilerError::RuntimeError(format!("write LLVM IR '{}': {e}", out_path.display()))
+            })?;
+            println!("Built {}", out_path.display());
+            return Ok(());
+        }
+
+        let root = locate_self_hosted_compiler_root()?;
+        let rt_c = root.join("runtime/grapheme_llvm_rt.c");
+        let default_bin = Path::new(&file_path).with_extension("");
+        let out_path = output_path.unwrap_or(default_bin);
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                CompilerError::RuntimeError(format!(
+                    "create output directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let tmp_ll = env::temp_dir().join(format!("grapheme_build_{}.ll", process::id()));
+        fs::write(&tmp_ll, ir)
+            .map_err(|e| CompilerError::RuntimeError(format!("write temporary LLVM IR: {e}")))?;
+        let clang_out = Command::new("clang")
+            .arg("-O2")
+            .arg("-Wno-override-module")
+            .arg(&tmp_ll)
+            .arg(&rt_c)
+            .arg("-o")
+            .arg(&out_path)
+            .output()
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp_ll);
+                CompilerError::RuntimeError(format!("invoke clang: {e}"))
+            })?;
+        let _ = fs::remove_file(&tmp_ll);
+        if !clang_out.status.success() {
+            return Err(CompilerError::RuntimeError(format!(
+                "clang failed:\n{}",
+                String::from_utf8_lossy(&clang_out.stderr)
+            )));
+        }
+        println!("Built {}", out_path.display());
+        return Ok(());
+    }
+
+    if emit_target != "aot" {
+        return Err(CompilerError::RuntimeError(format!(
+            "unsupported build --emit target '{}'; expected aot|llvm|native",
+            emit_target
+        )));
+    }
+
     let compiler_options = CompilerOptions {
         compile_options: grapheme_compiler::CompileOptions {
             element_catalog: element_catalog.unwrap_or_else(ElementCatalog::builtin),
@@ -3559,10 +3798,10 @@ fn print_usage() {
     eprintln!("  grapheme <file.gr>");
     eprintln!("  grapheme parse [<file.gr>] [--yaml|--json]");
     eprintln!(
-        "  grapheme compile [<file.gr>] [--emit ast|hir|mir|view-ir|artifact|aot] [--aot-stage stage_a|stage_b] [--type-policy warn|strict] [--catalog file.json] [--yaml|--json]"
+        "  grapheme compile [<file.gr>] [--emit ast|hir|mir|view-ir|artifact|aot|llvm] [--entry <Fn>] [--aot-stage stage_a|stage_b] [--type-policy warn|strict] [--catalog file.json] [--yaml|--json]"
     );
     eprintln!(
-        "  grapheme build [<file.gr>] [--aot-stage stage_a|stage_b] [--out path] [--catalog file.json] [--yaml|--json]"
+        "  grapheme build [<file.gr>] [--emit aot|llvm|native] [--entry <Fn>] [--aot-stage stage_a|stage_b] [--out path] [--catalog file.json] [--yaml|--json]"
     );
     eprintln!("  grapheme plugins build [all|core|io ...]");
     eprintln!(

@@ -24,7 +24,121 @@ import {
 import { BuildTargetTy, BuildSubstMap, LowerFnSig, CheckModules } from "./check.gr"
 import { CheckOwnershipModules } from "./ownership.gr"
 import { LowerModulesToMir } from "./mir.gr"
-import { JoinChunks, StripUnderscores, SplitIntLitSuffix, ParseIntSimple, StrAfterPrefix } from "./codegen.gr"
+
+// ── Standalone String & Literal Helpers ───────────────────────
+
+query JoinChunks(chunks: [String]) -> String {
+    if chunks.len() == 0 {
+        return ""
+    }
+    let mut cur = chunks
+    let bound = chunks.len() + 2
+    @max(bound)
+    while cur.len() > 1 {
+        let mut next: [String] = []
+        let mut i = 0
+        let n = cur.len()
+        @max(n + 1)
+        while i < n {
+            let a = cur.get(i) ?? ""
+            if i + 1 < n {
+                let b = cur.get(i + 1) ?? ""
+                next = next.push(a + b)
+            } else {
+                next = next.push(a)
+            }
+            i += 2
+        }
+        cur = next
+    }
+    return cur.get(0) ?? ""
+}
+
+query StripUnderscores(s: String) -> String {
+    let mut out = ""
+    let mut i = 0
+    let n = s.len()
+    @max(n + 1)
+    while i < n {
+        let ch = s.char_at(i)
+        if ch is None {
+            break
+        }
+        if ch != '_' {
+            out = out + ch.to_string()
+        }
+        i += 1
+    }
+    return out
+}
+
+query SplitIntLitSuffix(clean: String) -> (String, String?) {
+    let n = clean.len()
+    if StrEndsWith(s: clean, suffix: "usize") {
+        return (clean.slice_chars(0, n - 5), "GR_USIZE")
+    }
+    if StrEndsWith(s: clean, suffix: "isize") {
+        return (clean.slice_chars(0, n - 5), "GR_ISIZE")
+    }
+    if StrEndsWith(s: clean, suffix: "u16") {
+        return (clean.slice_chars(0, n - 3), "GR_U16")
+    }
+    if StrEndsWith(s: clean, suffix: "u32") {
+        return (clean.slice_chars(0, n - 3), "GR_U32")
+    }
+    if StrEndsWith(s: clean, suffix: "u64") {
+        return (clean.slice_chars(0, n - 3), "GR_U64")
+    }
+    if StrEndsWith(s: clean, suffix: "u8") {
+        return (clean.slice_chars(0, n - 2), "GR_U8")
+    }
+    if StrEndsWith(s: clean, suffix: "i16") {
+        return (clean.slice_chars(0, n - 3), "GR_I16")
+    }
+    if StrEndsWith(s: clean, suffix: "i32") {
+        return (clean.slice_chars(0, n - 3), "GR_I32")
+    }
+    if StrEndsWith(s: clean, suffix: "i64") {
+        return (clean.slice_chars(0, n - 3), "GR_INT")
+    }
+    if StrEndsWith(s: clean, suffix: "i8") {
+        return (clean.slice_chars(0, n - 2), "GR_I8")
+    }
+    return (clean, None)
+}
+
+query StrAfterPrefix(s: String, prefix_len: Int) -> String {
+    return s.slice_chars(prefix_len, s.len())
+}
+
+query ParseIntSimple(s: String) -> Int {
+    let mut acc = 0
+    let mut i = 0
+    let n = s.len()
+    @max(n + 1)
+    while i < n {
+        let ch = s.char_at(i)
+        if ch is None {
+            break
+        }
+        let d = match ch {
+            '0' => 0,
+            '1' => 1,
+            '2' => 2,
+            '3' => 3,
+            '4' => 4,
+            '5' => 5,
+            '6' => 6,
+            '7' => 7,
+            '8' => 8,
+            '9' => 9,
+            _ => 0
+        }
+        acc = acc * 10 + d
+        i += 1
+    }
+    return acc
+}
 
 // ── Output & Internal State ───────────────────────────────────
 
@@ -79,6 +193,7 @@ struct LlvmCodegen {
     mono_structs_emitted: Set<String>
     mono_fns_queued: Set<String>
     mono_fn_queue: [MonoFnTask]
+    reaches_map: Map<String, Set<String>>
 }
 
 // ── Pure LLVM Type, Layout & Mangling Helpers ─────────────────
@@ -187,75 +302,108 @@ query EnumIsUnitOnly(enum_name: String, symbols: ProgramSymbols) -> Bool {
     return true
 }
 
-query TyReachesEnum(ty: Ty, target_enum: String, symbols: ProgramSymbols, visited: Set<String>) -> Bool {
+query PushTyDirectNames(ty: Ty, q: [String]) -> [String] {
+    let mut out = q
     match StripRef(ty: ty) {
-        Ty::Named(n) => {
-            if n == target_enum {
-                return true
+        Ty::Named(n) => { return out.push(n) },
+        Ty::Optional(inner) => { return PushTyDirectNames(ty: inner, q: out) },
+        Ty::Tuple(elems) => {
+            for e in elems {
+                out = PushTyDirectNames(ty: e, q: out)
             }
-            if visited.has(n) {
-                return false
+            return out
+        },
+        Ty::Generic { name, args } => {
+            out = out.push(name)
+            for a in args {
+                out = PushTyDirectNames(ty: a, q: out)
             }
-            let next_vis = visited.insert(n)
-            let s_opt = symbols.structs.get(n)
-            if s_opt is None {
-                let e_opt = symbols.enums.get(n)
-                if e_opt is None {
-                    return false
-                }
+            return out
+        },
+        // List, Map, Set, String are heap pointers -> break value recursion naturally
+        _ => { return out }
+    }
+}
+
+query ComputeReachableFromName(start_name: String, symbols: ProgramSymbols) -> Set<String> {
+    let mut seen: Set<String> = Set []
+    let mut queue: [String] = [start_name]
+    let mut qi = 0
+    @max(2048)
+    while qi < queue.len() {
+        let name_opt = queue.get(qi)
+        qi += 1
+        if name_opt is None {
+            break
+        }
+        if seen.has(name_opt) {
+            continue
+        }
+        seen = seen.insert(name_opt)
+        let mut next_names: [String] = []
+        let s_opt = symbols.structs.get(name_opt)
+        if s_opt is None {
+            let e_opt = symbols.enums.get(name_opt)
+            if e_opt is None {
+                // primitive/unknown
+            } else {
                 for v in e_opt.variants {
                     match v.payload {
                         VariantPayloadSym::Unit => {},
                         VariantPayloadSym::Tuple(ts) => {
                             for t in ts {
-                                if TyReachesEnum(ty: t, target_enum: target_enum, symbols: symbols, visited: next_vis) {
-                                    return true
-                                }
+                                next_names = PushTyDirectNames(ty: t, q: next_names)
                             }
                         },
                         VariantPayloadSym::Record(fs) => {
                             for f in fs {
-                                if TyReachesEnum(ty: f.ty, target_enum: target_enum, symbols: symbols, visited: next_vis) {
-                                    return true
-                                }
+                                next_names = PushTyDirectNames(ty: f.ty, q: next_names)
                             }
                         }
                     }
                 }
-                return false
             }
+        } else {
             for sf in s_opt.fields {
-                if TyReachesEnum(ty: sf.ty, target_enum: target_enum, symbols: symbols, visited: next_vis) {
-                    return true
-                }
+                next_names = PushTyDirectNames(ty: sf.ty, q: next_names)
             }
-            return false
-        },
-        Ty::Optional(inner) => {
-            return TyReachesEnum(ty: inner, target_enum: target_enum, symbols: symbols, visited: visited)
-        },
-        Ty::Tuple(elems) => {
-            for e in elems {
-                if TyReachesEnum(ty: e, target_enum: target_enum, symbols: symbols, visited: visited) {
-                    return true
-                }
+        }
+        for nn in next_names {
+            if !seen.has(nn) {
+                queue = queue.push(nn)
             }
-            return false
-        },
-        Ty::Generic { name, args } => {
-            if name == target_enum {
+        }
+    }
+    return seen
+}
+
+query ComputeReachesMap(symbols: ProgramSymbols) -> Map<String, Set<String>> {
+    let mut out: Map<String, Set<String>> = Map {}
+    for (sname, _) in symbols.structs {
+        out = out.set(sname, ComputeReachableFromName(start_name: sname, symbols: symbols))
+    }
+    for (ename, _) in symbols.enums {
+        out = out.set(ename, ComputeReachableFromName(start_name: ename, symbols: symbols))
+    }
+    return out
+}
+
+query TyReachesEnumFast(ty: Ty, target_enum: String, reaches_map: Map<String, Set<String>>) -> Bool {
+    let names = PushTyDirectNames(ty: ty, q: [])
+    for n in names {
+        if n == target_enum {
+            return true
+        }
+        let rset = reaches_map.get(n)
+        if rset is None {
+            // primitive/unknown
+        } else {
+            if rset.has(target_enum) {
                 return true
             }
-            for a in args {
-                if TyReachesEnum(ty: a, target_enum: target_enum, symbols: symbols, visited: visited) {
-                    return true
-                }
-            }
-            return false
-        },
-        // List, Map, Set, String are already heap pointers -> break recursion naturally
-        _ => { return false }
+        }
     }
+    return false
 }
 
 query Align8(n: Int) -> Int {
@@ -265,7 +413,7 @@ query Align8(n: Int) -> Int {
     return ((n + 7) / 8) * 8
 }
 
-query EstimateTyBytes(ty: Ty, symbols: ProgramSymbols, visited: Set<String>) -> Int {
+query LookupTyBytesCached(ty: Ty, sizes: Map<String, Int>) -> Int {
     match StripRef(ty: ty) {
         Ty::U8 | Ty::I8 | Ty::Bool => { return 1 },
         Ty::U16 | Ty::I16 => { return 2 },
@@ -273,77 +421,77 @@ query EstimateTyBytes(ty: Ty, symbols: ProgramSymbols, visited: Set<String>) -> 
         Ty::U64 | Ty::I64 | Ty::Int | Ty::USize | Ty::ISize | Ty::F64 | Ty::Float => { return 8 },
         Ty::String | Ty::Bytes | Ty::List(_) | Ty::Map { key: _, val: _ } | Ty::Set(_) => { return 8 },
         Ty::Optional(inner) => {
-            return 8 + Align8(n: EstimateTyBytes(ty: inner, symbols: symbols, visited: visited))
+            return 8 + Align8(n: LookupTyBytesCached(ty: inner, sizes: sizes))
         },
         Ty::Tuple(elems) => {
             let mut sum = 0
             for e in elems {
-                sum += Align8(n: EstimateTyBytes(ty: e, symbols: symbols, visited: visited))
+                sum += Align8(n: LookupTyBytesCached(ty: e, sizes: sizes))
             }
             return if sum == 0 then 8 else sum
         },
         Ty::Named(n) => {
-            if visited.has(n) {
-                return 8
-            }
-            let next_vis = visited.insert(n)
-            let s_opt = symbols.structs.get(n)
-            if s_opt is None {
-                let e_opt = symbols.enums.get(n)
-                if e_opt is None {
-                    return 8
-                }
-                if EnumIsUnitOnly(enum_name: n, symbols: symbols) {
-                    return 4
-                }
-                let words = EnumMaxPayloadWords(enum_name: n, symbols: symbols, visited: next_vis)
-                return 8 + words * 8
-            }
-            let mut sum = 0
-            for sf in s_opt.fields {
-                sum += Align8(n: EstimateTyBytes(ty: sf.ty, symbols: symbols, visited: next_vis))
-            }
-            return if sum == 0 then 8 else sum
+            return sizes.get(n) ?? 8
         },
         _ => { return 8 }
     }
 }
 
-query EnumMaxPayloadWords(enum_name: String, symbols: ProgramSymbols, visited: Set<String>) -> Int {
-    let e_opt = symbols.enums.get(enum_name)
-    if e_opt is None {
-        return 1
-    }
-    let next_vis = visited.insert(enum_name)
-    let mut max_bytes = 8
-    for v in e_opt.variants {
-        let mut cur = 0
-        match v.payload {
-            VariantPayloadSym::Unit => { cur = 0 },
-            VariantPayloadSym::Tuple(ts) => {
-                for t in ts {
-                    if TyReachesEnum(ty: t, target_enum: enum_name, symbols: symbols, visited: Set []) {
-                        cur += 8
-                    } else {
-                        cur += Align8(n: EstimateTyBytes(ty: t, symbols: symbols, visited: next_vis))
+query ComputeAllTypeByteSizes(symbols: ProgramSymbols, reaches_map: Map<String, Set<String>>) -> (Map<String, Int>, Map<String, Int>) {
+    let mut sizes: Map<String, Int> = Map {}
+    let mut enum_words: Map<String, Int> = Map {}
+    let mut pass = 0
+    @max(9)
+    while pass < 8 {
+        for (sname, sdef) in symbols.structs {
+            let mut sum = 0
+            for sf in sdef.fields {
+                sum += Align8(n: LookupTyBytesCached(ty: sf.ty, sizes: sizes))
+            }
+            let total = if sum == 0 then 8 else sum
+            sizes = sizes.set(sname, total)
+        }
+        for (ename, edef) in symbols.enums {
+            if EnumIsUnitOnly(enum_name: ename, symbols: symbols) {
+                sizes = sizes.set(ename, 4)
+                enum_words = enum_words.set(ename, 1)
+            } else {
+                let mut max_bytes = 8
+                for v in edef.variants {
+                    let mut cur = 0
+                    match v.payload {
+                        VariantPayloadSym::Unit => { cur = 0 },
+                        VariantPayloadSym::Tuple(ts) => {
+                            for t in ts {
+                                if TyReachesEnumFast(ty: t, target_enum: ename, reaches_map: reaches_map) {
+                                    cur += 8
+                                } else {
+                                    cur += Align8(n: LookupTyBytesCached(ty: t, sizes: sizes))
+                                }
+                            }
+                        },
+                        VariantPayloadSym::Record(fs) => {
+                            for f in fs {
+                                if TyReachesEnumFast(ty: f.ty, target_enum: ename, reaches_map: reaches_map) {
+                                    cur += 8
+                                } else {
+                                    cur += Align8(n: LookupTyBytesCached(ty: f.ty, sizes: sizes))
+                                }
+                            }
+                        }
+                    }
+                    if cur > max_bytes {
+                        max_bytes = cur
                     }
                 }
-            },
-            VariantPayloadSym::Record(fs) => {
-                for f in fs {
-                    if TyReachesEnum(ty: f.ty, target_enum: enum_name, symbols: symbols, visited: Set []) {
-                        cur += 8
-                    } else {
-                        cur += Align8(n: EstimateTyBytes(ty: f.ty, symbols: symbols, visited: next_vis))
-                    }
-                }
+                let words = (max_bytes + 7) / 8
+                enum_words = enum_words.set(ename, words)
+                sizes = sizes.set(ename, 8 + words * 8)
             }
         }
-        if cur > max_bytes {
-            max_bytes = cur
-        }
+        pass += 1
     }
-    return (max_bytes + 7) / 8
+    return (sizes, enum_words)
 }
 
 query TyToLlvm(ty: Ty, symbols: ProgramSymbols) -> String {
@@ -572,34 +720,48 @@ query AsciiCharCode(ch: Char) -> Int {
     return 0
 }
 
+query HexNib(v: Int) -> String {
+    match v {
+        0 => { return "0" },
+        1 => { return "1" },
+        2 => { return "2" },
+        3 => { return "3" },
+        4 => { return "4" },
+        5 => { return "5" },
+        6 => { return "6" },
+        7 => { return "7" },
+        8 => { return "8" },
+        9 => { return "9" },
+        10 => { return "A" },
+        11 => { return "B" },
+        12 => { return "C" },
+        13 => { return "D" },
+        14 => { return "E" },
+        _ => { return "F" }
+    }
+}
+
 query EscapeLlvmCString(s: String) -> (String, Int) {
     let mut out = ""
-    let mut bytes = 0
+    let n = s.len_bytes()
     let mut i = 0
-    let n = s.len()
     @max(n + 1)
     while i < n {
-        let ch = s.char_at(i)
-        if ch is None {
+        let b = s.byte_at(i)
+        if b is None {
             break
         }
-        if ch == '\\' {
-            out = out + "\\5C"
-        } else if ch == '"' {
-            out = out + "\\22"
-        } else if ch == '\n' {
-            out = out + "\\0A"
-        } else if ch == '\r' {
-            out = out + "\\0D"
-        } else if ch == '\t' {
-            out = out + "\\09"
+        if b < 32 || b >= 127 || b == 92 || b == 34 {
+            let hi = (b / 16) % 16
+            let lo = b % 16
+            out = out + "\\" + HexNib(v: hi) + HexNib(v: lo)
         } else {
+            let ch = (b as u8) as Char
             out = out + ch.to_string()
         }
-        bytes += 1
         i += 1
     }
-    return (out + "\\00", bytes + 1)
+    return (out + "\\00", n + 1)
 }
 
 query UnquoteRawString(raw: String) -> String {
@@ -831,7 +993,8 @@ on LlvmCodegen {
             generic_methods: Map {},
             mono_structs_emitted: Set [],
             mono_fns_queued: Set [],
-            mono_fn_queue: []
+            mono_fn_queue: [],
+            reaches_map: ComputeReachesMap(symbols: symbols)
         }
     }
 
@@ -975,8 +1138,40 @@ on LlvmCodegen {
         return sz
     }
 
+    query TyMayContainCow(ty: Ty, depth: Int) on ref Self -> Bool {
+        if depth > 6 {
+            return false
+        }
+        match StripRef(ty: ty) {
+            Ty::List(_) | Ty::Map { key: _, val: _ } | Ty::Set(_) => { return true },
+            Ty::Optional(inner) => { return self.TyMayContainCow(ty: inner, depth: depth + 1) },
+            Ty::Tuple(elems) => {
+                for e in elems {
+                    if self.TyMayContainCow(ty: e, depth: depth + 1) {
+                        return true
+                    }
+                }
+                return false
+            },
+            Ty::Named(sname) => {
+                let s_opt = self.symbols.structs.get(sname)
+                if s_opt is None {
+                    return false
+                }
+                for f in s_opt.fields {
+                    if self.TyMayContainCow(ty: f.ty, depth: depth + 1) {
+                        return true
+                    }
+                }
+                return false
+            },
+            _ => { return false }
+        }
+    }
+
     query RetainIfCow(val: LlvmVal) on mut Self {
-        match StripRef(ty: val.ty) {
+        let t = StripRef(ty: val.ty)
+        match t {
             Ty::List(_) => {
                 let _r = self.FreshReg()
                 self.EmitInst(s: _r + " = call ptr @gr_rt_list_retain(ptr " + val.reg + ")")
@@ -988,6 +1183,56 @@ on LlvmCodegen {
             Ty::Set(_) => {
                 let _r = self.FreshReg()
                 self.EmitInst(s: _r + " = call ptr @gr_rt_map_retain(ptr " + val.reg + ")")
+            },
+            Ty::Tuple(elems) => {
+                if self.TyMayContainCow(ty: t, depth: 0) {
+                    let tll = TyToLlvm(ty: t, symbols: self.symbols)
+                    let mut i = 0
+                    for e in elems {
+                        if self.TyMayContainCow(ty: e, depth: 1) {
+                            let ev = self.FreshReg()
+                            self.EmitInst(s: ev + " = extractvalue " + tll + " " + val.reg + ", " + i.to_string())
+                            self.RetainIfCow(val: LlvmVal { reg: ev, ty: e })
+                        }
+                        i += 1
+                    }
+                }
+            },
+            Ty::Optional(inner) => {
+                if self.TyMayContainCow(ty: inner, depth: 1) {
+                    let oll = TyToLlvm(ty: t, symbols: self.symbols)
+                    let has = self.FreshReg()
+                    let some_lbl = self.FreshLbl(prefix: "retcow.some")
+                    let end_lbl = self.FreshLbl(prefix: "retcow.end")
+                    self.EmitInst(s: has + " = extractvalue " + oll + " " + val.reg + ", 0")
+                    self.EmitTerm(s: "br i1 " + has + ", label %" + some_lbl + ", label %" + end_lbl)
+                    self.EmitLabel(lbl: some_lbl)
+                    let iv = self.FreshReg()
+                    self.EmitInst(s: iv + " = extractvalue " + oll + " " + val.reg + ", 1")
+                    self.RetainIfCow(val: LlvmVal { reg: iv, ty: inner })
+                    self.EmitTerm(s: "br label %" + end_lbl)
+                    self.EmitLabel(lbl: end_lbl)
+                }
+            },
+            Ty::Named(sname) => {
+                let s_opt = self.symbols.structs.get(sname)
+                if s_opt is None {
+                    // enum or primitive
+                } else {
+                    if self.TyMayContainCow(ty: t, depth: 0) {
+                        let sll = "%struct." + sname
+                        let mut fi = 0
+                        for f in s_opt.fields {
+                            let fty = self.MaterializeConcreteTy(ty: f.ty)
+                            if self.TyMayContainCow(ty: fty, depth: 1) {
+                                let fv = self.FreshReg()
+                                self.EmitInst(s: fv + " = extractvalue " + sll + " " + val.reg + ", " + fi.to_string())
+                                self.RetainIfCow(val: LlvmVal { reg: fv, ty: fty })
+                            }
+                            fi += 1
+                        }
+                    }
+                }
             },
             _ => {}
         }
@@ -1223,7 +1468,7 @@ on LlvmCodegen {
     }
 
     query EmitModuleHeader(programs: [Program]) on mut Self {
-        self.EmitHeader(s: "; Generated by the Self-Hosted Grapheme LLVM Backend (RFC-0015 / Slices 1 & 2)")
+        self.EmitHeader(s: "; Generated by the Self-Hosted Grapheme LLVM Backend (RFC-0015)")
         self.EmitHeader(s: "")
 
         // 1. Concrete (non-generic) named struct definitions
@@ -1257,6 +1502,7 @@ on LlvmCodegen {
         }
 
         // 2. Concrete tagged enum definitions & per-variant payload struct types
+        let (_, all_enum_words) = ComputeAllTypeByteSizes(symbols: self.symbols, reaches_map: self.reaches_map)
         for prog in programs {
             for d in prog.decls {
                 match d {
@@ -1266,7 +1512,7 @@ on LlvmCodegen {
                             if e_opt is None {
                                 // skip
                             } else {
-                                let words = EnumMaxPayloadWords(enum_name: ed.name, symbols: self.symbols, visited: Set [])
+                                let words = all_enum_words.get(ed.name) ?? 1
                                 self.EmitHeader(s: "%enum." + ed.name + " = type { i32, [" + words.to_string() + " x i64] }")
                                 for v in e_opt.variants {
                                     match v.payload {
@@ -1279,7 +1525,7 @@ on LlvmCodegen {
                                                     pbody = pbody + ", "
                                                 }
                                                 let mat = self.MaterializeConcreteTy(ty: t)
-                                                if TyReachesEnum(ty: mat, target_enum: ed.name, symbols: self.symbols, visited: Set []) {
+                                                if TyReachesEnumFast(ty: mat, target_enum: ed.name, reaches_map: self.reaches_map) {
                                                     pbody = pbody + "ptr"
                                                 } else {
                                                     pbody = pbody + TyToLlvm(ty: mat, symbols: self.symbols)
@@ -1297,7 +1543,7 @@ on LlvmCodegen {
                                                     pbody = pbody + ", "
                                                 }
                                                 let mat = self.MaterializeConcreteTy(ty: f.ty)
-                                                if TyReachesEnum(ty: mat, target_enum: ed.name, symbols: self.symbols, visited: Set []) {
+                                                if TyReachesEnumFast(ty: mat, target_enum: ed.name, reaches_map: self.reaches_map) {
                                                     pbody = pbody + "ptr"
                                                 } else {
                                                     pbody = pbody + TyToLlvm(ty: mat, symbols: self.symbols)
@@ -1389,6 +1635,7 @@ on LlvmCodegen {
         self.EmitHeader(s: "declare ptr @gr_rt_set_union(ptr, ptr)")
         self.EmitHeader(s: "declare ptr @gr_rt_set_intersect(ptr, ptr)")
         self.EmitHeader(s: "declare ptr @gr_rt_set_diff(ptr, ptr)")
+        self.EmitHeader(s: "declare i32 @gr_rt_run_compiler_cli(i32, ptr, ptr, ptr)")
         self.EmitHeader(s: "")
 
         // 4. LLVM overflow & saturating arithmetic intrinsics
@@ -2233,6 +2480,71 @@ on LlvmCodegen {
         self.EmitLabel(lbl: end_lbl)
     }
 
+    query EmitMatchExpr(scrutinee: Expr, arms: [MatchArm], expected: Ty?) on mut Self -> LlvmVal {
+        let sv = self.EmitExpr(expr: scrutinee, expected: None)
+        let sv_ll = TyToLlvm(ty: sv.ty, symbols: self.symbols)
+        let scrut_slot = self.FreshReg()
+        self.EmitAlloca(s: scrut_slot + " = alloca " + sv_ll)
+        self.EmitInst(s: "store " + sv_ll + " " + sv.reg + ", ptr " + scrut_slot)
+
+        let mut has_res_ty = false
+        let mut res_ty = Ty::Int
+        if expected is None {
+            has_res_ty = false
+        } else {
+            has_res_ty = true
+            res_ty = StripRef(ty: expected)
+        }
+        let mut res_slot = ""
+
+        let end_lbl = self.FreshLbl(prefix: "match.end")
+        for arm in arms {
+            let cond = self.EmitPatternCond(pat: arm.pattern, scrut: sv)
+            let arm_lbl = self.FreshLbl(prefix: "match.arm")
+            let next_lbl = self.FreshLbl(prefix: "match.next")
+            self.EmitTerm(s: "br i1 " + cond + ", label %" + arm_lbl + ", label %" + next_lbl)
+            self.EmitLabel(lbl: arm_lbl)
+            self.PushScope()
+            self.EmitPatternBindings(pat: arm.pattern, scrut_slot: scrut_slot)
+            if arm.is_block {
+                self.EmitStmts(stmts: arm.block)
+            } else {
+                let ae = arm.expr
+                if ae is None {
+                    // empty
+                } else {
+                    let exp_for_arm: Ty? = if has_res_ty then res_ty else None
+                    let av = self.EmitExpr(expr: ae, expected: exp_for_arm)
+                    if !has_res_ty {
+                        res_ty = StripRef(ty: av.ty)
+                        has_res_ty = true
+                    }
+                    let rll = TyToLlvm(ty: res_ty, symbols: self.symbols)
+                    if res_slot == "" {
+                        res_slot = self.FreshReg()
+                        self.EmitAlloca(s: res_slot + " = alloca " + rll)
+                        self.EmitAlloca(s: "store " + rll + " zeroinitializer, ptr " + res_slot)
+                    }
+                    let cv = self.CoerceToExpected(val: av, expected: res_ty)
+                    self.EmitInst(s: "store " + rll + " " + cv.reg + ", ptr " + res_slot)
+                }
+            }
+            self.PopScope()
+            self.EmitTerm(s: "br label %" + end_lbl)
+            self.EmitLabel(lbl: next_lbl)
+        }
+        self.EmitTerm(s: "br label %" + end_lbl)
+        self.EmitLabel(lbl: end_lbl)
+
+        if res_slot == "" {
+            return LlvmVal { reg: "0", ty: if has_res_ty then res_ty else Ty::Void }
+        }
+        let final_ll = TyToLlvm(ty: res_ty, symbols: self.symbols)
+        let out = self.FreshReg()
+        self.EmitInst(s: out + " = load " + final_ll + ", ptr " + res_slot)
+        return LlvmVal { reg: out, ty: res_ty }
+    }
+
     query EmitPatternCond(pat: MatchPattern, scrut: LlvmVal) on mut Self -> String {
         let s_ll = TyToLlvm(ty: scrut.ty, symbols: self.symbols)
         match pat {
@@ -2244,6 +2556,32 @@ on LlvmCodegen {
                 self.EmitInst(s: is_n + " = icmp eq i1 " + has + ", false")
                 return is_n
             },
+            MatchPattern::Or(pats) => {
+                let mut acc = "false"
+                for sub in pats {
+                    let sc = self.EmitPatternCond(pat: sub, scrut: scrut)
+                    let comb = self.FreshReg()
+                    self.EmitInst(s: comb + " = or i1 " + acc + ", " + sc)
+                    acc = comb
+                }
+                return acc
+            },
+            _ => {}
+        }
+        match StripRef(ty: scrut.ty) {
+            Ty::Optional(inner) => {
+                let has = self.FreshReg()
+                let inner_reg = self.FreshReg()
+                self.EmitInst(s: has + " = extractvalue " + s_ll + " " + scrut.reg + ", 0")
+                self.EmitInst(s: inner_reg + " = extractvalue " + s_ll + " " + scrut.reg + ", 1")
+                let sub = self.EmitPatternCond(pat: pat, scrut: LlvmVal { reg: inner_reg, ty: inner })
+                let both = self.FreshReg()
+                self.EmitInst(s: both + " = and i1 " + has + ", " + sub)
+                return both
+            },
+            _ => {}
+        }
+        match pat {
             MatchPattern::LitInt(raw) => {
                 let c = IntLitToLlvmConst(raw: raw, negated: false, target_ty: scrut.ty)
                 let cmp = self.FreshReg()
@@ -2281,16 +2619,6 @@ on LlvmCodegen {
             },
             MatchPattern::VariantRecord { enum_name, variant, fields } => {
                 return self.EmitEnumTagCheck(enum_name: enum_name, variant: variant, scrut: scrut)
-            },
-            MatchPattern::Or(pats) => {
-                let mut acc = "false"
-                for sub in pats {
-                    let sc = self.EmitPatternCond(pat: sub, scrut: scrut)
-                    let comb = self.FreshReg()
-                    self.EmitInst(s: comb + " = or i1 " + acc + ", " + sc)
-                    acc = comb
-                }
-                return acc
             },
             _ => { return "false" }
         }
@@ -2333,7 +2661,7 @@ on LlvmCodegen {
                                 let fp = self.FreshReg()
                                 self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_ptr + ", i32 0, i32 " + i.to_string())
                                 let mut loaded = ""
-                                if TyReachesEnum(ty: fty, target_enum: enum_name, symbols: self.symbols, visited: Set []) {
+                                if TyReachesEnumFast(ty: fty, target_enum: enum_name, reaches_map: self.reaches_map) {
                                     let box_p = self.FreshReg()
                                     let val_r = self.FreshReg()
                                     self.EmitInst(s: box_p + " = load ptr, ptr " + fp)
@@ -2381,7 +2709,7 @@ on LlvmCodegen {
                                 let fp = self.FreshReg()
                                 self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_ptr + ", i32 0, i32 " + fidx.to_string())
                                 let mut loaded = ""
-                                if TyReachesEnum(ty: fty, target_enum: enum_name, symbols: self.symbols, visited: Set []) {
+                                if TyReachesEnumFast(ty: fty, target_enum: enum_name, reaches_map: self.reaches_map) {
                                     let box_p = self.FreshReg()
                                     let val_r = self.FreshReg()
                                     self.EmitInst(s: box_p + " = load ptr, ptr " + fp)
@@ -2831,7 +3159,7 @@ on LlvmCodegen {
                     }
                     let fp = self.FreshReg()
                     self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + i.to_string())
-                    if TyReachesEnum(ty: fty, target_enum: enum_name, symbols: self.symbols, visited: Set []) {
+                    if TyReachesEnumFast(ty: fty, target_enum: enum_name, reaches_map: self.reaches_map) {
                         let sz = self.EmitLlvmSizeOf(ty: fty)
                         let box_p = self.FreshReg()
                         self.EmitInst(s: box_p + " = call ptr @gr_rt_box_alloc(i64 " + sz + ")")
@@ -2888,7 +3216,7 @@ on LlvmCodegen {
                     }
                     let fp = self.FreshReg()
                     self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + fidx.to_string())
-                    if TyReachesEnum(ty: fty, target_enum: enum_name, symbols: self.symbols, visited: Set []) {
+                    if TyReachesEnumFast(ty: fty, target_enum: enum_name, reaches_map: self.reaches_map) {
                         let sz = self.EmitLlvmSizeOf(ty: fty)
                         let box_p = self.FreshReg()
                         self.EmitInst(s: box_p + " = call ptr @gr_rt_box_alloc(i64 " + sz + ")")
@@ -3058,12 +3386,30 @@ on LlvmCodegen {
                 return LlvmVal { reg: sreg, ty: Ty::Set(et) }
             },
             Expr::TupleLit(items) => {
+                let mut exp_elems: [Ty] = []
+                if expected is None {
+                    exp_elems = []
+                } else {
+                    match StripRef(ty: expected) {
+                        Ty::Tuple(ets) => { exp_elems = ets },
+                        _ => {}
+                    }
+                }
                 let mut vals: [LlvmVal] = []
                 let mut ts: [Ty] = []
+                let mut idx = 0
                 for it in items {
-                    let v = self.EmitExpr(expr: it, expected: None)
+                    let exp_i = exp_elems.get(idx)
+                    let raw_v = self.EmitExpr(expr: it, expected: exp_i)
+                    let mut v = raw_v
+                    if exp_i is None {
+                        v = raw_v
+                    } else {
+                        v = self.CoerceToExpected(val: raw_v, expected: exp_i)
+                    }
                     vals = vals.push(v)
                     ts = ts.push(v.ty)
+                    idx += 1
                 }
                 let tup_ty = Ty::Tuple(ts)
                 let tup_ll = TyToLlvm(ty: tup_ty, symbols: self.symbols)
@@ -3112,20 +3458,7 @@ on LlvmCodegen {
                 return LlvmVal { reg: out, ty: res_ty }
             },
             Expr::MatchExpr { scrutinee, arms } => {
-                let mut res_ty = Ty::Int
-                if expected is None {
-                    res_ty = Ty::Int
-                } else {
-                    res_ty = StripRef(ty: expected)
-                }
-                let res_ll = TyToLlvm(ty: res_ty, symbols: self.symbols)
-                let res_slot = self.FreshReg()
-                self.EmitAlloca(s: res_slot + " = alloca " + res_ll)
-                self.EmitInst(s: "store " + res_ll + " zeroinitializer, ptr " + res_slot)
-                self.EmitMatchStmt(scrutinee: scrutinee, arms: arms, out_slot: res_slot, out_ty: res_ty)
-                let out = self.FreshReg()
-                self.EmitInst(s: out + " = load " + res_ll + ", ptr " + res_slot)
-                return LlvmVal { reg: out, ty: res_ty }
+                return self.EmitMatchExpr(scrutinee: scrutinee, arms: arms, expected: expected)
             },
             Expr::Call { callee, type_args, args } => {
                 return self.EmitCallExpr(callee: callee, type_args: type_args, call_args: args)
@@ -3979,6 +4312,7 @@ on LlvmCodegen {
         let o1 = self.FreshReg()
         let o2 = self.FreshReg()
         self.EmitInst(s: val + " = load " + ell + ", ptr " + ptr_reg)
+        self.RetainIfCow(val: LlvmVal { reg: val, ty: elem_ty })
         self.EmitInst(s: o1 + " = insertvalue " + opt_ll + " zeroinitializer, i1 true, 0")
         self.EmitInst(s: o2 + " = insertvalue " + opt_ll + " " + o1 + ", " + ell + " " + val + ", 1")
         self.EmitInst(s: "store " + opt_ll + " " + o2 + ", ptr " + res_slot)
@@ -4314,6 +4648,63 @@ on LlvmCodegen {
     // ── Standalone Entrypoint (`run:<FnName>`) ────────────────
 
     query EmitMainHarness(main_mode: String) on mut Self {
+        if main_mode == "compiler_cli" {
+            let mut mir_cb = "null"
+            if self.symbols.fns.has("CompileModulesToLlvm") {
+                let (ir_idx, _) = self.LookupFieldIndexAndTy(struct_name: "LlvmOutput", field: "llvm_ir")
+                let (pe_idx, _) = self.LookupFieldIndexAndTy(struct_name: "LlvmOutput", field: "parse_errors")
+                let (te_idx, _) = self.LookupFieldIndexAndTy(struct_name: "LlvmOutput", field: "type_errors")
+                let (oe_idx, _) = self.LookupFieldIndexAndTy(struct_name: "LlvmOutput", field: "ownership_errors")
+                self.EmitMod(s: "define internal void @gr_cli_emit_llvm(ptr %sources, ptr %mode, ptr %out_ir, ptr %out_errs) {")
+                self.EmitMod(s: "entry:")
+                self.EmitMod(s: "  %res = call %struct.LlvmOutput @gr_fn_CompileModulesToLlvm(ptr %sources, ptr %mode)")
+                self.EmitMod(s: "  %ir = extractvalue %struct.LlvmOutput %res, " + ir_idx.to_string())
+                self.EmitMod(s: "  store ptr %ir, ptr %out_ir")
+                self.EmitMod(s: "  %pe = extractvalue %struct.LlvmOutput %res, " + pe_idx.to_string())
+                self.EmitMod(s: "  %te = extractvalue %struct.LlvmOutput %res, " + te_idx.to_string())
+                self.EmitMod(s: "  %oe = extractvalue %struct.LlvmOutput %res, " + oe_idx.to_string())
+                self.EmitMod(s: "  %n1 = call i64 @gr_rt_list_len(ptr %pe)")
+                self.EmitMod(s: "  %n2 = call i64 @gr_rt_list_len(ptr %te)")
+                self.EmitMod(s: "  %n3 = call i64 @gr_rt_list_len(ptr %oe)")
+                self.EmitMod(s: "  %s1 = add i64 %n1, %n2")
+                self.EmitMod(s: "  %s2 = add i64 %s1, %n3")
+                self.EmitMod(s: "  store i64 %s2, ptr %out_errs")
+                self.EmitMod(s: "  ret void")
+                self.EmitMod(s: "}")
+                self.EmitMod(s: "")
+            }
+            if self.symbols.fns.has("CompileModulesToMirJson") {
+                mir_cb = "@gr_cli_emit_mir"
+                let (mj_idx, _) = self.LookupFieldIndexAndTy(struct_name: "CompileMirOutput", field: "mir_json")
+                let (pe_idx, _) = self.LookupFieldIndexAndTy(struct_name: "CompileMirOutput", field: "parse_errors")
+                let (te_idx, _) = self.LookupFieldIndexAndTy(struct_name: "CompileMirOutput", field: "type_errors")
+                let (oe_idx, _) = self.LookupFieldIndexAndTy(struct_name: "CompileMirOutput", field: "ownership_errors")
+                self.EmitMod(s: "define internal void @gr_cli_emit_mir(ptr %sources, ptr %out_json, ptr %out_errs) {")
+                self.EmitMod(s: "entry:")
+                self.EmitMod(s: "  %res = call %struct.CompileMirOutput @gr_fn_CompileModulesToMirJson(ptr %sources)")
+                self.EmitMod(s: "  %mj = extractvalue %struct.CompileMirOutput %res, " + mj_idx.to_string())
+                self.EmitMod(s: "  store ptr %mj, ptr %out_json")
+                self.EmitMod(s: "  %pe = extractvalue %struct.CompileMirOutput %res, " + pe_idx.to_string())
+                self.EmitMod(s: "  %te = extractvalue %struct.CompileMirOutput %res, " + te_idx.to_string())
+                self.EmitMod(s: "  %oe = extractvalue %struct.CompileMirOutput %res, " + oe_idx.to_string())
+                self.EmitMod(s: "  %n1 = call i64 @gr_rt_list_len(ptr %pe)")
+                self.EmitMod(s: "  %n2 = call i64 @gr_rt_list_len(ptr %te)")
+                self.EmitMod(s: "  %n3 = call i64 @gr_rt_list_len(ptr %oe)")
+                self.EmitMod(s: "  %s1 = add i64 %n1, %n2")
+                self.EmitMod(s: "  %s2 = add i64 %s1, %n3")
+                self.EmitMod(s: "  store i64 %s2, ptr %out_errs")
+                self.EmitMod(s: "  ret void")
+                self.EmitMod(s: "}")
+                self.EmitMod(s: "")
+            }
+            self.EmitMod(s: "define i32 @main(i32 %argc, ptr %argv) {")
+            self.EmitMod(s: "entry:")
+            self.EmitMod(s: "  %rc = call i32 @gr_rt_run_compiler_cli(i32 %argc, ptr %argv, ptr @gr_cli_emit_llvm, ptr " + mir_cb + ")")
+            self.EmitMod(s: "  ret i32 %rc")
+            self.EmitMod(s: "}")
+            self.EmitMod(s: "")
+            return
+        }
         if main_mode.len() <= 4 || main_mode.slice_chars(0, 4) != "run:" {
             return
         }
@@ -4542,7 +4933,6 @@ query CompileModulesToLlvm(sources: [String], main_mode: String) -> LlvmOutput {
 
     let checked = CheckModules(programs: programs)
     let own = CheckOwnershipModules(programs: programs, symbols: checked.symbols)
-    let _mir = LowerModulesToMir(programs: programs, symbols: checked.symbols)
     let emitted = EmitLlvmForModules(programs: programs, symbols: checked.symbols, main_mode: main_mode)
 
     return LlvmOutput {
