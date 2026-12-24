@@ -924,3 +924,78 @@ bool gr_rt_write_file(const char *path, const GrLlStr *content) {
     fclose(fp);
     return wrote == content->byte_len;
 }
+
+typedef void (*GrLlEmitLlvmFn)(GrLlList *sources, GrLlStr *mode, GrLlStr **out_ir, int64_t *out_err_count);
+typedef void (*GrLlEmitMirFn)(GrLlList *sources, GrLlStr **out_json, int64_t *out_err_count);
+
+int gr_rt_run_compiler_cli(
+    int argc,
+    char **argv,
+    GrLlEmitLlvmFn emit_llvm_cb,
+    GrLlEmitMirFn emit_mir_cb
+) {
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s <emit-llvm|emit-llvm-run:<Fn>|emit-mir> <out-file> <input1.gr> [input2.gr ...]\n",
+                argc > 0 ? argv[0] : "grapheme-llvm");
+        return 1;
+    }
+    const char *mode = argv[1];
+    const char *out_path = argv[2];
+    GrLlList *sources = gr_rt_list_new((int64_t)sizeof(GrLlStr *), 0, NULL);
+    for (int i = 3; i < argc; i++) {
+        GrLlStr *src = gr_rt_read_file(argv[i]);
+        sources = gr_rt_list_push(sources, &src);
+    }
+    if (strcmp(mode, "emit-llvm") == 0 || strncmp(mode, "emit-llvm-run:", 14) == 0) {
+        if (!emit_llvm_cb) {
+            fprintf(stderr, "emit-llvm callback unavailable\n");
+            return 1;
+        }
+        GrLlStr *main_mode = NULL;
+        if (strcmp(mode, "emit-llvm") == 0) {
+            main_mode = gr_rt_str_from_len("compiler_cli", 12);
+        } else {
+            const char *fn_name = mode + 14;
+            size_t fn_len = strlen(fn_name);
+            char *buf = (char *)malloc(4 + fn_len + 1);
+            if (!buf) gr_rt_panic("out of memory");
+            memcpy(buf, "run:", 4);
+            memcpy(buf + 4, fn_name, fn_len + 1);
+            main_mode = gr_rt_str_from_len(buf, (int64_t)(4 + fn_len));
+            free(buf);
+        }
+        GrLlStr *ir = NULL;
+        int64_t errs = 0;
+        emit_llvm_cb(sources, main_mode, &ir, &errs);
+        if (errs > 0) {
+            fprintf(stderr, "llvm compile failed with %lld error(s)\n", (long long)errs);
+            return 1;
+        }
+        if (!gr_rt_write_file(out_path, ir)) {
+            fprintf(stderr, "failed to write %s\n", out_path);
+            return 1;
+        }
+        return 0;
+    }
+    if (strcmp(mode, "emit-mir") == 0) {
+        if (!emit_mir_cb) {
+            fprintf(stderr, "emit-mir callback unavailable\n");
+            return 1;
+        }
+        GrLlStr *mir_json = NULL;
+        int64_t errs = 0;
+        emit_mir_cb(sources, &mir_json, &errs);
+        if (errs > 0) {
+            fprintf(stderr, "mir compile failed with %lld error(s)\n", (long long)errs);
+            return 1;
+        }
+        if (!gr_rt_write_file(out_path, mir_json)) {
+            fprintf(stderr, "failed to write %s\n", out_path);
+            return 1;
+        }
+        return 0;
+    }
+    fprintf(stderr, "unknown compiler_cli mode: %s\n", mode);
+    return 1;
+}
+
