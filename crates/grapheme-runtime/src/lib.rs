@@ -37,7 +37,7 @@ pub use capability_mount::{
 };
 pub use cow::{
     BytesSlice, CowBytes, CowList, CowMetrics, CowMutationKind, CowRecord, CowString, CowValue,
-    StrSlice, record_drop, record_move, reset_cow_metrics, snapshot_cow_metrics,
+    SizedIntKind, StrSlice, record_drop, record_move, reset_cow_metrics, snapshot_cow_metrics,
 };
 pub use error::RuntimeError;
 pub use eval_tree::{

@@ -537,7 +537,10 @@ fn parse_struct_def(pair: Pair<Rule>) -> Result<StructDef, GraphemeError> {
         false
     };
     let name = inner.next().unwrap().as_str().to_string();
-    let type_params = if inner.peek().is_some_and(|p| p.as_rule() == Rule::type_params) {
+    let type_params = if inner
+        .peek()
+        .is_some_and(|p| p.as_rule() == Rule::type_params)
+    {
         parse_type_params(inner.next().unwrap())?
     } else {
         Vec::new()
@@ -1277,7 +1280,10 @@ fn parse_enum_def(pair: Pair<Rule>) -> Result<EnumDef, GraphemeError> {
         .ok_or_else(|| GraphemeError::parse_error("enum missing name".to_string()))?
         .as_str()
         .to_string();
-    let type_params = if inner.peek().is_some_and(|p| p.as_rule() == Rule::type_params) {
+    let type_params = if inner
+        .peek()
+        .is_some_and(|p| p.as_rule() == Rule::type_params)
+    {
         parse_type_params(inner.next().unwrap())?
     } else {
         Vec::new()
@@ -1292,7 +1298,9 @@ fn parse_enum_def(pair: Pair<Rule>) -> Result<EnumDef, GraphemeError> {
         let mut vi = p.into_inner();
         let variant_name = vi
             .next()
-            .ok_or_else(|| GraphemeError::parse_error(format!("enum '{name}' variant missing name")))?
+            .ok_or_else(|| {
+                GraphemeError::parse_error(format!("enum '{name}' variant missing name"))
+            })?
             .as_str()
             .to_string();
         let kind = match vi.next() {
@@ -1689,18 +1697,9 @@ fn parse_type_ref(pair: Pair<Rule>) -> Result<TypeRef, GraphemeError> {
     let base_text = base_pair.as_str().to_string();
     let mut ty = match base_pair.as_rule() {
         Rule::scalar_type => {
-            let kind = match base_pair.as_str() {
-                "String" => ScalarKind::String,
-                "Int" => ScalarKind::Int,
-                "Float" => ScalarKind::Float,
-                "Bool" => ScalarKind::Bool,
-                "Char" => ScalarKind::Char,
-                "Bytes" => ScalarKind::Bytes,
-                "None" => ScalarKind::None,
-                "Any" => ScalarKind::Any,
-                "Json" => ScalarKind::Json,
-                s => return Err(GraphemeError::parse_error(format!("unknown scalar: {s}"))),
-            };
+            let kind = ScalarKind::from_name(base_pair.as_str()).ok_or_else(|| {
+                GraphemeError::parse_error(format!("unknown scalar: {}", base_pair.as_str()))
+            })?;
             TypeRef::Scalar(kind)
         }
         Rule::map_type => {
@@ -2180,11 +2179,9 @@ fn parse_pipeline(pair: Pair<Rule>, state: &mut ParseState) -> Result<Pipeline, 
             Rule::set_step => {
                 steps.push(PipelineStep::Field(parse_set_step_as_set_fields_call(p)?))
             }
-            Rule::assert_step => {
-                steps.push(PipelineStep::Field(parse_assert_step_as_core_assert_call(
-                    p,
-                )?))
-            }
+            Rule::assert_step => steps.push(PipelineStep::Field(
+                parse_assert_step_as_core_assert_call(p)?,
+            )),
             Rule::struct_init_step => {
                 steps.push(PipelineStep::StructInit(parse_struct_init_step(p)?))
             }
@@ -2967,15 +2964,19 @@ fn parse_value_expr(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
                 .collect::<Result<_, _>>()?;
             let mut acc = operands.pop().unwrap();
             while let Some(left) = operands.pop() {
-                acc = Value::Expr(Box::new(ValueExpr::Binary(
-                    BinaryOp::Coalesce,
-                    left,
-                    acc,
-                )));
+                acc = Value::Expr(Box::new(ValueExpr::Binary(BinaryOp::Coalesce, left, acc)));
             }
             Ok(acc)
         }
-        Rule::or_value | Rule::and_value | Rule::cmp_value | Rule::add_value | Rule::mul_value => {
+        Rule::or_value
+        | Rule::and_value
+        | Rule::cmp_value
+        | Rule::bitor_value
+        | Rule::bitxor_value
+        | Rule::bitand_value
+        | Rule::shift_value
+        | Rule::add_value
+        | Rule::mul_value => {
             let mut inner = pair.into_inner();
             let mut left = parse_value_expr(inner.next().unwrap())?;
             while let Some(op) = inner.next() {
@@ -2987,25 +2988,53 @@ fn parse_value_expr(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
             }
             Ok(left)
         }
-        Rule::unary_value => {
-            let mut ops = Vec::new();
-            let mut operand = None;
-            for p in pair.into_inner() {
-                if p.as_rule() == Rule::unary_op {
-                    ops.push(if p.as_str().starts_with('!') {
-                        UnaryOp::Not
-                    } else {
-                        UnaryOp::Neg
-                    });
-                } else {
-                    operand = Some(parse_value_expr(p)?);
+        Rule::cast_value => {
+            let mut inner = pair.into_inner();
+            let mut expr = parse_value_expr(inner.next().unwrap())?;
+            while let Some(next) = inner.next() {
+                if next.as_rule() == Rule::kw_as {
+                    let ty_pair = inner.next().unwrap();
+                    let target_ty = parse_type_ref(ty_pair)?;
+                    expr = Value::Expr(Box::new(ValueExpr::Cast {
+                        expr: Box::new(expr),
+                        target_ty,
+                    }));
                 }
             }
-            let mut value = operand.unwrap();
+            Ok(expr)
+        }
+        Rule::unary_value => {
+            let mut ops = Vec::new();
+            let mut operand_pair = None;
+            for p in pair.into_inner() {
+                if p.as_rule() == Rule::unary_op {
+                    ops.push(match p.as_str().trim() {
+                        "!" => UnaryOp::Not,
+                        "~" => UnaryOp::BitNot,
+                        _ => UnaryOp::Neg,
+                    });
+                } else {
+                    operand_pair = Some(p);
+                }
+            }
+            let operand_pair = operand_pair.unwrap();
+            let mut value = if ops.last() == Some(&UnaryOp::Neg) {
+                if let Some(neg_lit) = try_parse_negated_postfix_literal(&operand_pair)? {
+                    ops.pop();
+                    neg_lit
+                } else {
+                    parse_value_expr(operand_pair)?
+                }
+            } else {
+                parse_value_expr(operand_pair)?
+            };
             for op in ops.into_iter().rev() {
                 value = match (op, value) {
                     (UnaryOp::Neg, Value::Int(v)) => Value::Int(-v),
                     (UnaryOp::Neg, Value::Float(v)) => Value::Float(-v),
+                    (UnaryOp::Neg, Value::SizedFloat { value: v, kind }) => {
+                        Value::SizedFloat { value: -v, kind }
+                    }
                     (op, operand) => Value::Expr(Box::new(ValueExpr::Unary(op, operand))),
                 };
             }
@@ -3108,8 +3137,8 @@ fn parse_value_atom(inner: Pair<Rule>) -> Result<Value, GraphemeError> {
                 payload: ValueVariantPayload::Unit,
             })
         }
-        Rule::int_lit => Ok(Value::Int(inner.as_str().parse().unwrap())),
-        Rule::float_lit => Ok(Value::Float(inner.as_str().parse().unwrap())),
+        Rule::int_lit => parse_int_literal(inner.as_str()),
+        Rule::float_lit => parse_float_literal(inner.as_str()),
         Rule::bool_lit => Ok(Value::Bool(inner.as_str() == "true")),
         Rule::none_lit => Ok(Value::None),
         Rule::removed_null_lit => Err(GraphemeError::parse_error(
@@ -3148,7 +3177,10 @@ fn parse_value_atom(inner: Pair<Rule>) -> Result<Value, GraphemeError> {
             }
             let (key_ty, val_ty) = if types.len() == 2 {
                 let mut it = types.into_iter();
-                (Some(Box::new(it.next().unwrap())), Some(Box::new(it.next().unwrap())))
+                (
+                    Some(Box::new(it.next().unwrap())),
+                    Some(Box::new(it.next().unwrap())),
+                )
             } else {
                 (None, None)
             };
@@ -3338,7 +3370,8 @@ fn parse_let_tuple_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, Graph
     Ok(Stmt::LetTuple {
         names,
         ty,
-        expr: expr.ok_or_else(|| GraphemeError::parse_error("let tuple is missing an expression"))?,
+        expr: expr
+            .ok_or_else(|| GraphemeError::parse_error("let tuple is missing an expression"))?,
         span,
     })
 }
@@ -3384,6 +3417,11 @@ fn parse_assign_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, Grapheme
                     "-=" => Some(BinaryOp::Sub),
                     "*=" => Some(BinaryOp::Mul),
                     "/=" => Some(BinaryOp::Div),
+                    "&=" => Some(BinaryOp::BitAnd),
+                    "|=" => Some(BinaryOp::BitOr),
+                    "^=" => Some(BinaryOp::BitXor),
+                    "<<=" => Some(BinaryOp::Shl),
+                    ">>=" => Some(BinaryOp::Shr),
                     _ => None,
                 };
             }
@@ -3391,9 +3429,10 @@ fn parse_assign_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, Grapheme
             _ => {}
         }
     }
-    let target = target.ok_or_else(|| GraphemeError::parse_error("assignment is missing a target"))?;
-    let rhs = expr
-        .ok_or_else(|| GraphemeError::parse_error("assignment is missing a value expression"))?;
+    let target =
+        target.ok_or_else(|| GraphemeError::parse_error("assignment is missing a target"))?;
+    let rhs =
+        expr.ok_or_else(|| GraphemeError::parse_error("assignment is missing a value expression"))?;
     let final_expr = if let Some(bin_op) = op {
         let mut lhs = SExpr::Name(target.clone());
         for f in &fields {
@@ -3710,12 +3749,7 @@ fn parse_match_literal(pair: Pair<Rule>) -> Result<Value, GraphemeError> {
     match inner.as_rule() {
         Rule::char_lit => Ok(Value::Char(parse_char_lit(inner)?)),
         Rule::string_lit => Ok(Value::String(parse_string_lit(inner))),
-        Rule::int_lit => {
-            let n = inner.as_str().parse::<i64>().map_err(|_| {
-                GraphemeError::parse_error(format!("invalid integer literal '{}'", inner.as_str()))
-            })?;
-            Ok(Value::Int(n))
-        }
+        Rule::int_lit => parse_int_literal(inner.as_str()),
         Rule::match_bool_lit => Ok(Value::Bool(inner.as_str() == "true")),
         other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
     }
@@ -3907,8 +3941,27 @@ fn parse_stmt_expr_rule(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
         Rule::stmt_or_expr
         | Rule::stmt_and_expr
         | Rule::stmt_cmp_expr
+        | Rule::stmt_bitor_expr
+        | Rule::stmt_bitxor_expr
+        | Rule::stmt_bitand_expr
+        | Rule::stmt_shift_expr
         | Rule::stmt_add_expr
         | Rule::stmt_mul_expr => parse_stmt_binary(pair),
+        Rule::stmt_cast_expr => {
+            let mut inner = pair.into_inner();
+            let mut expr = parse_stmt_expr_rule(inner.next().unwrap())?;
+            while let Some(next) = inner.next() {
+                if next.as_rule() == Rule::kw_as {
+                    let ty_pair = inner.next().unwrap();
+                    let target_ty = parse_type_ref(ty_pair)?;
+                    expr = SExpr::Cast {
+                        expr: Box::new(expr),
+                        target_ty,
+                    };
+                }
+            }
+            Ok(expr)
+        }
         Rule::stmt_unary_expr => parse_stmt_unary(pair),
         Rule::stmt_postfix => parse_stmt_postfix(pair),
         other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
@@ -3930,7 +3983,7 @@ fn parse_stmt_binary(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
 
 fn parse_stmt_unary(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
     let mut ops = Vec::new();
-    let mut operand = None;
+    let mut operand_pair = None;
     for child in pair.into_inner() {
         match child.as_rule() {
             Rule::stmt_move_expr => {
@@ -3955,23 +4008,39 @@ fn parse_stmt_unary(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
                 return Ok(SExpr::MutArg(Box::new(parse_stmt_postfix(inner)?)));
             }
             Rule::stmt_unary_op => {
-                ops.push(if child.as_str().starts_with('!') {
-                    UnaryOp::Not
-                } else {
-                    UnaryOp::Neg
+                ops.push(match child.as_str().trim() {
+                    "!" => UnaryOp::Not,
+                    "~" => UnaryOp::BitNot,
+                    _ => UnaryOp::Neg,
                 });
             }
             _ => {
-                operand = Some(parse_stmt_expr_rule(child)?);
+                operand_pair = Some(child);
             }
         }
     }
-    let mut expr =
-        operand.ok_or_else(|| GraphemeError::parse_error("unary expression is empty"))?;
+    let operand_pair =
+        operand_pair.ok_or_else(|| GraphemeError::parse_error("unary expression is empty"))?;
+    let mut expr = if ops.last() == Some(&UnaryOp::Neg) {
+        if let Some(neg_lit) = try_parse_negated_postfix_literal(&operand_pair)? {
+            ops.pop();
+            SExpr::Value(neg_lit)
+        } else {
+            parse_stmt_expr_rule(operand_pair)?
+        }
+    } else {
+        parse_stmt_expr_rule(operand_pair)?
+    };
     for op in ops.into_iter().rev() {
         expr = match (op, expr) {
             (UnaryOp::Neg, SExpr::Value(Value::Int(value))) => SExpr::Value(Value::Int(-value)),
             (UnaryOp::Neg, SExpr::Value(Value::Float(value))) => SExpr::Value(Value::Float(-value)),
+            (UnaryOp::Neg, SExpr::Value(Value::SizedFloat { value, kind })) => {
+                SExpr::Value(Value::SizedFloat {
+                    value: -value,
+                    kind,
+                })
+            }
             (op, operand) => SExpr::Unary(op, Box::new(operand)),
         };
     }
@@ -4022,10 +4091,7 @@ fn apply_stmt_postfix<'a>(
                     && !args.is_empty()
                     && args.iter().all(|(n, _)| n.is_some())
                 {
-                    let named = args
-                        .into_iter()
-                        .map(|(n, e)| (n.unwrap(), e))
-                        .collect();
+                    let named = args.into_iter().map(|(n, e)| (n.unwrap(), e)).collect();
                     expr = SExpr::Call {
                         module: Some(mod_name.clone()),
                         name: method,
@@ -4069,12 +4135,8 @@ fn parse_stmt_atom(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
     match pair.as_rule() {
         Rule::string_lit => Ok(SExpr::Value(Value::String(parse_string_lit(pair)))),
         Rule::char_lit => Ok(SExpr::Value(Value::Char(parse_char_lit(pair)?))),
-        Rule::int_lit => Ok(SExpr::Value(Value::Int(pair.as_str().parse().map_err(
-            |_| GraphemeError::parse_error(format!("invalid integer '{}'", pair.as_str())),
-        )?))),
-        Rule::float_lit => Ok(SExpr::Value(Value::Float(pair.as_str().parse().map_err(
-            |_| GraphemeError::parse_error(format!("invalid float '{}'", pair.as_str())),
-        )?))),
+        Rule::int_lit => Ok(SExpr::Value(parse_int_literal(pair.as_str())?)),
+        Rule::float_lit => Ok(SExpr::Value(parse_float_literal(pair.as_str())?)),
         Rule::bool_lit => Ok(SExpr::Value(Value::Bool(pair.as_str() == "true"))),
         Rule::none_lit => Ok(SExpr::Value(Value::None)),
         Rule::removed_null_lit => Err(GraphemeError::parse_error(
@@ -4305,10 +4367,7 @@ fn parse_stmt_path(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
                     args: args.into_iter().map(|(_, e)| e).collect(),
                 })
             } else {
-                let named = args
-                    .into_iter()
-                    .map(|(n, e)| (n.unwrap(), e))
-                    .collect();
+                let named = args.into_iter().map(|(n, e)| (n.unwrap(), e)).collect();
                 Ok(SExpr::Call {
                     module: None,
                     name,
@@ -4365,8 +4424,9 @@ fn parse_assert_stmt(pair: Pair<Rule>, span: SourcePos) -> Result<Stmt, Grapheme
             _ => {}
         }
     }
-    let cond = cond
-        .ok_or_else(|| GraphemeError::parse_error("assert statement missing condition".to_string()))?;
+    let cond = cond.ok_or_else(|| {
+        GraphemeError::parse_error("assert statement missing condition".to_string())
+    })?;
     Ok(Stmt::Assert {
         cond,
         message,
@@ -4534,10 +4594,7 @@ fn parse_test_stmt(pair: Pair<Rule>) -> Result<TestStmt, GraphemeError> {
                     Rule::test_forall_seed => {
                         if let Some(n) = child.into_inner().find(|p| p.as_rule() == Rule::int_lit) {
                             seed = Some(n.as_str().parse::<u64>().map_err(|_| {
-                                GraphemeError::parse_error(format!(
-                                    "invalid seed '{}'",
-                                    n.as_str()
-                                ))
+                                GraphemeError::parse_error(format!("invalid seed '{}'", n.as_str()))
                             })?);
                         }
                     }
@@ -4727,9 +4784,7 @@ fn parse_test_expr(pair: Pair<Rule>) -> Result<TestExpr, GraphemeError> {
             parse_test_expr(inner)
         }
         Rule::test_if_expr => {
-            let mut exprs = pair
-                .into_inner()
-                .filter(|p| p.as_rule() == Rule::test_expr);
+            let mut exprs = pair.into_inner().filter(|p| p.as_rule() == Rule::test_expr);
             let cond = parse_test_expr(exprs.next().unwrap())?;
             let then_expr = parse_test_expr(exprs.next().unwrap())?;
             let else_expr = parse_test_expr(exprs.next().unwrap())?;
@@ -4758,6 +4813,10 @@ fn parse_test_expr(pair: Pair<Rule>) -> Result<TestExpr, GraphemeError> {
         Rule::test_or_expr
         | Rule::test_and_expr
         | Rule::test_cmp_expr
+        | Rule::test_bitor_expr
+        | Rule::test_bitxor_expr
+        | Rule::test_bitand_expr
+        | Rule::test_shift_expr
         | Rule::test_add_expr
         | Rule::test_mul_expr => {
             let mut items = pair.into_inner();
@@ -4773,24 +4832,50 @@ fn parse_test_expr(pair: Pair<Rule>) -> Result<TestExpr, GraphemeError> {
             }
             Ok(acc)
         }
+        Rule::test_cast_expr => {
+            let mut items = pair.into_inner();
+            let mut acc = parse_test_expr(items.next().unwrap())?;
+            while let Some(next) = items.next() {
+                if next.as_rule() == Rule::kw_as {
+                    let ty_pair = items.next().unwrap();
+                    let target_ty = parse_type_ref(ty_pair)?;
+                    acc = TestExpr::Cast {
+                        expr: Box::new(acc),
+                        target_ty,
+                    };
+                }
+            }
+            Ok(acc)
+        }
         Rule::test_unary_expr => {
             let mut ops = Vec::new();
-            let mut operand = None;
+            let mut operand_pair = None;
             for child in pair.into_inner() {
                 match child.as_rule() {
-                    Rule::unary_op => ops.push(match child.as_str() {
+                    Rule::unary_op => ops.push(match child.as_str().trim() {
                         "!" => UnaryOp::Not,
                         "-" => UnaryOp::Neg,
+                        "~" => UnaryOp::BitNot,
                         other => {
                             return Err(GraphemeError::parse_error(format!(
                                 "unknown unary op '{other}'"
                             )));
                         }
                     }),
-                    _ => operand = Some(parse_test_expr(child)?),
+                    _ => operand_pair = Some(child),
                 }
             }
-            let mut acc = operand.unwrap();
+            let operand_pair = operand_pair.unwrap();
+            let mut acc = if ops.last() == Some(&UnaryOp::Neg) {
+                if let Some(neg_lit) = try_parse_negated_postfix_literal(&operand_pair)? {
+                    ops.pop();
+                    TestExpr::Value(neg_lit)
+                } else {
+                    parse_test_expr(operand_pair)?
+                }
+            } else {
+                parse_test_expr(operand_pair)?
+            };
             for op in ops.into_iter().rev() {
                 acc = TestExpr::Unary {
                     op,
@@ -5104,12 +5189,12 @@ fn parse_proof_clause(pair: Pair<Rule>) -> Result<ProofClause, GraphemeError> {
                 .into_inner()
                 .filter(|p| p.as_rule() == Rule::ident)
                 .map(|p| p.as_str().to_string());
-            let from = idents
-                .next()
-                .ok_or_else(|| GraphemeError::parse_error("never missing source state".to_string()))?;
-            let to = idents
-                .next()
-                .ok_or_else(|| GraphemeError::parse_error("never missing target state".to_string()))?;
+            let from = idents.next().ok_or_else(|| {
+                GraphemeError::parse_error("never missing source state".to_string())
+            })?;
+            let to = idents.next().ok_or_else(|| {
+                GraphemeError::parse_error("never missing target state".to_string())
+            })?;
             Ok(ProofClause::NeverTransition { from, to, span })
         }
         Rule::proof_no_dead_states_clause => Ok(ProofClause::NoDeadStates { span }),
@@ -5489,28 +5574,162 @@ fn parse_proof_expr(pair: Pair<Rule>) -> Result<ProofExpr, GraphemeError> {
 }
 
 fn binary_op_from_str(op: &str) -> Result<BinaryOp, GraphemeError> {
-    match op {
-        "??" => Ok(BinaryOp::Coalesce),
-        "||" => Ok(BinaryOp::Or),
-        "&&" => Ok(BinaryOp::And),
-        "==" => Ok(BinaryOp::Eq),
-        "!=" => Ok(BinaryOp::Ne),
-        ">=" => Ok(BinaryOp::Ge),
-        "<=" => Ok(BinaryOp::Le),
-        ">" => Ok(BinaryOp::Gt),
-        "<" => Ok(BinaryOp::Lt),
-        "+" => Ok(BinaryOp::Add),
-        "-" => Ok(BinaryOp::Sub),
-        "*" => Ok(BinaryOp::Mul),
-        "/" => Ok(BinaryOp::Div),
-        "%" => Ok(BinaryOp::Rem),
-        other => Err(GraphemeError::parse_error(format!(
-            "unknown binary operator '{other}'"
-        ))),
-    }
+    BinaryOp::from_token(op.trim())
+        .ok_or_else(|| GraphemeError::parse_error(format!("unknown binary operator '{op}'")))
 }
 
 // ── Helpers ───────────────────────────────────────────────────
+
+/// If `pair` is a postfix wrapper containing a single bare `int_lit` or `float_lit`
+/// with no trailing postfix operators, parse it with a leading `-` so boundary literals
+/// like `-128i8`, `-32768i16`, `-2147483648i32`, and `-9223372036854775808i64` succeed
+/// while positive out-of-range literals like `128i8` are still rejected.
+fn try_parse_negated_postfix_literal(pair: &Pair<Rule>) -> Result<Option<Value>, GraphemeError> {
+    if !matches!(
+        pair.as_rule(),
+        Rule::stmt_postfix | Rule::postfix_value | Rule::test_postfix
+    ) {
+        return Ok(None);
+    }
+    let mut inner = pair.clone().into_inner();
+    let Some(first) = inner.next() else {
+        return Ok(None);
+    };
+    if inner.next().is_some() {
+        return Ok(None);
+    }
+    match first.as_rule() {
+        Rule::int_lit => {
+            let raw = first.as_str();
+            if raw.starts_with('-') {
+                return Ok(None);
+            }
+            let neg = format!("-{raw}");
+            Ok(Some(parse_int_literal(&neg)?))
+        }
+        Rule::float_lit => {
+            let raw = first.as_str();
+            if raw.starts_with('-') {
+                return Ok(None);
+            }
+            let neg = format!("-{raw}");
+            Ok(Some(parse_float_literal(&neg)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn split_int_suffix(raw: &str) -> (&str, Option<ScalarKind>) {
+    const SUFFIXES: &[(&str, ScalarKind)] = &[
+        ("usize", ScalarKind::USize),
+        ("isize", ScalarKind::ISize),
+        ("u16", ScalarKind::U16),
+        ("u32", ScalarKind::U32),
+        ("u64", ScalarKind::U64),
+        ("u8", ScalarKind::U8),
+        ("i16", ScalarKind::I16),
+        ("i32", ScalarKind::I32),
+        ("i64", ScalarKind::I64),
+        ("i8", ScalarKind::I8),
+    ];
+    for &(sfx, kind) in SUFFIXES {
+        if let Some(stem) = raw.strip_suffix(sfx) {
+            return (stem, Some(kind));
+        }
+    }
+    (raw, None)
+}
+
+fn parse_int_literal(raw: &str) -> Result<Value, GraphemeError> {
+    let (body, suffix) = split_int_suffix(raw);
+    let (negative, unsigned_body) = match body.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, body),
+    };
+    let (radix, digits_raw) = if let Some(rest) = unsigned_body
+        .strip_prefix("0x")
+        .or_else(|| unsigned_body.strip_prefix("0X"))
+    {
+        (16, rest)
+    } else if let Some(rest) = unsigned_body
+        .strip_prefix("0b")
+        .or_else(|| unsigned_body.strip_prefix("0B"))
+    {
+        (2, rest)
+    } else {
+        (10, unsigned_body)
+    };
+    let clean: String = digits_raw.chars().filter(|&c| c != '_').collect();
+    if clean.is_empty() {
+        return Err(GraphemeError::parse_error(format!(
+            "invalid integer literal '{raw}'"
+        )));
+    }
+    let mag = u128::from_str_radix(&clean, radix)
+        .map_err(|_| GraphemeError::parse_error(format!("invalid integer literal '{raw}'")))?;
+    let val: i128 = if negative {
+        -(mag as i128)
+    } else {
+        i128::try_from(mag).map_err(|_| {
+            GraphemeError::parse_error(format!(
+                "error[int_literal_out_of_range]: integer literal '{raw}' is out of range"
+            ))
+        })?
+    };
+
+    if let Some(kind) = suffix {
+        let Some((lo, hi)) = kind.int_bounds() else {
+            return Err(GraphemeError::parse_error(format!(
+                "invalid integer suffix on '{raw}'"
+            )));
+        };
+        if val < lo || val > hi {
+            return Err(GraphemeError::parse_error(format!(
+                "error[int_literal_out_of_range]: integer literal '{raw}' is out of range for {} ({lo}..={hi})",
+                kind.as_str()
+            )));
+        }
+        return Ok(Value::SizedInt {
+            bits: kind.i128_to_bits_trunc(val),
+            kind,
+        });
+    }
+
+    if let Ok(i) = i64::try_from(val) {
+        Ok(Value::Int(i))
+    } else if !negative && let Ok(u) = u64::try_from(val) {
+        Ok(Value::UInt(u))
+    } else {
+        Err(GraphemeError::parse_error(format!(
+            "error[int_literal_out_of_range]: integer literal '{raw}' is out of 64-bit range"
+        )))
+    }
+}
+
+fn parse_float_literal(raw: &str) -> Result<Value, GraphemeError> {
+    let (body, suffix) = if let Some(stem) = raw.strip_suffix("f32") {
+        (stem, Some(ScalarKind::F32))
+    } else if let Some(stem) = raw.strip_suffix("f64") {
+        (stem, Some(ScalarKind::F64))
+    } else {
+        (raw, None)
+    };
+    let clean: String = body.chars().filter(|&c| c != '_').collect();
+    let v: f64 = clean
+        .parse()
+        .map_err(|_| GraphemeError::parse_error(format!("invalid float literal '{raw}'")))?;
+    match suffix {
+        Some(ScalarKind::F32) => Ok(Value::SizedFloat {
+            value: (v as f32) as f64,
+            kind: ScalarKind::F32,
+        }),
+        Some(ScalarKind::F64) => Ok(Value::SizedFloat {
+            value: v,
+            kind: ScalarKind::F64,
+        }),
+        _ => Ok(Value::Float(v)),
+    }
+}
 
 fn parse_string_lit(pair: Pair<Rule>) -> String {
     decode_string_literal(pair.as_str())
@@ -5558,9 +5777,7 @@ fn decode_char_literal(raw: &str) -> Result<char, String> {
                     format!("invalid hex code point '\\u{{{hex}}}' in character literal")
                 })?;
                 char::from_u32(code).ok_or_else(|| {
-                    format!(
-                        "invalid Unicode scalar value U+{code:04X} in character literal {raw}"
-                    )
+                    format!("invalid Unicode scalar value U+{code:04X} in character literal {raw}")
                 })?
             }
             Some(other) => {

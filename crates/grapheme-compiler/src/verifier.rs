@@ -300,11 +300,11 @@ pub(crate) fn verify_hir_with_lints_mode_catalogs(
                 struct_field_types: &struct_field_types_by_name,
                 enum_members: &enum_members_by_name,
             };
-            let mut current_pipeline_type: Option<(ArgType, Option<(String, String)>)> =
-                def.input_type
-                    .as_ref()
-                    .and_then(|ty| type_ref_to_arg_type(ty, &struct_fields_by_name))
-                    .map(|ty| (ty, None));
+            let mut current_pipeline_type: Option<(ArgType, Option<(String, String)>)> = def
+                .input_type
+                .as_ref()
+                .and_then(|ty| type_ref_to_arg_type(ty, &struct_fields_by_name))
+                .map(|ty| (ty, None));
             for (step_idx, step) in pipeline.steps.iter().enumerate() {
                 verify_step_types(
                     &def.name,
@@ -856,10 +856,8 @@ fn verify_no_infinite_struct_cycles(
         Ok(())
     }
 
-    let struct_map: HashMap<&str, &super::hir::HirStructDef> = struct_defs
-        .iter()
-        .map(|s| (s.name.as_str(), s))
-        .collect();
+    let struct_map: HashMap<&str, &super::hir::HirStructDef> =
+        struct_defs.iter().map(|s| (s.name.as_str(), s)).collect();
     let mut state: HashMap<&str, u8> = HashMap::new();
     let mut stack = Vec::new();
     for def in struct_defs {
@@ -1923,7 +1921,15 @@ fn verify_piped_input_type(
 
     // If the caller supplied the primary input argument (or an accepted alias), `__input` is not used.
     let explicit_keys: &[&str] = match expected_ty {
-        ArgType::String => &[primary_arg, "text", "value", "url", "query", "html", "input"],
+        ArgType::String => &[
+            primary_arg,
+            "text",
+            "value",
+            "url",
+            "query",
+            "html",
+            "input",
+        ],
         ArgType::Array => &[primary_arg, "items", "input"],
         ArgType::Object => &[primary_arg, "input", "left"],
         _ => &[primary_arg],
@@ -1961,7 +1967,12 @@ fn verify_piped_input_type(
 
     let prev_desc = prev_op
         .as_ref()
-        .map(|(m, o)| format!("previous step '{m}.{o}' returns {}", arg_type_label(*actual_ty)))
+        .map(|(m, o)| {
+            format!(
+                "previous step '{m}.{o}' returns {}",
+                arg_type_label(*actual_ty)
+            )
+        })
         .unwrap_or_else(|| format!("piped value has type {}", arg_type_label(*actual_ty)));
     let hint = if *actual_ty == ArgType::Array
         && expected_ty == ArgType::String
@@ -1996,9 +2007,22 @@ fn type_ref_to_arg_type(
         TypeRef::Scalar(crate::ast::ScalarKind::String | crate::ast::ScalarKind::Char) => {
             Some(ArgType::String)
         }
-        TypeRef::Scalar(crate::ast::ScalarKind::Int | crate::ast::ScalarKind::Float) => {
-            Some(ArgType::Number)
-        }
+        TypeRef::Scalar(
+            crate::ast::ScalarKind::Int
+            | crate::ast::ScalarKind::Float
+            | crate::ast::ScalarKind::U8
+            | crate::ast::ScalarKind::U16
+            | crate::ast::ScalarKind::U32
+            | crate::ast::ScalarKind::U64
+            | crate::ast::ScalarKind::USize
+            | crate::ast::ScalarKind::I8
+            | crate::ast::ScalarKind::I16
+            | crate::ast::ScalarKind::I32
+            | crate::ast::ScalarKind::I64
+            | crate::ast::ScalarKind::ISize
+            | crate::ast::ScalarKind::F32
+            | crate::ast::ScalarKind::F64,
+        ) => Some(ArgType::Number),
         TypeRef::Scalar(crate::ast::ScalarKind::Bool) => Some(ArgType::Boolean),
         TypeRef::Scalar(crate::ast::ScalarKind::Bytes) => Some(ArgType::Object),
         TypeRef::Scalar(

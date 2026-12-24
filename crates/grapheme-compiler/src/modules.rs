@@ -23,13 +23,12 @@ use std::sync::Arc;
 use crate::ast::{
     CallStep, Cond, Definition, Directive, ExecutableSignature, FieldCall, ForBinding, ForIterable,
     ImportDecl, ImportKind, IteratorDef, MatchArm, MatchPattern, MutationDef, NamedStyleDef,
-    Pipeline, PipelineStep,
-    Program, ProofClause, ProofDef, ProofExpr, QueryDef, SExpr, SelectedField, SelectionSet,
-    StateMachineDef, Stmt, StoreDef, StructDef, StructInitStep, SubscriptionDef, TagDef, TaskDef,
-    TestDef, TestExpr, TestForallBinding, TestForallDomain, TestMockOutcome, TestRunCall, TestStmt,
-    TypeRef, UsingBinding, UsingDecl,
-    UsingStep, Value, ValueExpr, VariableDef, ViewDef, ViewElement, ViewEvent, ViewParam,
-    ViewStyle, ViewStyleBelow, ViewStyleItem, ViewStyleState,
+    Pipeline, PipelineStep, Program, ProofClause, ProofDef, ProofExpr, QueryDef, SExpr,
+    SelectedField, SelectionSet, StateMachineDef, Stmt, StoreDef, StructDef, StructInitStep,
+    SubscriptionDef, TagDef, TaskDef, TestDef, TestExpr, TestForallBinding, TestForallDomain,
+    TestMockOutcome, TestRunCall, TestStmt, TypeRef, UsingBinding, UsingDecl, UsingStep, Value,
+    ValueExpr, VariableDef, ViewDef, ViewElement, ViewEvent, ViewParam, ViewStyle, ViewStyleBelow,
+    ViewStyleItem, ViewStyleState,
 };
 use crate::error::GraphemeError;
 use crate::parser;
@@ -1466,7 +1465,9 @@ fn rewrite_type_ref(
                 args,
             }
         }
-        TypeRef::List(inner) => TypeRef::List(Box::new(rewrite_type_ref(*inner, scope, module_id)?)),
+        TypeRef::List(inner) => {
+            TypeRef::List(Box::new(rewrite_type_ref(*inner, scope, module_id)?))
+        }
         TypeRef::Map(k, v) => TypeRef::Map(
             Box::new(rewrite_type_ref(*k, scope, module_id)?),
             Box::new(rewrite_type_ref(*v, scope, module_id)?),
@@ -1481,9 +1482,7 @@ fn rewrite_type_ref(
         TypeRef::Optional(inner) => {
             TypeRef::Optional(Box::new(rewrite_type_ref(*inner, scope, module_id)?))
         }
-        TypeRef::Ref(inner) => {
-            TypeRef::Ref(Box::new(rewrite_type_ref(*inner, scope, module_id)?))
-        }
+        TypeRef::Ref(inner) => TypeRef::Ref(Box::new(rewrite_type_ref(*inner, scope, module_id)?)),
         TypeRef::Scalar(s) => TypeRef::Scalar(s),
     })
 }
@@ -2211,6 +2210,10 @@ fn rewrite_test_expr(
             op,
             expr: Box::new(rewrite_test_expr(*expr, scope, module_id)?),
         }),
+        TestExpr::Cast { expr, target_ty } => Ok(TestExpr::Cast {
+            expr: Box::new(rewrite_test_expr(*expr, scope, module_id)?),
+            target_ty: rewrite_type_ref(target_ty, scope, module_id)?,
+        }),
         TestExpr::Binary { op, left, right } => Ok(TestExpr::Binary {
             op,
             left: Box::new(rewrite_test_expr(*left, scope, module_id)?),
@@ -2520,6 +2523,10 @@ fn rewrite_sexpr(
             op,
             Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?),
         ),
+        SExpr::Cast { expr, target_ty } => SExpr::Cast {
+            expr: Box::new(rewrite_sexpr(*expr, scope, shadowed, module_id)?),
+            target_ty: rewrite_type_ref(target_ty, scope, module_id)?,
+        },
         SExpr::Binary(op, l, r) => SExpr::Binary(
             op,
             Box::new(rewrite_sexpr(*l, scope, shadowed, module_id)?),
@@ -2612,9 +2619,15 @@ fn rewrite_sexpr(
                 .map(|(n, e)| Ok((n, rewrite_sexpr(e, scope, shadowed, module_id)?)))
                 .collect::<Result<Vec<_>, GraphemeError>>()?,
         },
-        SExpr::Move(inner) => SExpr::Move(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?)),
-        SExpr::Ref(inner) => SExpr::Ref(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?)),
-        SExpr::MutArg(inner) => SExpr::MutArg(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?)),
+        SExpr::Move(inner) => {
+            SExpr::Move(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?))
+        }
+        SExpr::Ref(inner) => {
+            SExpr::Ref(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?))
+        }
+        SExpr::MutArg(inner) => {
+            SExpr::MutArg(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?))
+        }
         SExpr::Object(fields) => SExpr::Object(
             fields
                 .into_iter()
@@ -2760,6 +2773,10 @@ fn rewrite_value(
                     rewrite_value(l, scope, shadowed, module_id)?,
                     rewrite_value(r, scope, shadowed, module_id)?,
                 ),
+                ValueExpr::Cast { expr, target_ty } => ValueExpr::Cast {
+                    expr: Box::new(rewrite_value(*expr, scope, shadowed, module_id)?),
+                    target_ty: rewrite_type_ref(target_ty, scope, module_id)?,
+                },
                 ValueExpr::If(c, t, e) => ValueExpr::If(
                     rewrite_value(c, scope, shadowed, module_id)?,
                     rewrite_value(t, scope, shadowed, module_id)?,

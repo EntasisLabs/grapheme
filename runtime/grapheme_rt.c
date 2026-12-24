@@ -96,6 +96,193 @@ void gr_dec_rc(GrVal v) {
     }
 }
 
+/* ── Sized Primitives & Casts (RFC-0014) ───────────────────────────────── */
+
+static bool gr_is_sized_int_tag(GrTag t) {
+    return t >= GR_U8 && t <= GR_ISIZE;
+}
+
+static bool gr_is_any_int_tag(GrTag t) {
+    return t == GR_INT || gr_is_sized_int_tag(t);
+}
+
+static bool gr_is_unsigned_tag(GrTag t) {
+    return t >= GR_U8 && t <= GR_USIZE;
+}
+
+static unsigned gr_int_width(GrTag t) {
+    switch (t) {
+        case GR_U8:
+        case GR_I8:
+            return 8u;
+        case GR_U16:
+        case GR_I16:
+            return 16u;
+        case GR_U32:
+        case GR_I32:
+            return 32u;
+        case GR_U64:
+        case GR_INT:
+            return 64u;
+        case GR_USIZE:
+        case GR_ISIZE:
+            return (unsigned)(sizeof(size_t) * 8u);
+        default:
+            return 64u;
+    }
+}
+
+static uint64_t gr_int_mask(unsigned width) {
+    if (width >= 64u) return ~0ULL;
+    return (1ULL << width) - 1ULL;
+}
+
+GrVal gr_sized_int(GrTag tag, uint64_t bits) {
+    if (tag == GR_INT) {
+        return gr_int((int64_t)bits);
+    }
+    GrVal v;
+    v.tag = tag;
+    v.as.u = bits & gr_int_mask(gr_int_width(tag));
+    return v;
+}
+
+static uint64_t gr_int_raw_bits(GrVal v) {
+    if (v.tag == GR_INT) return (uint64_t)v.as.i;
+    return v.as.u & gr_int_mask(gr_int_width(v.tag));
+}
+
+static int64_t gr_int_to_i64(GrVal v) {
+    if (v.tag == GR_INT) return v.as.i;
+    unsigned w = gr_int_width(v.tag);
+    uint64_t bits = v.as.u & gr_int_mask(w);
+    if (gr_is_unsigned_tag(v.tag) || w >= 64u) {
+        return (int64_t)bits;
+    }
+    uint64_t sign_bit = 1ULL << (w - 1u);
+    if (bits & sign_bit) {
+        bits |= ~gr_int_mask(w);
+    }
+    return (int64_t)bits;
+}
+
+GrVal gr_coerce_sized(GrVal v, GrTag target) {
+    if (v.tag == GR_NONE || v.tag == target) return v;
+    if (target == GR_F32) {
+        if (v.tag == GR_FLOAT) return gr_f32((float)v.as.f);
+        if (v.tag == GR_F32) return v;
+        return v;
+    }
+    if (target == GR_FLOAT) {
+        if (v.tag == GR_F32) return gr_float((double)v.as.f32);
+        return v;
+    }
+    if (gr_is_sized_int_tag(target) && v.tag == GR_INT) {
+        unsigned w = gr_int_width(target);
+        int64_t iv = v.as.i;
+        if (gr_is_unsigned_tag(target)) {
+            if (w < 64u) {
+                if (iv < 0 || (uint64_t)iv > gr_int_mask(w)) {
+                    gr_panic("integer literal out of range for unsigned type");
+                }
+            }
+            return gr_sized_int(target, (uint64_t)iv);
+        } else {
+            if (w < 64u) {
+                int64_t min_v = -(int64_t)(1ULL << (w - 1u));
+                int64_t max_v = (int64_t)((1ULL << (w - 1u)) - 1ULL);
+                if (iv < min_v || iv > max_v) {
+                    gr_panic("integer literal out of range for signed type");
+                }
+            }
+            return gr_sized_int(target, (uint64_t)iv);
+        }
+    }
+    return v;
+}
+
+static uint64_t gr_double_to_u64_sat(double d, unsigned width) {
+    if (d != d || d <= 0.0) return 0ULL;
+    if (width >= 64u) {
+        if (d >= 18446744073709551616.0) return UINT64_MAX;
+        return (uint64_t)d;
+    }
+    uint64_t max_u = gr_int_mask(width);
+    if (d >= (double)max_u) return max_u;
+    return (uint64_t)d;
+}
+
+static int64_t gr_double_to_i64_sat(double d, unsigned width) {
+    if (d != d) return 0;
+    if (width >= 64u) {
+        if (d <= -9223372036854775808.0) return INT64_MIN;
+        if (d >= 9223372036854775808.0) return INT64_MAX;
+        return (int64_t)d;
+    }
+    int64_t min_v = -(int64_t)(1ULL << (width - 1u));
+    int64_t max_v = (int64_t)((1ULL << (width - 1u)) - 1ULL);
+    if (d <= (double)min_v) return min_v;
+    if (d >= (double)max_v) return max_v;
+    return (int64_t)d;
+}
+
+GrVal gr_cast(GrVal v, GrTag target) {
+    if (v.tag == target) return v;
+
+    /* Integer -> Integer */
+    if (gr_is_any_int_tag(v.tag) && gr_is_any_int_tag(target)) {
+        uint64_t ext;
+        if (gr_is_unsigned_tag(v.tag)) {
+            ext = gr_int_raw_bits(v);
+        } else {
+            ext = (uint64_t)gr_int_to_i64(v);
+        }
+        return gr_sized_int(target, ext);
+    }
+
+    /* Integer -> Float */
+    if (gr_is_any_int_tag(v.tag) && (target == GR_FLOAT || target == GR_F32)) {
+        double d = gr_is_unsigned_tag(v.tag)
+            ? (double)gr_int_raw_bits(v)
+            : (double)gr_int_to_i64(v);
+        return target == GR_F32 ? gr_f32((float)d) : gr_float(d);
+    }
+
+    /* Float -> Float */
+    if ((v.tag == GR_FLOAT || v.tag == GR_F32) && (target == GR_FLOAT || target == GR_F32)) {
+        double d = (v.tag == GR_F32) ? (double)v.as.f32 : v.as.f;
+        return target == GR_F32 ? gr_f32((float)d) : gr_float(d);
+    }
+
+    /* Float -> Integer (saturating) */
+    if ((v.tag == GR_FLOAT || v.tag == GR_F32) && gr_is_any_int_tag(target)) {
+        double d = (v.tag == GR_F32) ? (double)v.as.f32 : v.as.f;
+        unsigned w = gr_int_width(target);
+        if (gr_is_unsigned_tag(target)) {
+            return gr_sized_int(target, gr_double_to_u64_sat(d, w));
+        }
+        return gr_sized_int(target, (uint64_t)gr_double_to_i64_sat(d, w));
+    }
+
+    /* Bool -> Integer */
+    if (v.tag == GR_BOOL && gr_is_any_int_tag(target)) {
+        return gr_sized_int(target, v.as.b ? 1ULL : 0ULL);
+    }
+
+    /* Char -> Integer */
+    if (v.tag == GR_CHAR && gr_is_any_int_tag(target)) {
+        return gr_sized_int(target, (uint64_t)v.as.ch);
+    }
+
+    /* u8 -> Char */
+    if (v.tag == GR_U8 && target == GR_CHAR) {
+        return gr_char((uint32_t)(v.as.u & 0xFFu));
+    }
+
+    gr_panic("invalid runtime cast");
+    return gr_none();
+}
+
 /* ── UTF-8 Helpers ─────────────────────────────────────────────────────── */
 
 static size_t utf8_decode_one(const char *s, size_t len, uint32_t *out_cp) {
@@ -441,8 +628,24 @@ GrVal gr_to_string(GrVal v) {
         case GR_INT:
             snprintf(buf, sizeof(buf), "%lld", (long long)v.as.i);
             return gr_str_new(buf);
+        case GR_U8:
+        case GR_U16:
+        case GR_U32:
+        case GR_U64:
+        case GR_USIZE:
+            snprintf(buf, sizeof(buf), "%llu", (unsigned long long)gr_int_raw_bits(v));
+            return gr_str_new(buf);
+        case GR_I8:
+        case GR_I16:
+        case GR_I32:
+        case GR_ISIZE:
+            snprintf(buf, sizeof(buf), "%lld", (long long)gr_int_to_i64(v));
+            return gr_str_new(buf);
         case GR_FLOAT:
             snprintf(buf, sizeof(buf), "%g", v.as.f);
+            return gr_str_new(buf);
+        case GR_F32:
+            snprintf(buf, sizeof(buf), "%g", (double)v.as.f32);
             return gr_str_new(buf);
         case GR_BOOL:
             return gr_str_new(v.as.b ? "true" : "false");
@@ -566,12 +769,27 @@ static uint64_t gr_val_hash(GrVal v) {
             return (h ^ (uint64_t)v.as.b) * 1099511628211ULL;
         case GR_INT:
             return (h ^ (uint64_t)v.as.i) * 1099511628211ULL;
+        case GR_U8:
+        case GR_U16:
+        case GR_U32:
+        case GR_U64:
+        case GR_USIZE:
+        case GR_I8:
+        case GR_I16:
+        case GR_I32:
+        case GR_ISIZE:
+            return (h ^ v.as.u) * 1099511628211ULL;
         case GR_CHAR:
             return (h ^ (uint64_t)v.as.ch) * 1099511628211ULL;
         case GR_FLOAT: {
             uint64_t bits = 0;
             memcpy(&bits, &v.as.f, sizeof(bits));
             return (h ^ bits) * 1099511628211ULL;
+        }
+        case GR_F32: {
+            uint32_t bits = 0;
+            memcpy(&bits, &v.as.f32, sizeof(bits));
+            return (h ^ (uint64_t)bits) * 1099511628211ULL;
         }
         case GR_STR: {
             const unsigned char *p = (const unsigned char *)v.as.str->data;
@@ -610,8 +828,20 @@ bool gr_val_eq(GrVal a, GrVal b) {
             return a.as.b == b.as.b;
         case GR_INT:
             return a.as.i == b.as.i;
+        case GR_U8:
+        case GR_U16:
+        case GR_U32:
+        case GR_U64:
+        case GR_USIZE:
+        case GR_I8:
+        case GR_I16:
+        case GR_I32:
+        case GR_ISIZE:
+            return a.as.u == b.as.u;
         case GR_FLOAT:
             return a.as.f == b.as.f;
+        case GR_F32:
+            return a.as.f32 == b.as.f32;
         case GR_CHAR:
             return a.as.ch == b.as.ch;
         case GR_STR:
@@ -1092,56 +1322,254 @@ GrVal gr_tuple_get(GrVal obj, size_t idx) {
 
 /* ── Operators & Guards ────────────────────────────────────────────────── */
 
-GrVal gr_eq(GrVal a, GrVal b) { return gr_bool(gr_val_eq(a, b)); }
-GrVal gr_ne(GrVal a, GrVal b) { return gr_bool(!gr_val_eq(a, b)); }
+static bool gr_align_int_pair(GrVal *a, GrVal *b, GrTag *out_tag) {
+    if (a->tag == b->tag && gr_is_any_int_tag(a->tag)) {
+        *out_tag = a->tag;
+        return true;
+    }
+    if (gr_is_sized_int_tag(a->tag) && b->tag == GR_INT) {
+        *b = gr_coerce_sized(*b, a->tag);
+        *out_tag = a->tag;
+        return true;
+    }
+    if (a->tag == GR_INT && gr_is_sized_int_tag(b->tag)) {
+        *a = gr_coerce_sized(*a, b->tag);
+        *out_tag = b->tag;
+        return true;
+    }
+    return false;
+}
+
+static bool gr_align_f32_pair(GrVal *a, GrVal *b) {
+    if (a->tag == GR_F32 && b->tag == GR_F32) return true;
+    if (a->tag == GR_F32 && b->tag == GR_FLOAT) {
+        *b = gr_f32((float)b->as.f);
+        return true;
+    }
+    if (a->tag == GR_FLOAT && b->tag == GR_F32) {
+        *a = gr_f32((float)a->as.f);
+        return true;
+    }
+    return false;
+}
+
+static int64_t gr_signed_min(unsigned width) {
+    if (width >= 64u) return INT64_MIN;
+    return -(int64_t)(1ULL << (width - 1u));
+}
+
+static int64_t gr_signed_max(unsigned width) {
+    if (width >= 64u) return INT64_MAX;
+    return (int64_t)((1ULL << (width - 1u)) - 1ULL);
+}
+
+static GrVal gr_int_checked_add(GrTag tag, GrVal a, GrVal b, bool *overflow) {
+    unsigned w = gr_int_width(tag);
+    *overflow = false;
+    if (gr_is_unsigned_tag(tag)) {
+        uint64_t ua = gr_int_raw_bits(a);
+        uint64_t ub = gr_int_raw_bits(b);
+        uint64_t sum = ua + ub;
+        if (w >= 64u ? (sum < ua) : (sum > gr_int_mask(w))) {
+            *overflow = true;
+        }
+        return gr_sized_int(tag, sum);
+    }
+    int64_t sa = gr_int_to_i64(a);
+    int64_t sb = gr_int_to_i64(b);
+    if (w < 64u) {
+        int64_t s = sa + sb;
+        if (s < gr_signed_min(w) || s > gr_signed_max(w)) *overflow = true;
+        return gr_sized_int(tag, (uint64_t)s);
+    }
+    if ((sb > 0 && sa > INT64_MAX - sb) || (sb < 0 && sa < INT64_MIN - sb)) {
+        *overflow = true;
+    }
+    return gr_sized_int(tag, (uint64_t)sa + (uint64_t)sb);
+}
+
+static GrVal gr_int_checked_sub(GrTag tag, GrVal a, GrVal b, bool *overflow) {
+    unsigned w = gr_int_width(tag);
+    *overflow = false;
+    if (gr_is_unsigned_tag(tag)) {
+        uint64_t ua = gr_int_raw_bits(a);
+        uint64_t ub = gr_int_raw_bits(b);
+        if (ua < ub) *overflow = true;
+        return gr_sized_int(tag, ua - ub);
+    }
+    int64_t sa = gr_int_to_i64(a);
+    int64_t sb = gr_int_to_i64(b);
+    if (w < 64u) {
+        int64_t d = sa - sb;
+        if (d < gr_signed_min(w) || d > gr_signed_max(w)) *overflow = true;
+        return gr_sized_int(tag, (uint64_t)d);
+    }
+    if ((sb < 0 && sa > INT64_MAX + sb) || (sb > 0 && sa < INT64_MIN + sb)) {
+        *overflow = true;
+    }
+    return gr_sized_int(tag, (uint64_t)sa - (uint64_t)sb);
+}
+
+static GrVal gr_int_checked_mul(GrTag tag, GrVal a, GrVal b, bool *overflow) {
+    unsigned w = gr_int_width(tag);
+    *overflow = false;
+    if (gr_is_unsigned_tag(tag)) {
+        uint64_t ua = gr_int_raw_bits(a);
+        uint64_t ub = gr_int_raw_bits(b);
+        uint64_t mask = gr_int_mask(w);
+        if (ua != 0 && ub != 0 && ua > mask / ub) {
+            *overflow = true;
+        }
+        return gr_sized_int(tag, ua * ub);
+    }
+    int64_t sa = gr_int_to_i64(a);
+    int64_t sb = gr_int_to_i64(b);
+    if (w < 64u) {
+        int64_t p = sa * sb;
+        if (p < gr_signed_min(w) || p > gr_signed_max(w)) *overflow = true;
+        return gr_sized_int(tag, (uint64_t)p);
+    }
+    if (sa == 0 || sb == 0) return gr_sized_int(tag, 0ULL);
+    if ((sa == INT64_MIN && sb == -1) || (sb == INT64_MIN && sa == -1)) {
+        *overflow = true;
+        return gr_sized_int(tag, (uint64_t)INT64_MIN);
+    }
+    uint64_t ua = sa < 0 ? (0ULL - (uint64_t)sa) : (uint64_t)sa;
+    uint64_t ub = sb < 0 ? (0ULL - (uint64_t)sb) : (uint64_t)sb;
+    bool neg = (sa < 0) != (sb < 0);
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    if (ua > limit / ub) {
+        *overflow = true;
+    }
+    uint64_t up = ua * ub;
+    uint64_t res = neg ? (0ULL - up) : up;
+    return gr_sized_int(tag, res);
+}
+
+static int gr_int_cmp(GrTag tag, GrVal a, GrVal b) {
+    if (gr_is_unsigned_tag(tag)) {
+        uint64_t ua = gr_int_raw_bits(a);
+        uint64_t ub = gr_int_raw_bits(b);
+        return (ua < ub) ? -1 : ((ua > ub) ? 1 : 0);
+    }
+    int64_t sa = gr_int_to_i64(a);
+    int64_t sb = gr_int_to_i64(b);
+    return (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
+}
+
+GrVal gr_eq(GrVal a, GrVal b) {
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) {
+        return gr_bool(gr_int_raw_bits(a) == gr_int_raw_bits(b));
+    }
+    if (gr_align_f32_pair(&a, &b)) {
+        return gr_bool(a.as.f32 == b.as.f32);
+    }
+    return gr_bool(gr_val_eq(a, b));
+}
+
+GrVal gr_ne(GrVal a, GrVal b) {
+    return gr_bool(!gr_truthy(gr_eq(a, b)));
+}
 
 GrVal gr_add(GrVal a, GrVal b) {
-    if (a.tag == GR_INT && b.tag == GR_INT) return gr_int(a.as.i + b.as.i);
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) {
+        bool ovf = false;
+        GrVal r = gr_int_checked_add(itag, a, b, &ovf);
+        if (ovf) gr_panic("integer overflow in '+'");
+        return r;
+    }
     if (a.tag == GR_FLOAT && b.tag == GR_FLOAT) return gr_float(a.as.f + b.as.f);
+    if (gr_align_f32_pair(&a, &b)) return gr_f32(a.as.f32 + b.as.f32);
     if (a.tag == GR_STR && b.tag == GR_STR) return gr_str_concat(a, b);
     gr_panic("invalid operands for '+'");
     return gr_none();
 }
 
 GrVal gr_sub(GrVal a, GrVal b) {
-    if (a.tag == GR_INT && b.tag == GR_INT) return gr_int(a.as.i - b.as.i);
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) {
+        bool ovf = false;
+        GrVal r = gr_int_checked_sub(itag, a, b, &ovf);
+        if (ovf) gr_panic("integer overflow in '-'");
+        return r;
+    }
     if (a.tag == GR_FLOAT && b.tag == GR_FLOAT) return gr_float(a.as.f - b.as.f);
+    if (gr_align_f32_pair(&a, &b)) return gr_f32(a.as.f32 - b.as.f32);
     gr_panic("invalid operands for '-'");
     return gr_none();
 }
 
 GrVal gr_mul(GrVal a, GrVal b) {
-    if (a.tag == GR_INT && b.tag == GR_INT) return gr_int(a.as.i * b.as.i);
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) {
+        bool ovf = false;
+        GrVal r = gr_int_checked_mul(itag, a, b, &ovf);
+        if (ovf) gr_panic("integer overflow in '*'");
+        return r;
+    }
     if (a.tag == GR_FLOAT && b.tag == GR_FLOAT) return gr_float(a.as.f * b.as.f);
+    if (gr_align_f32_pair(&a, &b)) return gr_f32(a.as.f32 * b.as.f32);
     gr_panic("invalid operands for '*'");
     return gr_none();
 }
 
 GrVal gr_div(GrVal a, GrVal b) {
-    if (a.tag == GR_INT && b.tag == GR_INT) {
-        if (b.as.i == 0) gr_panic("division by zero");
-        return gr_int(a.as.i / b.as.i);
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) {
+        if (gr_is_unsigned_tag(itag)) {
+            uint64_t ua = gr_int_raw_bits(a);
+            uint64_t ub = gr_int_raw_bits(b);
+            if (ub == 0) gr_panic("division by zero");
+            return gr_sized_int(itag, ua / ub);
+        }
+        int64_t sa = gr_int_to_i64(a);
+        int64_t sb = gr_int_to_i64(b);
+        if (sb == 0) gr_panic("division by zero");
+        if (sa == gr_signed_min(gr_int_width(itag)) && sb == -1) {
+            gr_panic("integer overflow in '/'");
+        }
+        return gr_sized_int(itag, (uint64_t)(sa / sb));
     }
     if (a.tag == GR_FLOAT && b.tag == GR_FLOAT) {
         if (b.as.f == 0.0) gr_panic("division by zero");
         return gr_float(a.as.f / b.as.f);
+    }
+    if (gr_align_f32_pair(&a, &b)) {
+        if (b.as.f32 == 0.0f) gr_panic("division by zero");
+        return gr_f32(a.as.f32 / b.as.f32);
     }
     gr_panic("invalid operands for '/'");
     return gr_none();
 }
 
 GrVal gr_rem(GrVal a, GrVal b) {
-    if (a.tag == GR_INT && b.tag == GR_INT) {
-        if (b.as.i == 0) gr_panic("modulo by zero");
-        return gr_int(a.as.i % b.as.i);
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) {
+        if (gr_is_unsigned_tag(itag)) {
+            uint64_t ua = gr_int_raw_bits(a);
+            uint64_t ub = gr_int_raw_bits(b);
+            if (ub == 0) gr_panic("modulo by zero");
+            return gr_sized_int(itag, ua % ub);
+        }
+        int64_t sa = gr_int_to_i64(a);
+        int64_t sb = gr_int_to_i64(b);
+        if (sb == 0) gr_panic("modulo by zero");
+        if (sa == gr_signed_min(gr_int_width(itag)) && sb == -1) {
+            gr_panic("integer overflow in '%'");
+        }
+        return gr_sized_int(itag, (uint64_t)(sa % sb));
     }
     gr_panic("invalid operands for '%'");
     return gr_none();
 }
 
 GrVal gr_lt(GrVal a, GrVal b) {
-    if (a.tag == GR_INT && b.tag == GR_INT) return gr_bool(a.as.i < b.as.i);
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) return gr_bool(gr_int_cmp(itag, a, b) < 0);
     if (a.tag == GR_FLOAT && b.tag == GR_FLOAT) return gr_bool(a.as.f < b.as.f);
+    if (gr_align_f32_pair(&a, &b)) return gr_bool(a.as.f32 < b.as.f32);
     if (a.tag == GR_CHAR && b.tag == GR_CHAR) return gr_bool(a.as.ch < b.as.ch);
     if (a.tag == GR_STR && b.tag == GR_STR) return gr_bool(strcmp(a.as.str->data, b.as.str->data) < 0);
     gr_panic("invalid operands for '<'");
@@ -1149,8 +1577,10 @@ GrVal gr_lt(GrVal a, GrVal b) {
 }
 
 GrVal gr_le(GrVal a, GrVal b) {
-    if (a.tag == GR_INT && b.tag == GR_INT) return gr_bool(a.as.i <= b.as.i);
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) return gr_bool(gr_int_cmp(itag, a, b) <= 0);
     if (a.tag == GR_FLOAT && b.tag == GR_FLOAT) return gr_bool(a.as.f <= b.as.f);
+    if (gr_align_f32_pair(&a, &b)) return gr_bool(a.as.f32 <= b.as.f32);
     if (a.tag == GR_CHAR && b.tag == GR_CHAR) return gr_bool(a.as.ch <= b.as.ch);
     if (a.tag == GR_STR && b.tag == GR_STR) return gr_bool(strcmp(a.as.str->data, b.as.str->data) <= 0);
     gr_panic("invalid operands for '<='");
@@ -1158,8 +1588,10 @@ GrVal gr_le(GrVal a, GrVal b) {
 }
 
 GrVal gr_gt(GrVal a, GrVal b) {
-    if (a.tag == GR_INT && b.tag == GR_INT) return gr_bool(a.as.i > b.as.i);
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) return gr_bool(gr_int_cmp(itag, a, b) > 0);
     if (a.tag == GR_FLOAT && b.tag == GR_FLOAT) return gr_bool(a.as.f > b.as.f);
+    if (gr_align_f32_pair(&a, &b)) return gr_bool(a.as.f32 > b.as.f32);
     if (a.tag == GR_CHAR && b.tag == GR_CHAR) return gr_bool(a.as.ch > b.as.ch);
     if (a.tag == GR_STR && b.tag == GR_STR) return gr_bool(strcmp(a.as.str->data, b.as.str->data) > 0);
     gr_panic("invalid operands for '>'");
@@ -1167,8 +1599,10 @@ GrVal gr_gt(GrVal a, GrVal b) {
 }
 
 GrVal gr_ge(GrVal a, GrVal b) {
-    if (a.tag == GR_INT && b.tag == GR_INT) return gr_bool(a.as.i >= b.as.i);
+    GrTag itag;
+    if (gr_align_int_pair(&a, &b, &itag)) return gr_bool(gr_int_cmp(itag, a, b) >= 0);
     if (a.tag == GR_FLOAT && b.tag == GR_FLOAT) return gr_bool(a.as.f >= b.as.f);
+    if (gr_align_f32_pair(&a, &b)) return gr_bool(a.as.f32 >= b.as.f32);
     if (a.tag == GR_CHAR && b.tag == GR_CHAR) return gr_bool(a.as.ch >= b.as.ch);
     if (a.tag == GR_STR && b.tag == GR_STR) return gr_bool(strcmp(a.as.str->data, b.as.str->data) >= 0);
     gr_panic("invalid operands for '>='");
@@ -1181,10 +1615,78 @@ GrVal gr_not(GrVal a) {
 }
 
 GrVal gr_neg(GrVal a) {
-    if (a.tag == GR_INT) return gr_int(-a.as.i);
+    if (gr_is_any_int_tag(a.tag)) {
+        if (gr_is_unsigned_tag(a.tag)) gr_panic("cannot negate unsigned integer");
+        int64_t sa = gr_int_to_i64(a);
+        if (sa == gr_signed_min(gr_int_width(a.tag))) {
+            gr_panic("integer overflow in unary '-'");
+        }
+        return gr_sized_int(a.tag, (uint64_t)(-sa));
+    }
     if (a.tag == GR_FLOAT) return gr_float(-a.as.f);
+    if (a.tag == GR_F32) return gr_f32(-a.as.f32);
     gr_panic("invalid operand for unary '-'");
     return gr_none();
+}
+
+GrVal gr_bit_not(GrVal a) {
+    if (!gr_is_any_int_tag(a.tag)) gr_panic("invalid operand for '~'");
+    return gr_sized_int(a.tag, ~gr_int_raw_bits(a));
+}
+
+GrVal gr_bit_and(GrVal a, GrVal b) {
+    GrTag itag;
+    if (!gr_align_int_pair(&a, &b, &itag)) gr_panic("invalid operands for '&'");
+    return gr_sized_int(itag, gr_int_raw_bits(a) & gr_int_raw_bits(b));
+}
+
+GrVal gr_bit_or(GrVal a, GrVal b) {
+    GrTag itag;
+    if (!gr_align_int_pair(&a, &b, &itag)) gr_panic("invalid operands for '|'");
+    return gr_sized_int(itag, gr_int_raw_bits(a) | gr_int_raw_bits(b));
+}
+
+GrVal gr_bit_xor(GrVal a, GrVal b) {
+    GrTag itag;
+    if (!gr_align_int_pair(&a, &b, &itag)) gr_panic("invalid operands for '^'");
+    return gr_sized_int(itag, gr_int_raw_bits(a) ^ gr_int_raw_bits(b));
+}
+
+static unsigned gr_extract_shift_amount(GrVal b, unsigned width) {
+    if (!gr_is_any_int_tag(b.tag)) gr_panic("shift amount must be an integer");
+    if (gr_is_unsigned_tag(b.tag)) {
+        uint64_t u = gr_int_raw_bits(b);
+        if (u >= (uint64_t)width) gr_panic("shift count out of range");
+        return (unsigned)u;
+    }
+    int64_t s = gr_int_to_i64(b);
+    if (s < 0 || s >= (int64_t)width) gr_panic("shift count out of range");
+    return (unsigned)s;
+}
+
+GrVal gr_shl(GrVal a, GrVal b) {
+    if (!gr_is_any_int_tag(a.tag)) gr_panic("invalid left operand for '<<'");
+    unsigned w = gr_int_width(a.tag);
+    unsigned sh = gr_extract_shift_amount(b, w);
+    uint64_t bits = gr_int_raw_bits(a);
+    return gr_sized_int(a.tag, bits << sh);
+}
+
+GrVal gr_shr(GrVal a, GrVal b) {
+    if (!gr_is_any_int_tag(a.tag)) gr_panic("invalid left operand for '>>'");
+    unsigned w = gr_int_width(a.tag);
+    unsigned sh = gr_extract_shift_amount(b, w);
+    if (gr_is_unsigned_tag(a.tag)) {
+        uint64_t bits = gr_int_raw_bits(a);
+        return gr_sized_int(a.tag, bits >> sh);
+    }
+    int64_t sv = gr_int_to_i64(a);
+    uint64_t u = (uint64_t)sv;
+    uint64_t shifted = u >> sh;
+    if (sv < 0 && sh > 0) {
+        shifted |= (~0ULL << (64u - sh));
+    }
+    return gr_sized_int(a.tag, shifted);
 }
 
 void gr_assert_cond(GrVal cond, const char *msg) {
@@ -1243,7 +1745,66 @@ GrVal gr_builtin_method0(GrVal recv, const char *method) {
     return gr_none();
 }
 
+static GrVal gr_int_overflow_method(GrVal recv, const char *method, GrVal rhs) {
+    GrTag tag = recv.tag;
+    if (rhs.tag != tag && rhs.tag == GR_INT) {
+        rhs = gr_coerce_sized(rhs, tag);
+    }
+    if (rhs.tag != tag) gr_panic("mismatched integer types in overflow method");
+    unsigned w = gr_int_width(tag);
+    uint64_t ua = gr_int_raw_bits(recv);
+    uint64_t ub = gr_int_raw_bits(rhs);
+
+    if (strcmp(method, "wrapping_add") == 0) return gr_sized_int(tag, ua + ub);
+    if (strcmp(method, "wrapping_sub") == 0) return gr_sized_int(tag, ua - ub);
+    if (strcmp(method, "wrapping_mul") == 0) return gr_sized_int(tag, ua * ub);
+
+    if (strcmp(method, "checked_add") == 0) {
+        bool ovf = false;
+        GrVal r = gr_int_checked_add(tag, recv, rhs, &ovf);
+        return ovf ? gr_none() : r;
+    }
+    if (strcmp(method, "checked_sub") == 0) {
+        bool ovf = false;
+        GrVal r = gr_int_checked_sub(tag, recv, rhs, &ovf);
+        return ovf ? gr_none() : r;
+    }
+    if (strcmp(method, "checked_mul") == 0) {
+        bool ovf = false;
+        GrVal r = gr_int_checked_mul(tag, recv, rhs, &ovf);
+        return ovf ? gr_none() : r;
+    }
+    if (strcmp(method, "saturating_add") == 0) {
+        bool ovf = false;
+        GrVal r = gr_int_checked_add(tag, recv, rhs, &ovf);
+        if (!ovf) return r;
+        if (gr_is_unsigned_tag(tag)) return gr_sized_int(tag, gr_int_mask(w));
+        return gr_sized_int(tag, (uint64_t)(gr_int_to_i64(rhs) >= 0 ? gr_signed_max(w) : gr_signed_min(w)));
+    }
+    if (strcmp(method, "saturating_sub") == 0) {
+        bool ovf = false;
+        GrVal r = gr_int_checked_sub(tag, recv, rhs, &ovf);
+        if (!ovf) return r;
+        if (gr_is_unsigned_tag(tag)) return gr_sized_int(tag, 0ULL);
+        return gr_sized_int(tag, (uint64_t)(gr_int_to_i64(rhs) < 0 ? gr_signed_max(w) : gr_signed_min(w)));
+    }
+    if (strcmp(method, "saturating_mul") == 0) {
+        bool ovf = false;
+        GrVal r = gr_int_checked_mul(tag, recv, rhs, &ovf);
+        if (!ovf) return r;
+        if (gr_is_unsigned_tag(tag)) return gr_sized_int(tag, gr_int_mask(w));
+        bool same_sign = (gr_int_to_i64(recv) < 0) == (gr_int_to_i64(rhs) < 0);
+        return gr_sized_int(tag, (uint64_t)(same_sign ? gr_signed_max(w) : gr_signed_min(w)));
+    }
+    fprintf(stderr, "unknown 1-arg integer builtin method '%s'\n", method);
+    gr_panic("unknown builtin method");
+    return gr_none();
+}
+
 GrVal gr_builtin_method1(GrVal recv, const char *method, GrVal a0) {
+    if (gr_is_any_int_tag(recv.tag)) {
+        return gr_int_overflow_method(recv, method, a0);
+    }
     switch (recv.tag) {
         case GR_STR:
             if (strcmp(method, "char_at") == 0) return gr_str_char_at(recv, a0);

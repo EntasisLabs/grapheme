@@ -848,6 +848,10 @@ on OwnershipChecker {
             Expr::Unary { op, expr: inner } => {
                 return self.CheckExprAndCollectBorrowRoots(expr: inner, span: span)
             },
+            Expr::Cast { expr: inner, ty } => {
+                let _r = self.CheckExprAndCollectBorrowRoots(expr: inner, span: span)
+                return []
+            },
             Expr::Binary { op, left, right } => {
                 let _lr = self.CheckExprAndCollectBorrowRoots(expr: left, span: span)
                 let _rr = self.CheckExprAndCollectBorrowRoots(expr: right, span: span)

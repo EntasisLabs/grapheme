@@ -10,7 +10,7 @@ import { Parse } from "./parser.gr"
 import {
     Diagnostic, Ty, FieldSym, StructSym, EnumVariantSym, VariantPayloadSym,
     FnSym, ProgramSymbols, EmptySymbols, LowerTypeExpr, StripRef, TyBaseName,
-    SubstituteTy, LookupBuiltinMethod
+    SubstituteTy, LookupBuiltinMethod, InferIntLitTy, InferFloatLitTy, StrEndsWith
 } from "./types.gr"
 import { BuildTargetTy, BuildSubstMap, LowerFnSig, CheckModules } from "./check.gr"
 import { CheckOwnershipModules } from "./ownership.gr"
@@ -34,6 +34,7 @@ struct Codegen {
     declared_scopes: [Set<String>]
     ptr_vars: Set<String>
     self_ty: Ty?
+    current_return_ty: Ty
 }
 
 // ── String & Literal Helpers ──────────────────────────────────
@@ -81,6 +82,187 @@ query StripUnderscores(s: String) -> String {
         i += 1
     }
     return out
+}
+
+query HexDigitStr(v: Int) -> String {
+    match v {
+        0 => { return "0" },
+        1 => { return "1" },
+        2 => { return "2" },
+        3 => { return "3" },
+        4 => { return "4" },
+        5 => { return "5" },
+        6 => { return "6" },
+        7 => { return "7" },
+        8 => { return "8" },
+        9 => { return "9" },
+        10 => { return "A" },
+        11 => { return "B" },
+        12 => { return "C" },
+        13 => { return "D" },
+        14 => { return "E" },
+        _ => { return "F" }
+    }
+}
+
+query BinaryBodyToHexC(body: String) -> String {
+    // Converts `0b...` / `0B...` (without underscores) into C99 `0x...` hex literal.
+    let bits = body.slice_chars(2, body.len())
+    let n = bits.len()
+    if n == 0 {
+        return "0x0"
+    }
+    let rem = n % 4
+    let pad = if rem == 0 then 0 else (4 - rem)
+    let mut padded = bits
+    let mut p = 0
+    @max(5)
+    while p < pad {
+        padded = "0" + padded
+        p += 1
+    }
+    let mut out = "0x"
+    let mut i = 0
+    let plen = padded.len()
+    @max(plen + 1)
+    while i + 3 < plen {
+        let c0 = padded.char_at(i) ?? '0'
+        let c1 = padded.char_at(i + 1) ?? '0'
+        let c2 = padded.char_at(i + 2) ?? '0'
+        let c3 = padded.char_at(i + 3) ?? '0'
+        let v = (if c0 == '1' then 8 else 0) + (if c1 == '1' then 4 else 0) + (if c2 == '1' then 2 else 0) + (if c3 == '1' then 1 else 0)
+        out = out + HexDigitStr(v: v)
+        i += 4
+    }
+    return out
+}
+
+query NormalizeCIntBody(body: String) -> String {
+    if body.len() >= 2 {
+        let c0 = body.char_at(0)
+        let c1 = body.char_at(1)
+        if c0 is None {
+            return body
+        }
+        if c1 is None {
+            return body
+        }
+        if c0 == '0' && (c1 == 'b' || c1 == 'B') {
+            return BinaryBodyToHexC(body: body)
+        }
+    }
+    return body
+}
+
+query SplitIntLitSuffix(clean: String) -> (String, String?) {
+    let n = clean.len()
+    if StrEndsWith(s: clean, suffix: "usize") {
+        return (clean.slice_chars(0, n - 5), "GR_USIZE")
+    }
+    if StrEndsWith(s: clean, suffix: "isize") {
+        return (clean.slice_chars(0, n - 5), "GR_ISIZE")
+    }
+    if StrEndsWith(s: clean, suffix: "u16") {
+        return (clean.slice_chars(0, n - 3), "GR_U16")
+    }
+    if StrEndsWith(s: clean, suffix: "u32") {
+        return (clean.slice_chars(0, n - 3), "GR_U32")
+    }
+    if StrEndsWith(s: clean, suffix: "u64") {
+        return (clean.slice_chars(0, n - 3), "GR_U64")
+    }
+    if StrEndsWith(s: clean, suffix: "u8") {
+        return (clean.slice_chars(0, n - 2), "GR_U8")
+    }
+    if StrEndsWith(s: clean, suffix: "i16") {
+        return (clean.slice_chars(0, n - 3), "GR_I16")
+    }
+    if StrEndsWith(s: clean, suffix: "i32") {
+        return (clean.slice_chars(0, n - 3), "GR_I32")
+    }
+    if StrEndsWith(s: clean, suffix: "i64") {
+        return (clean.slice_chars(0, n - 3), "GR_INT")
+    }
+    if StrEndsWith(s: clean, suffix: "i8") {
+        return (clean.slice_chars(0, n - 2), "GR_I8")
+    }
+    return (clean, None)
+}
+
+query EmitIntLitC(raw: String, negated: Bool) -> String {
+    let clean = StripUnderscores(s: raw)
+    let (body, tag_opt) = SplitIntLitSuffix(clean: clean)
+    let c_num = NormalizeCIntBody(body: body)
+    if tag_opt is None {
+        if negated {
+            return "gr_int((int64_t)(0ULL - (uint64_t)" + c_num + "ULL))"
+        }
+        return "gr_int((int64_t)" + c_num + "ULL)"
+    }
+    if tag_opt == "GR_INT" {
+        if negated {
+            return "gr_int((int64_t)(0ULL - (uint64_t)" + c_num + "ULL))"
+        }
+        return "gr_int((int64_t)" + c_num + "ULL)"
+    }
+    if negated {
+        return "gr_sized_int(" + tag_opt + ", (uint64_t)(0ULL - (uint64_t)" + c_num + "ULL))"
+    }
+    return "gr_sized_int(" + tag_opt + ", (uint64_t)" + c_num + "ULL)"
+}
+
+query EmitFloatLitC(raw: String) -> String {
+    let clean = StripUnderscores(s: raw)
+    let n = clean.len()
+    if StrEndsWith(s: clean, suffix: "f32") {
+        return "gr_f32((float)" + clean.slice_chars(0, n - 3) + ")"
+    }
+    if StrEndsWith(s: clean, suffix: "f64") {
+        return "gr_float(" + clean.slice_chars(0, n - 3) + ")"
+    }
+    return "gr_float(" + clean + ")"
+}
+
+query TyToGrTag(ty: Ty) -> String {
+    match StripRef(ty: ty) {
+        Ty::U8 => { return "GR_U8" },
+        Ty::U16 => { return "GR_U16" },
+        Ty::U32 => { return "GR_U32" },
+        Ty::U64 => { return "GR_U64" },
+        Ty::USize => { return "GR_USIZE" },
+        Ty::I8 => { return "GR_I8" },
+        Ty::I16 => { return "GR_I16" },
+        Ty::I32 => { return "GR_I32" },
+        Ty::I64 | Ty::Int => { return "GR_INT" },
+        Ty::ISize => { return "GR_ISIZE" },
+        Ty::F32 => { return "GR_F32" },
+        Ty::F64 | Ty::Float => { return "GR_FLOAT" },
+        Ty::Bool => { return "GR_BOOL" },
+        Ty::Char => { return "GR_CHAR" },
+        _ => { return "GR_INT" }
+    }
+}
+
+query TySizedCoerceTag(ty: Ty) -> String? {
+    let base = StripRef(ty: ty)
+    let mut inner = base
+    match base {
+        Ty::Optional(t) => { inner = StripRef(ty: t) },
+        _ => {}
+    }
+    match inner {
+        Ty::U8 => { return "GR_U8" },
+        Ty::U16 => { return "GR_U16" },
+        Ty::U32 => { return "GR_U32" },
+        Ty::U64 => { return "GR_U64" },
+        Ty::USize => { return "GR_USIZE" },
+        Ty::I8 => { return "GR_I8" },
+        Ty::I16 => { return "GR_I16" },
+        Ty::I32 => { return "GR_I32" },
+        Ty::ISize => { return "GR_ISIZE" },
+        Ty::F32 => { return "GR_F32" },
+        _ => { return None }
+    }
 }
 
 query EscapeCStringFromRaw(raw: String) -> String {
@@ -257,7 +439,8 @@ on Codegen {
             var_types: [],
             declared_scopes: [],
             ptr_vars: Set [],
-            self_ty: None
+            self_ty: None,
+            current_return_ty: Ty::Void
         }
     }
 
@@ -375,8 +558,8 @@ on Codegen {
 
     query InferExprType(expr: Expr) on ref Self -> Ty {
         match expr {
-            Expr::IntLit(_) => { return Ty::Int },
-            Expr::FloatLit(_) => { return Ty::Float },
+            Expr::IntLit(raw) => { return InferIntLitTy(raw: raw) },
+            Expr::FloatLit(raw) => { return InferFloatLitTy(raw: raw) },
             Expr::StringLit(_) => { return Ty::String },
             Expr::CharLit(_) => { return Ty::Char },
             Expr::BoolLit(_) => { return Ty::Bool },
@@ -428,6 +611,9 @@ on Codegen {
                 }
                 return self.InferExprType(expr: inner)
             },
+            Expr::Cast { expr: _, ty } => {
+                return LowerTypeExpr(te: ty)
+            },
             Expr::Binary { op, left, right } => {
                 if op == "??" {
                     let lt = StripRef(ty: self.InferExprType(expr: left))
@@ -439,7 +625,19 @@ on Codegen {
                 if op == "&&" || op == "||" || op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
                     return Ty::Bool
                 }
-                return self.InferExprType(expr: left)
+                let lt = self.InferExprType(expr: left)
+                if op != "<<" && op != ">>" {
+                    let ltag = TySizedCoerceTag(ty: lt)
+                    if ltag is None {
+                        let rt = self.InferExprType(expr: right)
+                        let rtag = TySizedCoerceTag(ty: rt)
+                        if rtag is None {
+                            return lt
+                        }
+                        return rt
+                    }
+                }
+                return lt
             },
             Expr::Call { callee, type_args, args } => {
                 let msig = self.symbols.methods.get(callee)
@@ -690,6 +888,7 @@ on Codegen {
         self.declared_scopes = []
         self.ptr_vars = Set []
         self.self_ty = owner_ty
+        self.current_return_ty = sig.return_ty
         self.PushScope()
 
         let proto = self.EmitFnPrototype(c_name: c_name, f: f)
@@ -720,8 +919,15 @@ on Codegen {
             self.MarkDeclared(name: p.name)
             if p.is_mut {
                 self.ptr_vars = self.ptr_vars.insert(p.name)
+                self.EmitLine(s: "    (void)v_" + p.name + ";")
+            } else {
+                let ctag = TySizedCoerceTag(ty: p.ty)
+                if ctag is None {
+                    self.EmitLine(s: "    (void)v_" + p.name + ";")
+                } else {
+                    self.EmitLine(s: "    v_" + p.name + " = gr_coerce_sized(v_" + p.name + ", " + ctag + "); (void)v_" + p.name + ";")
+                }
             }
-            self.EmitLine(s: "    (void)v_" + p.name + ";")
         }
 
         self.EmitStmts(stmts: f.body)
@@ -748,7 +954,18 @@ on Codegen {
                 } else {
                     bind_ty = LowerTypeExpr(te: ty)
                 }
-                let rhs = self.EmitExpr(expr: value)
+                let raw_rhs = self.EmitExpr(expr: value)
+                let mut rhs = raw_rhs
+                if ty is None {
+                    // no explicit coercion needed
+                } else {
+                    let ctag = TySizedCoerceTag(ty: bind_ty)
+                    if ctag is None {
+                        // no coercion
+                    } else {
+                        rhs = "gr_coerce_sized(" + raw_rhs + ", " + ctag + ")"
+                    }
+                }
                 if name == "_" {
                     self.EmitLine(s: "    (void)(" + rhs + ");")
                 } else {
@@ -857,7 +1074,12 @@ on Codegen {
                     self.EmitLine(s: "    return gr_void();")
                 } else {
                     let r = self.EmitExpr(expr: value)
-                    self.EmitLine(s: "    return " + r + ";")
+                    let ctag = TySizedCoerceTag(ty: self.current_return_ty)
+                    if ctag is None {
+                        self.EmitLine(s: "    return " + r + ";")
+                    } else {
+                        self.EmitLine(s: "    return gr_coerce_sized(" + r + ", " + ctag + ");")
+                    }
                 }
             },
             Stmt::Fail { name, fields, span } => {
@@ -889,7 +1111,19 @@ on Codegen {
 
         // Fast path for O(1) unique COW mutation: `self.xs = self.xs.push(item)` or `xs = xs.push(item)`
         if op == "=" && fields.len() == 0 {
-            let rhs = self.EmitUniqueSelfMutExpr(target: target, field: None, value: value)
+            let raw_rhs = self.EmitUniqueSelfMutExpr(target: target, field: None, value: value)
+            let mut rhs = raw_rhs
+            let vty = self.LookupVarType(name: target)
+            if vty is None {
+                // keep
+            } else {
+                let ctag = TySizedCoerceTag(ty: vty)
+                if ctag is None {
+                    // keep
+                } else {
+                    rhs = "gr_coerce_sized(" + raw_rhs + ", " + ctag + ")"
+                }
+            }
             if self.ptr_vars.has(target) {
                 self.EmitLine(s: "    *v_" + target + " = " + rhs + ";")
             } else {
@@ -916,7 +1150,20 @@ on Codegen {
                 let rhs = self.EmitUniqueSelfMutExpr(target: target, field: f0, value: value)
                 self.EmitLine(s: "    *" + base_ptr + " = gr_field_set_owned(*" + base_ptr + ", " + EscapeCPlainString(s: f0) + ", " + rhs + ");")
             } else {
-                let rhs = self.EmitExpr(expr: value)
+                let raw_rhs = self.EmitExpr(expr: value)
+                let mut rhs = raw_rhs
+                let vty = self.LookupVarType(name: target)
+                if vty is None {
+                    // keep
+                } else {
+                    let fty = self.ResolveFieldType(base_ty: vty, field: f0)
+                    let ctag = TySizedCoerceTag(ty: fty)
+                    if ctag is None {
+                        // keep
+                    } else {
+                        rhs = "gr_coerce_sized(" + raw_rhs + ", " + ctag + ")"
+                    }
+                }
                 self.EmitLine(s: "    *" + base_ptr + " = gr_field_set(*" + base_ptr + ", " + EscapeCPlainString(s: f0) + ", " + rhs + ");")
             }
             return
@@ -1207,7 +1454,7 @@ on Codegen {
 
         let mut ai = 0
         for arm in arms {
-            let cond = EmitPatternCond(pat: arm.pattern, scrut_tmp: scrut_tmp)
+            let cond = EmitPatternCond(pat: arm.pattern, scrut_tmp: scrut_tmp, scrut_ty: scrut_ty)
             if ai == 0 {
                 self.EmitLine(s: "    if (" + cond + ") {")
             } else {
@@ -1329,13 +1576,24 @@ on Codegen {
 
     // ── Expression Emission ───────────────────────────────────
 
+    query EmitBorrowedExpr(expr: Expr) on mut Self -> String {
+        match expr {
+            Expr::Ident(name) => {
+                return self.VarReadExpr(name: name)
+            },
+            _ => {
+                return self.EmitExpr(expr: expr)
+            }
+        }
+    }
+
     query EmitExpr(expr: Expr) on mut Self -> String {
         match expr {
             Expr::IntLit(raw) => {
-                return "gr_int(" + StripUnderscores(s: raw) + "LL)"
+                return EmitIntLitC(raw: raw, negated: false)
             },
             Expr::FloatLit(raw) => {
-                return "gr_float(" + StripUnderscores(s: raw) + ")"
+                return EmitFloatLitC(raw: raw)
             },
             Expr::StringLit(raw) => {
                 return "gr_str_new(" + EscapeCStringFromRaw(raw: raw) + ")"
@@ -1368,11 +1626,27 @@ on Codegen {
                 return self.EmitExpr(expr: inner)
             },
             Expr::Unary { op, expr: inner } => {
+                if op == "-" {
+                    match inner {
+                        Expr::IntLit(raw) => {
+                            return EmitIntLitC(raw: raw, negated: true)
+                        },
+                        _ => {}
+                    }
+                }
                 let iv = self.EmitExpr(expr: inner)
                 if op == "!" {
                     return "gr_not(" + iv + ")"
                 }
+                if op == "~" {
+                    return "gr_bit_not(" + iv + ")"
+                }
                 return "gr_neg(" + iv + ")"
+            },
+            Expr::Cast { expr: inner, ty } => {
+                let iv = self.EmitExpr(expr: inner)
+                let target_tag = TyToGrTag(ty: LowerTypeExpr(te: ty))
+                return "gr_cast(" + iv + ", " + target_tag + ")"
             },
             Expr::Binary { op, left, right } => {
                 if op == "&&" {
@@ -1396,12 +1670,25 @@ on Codegen {
                     return res
                 }
                 if op == "??" {
+                    let lt_ty = StripRef(ty: self.InferExprType(expr: left))
                     let lv = self.EmitExpr(expr: left)
                     let res = self.FreshTmp()
                     self.EmitLine(s: "    GrVal " + res + " = " + lv + ";")
                     self.EmitLine(s: "    if (gr_is_none(" + res + ")) {")
                     let rv = self.EmitExpr(expr: right)
-                    self.EmitLine(s: "        " + res + " = " + rv + ";")
+                    let mut final_rv = rv
+                    match lt_ty {
+                        Ty::Optional(inner) => {
+                            let ctag = TySizedCoerceTag(ty: inner)
+                            if ctag is None {
+                                // keep
+                            } else {
+                                final_rv = "gr_coerce_sized(" + rv + ", " + ctag + ")"
+                            }
+                        },
+                        _ => {}
+                    }
+                    self.EmitLine(s: "        " + res + " = " + final_rv + ";")
                     self.EmitLine(s: "    }")
                     return res
                 }
@@ -1415,11 +1702,11 @@ on Codegen {
                 return fn_op + "(" + lt + ", " + rt + ")"
             },
             Expr::Field { base, field } => {
-                let bv = self.EmitExpr(expr: base)
+                let bv = self.EmitBorrowedExpr(expr: base)
                 return "gr_field_get(" + bv + ", " + EscapeCPlainString(s: field) + ")"
             },
             Expr::TupleIndex { base, index } => {
-                let bv = self.EmitExpr(expr: base)
+                let bv = self.EmitBorrowedExpr(expr: base)
                 return "gr_tuple_get(" + bv + ", " + index + ")"
             },
             Expr::Question(inner) => {
@@ -1436,7 +1723,7 @@ on Codegen {
                 return self.EmitMethodCallExpr(receiver: receiver, method: method, call_args: args)
             },
             Expr::StructLit { name, type_args, fields } => {
-                return self.EmitStructOrRecordLit(tag: None, fields: fields)
+                return self.EmitStructOrRecordLit(tag: None, struct_name: name, fields: fields)
             },
             Expr::VariantUnit { enum_name, variant } => {
                 return "gr_variant_unit(" + EscapeCPlainString(s: enum_name + "::" + variant) + ")"
@@ -1460,7 +1747,7 @@ on Codegen {
                 return res
             },
             Expr::VariantRecord { enum_name, type_args, variant, fields } => {
-                return self.EmitStructOrRecordLit(tag: enum_name + "::" + variant, fields: fields)
+                return self.EmitStructOrRecordLit(tag: enum_name + "::" + variant, struct_name: None, fields: fields)
             },
             Expr::ListLit(items) => {
                 if items.len() == 0 {
@@ -1559,7 +1846,7 @@ on Codegen {
         }
     }
 
-    query EmitStructOrRecordLit(tag: String?, fields: [FieldInit]) on mut Self -> String {
+    query EmitStructOrRecordLit(tag: String?, struct_name: String?, fields: [FieldInit]) on mut Self -> String {
         if fields.len() == 0 {
             if tag is None {
                 return "gr_struct_new(0, NULL, NULL)"
@@ -1571,7 +1858,19 @@ on Codegen {
         let mut names: [String] = []
         let mut vals: [String] = []
         for f in fields {
-            let fv = self.EmitExpr(expr: f.value)
+            let raw_fv = self.EmitExpr(expr: f.value)
+            let mut fv = raw_fv
+            if struct_name is None {
+                // variant record
+            } else {
+                let fty = self.ResolveFieldType(base_ty: Ty::Named(struct_name), field: f.name)
+                let ctag = TySizedCoerceTag(ty: fty)
+                if ctag is None {
+                    // keep
+                } else {
+                    fv = "gr_coerce_sized(" + raw_fv + ", " + ctag + ")"
+                }
+            }
             let ft = self.FreshTmp()
             self.EmitLine(s: "    GrVal " + ft + " = " + fv + ";")
             names = names.push(EscapeCPlainString(s: f.name))
@@ -1702,9 +2001,14 @@ on Codegen {
             return res
         }
 
-        let rv = self.EmitExpr(expr: receiver)
         let rtmp = self.FreshTmp()
-        self.EmitLine(s: "    GrVal " + rtmp + " = gr_retain(" + rv + ");")
+        if msig_opt.receiver_mode == ReceiverMode::RefSelf {
+            let rv = self.EmitBorrowedExpr(expr: receiver)
+            self.EmitLine(s: "    GrVal " + rtmp + " = " + rv + ";")
+        } else {
+            let rv = self.EmitExpr(expr: receiver)
+            self.EmitLine(s: "    GrVal " + rtmp + " = gr_retain(" + rv + ");")
+        }
         let mut all_args: [String] = [rtmp]
         for a in c_args {
             all_args = all_args.push(a)
@@ -1714,9 +2018,20 @@ on Codegen {
     }
 
     query EmitBuiltinMethodCall(receiver: Expr, method: String, call_args: [NamedArg]) on mut Self -> String {
-        let rv = self.EmitExpr(expr: receiver)
+        let is_ro = IsReadOnlyBuiltinMethod(method: method)
+        let mut is_ident_recv = false
+        match receiver {
+            Expr::Ident(_) => { is_ident_recv = true },
+            _ => {}
+        }
         let rtmp = self.FreshTmp()
-        self.EmitLine(s: "    GrVal " + rtmp + " = " + rv + ";")
+        if is_ro && is_ident_recv {
+            let rv = self.EmitBorrowedExpr(expr: receiver)
+            self.EmitLine(s: "    GrVal " + rtmp + " = " + rv + ";")
+        } else {
+            let rv = self.EmitExpr(expr: receiver)
+            self.EmitLine(s: "    GrVal " + rtmp + " = " + rv + ";")
+        }
         let mut eval_args: [String] = []
         for a in call_args {
             let av = self.EmitExpr(expr: a.value)
@@ -1735,6 +2050,9 @@ on Codegen {
             let a0 = eval_args.get(0) ?? "gr_none()"
             let a1 = eval_args.get(1) ?? "gr_none()"
             self.EmitLine(s: "    GrVal " + res + " = gr_builtin_method2(" + rtmp + ", " + mstr + ", " + a0 + ", " + a1 + ");")
+        }
+        if is_ro && !is_ident_recv {
+            self.EmitLine(s: "    gr_dec_rc(" + rtmp + ");")
         }
         return res
     }
@@ -1806,6 +2124,17 @@ on Codegen {
 
 // ── Pure Codegen Helpers ──────────────────────────────────────
 
+query IsReadOnlyBuiltinMethod(method: String) -> Bool {
+    match method {
+        "len" | "char_len" | "byte_len" | "len_bytes" | "is_empty" => { return true },
+        "get" | "first" | "last" | "has" | "contains" | "contains_key" => { return true },
+        "char_at" | "byte_at" | "char_at_byte" | "next_char_offset" => { return true },
+        "starts_with" | "ends_with" | "slice_bytes" | "slice_chars" | "slice_ref" => { return true },
+        "keys" | "values" | "to_list" | "to_string" | "trim" | "chars" | "lines" | "split" => { return true },
+        _ => { return false }
+    }
+}
+
 query IsUniqueSelfMut(target: String, field: String, value: Expr) -> Bool {
     match value {
         Expr::MethodCall { receiver, method, args } => {
@@ -1848,6 +2177,11 @@ query BinaryOpToCFn(op: String) -> String {
         "*" => { return "gr_mul" },
         "/" => { return "gr_div" },
         "%" => { return "gr_rem" },
+        "&" => { return "gr_bit_and" },
+        "|" => { return "gr_bit_or" },
+        "^" => { return "gr_bit_xor" },
+        "<<" => { return "gr_shl" },
+        ">>" => { return "gr_shr" },
         "==" => { return "gr_eq" },
         "!=" => { return "gr_ne" },
         "<" => { return "gr_lt" },
@@ -1864,17 +2198,30 @@ query EmitCompoundOp(op: String, lhs: String, rhs: String) -> String {
         "-=" => { return "gr_sub(" + lhs + ", " + rhs + ")" },
         "*=" => { return "gr_mul(" + lhs + ", " + rhs + ")" },
         "/=" => { return "gr_div(" + lhs + ", " + rhs + ")" },
+        "%=" => { return "gr_rem(" + lhs + ", " + rhs + ")" },
+        "&=" => { return "gr_bit_and(" + lhs + ", " + rhs + ")" },
+        "|=" => { return "gr_bit_or(" + lhs + ", " + rhs + ")" },
+        "^=" => { return "gr_bit_xor(" + lhs + ", " + rhs + ")" },
+        "<<=" => { return "gr_shl(" + lhs + ", " + rhs + ")" },
+        ">>=" => { return "gr_shr(" + lhs + ", " + rhs + ")" },
         _ => { return rhs }
     }
 }
 
-query EmitPatternCond(pat: MatchPattern, scrut_tmp: String) -> String {
+query EmitPatternCond(pat: MatchPattern, scrut_tmp: String, scrut_ty: Ty) -> String {
     match pat {
         MatchPattern::Wildcard => { return "true" },
         MatchPattern::NonePat => { return "gr_is_none(" + scrut_tmp + ")" },
         MatchPattern::LitChar(raw) => { return "gr_val_eq(" + scrut_tmp + ", gr_char(" + EscapeCCharLit(raw: raw) + "))" },
         MatchPattern::LitString(raw) => { return "gr_val_eq(" + scrut_tmp + ", gr_str_new(" + EscapeCStringFromRaw(raw: raw) + "))" },
-        MatchPattern::LitInt(raw) => { return "gr_val_eq(" + scrut_tmp + ", gr_int(" + StripUnderscores(s: raw) + "LL))" },
+        MatchPattern::LitInt(raw) => {
+            let lit_c = EmitIntLitC(raw: raw, negated: false)
+            let ctag = TySizedCoerceTag(ty: scrut_ty)
+            if ctag is None {
+                return "gr_val_eq(" + scrut_tmp + ", " + lit_c + ")"
+            }
+            return "gr_val_eq(" + scrut_tmp + ", gr_coerce_sized(" + lit_c + ", " + ctag + "))"
+        },
         MatchPattern::LitBool(b) => {
             if b {
                 return "gr_val_eq(" + scrut_tmp + ", gr_bool(true))"
@@ -1900,7 +2247,7 @@ query EmitPatternCond(pat: MatchPattern, scrut_tmp: String) -> String {
                 if i > 0 {
                     out = out + " || "
                 }
-                out = out + EmitPatternCond(pat: sub, scrut_tmp: scrut_tmp)
+                out = out + EmitPatternCond(pat: sub, scrut_tmp: scrut_tmp, scrut_ty: scrut_ty)
                 i += 1
             }
             return out + ")"

@@ -27,15 +27,21 @@ query BinOpPrec(kind: TokenKind) -> Int {
         TokenKind::PipePipe => 2,
         TokenKind::AmpAmp => 3,
         TokenKind::EqEq | TokenKind::BangEq | TokenKind::Lt | TokenKind::LtEq | TokenKind::Gt | TokenKind::GtEq => 4,
-        TokenKind::Plus | TokenKind::Minus => 5,
-        TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 6,
+        TokenKind::Pipe => 5,
+        TokenKind::Caret => 6,
+        TokenKind::Amp => 7,
+        TokenKind::Shl | TokenKind::Shr => 8,
+        TokenKind::Plus | TokenKind::Minus => 9,
+        TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 10,
+        TokenKind::KwAs => 11,
         _ => 0
     }
 }
 
 query IsAssignOp(kind: TokenKind) -> Bool {
     return match kind {
-        TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq | TokenKind::SlashEq => true,
+        TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq | TokenKind::SlashEq
+        | TokenKind::AmpEq | TokenKind::PipeEq | TokenKind::CaretEq | TokenKind::ShlEq | TokenKind::ShrEq => true,
         _ => false
     }
 }
@@ -92,6 +98,7 @@ struct Parser {
     tokens: [Token]
     len: Int
     pos: Int
+    pending_gt: Int
     errors: [ParseError]
 }
 
@@ -102,6 +109,7 @@ on Parser {
             tokens: move tokens,
             len: count,
             pos: 0,
+            pending_gt: 0,
             errors: []
         }
     }
@@ -173,6 +181,33 @@ on Parser {
         return tok
     }
 
+    query CheckGt() on ref Self -> Bool {
+        if self.pending_gt > 0 {
+            return true
+        }
+        let k = self.PeekKind()
+        return k == TokenKind::Gt || k == TokenKind::Shr
+    }
+
+    query ExpectGt(message: String) on mut Self -> Int {
+        if self.pending_gt > 0 {
+            self.pending_gt -= 1
+            return 0
+        }
+        let k = self.PeekKind()
+        if k == TokenKind::Gt {
+            self.Advance()
+            return 0
+        }
+        if k == TokenKind::Shr {
+            self.Advance()
+            self.pending_gt += 1
+            return 0
+        }
+        self.RecordError(message: message)
+        return 0
+    }
+
     // Pure lookahead: checks whether `<...>` starting at `self.pos` is a generic
     // argument list followed immediately by `::`, `(`, or `{`.
     query LookaheadIsGenericApp() on ref Self -> Bool {
@@ -190,9 +225,17 @@ on Parser {
             }
             if k == TokenKind::Lt {
                 depth += 1
+            } else if k == TokenKind::Shl {
+                depth += 2
             } else if k == TokenKind::Gt {
                 depth -= 1
                 if depth == 0 {
+                    let next_k = self.PeekKindAt(offset: offset + 1)
+                    return next_k == TokenKind::ColonColon || next_k == TokenKind::LParen || next_k == TokenKind::LBrace
+                }
+            } else if k == TokenKind::Shr {
+                depth -= 2
+                if depth <= 0 {
                     let next_k = self.PeekKindAt(offset: offset + 1)
                     return next_k == TokenKind::ColonColon || next_k == TokenKind::LParen || next_k == TokenKind::LBrace
                 }
@@ -212,7 +255,7 @@ on Parser {
             return TypeExpr::Ref(inner)
         }
         let mut base = self.ParsePrimaryType()
-        if self.Match(kind: TokenKind::Question) {
+        if self.pending_gt == 0 && self.Match(kind: TokenKind::Question) {
             base = TypeExpr::Optional(base)
         }
         return base
@@ -249,14 +292,14 @@ on Parser {
             let key_ty = self.ParseTypeExpr()
             self.Expect(kind: TokenKind::Comma, message: "expected ',' in Map<K, V>")
             let val_ty = self.ParseTypeExpr()
-            self.Expect(kind: TokenKind::Gt, message: "expected '>' after Map<K, V>")
+            self.ExpectGt(message: "expected '>' after Map<K, V>")
             return TypeExpr::Map { key: key_ty, val: val_ty }
         }
         if k == TokenKind::KwSet {
             self.Advance()
             self.Expect(kind: TokenKind::Lt, message: "expected '<' after Set")
             let elem_ty = self.ParseTypeExpr()
-            self.Expect(kind: TokenKind::Gt, message: "expected '>' after Set<T>")
+            self.ExpectGt(message: "expected '>' after Set<T>")
             return TypeExpr::Set(elem_ty)
         }
         let name_tok = self.ExpectIdent(message: "expected type name")
@@ -270,7 +313,7 @@ on Parser {
             let bound = self.len - self.pos + 1
             @max(bound)
             loop {
-                if self.Check(kind: TokenKind::Gt) || self.AtEof() {
+                if self.CheckGt() || self.AtEof() {
                     break
                 }
                 args = args.push(self.ParseTypeExpr())
@@ -278,7 +321,7 @@ on Parser {
                     break
                 }
             }
-            self.Expect(kind: TokenKind::Gt, message: "expected '>' to close generic type arguments")
+            self.ExpectGt(message: "expected '>' to close generic type arguments")
             return TypeExpr::Generic { name: full_name, args: args }
         }
         return TypeExpr::Named(full_name)
@@ -292,7 +335,7 @@ on Parser {
         let bound = self.len - self.pos + 1
         @max(bound)
         loop {
-            if self.Check(kind: TokenKind::Gt) || self.AtEof() {
+            if self.CheckGt() || self.AtEof() {
                 break
             }
             let name_tok = self.ExpectIdent(message: "expected type parameter name")
@@ -308,7 +351,7 @@ on Parser {
                         let abound = self.len - self.pos + 1
                         @max(abound)
                         loop {
-                            if self.Check(kind: TokenKind::Gt) || self.AtEof() {
+                            if self.CheckGt() || self.AtEof() {
                                 break
                             }
                             let _arg = self.ParseTypeExpr()
@@ -316,7 +359,7 @@ on Parser {
                                 break
                             }
                         }
-                        self.Expect(kind: TokenKind::Gt, message: "expected '>' after bound type arguments")
+                        self.ExpectGt(message: "expected '>' after bound type arguments")
                     }
                     bounds = bounds.push(b_name)
                     if !self.Match(kind: TokenKind::Plus) {
@@ -329,7 +372,7 @@ on Parser {
                 break
             }
         }
-        self.Expect(kind: TokenKind::Gt, message: "expected '>' to close type parameters")
+        self.ExpectGt(message: "expected '>' to close type parameters")
         return params
     }
 
@@ -341,7 +384,7 @@ on Parser {
         let bound = self.len - self.pos + 1
         @max(bound)
         loop {
-            if self.Check(kind: TokenKind::Gt) || self.AtEof() {
+            if self.CheckGt() || self.AtEof() {
                 break
             }
             args = args.push(self.ParseTypeExpr())
@@ -349,7 +392,7 @@ on Parser {
                 break
             }
         }
-        self.Expect(kind: TokenKind::Gt, message: "expected '>' to close type arguments")
+        self.ExpectGt(message: "expected '>' to close type arguments")
         return args
     }
 
@@ -425,20 +468,26 @@ on Parser {
             if prec < min_prec {
                 break
             }
-            let op_tok = self.Advance()
-            let mut next_min = prec + 1
-            if op_kind == TokenKind::QuestionQuestion {
-                next_min = prec
+            if op_kind == TokenKind::KwAs {
+                self.Advance()
+                let target_ty = self.ParseTypeExpr()
+                left = Expr::Cast { expr: left, ty: target_ty }
+            } else {
+                let op_tok = self.Advance()
+                let mut next_min = prec + 1
+                if op_kind == TokenKind::QuestionQuestion {
+                    next_min = prec
+                }
+                let right = self.ParseExprPrec(min_prec: next_min, allow_struct: allow_struct)
+                left = Expr::Binary { op: op_tok.lexeme, left: left, right: right }
             }
-            let right = self.ParseExprPrec(min_prec: next_min, allow_struct: allow_struct)
-            left = Expr::Binary { op: op_tok.lexeme, left: left, right: right }
         }
         return left
     }
 
     query ParsePrefix(allow_struct: Bool) on mut Self -> Expr {
         let k = self.PeekKind()
-        if k == TokenKind::Bang || k == TokenKind::Minus {
+        if k == TokenKind::Bang || k == TokenKind::Minus || k == TokenKind::Tilde {
             let op = self.Advance()
             let inner = self.ParsePrefix(allow_struct: allow_struct)
             return Expr::Unary { op: op.lexeme, expr: inner }

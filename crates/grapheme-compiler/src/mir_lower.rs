@@ -636,7 +636,9 @@ impl<'a> StmtCfgBuilder<'a> {
         let mut borrow_order: Vec<u32> = Vec::new();
         for scope in self.env.scopes.iter().rev() {
             for (_, slot, is_borrow) in scope.iter().rev() {
-                if *is_borrow && Some(*slot) != keep_slot && self.env.active_borrows.contains_key(slot)
+                if *is_borrow
+                    && Some(*slot) != keep_slot
+                    && self.env.active_borrows.contains_key(slot)
                 {
                     borrow_order.push(*slot);
                 }
@@ -1277,11 +1279,10 @@ impl<'a> StmtCfgBuilder<'a> {
                 if let Some(&src_slot) = self.env.slots.get(src_name) {
                     if self.env.active_borrows.contains_key(&src_slot)
                         || (src_slot < self.param_count
-                            && self
-                                .def
-                                .params
-                                .get(src_slot as usize)
-                                .is_some_and(|p| matches!(p.type_ref, TypeRef::Ref(_)) || !self.env.live_owned.contains(&src_slot)))
+                            && self.def.params.get(src_slot as usize).is_some_and(|p| {
+                                matches!(p.type_ref, TypeRef::Ref(_))
+                                    || !self.env.live_owned.contains(&src_slot)
+                            }))
                     {
                         self.emit(MirInst::Borrow {
                             dst,
@@ -1600,7 +1601,8 @@ impl<'a> StmtCfgBuilder<'a> {
             }
             SExpr::Field { base, .. }
             | SExpr::TupleIndex { tuple: base, .. }
-            | SExpr::Unary(_, base) => self.lower_expr_effects(base),
+            | SExpr::Unary(_, base)
+            | SExpr::Cast { expr: base, .. } => self.lower_expr_effects(base),
             SExpr::Binary(_, l, r) => {
                 self.lower_expr_effects(l);
                 self.lower_expr_effects(r);

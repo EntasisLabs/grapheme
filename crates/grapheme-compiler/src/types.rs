@@ -20,6 +20,8 @@ pub enum Type {
     String,
     Char,
     Bytes,
+    /// Fixed-width numeric primitive (`u8`..`u64`, `usize`, `i8`..`i64`, `isize`, `f32`, `f64`) (RFC-0014).
+    Sized(ScalarKind),
     /// Unit/singleton absence type (`None`).
     None,
     /// Diverging / uninhabited type (e.g., `return` / `fail` branch).
@@ -75,6 +77,7 @@ impl Type {
                 ScalarKind::None => Type::None,
                 ScalarKind::Any => Type::Any,
                 ScalarKind::Json => Type::Json,
+                sized => Type::Sized(*sized),
             },
             TypeRef::Named(name) => Type::Named(name.clone()),
             TypeRef::Generic { name, args } => Type::Generic {
@@ -102,6 +105,7 @@ impl Type {
             Type::String => TypeRef::Scalar(ScalarKind::String),
             Type::Char => TypeRef::Scalar(ScalarKind::Char),
             Type::Bytes => TypeRef::Scalar(ScalarKind::Bytes),
+            Type::Sized(kind) => TypeRef::Scalar(*kind),
             Type::None | Type::Never => TypeRef::Scalar(ScalarKind::None),
             Type::Any => TypeRef::Scalar(ScalarKind::Any),
             Type::Json => TypeRef::Scalar(ScalarKind::Json),
@@ -151,15 +155,42 @@ impl Type {
 
     /// True if `self` is `Optional(_)`, `None`, `Any`, or `Json`.
     pub fn accepts_none(&self) -> bool {
-        matches!(self, Type::Optional(_) | Type::None | Type::Any | Type::Json)
+        matches!(
+            self,
+            Type::Optional(_) | Type::None | Type::Any | Type::Json
+        )
     }
 
     pub fn is_dynamic(&self) -> bool {
         matches!(self, Type::Any | Type::Json)
     }
 
+    pub fn scalar_kind(&self) -> Option<ScalarKind> {
+        Some(match self {
+            Type::Int => ScalarKind::Int,
+            Type::Float => ScalarKind::Float,
+            Type::Bool => ScalarKind::Bool,
+            Type::String => ScalarKind::String,
+            Type::Char => ScalarKind::Char,
+            Type::Bytes => ScalarKind::Bytes,
+            Type::Sized(k) => *k,
+            Type::None => ScalarKind::None,
+            Type::Any => ScalarKind::Any,
+            Type::Json => ScalarKind::Json,
+            _ => return None,
+        })
+    }
+
+    pub fn is_integer(&self) -> bool {
+        self.scalar_kind().is_some_and(ScalarKind::is_integer)
+    }
+
+    pub fn is_float(&self) -> bool {
+        self.scalar_kind().is_some_and(ScalarKind::is_float)
+    }
+
     pub fn is_numeric(&self) -> bool {
-        matches!(self, Type::Int | Type::Float)
+        self.scalar_kind().is_some_and(ScalarKind::is_numeric)
     }
 
     /// Narrow away `None` (e.g., in the `else` branch of `if x is None`, or the
@@ -199,6 +230,7 @@ impl fmt::Display for Type {
             Type::String => f.write_str("String"),
             Type::Char => f.write_str("Char"),
             Type::Bytes => f.write_str("Bytes"),
+            Type::Sized(kind) => f.write_str(kind.as_str()),
             Type::None => f.write_str("None"),
             Type::Never => f.write_str("nothing"),
             Type::Any => f.write_str("Any"),
@@ -241,8 +273,8 @@ pub fn type_ref_label(type_ref: &TypeRef) -> String {
 /// True if `ty` has deterministic structural equality and total ordering,
 /// allowing it to be used as a `Map<K, V>` key or `Set<T>` element (RFC-0008 §B.2 & §D.2).
 ///
-/// Keyable types: `String`, `Int`, `Bool`, `Char`, declared unit-only `enum`s,
-/// and tuples whose elements are all keyable.
+/// Keyable types: `String`, integer scalars (`Int`, `u8`..`usize`, `i8`..`isize`), `Bool`, `Char`,
+/// declared unit-only `enum`s, and tuples whose elements are all keyable.
 pub fn is_keyable(ty: &Type, is_unit_enum: impl Fn(&str) -> bool) -> bool {
     is_keyable_ref(ty, &is_unit_enum)
 }
@@ -250,6 +282,7 @@ pub fn is_keyable(ty: &Type, is_unit_enum: impl Fn(&str) -> bool) -> bool {
 fn is_keyable_ref(ty: &Type, is_unit_enum: &impl Fn(&str) -> bool) -> bool {
     match ty {
         Type::String | Type::Int | Type::Bool | Type::Char => true,
+        Type::Sized(kind) => kind.is_integer(),
         Type::Named(name) => is_unit_enum(name),
         Type::Tuple(elems) => elems.iter().all(|e| is_keyable_ref(e, is_unit_enum)),
         _ => false,
@@ -322,6 +355,12 @@ pub fn is_assignable(got: &Type, expected: &Type) -> bool {
         (g, Type::Optional(e)) => is_assignable(g, e),
         (Type::Ref(g), Type::Ref(e)) => is_assignable(g, e),
         (Type::Ref(_), _) | (_, Type::Ref(_)) => false,
+        (Type::Int, Type::Sized(ScalarKind::I64)) | (Type::Sized(ScalarKind::I64), Type::Int) => {
+            true
+        }
+        (Type::Float, Type::Sized(ScalarKind::F64))
+        | (Type::Sized(ScalarKind::F64), Type::Float) => true,
+        (Type::Sized(a), Type::Sized(b)) => a.equivalent_to(*b),
         (Type::Int, Type::Float) => true,
         (Type::List(g), Type::List(e)) => is_assignable(g, e),
         (Type::Map(gk, gv), Type::Map(ek, ev)) => is_assignable(gk, ek) && is_assignable(gv, ev),
@@ -332,7 +371,10 @@ pub fn is_assignable(got: &Type, expected: &Type) -> bool {
         (Type::Generic { name: gn, args: ga }, Type::Generic { name: en, args: ea }) => {
             gn == en
                 && ga.len() == ea.len()
-                && ga.iter().zip(ea.iter()).all(|(gi, ei)| is_assignable(gi, ei))
+                && ga
+                    .iter()
+                    .zip(ea.iter())
+                    .all(|(gi, ei)| is_assignable(gi, ei))
         }
         (left, right) => left == right,
     }
@@ -353,6 +395,11 @@ pub fn merge_branch_types(left: &Type, right: &Type) -> Type {
         (Type::Optional(a), Type::Optional(b)) => Type::optional(merge_branch_types(a, b)),
         (Type::Optional(a), b) | (b, Type::Optional(a)) => Type::optional(merge_branch_types(a, b)),
         (Type::Ref(a), Type::Ref(b)) => Type::Ref(Box::new(merge_branch_types(a, b))),
+        (Type::Int, Type::Sized(ScalarKind::I64)) | (Type::Sized(ScalarKind::I64), Type::Int) => {
+            Type::Int
+        }
+        (Type::Float, Type::Sized(ScalarKind::F64))
+        | (Type::Sized(ScalarKind::F64), Type::Float) => Type::Float,
         (Type::Int, Type::Float) | (Type::Float, Type::Int) => Type::Float,
         (Type::List(a), Type::List(b)) => Type::List(Box::new(merge_branch_types(a, b))),
         (Type::Map(ak, av), Type::Map(bk, bv)) => Type::Map(
@@ -474,12 +521,16 @@ mod tests {
         assert_eq!(coalesce_type(&opt_str, &opt_str), Ok(opt_str.clone()));
         assert_eq!(coalesce_type(&Type::None, &Type::Int), Ok(Type::Int));
         assert_eq!(coalesce_type(&opt_int, &Type::Float), Ok(Type::Float));
-        assert!(coalesce_type(&Type::String, &Type::String)
-            .unwrap_err()
-            .contains("error[non_optional_coalesce]"));
-        assert!(coalesce_type(&opt_int, &Type::String)
-            .unwrap_err()
-            .contains("error[type_mismatch]"));
+        assert!(
+            coalesce_type(&Type::String, &Type::String)
+                .unwrap_err()
+                .contains("error[non_optional_coalesce]")
+        );
+        assert!(
+            coalesce_type(&opt_int, &Type::String)
+                .unwrap_err()
+                .contains("error[type_mismatch]")
+        );
     }
 
     #[test]

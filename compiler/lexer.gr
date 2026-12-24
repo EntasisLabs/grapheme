@@ -192,7 +192,107 @@ on Lexer {
         return self.Emit(kind: TokenKind::DollarVar, start: start, line: line, col: col)
     }
 
-    query ScanNumber(start: Int, line: Int, col: Int) on mut Self -> Int {
+    query ScanNumberSuffix(is_float: Bool) on mut Self -> Bool {
+        let ch = self.Peek()
+        if ch is None {
+            return is_float
+        }
+        if ch != 'u' && ch != 'i' && ch != 'f' {
+            return is_float
+        }
+        let sfx_start = self.pos
+        let mut scan_pos = self.pos
+        let bound = self.len - self.pos + 1
+        @max(bound)
+        loop {
+            let cur = self.source.char_at_byte(scan_pos)
+            if cur is None {
+                break
+            }
+            if IsIdentContinue(ch: cur) {
+                let nxt = self.source.next_char_offset(scan_pos)
+                if nxt is None {
+                    break
+                }
+                scan_pos = nxt
+            } else {
+                break
+            }
+        }
+        let word = self.source.slice_bytes(sfx_start, scan_pos) ?? ""
+        let mut matched_int = false
+        let mut matched_float = false
+        match word {
+            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => {
+                matched_int = true
+            },
+            "f32" | "f64" => {
+                matched_float = true
+            },
+            _ => {}
+        }
+        if matched_float || (!is_float && matched_int) {
+            let adv_bound = scan_pos - sfx_start + 1
+            @max(adv_bound)
+            loop {
+                if self.pos >= scan_pos {
+                    break
+                }
+                self.Advance()
+            }
+            if matched_float {
+                return true
+            }
+        }
+        return is_float
+    }
+
+    query ScanNumber(first: Char, start: Int, line: Int, col: Int) on mut Self -> Int {
+        if first == '0' {
+            let prefix = self.Peek()
+            if prefix is None {
+                return self.Emit(kind: TokenKind::IntLit, start: start, line: line, col: col)
+            }
+            if prefix == 'x' || prefix == 'X' {
+                self.Advance()
+                let hbound = self.len - self.pos + 1
+                @max(hbound)
+                loop {
+                    let next = self.Peek()
+                    if next is None {
+                        break
+                    }
+                    let is_hex = next.is_ascii_digit() || next == '_'
+                        || (next >= 'a' && next <= 'f')
+                        || (next >= 'A' && next <= 'F')
+                    if is_hex {
+                        self.Advance()
+                    } else {
+                        break
+                    }
+                }
+                self.ScanNumberSuffix(is_float: false)
+                return self.Emit(kind: TokenKind::IntLit, start: start, line: line, col: col)
+            }
+            if prefix == 'b' || prefix == 'B' {
+                self.Advance()
+                let bbound = self.len - self.pos + 1
+                @max(bbound)
+                loop {
+                    let next = self.Peek()
+                    if next is None {
+                        break
+                    }
+                    if next == '0' || next == '1' || next == '_' {
+                        self.Advance()
+                    } else {
+                        break
+                    }
+                }
+                self.ScanNumberSuffix(is_float: false)
+                return self.Emit(kind: TokenKind::IntLit, start: start, line: line, col: col)
+            }
+        }
         let bound = self.len - self.pos + 1
         @max(bound)
         loop {
@@ -200,7 +300,7 @@ on Lexer {
             if next is None {
                 break
             }
-            if next.is_ascii_digit() {
+            if next.is_ascii_digit() || next == '_' {
                 self.Advance()
             } else {
                 break
@@ -227,7 +327,7 @@ on Lexer {
                     if d is None {
                         break
                     }
-                    if d.is_ascii_digit() {
+                    if d.is_ascii_digit() || d == '_' {
                         self.Advance()
                     } else {
                         break
@@ -235,6 +335,7 @@ on Lexer {
                 }
             }
         }
+        is_float = self.ScanNumberSuffix(is_float: is_float)
         if is_float {
             return self.Emit(kind: TokenKind::FloatLit, start: start, line: line, col: col)
         }
@@ -307,6 +408,18 @@ on Lexer {
             ';' => { return self.Emit(kind: TokenKind::Semi, start: start, line: line, col: col) },
             '%' => { return self.Emit(kind: TokenKind::Percent, start: start, line: line, col: col) },
             '#' => { return self.Emit(kind: TokenKind::Hash, start: start, line: line, col: col) },
+            '~' => { return self.Emit(kind: TokenKind::Tilde, start: start, line: line, col: col) },
+            '^' => {
+                match self.Peek() {
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::CaretEq, start: start, line: line, col: col)
+                    },
+                    _ => {
+                        return self.Emit(kind: TokenKind::Caret, start: start, line: line, col: col)
+                    }
+                }
+            },
             ':' => {
                 match self.Peek() {
                     ':' => {
@@ -347,6 +460,10 @@ on Lexer {
                         self.Advance()
                         return self.Emit(kind: TokenKind::PipePipe, start: start, line: line, col: col)
                     },
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::PipeEq, start: start, line: line, col: col)
+                    },
                     _ => {
                         return self.Emit(kind: TokenKind::Pipe, start: start, line: line, col: col)
                     }
@@ -358,8 +475,12 @@ on Lexer {
                         self.Advance()
                         return self.Emit(kind: TokenKind::AmpAmp, start: start, line: line, col: col)
                     },
+                    '=' => {
+                        self.Advance()
+                        return self.Emit(kind: TokenKind::AmpEq, start: start, line: line, col: col)
+                    },
                     _ => {
-                        return self.RecordError(message: "unexpected '&' (expected '&&')", start: start, line: line, col: col)
+                        return self.Emit(kind: TokenKind::Amp, start: start, line: line, col: col)
                     }
                 }
             },
@@ -395,6 +516,18 @@ on Lexer {
                         self.Advance()
                         return self.Emit(kind: TokenKind::LtEq, start: start, line: line, col: col)
                     },
+                    '<' => {
+                        self.Advance()
+                        match self.Peek() {
+                            '=' => {
+                                self.Advance()
+                                return self.Emit(kind: TokenKind::ShlEq, start: start, line: line, col: col)
+                            },
+                            _ => {
+                                return self.Emit(kind: TokenKind::Shl, start: start, line: line, col: col)
+                            }
+                        }
+                    },
                     _ => {
                         return self.Emit(kind: TokenKind::Lt, start: start, line: line, col: col)
                     }
@@ -405,6 +538,18 @@ on Lexer {
                     '=' => {
                         self.Advance()
                         return self.Emit(kind: TokenKind::GtEq, start: start, line: line, col: col)
+                    },
+                    '>' => {
+                        self.Advance()
+                        match self.Peek() {
+                            '=' => {
+                                self.Advance()
+                                return self.Emit(kind: TokenKind::ShrEq, start: start, line: line, col: col)
+                            },
+                            _ => {
+                                return self.Emit(kind: TokenKind::Shr, start: start, line: line, col: col)
+                            }
+                        }
                     },
                     _ => {
                         return self.Emit(kind: TokenKind::Gt, start: start, line: line, col: col)
@@ -493,7 +638,7 @@ on Lexer {
             if IsIdentStart(ch: ch) {
                 self.ScanIdentOrKeyword(start: start, line: line, col: col)
             } else if ch.is_ascii_digit() {
-                self.ScanNumber(start: start, line: line, col: col)
+                self.ScanNumber(first: ch, start: start, line: line, col: col)
             } else if ch == '"' {
                 self.ScanString(start: start, line: line, col: col)
             } else if ch == '\'' {

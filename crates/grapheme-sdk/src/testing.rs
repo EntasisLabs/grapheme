@@ -18,8 +18,8 @@ use grapheme_compiler::hir::{HirExecutable, HirExecutableKind};
 use grapheme_compiler::{CompilationArtifact, VerificationReport, verify_program};
 use grapheme_runtime::{
     CapabilityCall, CapabilityHost, CowList, CowRecord, CowString, CowValue, HostCallError,
-    MockRule, MockingCapabilityHost, PolicyGuard, RecordedCall, RuntimeEngine, StoreSession,
-    record_drop, record_move,
+    MockRule, MockingCapabilityHost, PolicyGuard, RecordedCall, RuntimeEngine, SizedIntKind,
+    StoreSession, record_drop, record_move,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
@@ -527,7 +527,10 @@ impl TestCtx<'_> {
         }
     }
 
-    fn resolve_forall_domain(&mut self, domain: &TestForallDomain) -> Result<ResolvedDomain, String> {
+    fn resolve_forall_domain(
+        &mut self,
+        domain: &TestForallDomain,
+    ) -> Result<ResolvedDomain, String> {
         match domain {
             TestForallDomain::IntRange {
                 start,
@@ -596,9 +599,7 @@ impl TestCtx<'_> {
         let store_name = match &self.mode {
             TargetMode::Store(name) => name.clone(),
             _ => {
-                return Err(
-                    "fuzz requires a state store target (`test Name on Store`)".to_string(),
-                );
+                return Err("fuzz requires a state store target (`test Name on Store`)".to_string());
             }
         };
 
@@ -897,7 +898,10 @@ impl TestCtx<'_> {
                         param.name, hir_fn.name
                     )
                 })?;
-            env.insert(param.name.clone(), CowValue::from_json(&val));
+            env.insert(
+                param.name.clone(),
+                coerce_cow_to_type(CowValue::from_json(&val), &param.type_ref),
+            );
         }
 
         let mut base_host = self.make_base_host();
@@ -991,10 +995,7 @@ impl TestCtx<'_> {
                     ));
                 };
                 items.get(*index).cloned().ok_or_else(|| {
-                    format!(
-                        "tuple index '.{index}' out of bounds (len {})",
-                        items.len()
-                    )
+                    format!("tuple index '.{index}' out of bounds (len {})", items.len())
                 })
             }
             TestExpr::VariantTuple { variant, args, .. } => {
@@ -1049,6 +1050,10 @@ impl TestCtx<'_> {
             TestExpr::Unary { op, expr } => {
                 let v = self.eval_expr(expr)?;
                 eval_unary_json(*op, &v)
+            }
+            TestExpr::Cast { expr, target_ty } => {
+                let v = self.eval_expr(expr)?;
+                eval_json_cast(&v, target_ty)
             }
             TestExpr::Binary { op, left, right } => {
                 let l = self.eval_expr(left)?;
@@ -1125,7 +1130,16 @@ impl TestCtx<'_> {
             Value::None => Ok(JsonValue::Null),
             Value::Bool(b) => Ok(JsonValue::Bool(*b)),
             Value::Int(i) => Ok(JsonValue::from(*i)),
+            Value::UInt(u) => Ok(JsonValue::from(*u)),
+            Value::SizedInt { bits, kind } => {
+                if kind.is_unsigned_int() {
+                    Ok(JsonValue::from(kind.normalize_bits(*bits)))
+                } else {
+                    Ok(JsonValue::from(kind.normalize_bits(*bits) as i64))
+                }
+            }
             Value::Float(f) => Ok(JsonValue::from(*f)),
+            Value::SizedFloat { value, .. } => Ok(JsonValue::from(*value)),
             Value::String(s) => Ok(JsonValue::String(s.clone())),
             Value::Char(c) => Ok(JsonValue::String(c.to_string())),
             Value::Variable(name) => self
@@ -1203,6 +1217,10 @@ impl TestCtx<'_> {
                     let rv = self.eval_value(r)?;
                     eval_binary_json(*op, &lv, &rv)
                 }
+                ValueExpr::Cast { expr, target_ty } => {
+                    let v = self.eval_value(expr)?;
+                    eval_json_cast(&v, target_ty)
+                }
                 ValueExpr::If(c, t, e) => {
                     if self.eval_value(c)? == JsonValue::Bool(true) {
                         self.eval_value(t)
@@ -1218,10 +1236,7 @@ impl TestCtx<'_> {
                         ));
                     };
                     items.get(*index).cloned().ok_or_else(|| {
-                        format!(
-                            "tuple index '.{index}' out of bounds (len {})",
-                            items.len()
-                        )
+                        format!("tuple index '.{index}' out of bounds (len {})", items.len())
                     })
                 }
                 ValueExpr::MethodCall {
@@ -1292,7 +1307,15 @@ fn match_pattern_arm(
         (MatchPattern::None, Ok(_)) => false,
         (MatchPattern::Literal(val), Ok(v)) => match (val, v) {
             (Value::Char(expected), CowValue::Char(actual)) => expected == actual,
-            (Value::Int(expected), CowValue::Int(actual)) => expected == actual,
+            (Value::Int(expected), actual) if actual.as_i128().is_some() => {
+                Some(*expected as i128) == actual.as_i128()
+            }
+            (Value::UInt(expected), actual) if actual.as_i128().is_some() => {
+                Some(*expected as i128) == actual.as_i128()
+            }
+            (Value::SizedInt { bits, kind }, actual) if actual.as_i128().is_some() => {
+                Some(kind.bits_to_i128(*bits)) == actual.as_i128()
+            }
             (Value::Bool(expected), CowValue::Bool(actual)) => expected == actual,
             (Value::String(expected), actual) => actual.as_str() == Some(expected.as_str()),
             _ => false,
@@ -1323,7 +1346,9 @@ fn match_pattern_arm(
             }
             true
         }
-        (MatchPattern::VariantUnit { variant, .. }, Ok(v)) if v.as_str() == Some(variant.as_str()) => {
+        (MatchPattern::VariantUnit { variant, .. }, Ok(v))
+            if v.as_str() == Some(variant.as_str()) =>
+        {
             true
         }
         (MatchPattern::VariantUnit { variant, .. }, Ok(CowValue::Record(rec))) => {
@@ -1416,9 +1441,13 @@ fn eval_stmt_block(
 ) -> StmtFlow {
     for stmt in stmts {
         match stmt {
-            Stmt::Let { name, expr, .. } => match eval_sexpr(expr, env, compilation, host) {
+            Stmt::Let { name, ty, expr, .. } => match eval_sexpr(expr, env, compilation, host) {
                 Ok(v) => {
-                    env.insert(name.clone(), v);
+                    let coerced = match ty {
+                        Some(ty_ref) => coerce_cow_to_type(v, ty_ref),
+                        None => v,
+                    };
+                    env.insert(name.clone(), coerced);
                 }
                 Err(fail) => return fail,
             },
@@ -1460,7 +1489,10 @@ fn eval_stmt_block(
                 Ok(other) => {
                     return StmtFlow::Fail {
                         error_type: None,
-                        message: format!("cannot destructure non-tuple value {:?}", other.to_json()),
+                        message: format!(
+                            "cannot destructure non-tuple value {:?}",
+                            other.to_json()
+                        ),
                     };
                 }
                 Err(fail) => return fail,
@@ -1683,9 +1715,9 @@ fn eval_stmt_block(
                                     .as_slice()
                                     .iter()
                                     .filter_map(|p| match p {
-                                        CowValue::List(kv) if kv.len() == 2 => Some(
-                                            CowValue::Tuple(Arc::new(kv.as_slice().to_vec())),
-                                        ),
+                                        CowValue::List(kv) if kv.len() == 2 => {
+                                            Some(CowValue::Tuple(Arc::new(kv.as_slice().to_vec())))
+                                        }
                                         CowValue::Tuple(kv) if kv.len() == 2 => {
                                             Some(CowValue::Tuple(Arc::clone(kv)))
                                         }
@@ -1704,9 +1736,7 @@ fn eval_stmt_block(
                                     .collect()
                             }
                         }
-                        Ok(CowValue::String(s)) => {
-                            s.as_str().chars().map(CowValue::Char).collect()
-                        }
+                        Ok(CowValue::String(s)) => s.as_str().chars().map(CowValue::Char).collect(),
                         Ok(CowValue::StrSlice(s)) => {
                             s.as_str().chars().map(CowValue::Char).collect()
                         }
@@ -2039,10 +2069,7 @@ fn eval_sexpr(
             };
             slice.get(*index).cloned().ok_or_else(|| StmtFlow::Fail {
                 error_type: None,
-                message: format!(
-                    "tuple index '.{index}' out of bounds (len {})",
-                    slice.len()
-                ),
+                message: format!("tuple index '.{index}' out of bounds (len {})", slice.len()),
             })
         }
         SExpr::VariantUnit {
@@ -2111,12 +2138,11 @@ fn eval_sexpr(
                     ));
                 }
                 let ordered = order_builtin_args(mod_name, method, &evaluated);
-                let out = eval_test_builtin(mod_name, method, &ordered).map_err(|m| {
-                    StmtFlow::Fail {
+                let out =
+                    eval_test_builtin(mod_name, method, &ordered).map_err(|m| StmtFlow::Fail {
                         error_type: None,
                         message: m,
-                    }
-                })?;
+                    })?;
                 return Ok(CowValue::from_json(&out));
             }
             if let SExpr::Name(mod_name) = receiver.as_ref()
@@ -2161,6 +2187,13 @@ fn eval_sexpr(
         SExpr::Unary(op, inner) => {
             let v = eval_sexpr(inner, env, compilation, host)?;
             eval_cow_unary(*op, &v).map_err(|m| StmtFlow::Fail {
+                error_type: None,
+                message: m,
+            })
+        }
+        SExpr::Cast { expr, target_ty } => {
+            let v = eval_sexpr(expr, env, compilation, host)?;
+            eval_cow_cast(&v, target_ty).map_err(|m| StmtFlow::Fail {
                 error_type: None,
                 message: m,
             })
@@ -2266,8 +2299,12 @@ fn eval_sexpr(
                     continue;
                 }
                 let v = eval_sexpr(arg_expr, env, compilation, host)?;
-                let v = if param.is_some_and(|p| matches!(p.type_ref, TypeRef::Ref(_))) {
-                    v.borrow_ref()
+                let v = if let Some(p) = param {
+                    if matches!(p.type_ref, TypeRef::Ref(_)) {
+                        v.borrow_ref()
+                    } else {
+                        coerce_cow_to_type(v, &p.type_ref)
+                    }
                 } else {
                     v
                 };
@@ -2279,12 +2316,11 @@ fn eval_sexpr(
                     && let SExpr::MutArg(place_expr) = arg_expr
                     && let Some((root, fields)) = extract_sexpr_place(place_expr)
                 {
-                    let taken = take_env_place(env, &root, &fields).map_err(|msg| {
-                        StmtFlow::Fail {
+                    let taken =
+                        take_env_place(env, &root, &fields).map_err(|msg| StmtFlow::Fail {
                             error_type: None,
                             message: msg,
-                        }
-                    })?;
+                        })?;
                     inner_env.insert(arg_name.clone(), taken);
                     mut_writebacks.push((arg_name.clone(), root, fields));
                 }
@@ -2343,6 +2379,159 @@ fn eval_sexpr(
     }
 }
 
+fn scalar_to_sized_int_kind(kind: ScalarKind) -> Option<SizedIntKind> {
+    Some(match kind {
+        ScalarKind::U8 => SizedIntKind::U8,
+        ScalarKind::U16 => SizedIntKind::U16,
+        ScalarKind::U32 => SizedIntKind::U32,
+        ScalarKind::U64 => SizedIntKind::U64,
+        ScalarKind::USize => SizedIntKind::USize,
+        ScalarKind::I8 => SizedIntKind::I8,
+        ScalarKind::I16 => SizedIntKind::I16,
+        ScalarKind::I32 => SizedIntKind::I32,
+        ScalarKind::I64 => SizedIntKind::I64,
+        ScalarKind::ISize => SizedIntKind::ISize,
+        _ => return None,
+    })
+}
+
+fn coerce_cow_to_type(val: CowValue, ty: &TypeRef) -> CowValue {
+    let target = match ty {
+        TypeRef::Optional(inner) => inner.as_ref(),
+        other => other,
+    };
+    match (target, val) {
+        (TypeRef::Scalar(sk), CowValue::Int(i)) => {
+            if let Some(kind) = scalar_to_sized_int_kind(*sk) {
+                CowValue::SizedInt {
+                    kind,
+                    bits: kind.from_i128_trunc(i as i128),
+                }
+            } else if matches!(sk, ScalarKind::F32) {
+                CowValue::F32(i as f32)
+            } else if matches!(sk, ScalarKind::F64 | ScalarKind::Float) {
+                CowValue::Float(i as f64)
+            } else {
+                CowValue::Int(i)
+            }
+        }
+        (TypeRef::Scalar(sk), CowValue::SizedInt { kind: cur, bits }) => {
+            if let Some(kind) = scalar_to_sized_int_kind(*sk) {
+                CowValue::SizedInt {
+                    kind,
+                    bits: kind.from_i128_trunc(cur.to_i128(bits)),
+                }
+            } else if matches!(sk, ScalarKind::Int) {
+                CowValue::Int(cur.to_i128(bits) as i64)
+            } else {
+                CowValue::SizedInt { kind: cur, bits }
+            }
+        }
+        (TypeRef::Scalar(ScalarKind::F32), CowValue::Float(f)) => CowValue::F32(f as f32),
+        (TypeRef::Scalar(ScalarKind::F64 | ScalarKind::Float), CowValue::F32(f)) => {
+            CowValue::Float(f as f64)
+        }
+        (_, other) => other,
+    }
+}
+
+fn float_to_int_saturating(f: f64, kind: SizedIntKind) -> u64 {
+    if f.is_nan() {
+        return 0;
+    }
+    let (lo, hi) = kind.bounds();
+    let trunc = f.trunc();
+    if trunc <= lo as f64 {
+        kind.from_i128_trunc(lo)
+    } else if trunc >= hi as f64 {
+        kind.from_i128_trunc(hi)
+    } else {
+        kind.from_i128_trunc(trunc as i128)
+    }
+}
+
+fn eval_cow_cast(val: &CowValue, target_ty: &TypeRef) -> Result<CowValue, String> {
+    let TypeRef::Scalar(target_sk) = target_ty else {
+        return Err(format!("cannot cast to non-scalar type '{target_ty:?}'"));
+    };
+    if let Some(dst_kind) = scalar_to_sized_int_kind(*target_sk) {
+        let bits = match val {
+            CowValue::Int(i) => dst_kind.from_i128_trunc(*i as i128),
+            CowValue::SizedInt { kind, bits } => {
+                // Bit-preserving two's complement truncation / zero-or-sign extension:
+                dst_kind.normalize_bits(kind.normalize_bits(*bits))
+            }
+            CowValue::Float(f) => float_to_int_saturating(*f, dst_kind),
+            CowValue::F32(f) => float_to_int_saturating(*f as f64, dst_kind),
+            CowValue::Char(c) => dst_kind.from_i128_trunc(*c as u32 as i128),
+            CowValue::Bool(b) => dst_kind.from_i128_trunc(i128::from(*b)),
+            other => {
+                return Err(format!(
+                    "cannot cast {} to {}",
+                    other.to_json(),
+                    dst_kind.as_str()
+                ));
+            }
+        };
+        return Ok(CowValue::SizedInt {
+            kind: dst_kind,
+            bits,
+        });
+    }
+    match target_sk {
+        ScalarKind::Int => {
+            let bits = match val {
+                CowValue::Int(i) => *i,
+                CowValue::SizedInt { kind, bits } => kind.normalize_bits(*bits) as i64,
+                CowValue::Float(f) => float_to_int_saturating(*f, SizedIntKind::I64) as i64,
+                CowValue::F32(f) => float_to_int_saturating(*f as f64, SizedIntKind::I64) as i64,
+                CowValue::Char(c) => *c as u32 as i64,
+                CowValue::Bool(b) => i64::from(*b),
+                other => return Err(format!("cannot cast {} to Int", other.to_json())),
+            };
+            Ok(CowValue::Int(bits))
+        }
+        ScalarKind::F32 => {
+            let f = match val {
+                CowValue::Int(i) => *i as f32,
+                CowValue::SizedInt { kind, bits } => kind.to_i128(*bits) as f32,
+                CowValue::Float(f) => *f as f32,
+                CowValue::F32(f) => *f,
+                other => return Err(format!("cannot cast {} to f32", other.to_json())),
+            };
+            Ok(CowValue::F32(f))
+        }
+        ScalarKind::Float | ScalarKind::F64 => {
+            let f = match val {
+                CowValue::Int(i) => *i as f64,
+                CowValue::SizedInt { kind, bits } => kind.to_i128(*bits) as f64,
+                CowValue::Float(f) => *f,
+                CowValue::F32(f) => *f as f64,
+                other => return Err(format!("cannot cast {} to Float", other.to_json())),
+            };
+            Ok(CowValue::Float(f))
+        }
+        ScalarKind::Char => match val {
+            CowValue::Char(c) => Ok(CowValue::Char(*c)),
+            CowValue::SizedInt {
+                kind: SizedIntKind::U8,
+                bits,
+            } => Ok(CowValue::Char((*bits as u8) as char)),
+            CowValue::Int(i) if (0..=255).contains(i) => Ok(CowValue::Char((*i as u8) as char)),
+            other => Err(format!("cannot cast {} to Char", other.to_json())),
+        },
+        ScalarKind::Bool => match val {
+            CowValue::Bool(b) => Ok(CowValue::Bool(*b)),
+            other => Err(format!("cannot cast {} to Bool", other.to_json())),
+        },
+        _ => Ok(val.clone()),
+    }
+}
+
+fn eval_json_cast(val: &JsonValue, target_ty: &TypeRef) -> Result<JsonValue, String> {
+    eval_cow_cast(&CowValue::from_json(val), target_ty).map(|c| c.to_json())
+}
+
 fn eval_plain_cow_value(
     val: &Value,
     env: &HashMap<String, CowValue>,
@@ -2352,7 +2541,28 @@ fn eval_plain_cow_value(
         Value::None => Ok(CowValue::None),
         Value::Bool(b) => Ok(CowValue::Bool(*b)),
         Value::Int(i) => Ok(CowValue::Int(*i)),
+        Value::UInt(u) => Ok(CowValue::SizedInt {
+            kind: SizedIntKind::U64,
+            bits: *u,
+        }),
+        Value::SizedInt { bits, kind } => {
+            if let Some(sk) = scalar_to_sized_int_kind(*kind) {
+                Ok(CowValue::SizedInt {
+                    kind: sk,
+                    bits: sk.normalize_bits(*bits),
+                })
+            } else {
+                Ok(CowValue::Int(*bits as i64))
+            }
+        }
         Value::Float(f) => Ok(CowValue::Float(*f)),
+        Value::SizedFloat { value, kind } => {
+            if matches!(kind, ScalarKind::F32) {
+                Ok(CowValue::F32(*value as f32))
+            } else {
+                Ok(CowValue::Float(*value))
+            }
+        }
         Value::String(s) => Ok(CowValue::String(CowString::new(s.clone()))),
         Value::Char(c) => Ok(CowValue::Char(*c)),
         Value::Variable(v) => env
@@ -2374,10 +2584,86 @@ fn eval_plain_cow_value(
 fn eval_cow_unary(op: UnaryOp, v: &CowValue) -> Result<CowValue, String> {
     match (op, v) {
         (UnaryOp::Not, CowValue::Bool(b)) => Ok(CowValue::Bool(!b)),
-        (UnaryOp::Neg, CowValue::Int(i)) => Ok(CowValue::Int(-i)),
+        (UnaryOp::Neg, CowValue::Int(i)) => i
+            .checked_neg()
+            .map(CowValue::Int)
+            .ok_or_else(|| format!("integer overflow: negating {i} overflows Int")),
+        (UnaryOp::Neg, CowValue::SizedInt { kind, bits }) => {
+            if kind.is_unsigned() {
+                return Err(format!(
+                    "cannot negate unsigned integer of type {}",
+                    kind.as_str()
+                ));
+            }
+            let val = kind.to_i128(*bits);
+            let neg = -val;
+            let (lo, hi) = kind.bounds();
+            if neg < lo || neg > hi {
+                return Err(format!(
+                    "integer overflow: negating {val} overflows {}",
+                    kind.as_str()
+                ));
+            }
+            Ok(CowValue::SizedInt {
+                kind: *kind,
+                bits: kind.from_i128_trunc(neg),
+            })
+        }
         (UnaryOp::Neg, CowValue::Float(f)) => Ok(CowValue::Float(-f)),
+        (UnaryOp::Neg, CowValue::F32(f)) => Ok(CowValue::F32(-f)),
+        (UnaryOp::BitNot, CowValue::Int(i)) => Ok(CowValue::Int(!i)),
+        (UnaryOp::BitNot, CowValue::SizedInt { kind, bits }) => Ok(CowValue::SizedInt {
+            kind: *kind,
+            bits: kind.normalize_bits(!kind.normalize_bits(*bits)),
+        }),
         _ => Err(format!("invalid unary op {op:?} on {}", v.to_json())),
     }
+}
+
+fn checked_sized_int_op(
+    op: BinaryOp,
+    kind: SizedIntKind,
+    l_bits: u64,
+    r_bits: u64,
+) -> Result<CowValue, String> {
+    let a = kind.to_i128(l_bits);
+    let b = kind.to_i128(r_bits);
+    let (lo, hi) = kind.bounds();
+    let res = match op {
+        BinaryOp::Add => a + b,
+        BinaryOp::Sub => a - b,
+        BinaryOp::Mul => a * b,
+        BinaryOp::Div => {
+            if b == 0 {
+                return Err("division by zero".to_string());
+            }
+            a / b
+        }
+        BinaryOp::Rem => {
+            if b == 0 {
+                return Err("modulo by zero".to_string());
+            }
+            if !kind.is_unsigned() && a == lo && b == -1 {
+                return Err(format!(
+                    "integer overflow: {a} % {b} overflows {}",
+                    kind.as_str()
+                ));
+            }
+            a % b
+        }
+        _ => unreachable!(),
+    };
+    if res < lo || res > hi {
+        return Err(format!(
+            "integer overflow: {a} {} {b} overflows {}",
+            op.as_str(),
+            kind.as_str()
+        ));
+    }
+    Ok(CowValue::SizedInt {
+        kind,
+        bits: kind.from_i128_trunc(res),
+    })
 }
 
 fn eval_cow_binary(op: BinaryOp, l: &CowValue, r: &CowValue) -> Result<CowValue, String> {
@@ -2400,57 +2686,240 @@ fn eval_cow_binary(op: BinaryOp, l: &CowValue, r: &CowValue) -> Result<CowValue,
             }
         }
         BinaryOp::Add => match (l, r) {
-            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a + b)),
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::SizedInt { bits: rb, .. }) => {
+                checked_sized_int_op(op, *kind, *lb, *rb)
+            }
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::Int(rb)) => {
+                checked_sized_int_op(op, *kind, *lb, kind.from_i128_trunc(*rb as i128))
+            }
+            (CowValue::Int(lb), CowValue::SizedInt { kind, bits: rb }) => {
+                checked_sized_int_op(op, *kind, kind.from_i128_trunc(*lb as i128), *rb)
+            }
+            (CowValue::Int(a), CowValue::Int(b)) => a
+                .checked_add(*b)
+                .map(CowValue::Int)
+                .ok_or_else(|| format!("integer overflow: {a} + {b} overflows Int")),
+            (CowValue::F32(a), CowValue::F32(b)) => Ok(CowValue::F32(a + b)),
+            (CowValue::F32(a), CowValue::Float(b)) => Ok(CowValue::F32(a + *b as f32)),
+            (CowValue::Float(a), CowValue::F32(b)) => Ok(CowValue::F32(*a as f32 + b)),
             (CowValue::Float(a), CowValue::Float(b)) => Ok(CowValue::Float(a + b)),
             (CowValue::Int(a), CowValue::Float(b)) => Ok(CowValue::Float(*a as f64 + b)),
             (CowValue::Float(a), CowValue::Int(b)) => Ok(CowValue::Float(a + *b as f64)),
             _ if l.as_str().is_some() && r.as_str().is_some() => Ok(CowValue::String(
                 CowString::new(format!("{}{}", l.as_str().unwrap(), r.as_str().unwrap())),
             )),
-            _ => Err(format!("`+` cannot add {} and {}", l.to_json(), r.to_json())),
+            _ => Err(format!(
+                "`+` cannot add {} and {}",
+                l.to_json(),
+                r.to_json()
+            )),
         },
         BinaryOp::Sub => match (l, r) {
-            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a - b)),
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::SizedInt { bits: rb, .. }) => {
+                checked_sized_int_op(op, *kind, *lb, *rb)
+            }
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::Int(rb)) => {
+                checked_sized_int_op(op, *kind, *lb, kind.from_i128_trunc(*rb as i128))
+            }
+            (CowValue::Int(lb), CowValue::SizedInt { kind, bits: rb }) => {
+                checked_sized_int_op(op, *kind, kind.from_i128_trunc(*lb as i128), *rb)
+            }
+            (CowValue::Int(a), CowValue::Int(b)) => a
+                .checked_sub(*b)
+                .map(CowValue::Int)
+                .ok_or_else(|| format!("integer overflow: {a} - {b} overflows Int")),
+            (CowValue::F32(a), CowValue::F32(b)) => Ok(CowValue::F32(a - b)),
+            (CowValue::F32(a), CowValue::Float(b)) => Ok(CowValue::F32(a - *b as f32)),
+            (CowValue::Float(a), CowValue::F32(b)) => Ok(CowValue::F32(*a as f32 - b)),
             (CowValue::Float(a), CowValue::Float(b)) => Ok(CowValue::Float(a - b)),
             (CowValue::Int(a), CowValue::Float(b)) => Ok(CowValue::Float(*a as f64 - b)),
             (CowValue::Float(a), CowValue::Int(b)) => Ok(CowValue::Float(a - *b as f64)),
             _ => Err("`-` expects numbers".to_string()),
         },
         BinaryOp::Mul => match (l, r) {
-            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a * b)),
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::SizedInt { bits: rb, .. }) => {
+                checked_sized_int_op(op, *kind, *lb, *rb)
+            }
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::Int(rb)) => {
+                checked_sized_int_op(op, *kind, *lb, kind.from_i128_trunc(*rb as i128))
+            }
+            (CowValue::Int(lb), CowValue::SizedInt { kind, bits: rb }) => {
+                checked_sized_int_op(op, *kind, kind.from_i128_trunc(*lb as i128), *rb)
+            }
+            (CowValue::Int(a), CowValue::Int(b)) => a
+                .checked_mul(*b)
+                .map(CowValue::Int)
+                .ok_or_else(|| format!("integer overflow: {a} * {b} overflows Int")),
+            (CowValue::F32(a), CowValue::F32(b)) => Ok(CowValue::F32(a * b)),
+            (CowValue::F32(a), CowValue::Float(b)) => Ok(CowValue::F32(a * *b as f32)),
+            (CowValue::Float(a), CowValue::F32(b)) => Ok(CowValue::F32(*a as f32 * b)),
             (CowValue::Float(a), CowValue::Float(b)) => Ok(CowValue::Float(a * b)),
             (CowValue::Int(a), CowValue::Float(b)) => Ok(CowValue::Float(*a as f64 * b)),
             (CowValue::Float(a), CowValue::Int(b)) => Ok(CowValue::Float(a * *b as f64)),
             _ => Err("`*` expects numbers".to_string()),
         },
         BinaryOp::Div => match (l, r) {
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::SizedInt { bits: rb, .. }) => {
+                checked_sized_int_op(op, *kind, *lb, *rb)
+            }
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::Int(rb)) => {
+                checked_sized_int_op(op, *kind, *lb, kind.from_i128_trunc(*rb as i128))
+            }
+            (CowValue::Int(lb), CowValue::SizedInt { kind, bits: rb }) => {
+                checked_sized_int_op(op, *kind, kind.from_i128_trunc(*lb as i128), *rb)
+            }
             (CowValue::Int(_), CowValue::Int(0)) => Err("division by zero".to_string()),
-            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a / b)),
+            (CowValue::Int(a), CowValue::Int(b)) => a
+                .checked_div(*b)
+                .map(CowValue::Int)
+                .ok_or_else(|| format!("integer overflow: {a} / {b} overflows Int")),
+            (CowValue::F32(a), CowValue::F32(b)) if *b != 0.0 => Ok(CowValue::F32(a / b)),
+            (CowValue::F32(a), CowValue::Float(b)) if *b != 0.0 => Ok(CowValue::F32(a / *b as f32)),
+            (CowValue::Float(a), CowValue::F32(b)) if *b != 0.0 => Ok(CowValue::F32(*a as f32 / b)),
             (CowValue::Float(a), CowValue::Float(b)) if *b != 0.0 => Ok(CowValue::Float(a / b)),
             (CowValue::Int(a), CowValue::Float(b)) if *b != 0.0 => {
                 Ok(CowValue::Float(*a as f64 / b))
             }
-            (CowValue::Float(a), CowValue::Int(b)) if *b != 0 => {
-                Ok(CowValue::Float(a / *b as f64))
-            }
+            (CowValue::Float(a), CowValue::Int(b)) if *b != 0 => Ok(CowValue::Float(a / *b as f64)),
             _ => Err("division error".to_string()),
         },
         BinaryOp::Rem => match (l, r) {
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::SizedInt { bits: rb, .. }) => {
+                checked_sized_int_op(op, *kind, *lb, *rb)
+            }
+            (CowValue::SizedInt { kind, bits: lb }, CowValue::Int(rb)) => {
+                checked_sized_int_op(op, *kind, *lb, kind.from_i128_trunc(*rb as i128))
+            }
+            (CowValue::Int(lb), CowValue::SizedInt { kind, bits: rb }) => {
+                checked_sized_int_op(op, *kind, kind.from_i128_trunc(*lb as i128), *rb)
+            }
             (CowValue::Int(_), CowValue::Int(0)) => Err("modulo by zero".to_string()),
-            (CowValue::Int(a), CowValue::Int(b)) => Ok(CowValue::Int(a % b)),
+            (CowValue::Int(a), CowValue::Int(b)) => a
+                .checked_rem(*b)
+                .map(CowValue::Int)
+                .ok_or_else(|| format!("integer overflow: {a} % {b} overflows Int")),
             _ => Err("`%` expects integers".to_string()),
         },
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+            let apply_bits = |a: u64, b: u64| match op {
+                BinaryOp::BitAnd => a & b,
+                BinaryOp::BitOr => a | b,
+                BinaryOp::BitXor => a ^ b,
+                _ => unreachable!(),
+            };
+            match (l, r) {
+                (CowValue::SizedInt { kind, bits: lb }, CowValue::SizedInt { bits: rb, .. }) => {
+                    Ok(CowValue::SizedInt {
+                        kind: *kind,
+                        bits: kind.normalize_bits(apply_bits(
+                            kind.normalize_bits(*lb),
+                            kind.normalize_bits(*rb),
+                        )),
+                    })
+                }
+                (CowValue::SizedInt { kind, bits: lb }, CowValue::Int(rb)) => {
+                    Ok(CowValue::SizedInt {
+                        kind: *kind,
+                        bits: kind.normalize_bits(apply_bits(
+                            kind.normalize_bits(*lb),
+                            kind.from_i128_trunc(*rb as i128),
+                        )),
+                    })
+                }
+                (CowValue::Int(lb), CowValue::SizedInt { kind, bits: rb }) => {
+                    Ok(CowValue::SizedInt {
+                        kind: *kind,
+                        bits: kind.normalize_bits(apply_bits(
+                            kind.from_i128_trunc(*lb as i128),
+                            kind.normalize_bits(*rb),
+                        )),
+                    })
+                }
+                (CowValue::Int(a), CowValue::Int(b)) => {
+                    Ok(CowValue::Int(apply_bits(*a as u64, *b as u64) as i64))
+                }
+                _ => Err(format!(
+                    "`{}` expects integer operands, got {} and {}",
+                    op.as_str(),
+                    l.to_json(),
+                    r.to_json()
+                )),
+            }
+        }
+        BinaryOp::Shl | BinaryOp::Shr => {
+            let Some(shift_val) = r.as_i128() else {
+                return Err(format!(
+                    "`{}` expects an integer shift amount, got {}",
+                    op.as_str(),
+                    r.to_json()
+                ));
+            };
+            match l {
+                CowValue::SizedInt { kind, bits } => {
+                    let width = kind.bit_width();
+                    if shift_val < 0 || shift_val >= width as i128 {
+                        return Err(format!(
+                            "shift overflow: shift amount {shift_val} out of range for {} (0..{width})",
+                            kind.as_str()
+                        ));
+                    }
+                    let sh = shift_val as u32;
+                    let norm = kind.normalize_bits(*bits);
+                    let shifted = match op {
+                        BinaryOp::Shl => kind.normalize_bits(norm.wrapping_shl(sh)),
+                        BinaryOp::Shr => {
+                            if kind.is_unsigned() {
+                                kind.normalize_bits(norm.wrapping_shr(sh))
+                            } else {
+                                kind.normalize_bits(((norm as i64).wrapping_shr(sh)) as u64)
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    Ok(CowValue::SizedInt {
+                        kind: *kind,
+                        bits: shifted,
+                    })
+                }
+                CowValue::Int(a) => {
+                    if !(0..64).contains(&shift_val) {
+                        return Err(format!(
+                            "shift overflow: shift amount {shift_val} out of range for Int (0..64)"
+                        ));
+                    }
+                    let sh = shift_val as u32;
+                    let shifted = match op {
+                        BinaryOp::Shl => a.wrapping_shl(sh),
+                        BinaryOp::Shr => a.wrapping_shr(sh),
+                        _ => unreachable!(),
+                    };
+                    Ok(CowValue::Int(shifted))
+                }
+                _ => Err(format!(
+                    "`{}` expects integer operands, got {} and {}",
+                    op.as_str(),
+                    l.to_json(),
+                    r.to_json()
+                )),
+            }
+        }
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            if let (Some(a), Some(b)) = (l.as_i128(), r.as_i128()) {
+                let ord = a.cmp(&b);
+                return Ok(CowValue::Bool(match op {
+                    BinaryOp::Lt => ord.is_lt(),
+                    BinaryOp::Le => ord.is_le(),
+                    BinaryOp::Gt => ord.is_gt(),
+                    BinaryOp::Ge => ord.is_ge(),
+                    _ => unreachable!(),
+                }));
+            }
             eval_binary_json(op, &l.to_json(), &r.to_json()).map(|j| CowValue::from_json(&j))
         }
     }
 }
 
-fn eval_cow_method(
-    recv: CowValue,
-    method: &str,
-    args: &[CowValue],
-) -> Result<CowValue, String> {
+fn eval_cow_method(recv: CowValue, method: &str, args: &[CowValue]) -> Result<CowValue, String> {
     if method == "to_owned" {
         return Ok(recv.to_owned_value());
     }
@@ -2579,10 +3048,67 @@ fn eval_cow_method(
             _ => {}
         }
     }
+    if matches!(recv, CowValue::Int(_) | CowValue::SizedInt { .. }) {
+        let (kind_opt, lhs_i128, lo, hi) = match recv {
+            CowValue::SizedInt { kind, bits } => {
+                let (lo, hi) = kind.bounds();
+                (Some(kind), kind.to_i128(bits), lo, hi)
+            }
+            CowValue::Int(i) => (None, i as i128, i64::MIN as i128, i64::MAX as i128),
+            _ => unreachable!(),
+        };
+        let wrap_res = |v: i128| match kind_opt {
+            Some(kind) => CowValue::SizedInt {
+                kind,
+                bits: kind.from_i128_trunc(v),
+            },
+            None => CowValue::Int(v as i64),
+        };
+        if matches!(
+            method,
+            "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "checked_add"
+                | "checked_sub"
+                | "checked_mul"
+        ) {
+            let Some(rhs_i128) = args.first().and_then(CowValue::as_i128) else {
+                return Err(format!("'{method}' requires an integer argument"));
+            };
+            let raw = match method {
+                "wrapping_add" | "saturating_add" | "checked_add" => lhs_i128 + rhs_i128,
+                "wrapping_sub" | "saturating_sub" | "checked_sub" => lhs_i128 - rhs_i128,
+                "wrapping_mul" | "saturating_mul" | "checked_mul" => lhs_i128 * rhs_i128,
+                _ => unreachable!(),
+            };
+            return Ok(match method {
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" => wrap_res(raw),
+                "saturating_add" | "saturating_sub" | "saturating_mul" => {
+                    wrap_res(raw.clamp(lo, hi))
+                }
+                "checked_add" | "checked_sub" | "checked_mul" => {
+                    if raw < lo || raw > hi {
+                        CowValue::None
+                    } else {
+                        wrap_res(raw)
+                    }
+                }
+                _ => unreachable!(),
+            });
+        }
+    }
     if method == "to_string" {
         match recv {
             CowValue::Int(i) => return Ok(CowValue::String(CowString::new(i.to_string()))),
+            CowValue::SizedInt { kind, bits } => {
+                return Ok(CowValue::String(CowString::new(kind.format_bits(bits))));
+            }
             CowValue::Float(f) => return Ok(CowValue::String(CowString::new(f.to_string()))),
+            CowValue::F32(f) => return Ok(CowValue::String(CowString::new(f.to_string()))),
             CowValue::Bool(b) => return Ok(CowValue::String(CowString::new(b.to_string()))),
             _ => {}
         }
@@ -2653,7 +3179,9 @@ fn take_env_place(
         .ok_or_else(|| format!("cannot mutably borrow undefined binding '{target}'"))?;
     for field in fields {
         let CowValue::Record(rec) = cur else {
-            return Err(format!("cannot traverse field '{field}' on non-struct '{target}'"));
+            return Err(format!(
+                "cannot traverse field '{field}' on non-struct '{target}'"
+            ));
         };
         cur = rec
             .get(field)
@@ -2675,10 +3203,14 @@ fn assign_env_place(
         return Ok(());
     }
     let Some(root_val) = env.get_mut(target) else {
-        return Err(format!("cannot assign field on undefined binding '{target}'"));
+        return Err(format!(
+            "cannot assign field on undefined binding '{target}'"
+        ));
     };
     let CowValue::Record(rec) = root_val else {
-        return Err(format!("cannot assign field on non-struct binding '{target}'"));
+        return Err(format!(
+            "cannot assign field on non-struct binding '{target}'"
+        ));
     };
     rec.set_path_cow(fields, val)?;
     Ok(())
@@ -2693,7 +3225,16 @@ fn eval_plain_value(
         Value::None => Ok(JsonValue::Null),
         Value::Bool(b) => Ok(JsonValue::Bool(*b)),
         Value::Int(i) => Ok(JsonValue::from(*i)),
+        Value::UInt(u) => Ok(JsonValue::from(*u)),
+        Value::SizedInt { bits, kind } => {
+            if kind.is_unsigned_int() {
+                Ok(JsonValue::from(kind.normalize_bits(*bits)))
+            } else {
+                Ok(JsonValue::from(kind.normalize_bits(*bits) as i64))
+            }
+        }
         Value::Float(f) => Ok(JsonValue::from(*f)),
+        Value::SizedFloat { value, .. } => Ok(JsonValue::from(*value)),
         Value::String(s) => Ok(JsonValue::String(s.clone())),
         Value::Char(c) => Ok(JsonValue::String(c.to_string())),
         Value::Variable(v) => env
@@ -2796,6 +3337,10 @@ fn eval_plain_value(
                 }
                 eval_binary_json(*op, &lv, &eval_plain_value(r, env, compilation)?)
             }
+            ValueExpr::Cast { expr, target_ty } => {
+                let v = eval_plain_value(expr, env, compilation)?;
+                eval_json_cast(&v, target_ty)
+            }
             ValueExpr::If(c, t, e) => {
                 if eval_plain_value(c, env, compilation)? == JsonValue::Bool(true) {
                     eval_plain_value(t, env, compilation)
@@ -2811,10 +3356,7 @@ fn eval_plain_value(
                     ));
                 };
                 items.get(*index).cloned().ok_or_else(|| {
-                    format!(
-                        "tuple index '.{index}' out of bounds (len {})",
-                        items.len()
-                    )
+                    format!("tuple index '.{index}' out of bounds (len {})", items.len())
                 })
             }
             ValueExpr::MethodCall {
@@ -3055,16 +3597,8 @@ fn eval_test_method(
     if method == "slice_chars"
         && let JsonValue::String(s) = receiver
     {
-        let st = args
-            .first()
-            .and_then(JsonValue::as_i64)
-            .unwrap_or(0)
-            .max(0) as usize;
-        let en = args
-            .get(1)
-            .and_then(JsonValue::as_i64)
-            .unwrap_or(0)
-            .max(0) as usize;
+        let st = args.first().and_then(JsonValue::as_i64).unwrap_or(0).max(0) as usize;
+        let en = args.get(1).and_then(JsonValue::as_i64).unwrap_or(0).max(0) as usize;
         let sliced: String = if st >= en {
             String::new()
         } else {
@@ -3094,6 +3628,15 @@ fn eval_unary_json(op: UnaryOp, v: &JsonValue) -> Result<JsonValue, String> {
                 Ok(JsonValue::from(-f))
             } else {
                 Err("invalid numeric negation".to_string())
+            }
+        }
+        (UnaryOp::BitNot, JsonValue::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                Ok(JsonValue::from(!i))
+            } else if let Some(u) = n.as_u64() {
+                Ok(JsonValue::from(!u))
+            } else {
+                Err("`~` expects an integer".to_string())
             }
         }
         _ => Err(format!("invalid unary op {op:?} on {v}")),
@@ -3154,6 +3697,10 @@ fn eval_binary_json(op: BinaryOp, l: &JsonValue, r: &JsonValue) -> Result<JsonVa
             }
             _ => Err(format!("`%` expects numbers, got {l} and {r}")),
         },
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => {
+            eval_cow_binary(op, &CowValue::from_json(l), &CowValue::from_json(r))
+                .map(|c| c.to_json())
+        }
         BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
             let ord = compare_ordered_json(l, r)?;
             Ok(JsonValue::Bool(match op {

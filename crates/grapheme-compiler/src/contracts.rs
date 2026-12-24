@@ -371,10 +371,7 @@ impl ContractRegistry {
             TypeBound::Key => declared.contains(&TypeBound::Key),
             TypeBound::Contract { name, args } => {
                 for b in declared {
-                    if let TypeBound::Contract {
-                        name: dn,
-                        args: da,
-                    } = b
+                    if let TypeBound::Contract { name: dn, args: da } = b
                         && self.contract_implies(dn, da, name, args, &mut HashSet::new())
                     {
                         return true;
@@ -404,11 +401,8 @@ impl ContractRegistry {
         };
         let subst = build_param_subst(&cdef.type_params, sub_args);
         for sup in &cdef.super_contracts {
-            let sup_args: Vec<TypeRef> = sup
-                .args
-                .iter()
-                .map(|a| subst_type_ref(a, &subst))
-                .collect();
+            let sup_args: Vec<TypeRef> =
+                sup.args.iter().map(|a| subst_type_ref(a, &subst)).collect();
             if self.contract_implies(&sup.name, &sup_args, target_name, target_args, visited) {
                 return true;
             }
@@ -461,11 +455,7 @@ impl ContractRegistry {
         let unmangled = unmangle_type_ref(base_ty, origin_map);
         for gsign in &self.signed_generic {
             let mut subst = HashMap::new();
-            let pnames: HashSet<&str> = gsign
-                .type_params
-                .iter()
-                .map(|p| p.name.as_str())
-                .collect();
+            let pnames: HashSet<&str> = gsign.type_params.iter().map(|p| p.name.as_str()).collect();
             if !match_type_pattern(&gsign.target, &unmangled, &pnames, &mut subst) {
                 continue;
             }
@@ -566,18 +556,10 @@ impl ContractRegistry {
         }
 
         for sup in &cdef.super_contracts {
-            let sup_args: Vec<TypeRef> = sup
-                .args
-                .iter()
-                .map(|a| subst_type_ref(a, &subst))
-                .collect();
+            let sup_args: Vec<TypeRef> =
+                sup.args.iter().map(|a| subst_type_ref(a, &subst)).collect();
             self.collect_contract_methods_for_bound(
-                &sup.name,
-                &sup_args,
-                self_ty,
-                method,
-                visited,
-                out,
+                &sup.name, &sup_args, self_ty, method, visited, out,
             );
         }
     }
@@ -630,11 +612,7 @@ impl ContractRegistry {
         let generic_signs = self.signed_generic.clone();
         for gsign in &generic_signs {
             let mut subst = HashMap::new();
-            let pnames: HashSet<&str> = gsign
-                .type_params
-                .iter()
-                .map(|p| p.name.as_str())
-                .collect();
+            let pnames: HashSet<&str> = gsign.type_params.iter().map(|p| p.name.as_str()).collect();
             if !match_type_pattern(&gsign.target, &unmangled, &pnames, &mut subst) {
                 continue;
             }
@@ -716,7 +694,10 @@ impl ContractRegistry {
         let tkey = type_key(base_ty);
 
         // 1. Inherent `on Type` method.
-        if let Some(m) = self.inherent_concrete.get(&(tkey.clone(), method.to_string())) {
+        if let Some(m) = self
+            .inherent_concrete
+            .get(&(tkey.clone(), method.to_string()))
+        {
             return Ok((
                 Some(ResolvedCallTarget {
                     callee_name: m.callee_name.clone(),
@@ -864,7 +845,10 @@ impl ContractRegistry {
         )?;
         let tkey = type_key(&target_ty);
 
-        if let Some(m) = self.inherent_concrete.get(&(tkey.clone(), method.to_string())) {
+        if let Some(m) = self
+            .inherent_concrete
+            .get(&(tkey.clone(), method.to_string()))
+        {
             return Ok((
                 Some(ResolvedCallTarget {
                     callee_name: m.callee_name.clone(),
@@ -1435,15 +1419,14 @@ fn build_struct_format_expr(
             base: Box::new(SExpr::Name("self".to_string())),
             field: fname.clone(),
         };
-        let formatted = format_value_expr(
-            access,
-            &field.type_ref,
-            &type_param_names,
-            contract_method,
-        );
+        let formatted =
+            format_value_expr(access, &field.type_ref, &type_param_names, contract_method);
         acc = concat_str(acc, formatted);
     }
-    Ok(concat_str(acc, SExpr::Value(Value::String(" }".to_string()))))
+    Ok(concat_str(
+        acc,
+        SExpr::Value(Value::String(" }".to_string())),
+    ))
 }
 
 fn format_value_expr(
@@ -1490,7 +1473,10 @@ fn build_enum_format_arms(e: &EnumDef, contract_method: &str) -> Vec<MatchArm> {
                         enum_name: e.name.clone(),
                         variant: v.name.clone(),
                     },
-                    expr: Some(SExpr::Value(Value::String(format!("{}::{}", e.name, v.name)))),
+                    expr: Some(SExpr::Value(Value::String(format!(
+                        "{}::{}",
+                        e.name, v.name
+                    )))),
                     block: None,
                 });
             }
@@ -1882,34 +1868,23 @@ fn verify_supercontracts_for_concrete(
     let subst = build_param_subst(&cdef.type_params, &contract.args);
     let tkey = type_key(target);
     for sup in &cdef.super_contracts {
-        let sup_args: Vec<TypeRef> = sup
-            .args
-            .iter()
-            .map(|a| subst_type_ref(a, &subst))
-            .collect();
-        let satisfied_by_other = reg
-            .signed_concrete
-            .get(&tkey)
-            .is_some_and(|entries| {
-                entries.iter().any(|(cref, _)| {
-                    !(cref.name == contract.name && cref.args == contract.args)
-                        && reg.contract_implies(
-                            &cref.name,
-                            &cref.args,
-                            &sup.name,
-                            &sup_args,
-                            &mut HashSet::new(),
-                        )
-                })
-            });
+        let sup_args: Vec<TypeRef> = sup.args.iter().map(|a| subst_type_ref(a, &subst)).collect();
+        let satisfied_by_other = reg.signed_concrete.get(&tkey).is_some_and(|entries| {
+            entries.iter().any(|(cref, _)| {
+                !(cref.name == contract.name && cref.args == contract.args)
+                    && reg.contract_implies(
+                        &cref.name,
+                        &cref.args,
+                        &sup.name,
+                        &sup_args,
+                        &mut HashSet::new(),
+                    )
+            })
+        });
         if !satisfied_by_other {
             return Err(GraphemeError::type_error(format!(
                 "error[missing_supercontract]: '{}' signs '{}' which requires supercontract '{}', but '{}' has not signed '{}'",
-                tkey,
-                contract.name,
-                sup.name,
-                tkey,
-                sup.name
+                tkey, contract.name, sup.name, tkey, sup.name
             )));
         }
     }
@@ -1925,11 +1900,7 @@ fn verify_supercontracts_for_generic(
     };
     let subst = build_param_subst(&cdef.type_params, &sign.contract.args);
     for sup in &cdef.super_contracts {
-        let sup_args: Vec<TypeRef> = sup
-            .args
-            .iter()
-            .map(|a| subst_type_ref(a, &subst))
-            .collect();
+        let sup_args: Vec<TypeRef> = sup.args.iter().map(|a| subst_type_ref(a, &subst)).collect();
         let has_matching = reg.signed_generic.iter().any(|gs| {
             gs.target == sign.target && gs.contract.name == sup.name && gs.contract.args == sup_args
         });
@@ -2249,11 +2220,7 @@ fn method_def_to_sig(m: &ContractMethodDef, subst: &HashMap<String, TypeRef>) ->
         .as_ref()
         .map(|s| s.return_on.clone())
         .unwrap_or_default();
-    let throws = m
-        .throws
-        .iter()
-        .map(|t| subst_type_ref(t, subst))
-        .collect();
+    let throws = m.throws.iter().map(|t| subst_type_ref(t, subst)).collect();
     MethodSig {
         kind: m.kind.clone(),
         name: m.name.clone(),
@@ -2449,19 +2416,13 @@ fn match_type_pattern(
             }
         }
         (TypeRef::Named(a), TypeRef::Named(b)) => a == b,
-        (
-            TypeRef::Generic {
-                name: na,
-                args: aa,
-            },
-            TypeRef::Generic {
-                name: nb,
-                args: ab,
-            },
-        ) if na == nb && aa.len() == ab.len() => aa
-            .iter()
-            .zip(ab.iter())
-            .all(|(x, y)| match_type_pattern(x, y, pnames, subst)),
+        (TypeRef::Generic { name: na, args: aa }, TypeRef::Generic { name: nb, args: ab })
+            if na == nb && aa.len() == ab.len() =>
+        {
+            aa.iter()
+                .zip(ab.iter())
+                .all(|(x, y)| match_type_pattern(x, y, pnames, subst))
+        }
         (TypeRef::List(a), TypeRef::List(b))
         | (TypeRef::Set(a), TypeRef::Set(b))
         | (TypeRef::Optional(a), TypeRef::Optional(b))
@@ -2487,9 +2448,7 @@ fn stmt_references_ident(stmt: &Stmt, ident: &str) -> bool {
         Stmt::Let { expr, .. } | Stmt::LetTuple { expr, .. } | Stmt::Expr { expr, .. } => {
             sexpr_references_ident(expr, ident)
         }
-        Stmt::Assign { target, expr, .. } => {
-            target == ident || sexpr_references_ident(expr, ident)
-        }
+        Stmt::Assign { target, expr, .. } => target == ident || sexpr_references_ident(expr, ident),
         Stmt::Return { expr, .. } => expr
             .as_ref()
             .is_some_and(|e| sexpr_references_ident(e, ident)),
@@ -2545,9 +2504,7 @@ fn stmt_references_ident(stmt: &Stmt, ident: &str) -> bool {
                             .is_some_and(|b| stmts_reference_ident(b, ident))
                 })
         }
-        Stmt::Fail { fields, .. } => fields
-            .iter()
-            .any(|(_, e)| sexpr_references_ident(e, ident)),
+        Stmt::Fail { fields, .. } => fields.iter().any(|(_, e)| sexpr_references_ident(e, ident)),
     }
 }
 
@@ -2558,6 +2515,7 @@ fn sexpr_references_ident(expr: &SExpr, ident: &str) -> bool {
         | SExpr::TupleIndex { tuple: base, .. }
         | SExpr::Question(base)
         | SExpr::Unary(_, base)
+        | SExpr::Cast { expr: base, .. }
         | SExpr::Move(base)
         | SExpr::Ref(base)
         | SExpr::MutArg(base) => sexpr_references_ident(base, ident),

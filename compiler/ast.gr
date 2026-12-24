@@ -59,6 +59,7 @@ enum Expr {
     DollarVar(String),
     Unary { op: String, expr: Expr },
     Binary { op: String, left: Expr, right: Expr },
+    Cast { expr: Expr, ty: TypeExpr },
     Move(Expr),
     Ref(Expr),
     MutArg(Expr),

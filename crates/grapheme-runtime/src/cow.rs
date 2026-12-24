@@ -536,7 +536,11 @@ impl CowRecord {
     }
 
     /// Mutate a nested field path (e.g. `["inner", "x"]`), detaching only shared ancestors.
-    pub fn set_path_cow(&mut self, path: &[String], value: CowValue) -> Result<CowMutationKind, String> {
+    pub fn set_path_cow(
+        &mut self,
+        path: &[String],
+        value: CowValue,
+    ) -> Result<CowMutationKind, String> {
         let Some((first, rest)) = path.split_first() else {
             return Err("empty field path".to_string());
         };
@@ -576,13 +580,109 @@ impl PartialEq for CowRecord {
 
 // ── CowValue ──────────────────────────────────────────────────
 
+/// Fixed-width integer type tag for [`CowValue::SizedInt`] (RFC-0014).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SizedIntKind {
+    U8,
+    U16,
+    U32,
+    U64,
+    USize,
+    I8,
+    I16,
+    I32,
+    I64,
+    ISize,
+}
+
+impl SizedIntKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::USize => "usize",
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::ISize => "isize",
+        }
+    }
+
+    pub const fn is_unsigned(self) -> bool {
+        matches!(
+            self,
+            Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::USize
+        )
+    }
+
+    pub const fn bit_width(self) -> u32 {
+        match self {
+            Self::U8 | Self::I8 => 8,
+            Self::U16 | Self::I16 => 16,
+            Self::U32 | Self::I32 => 32,
+            Self::U64 | Self::USize | Self::I64 | Self::ISize => 64,
+        }
+    }
+
+    pub const fn bounds(self) -> (i128, i128) {
+        match self {
+            Self::U8 => (0, u8::MAX as i128),
+            Self::U16 => (0, u16::MAX as i128),
+            Self::U32 => (0, u32::MAX as i128),
+            Self::U64 | Self::USize => (0, u64::MAX as i128),
+            Self::I8 => (i8::MIN as i128, i8::MAX as i128),
+            Self::I16 => (i16::MIN as i128, i16::MAX as i128),
+            Self::I32 => (i32::MIN as i128, i32::MAX as i128),
+            Self::I64 | Self::ISize => (i64::MIN as i128, i64::MAX as i128),
+        }
+    }
+
+    pub const fn normalize_bits(self, bits: u64) -> u64 {
+        match self {
+            Self::U8 => (bits as u8) as u64,
+            Self::U16 => (bits as u16) as u64,
+            Self::U32 => (bits as u32) as u64,
+            Self::U64 | Self::USize => bits,
+            Self::I8 => (bits as i8) as i64 as u64,
+            Self::I16 => (bits as i16) as i64 as u64,
+            Self::I32 => (bits as i32) as i64 as u64,
+            Self::I64 | Self::ISize => bits,
+        }
+    }
+
+    pub const fn to_i128(self, bits: u64) -> i128 {
+        if self.is_unsigned() {
+            self.normalize_bits(bits) as i128
+        } else {
+            (self.normalize_bits(bits) as i64) as i128
+        }
+    }
+
+    pub const fn from_i128_trunc(self, v: i128) -> u64 {
+        self.normalize_bits(v as u64)
+    }
+
+    pub fn format_bits(self, bits: u64) -> String {
+        if self.is_unsigned() {
+            self.normalize_bits(bits).to_string()
+        } else {
+            (self.normalize_bits(bits) as i64).to_string()
+        }
+    }
+}
+
 /// Physical runtime value supporting COW sharing, uniqueness tracking, and zero-copy slices.
 #[derive(Debug, Clone)]
 pub enum CowValue {
     None,
     Bool(bool),
     Int(i64),
+    SizedInt { kind: SizedIntKind, bits: u64 },
     Float(f64),
+    F32(f32),
     Char(char),
     String(CowString),
     StrSlice(StrSlice),
@@ -619,6 +719,24 @@ impl CowValue {
         match self {
             Self::String(s) => Some(s.as_str()),
             Self::StrSlice(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i128(&self) -> Option<i128> {
+        match self {
+            Self::Int(i) => Some(*i as i128),
+            Self::SizedInt { kind, bits } => Some(kind.to_i128(*bits)),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Float(f) => Some(*f),
+            Self::F32(f) => Some(*f as f64),
+            Self::Int(i) => Some(*i as f64),
+            Self::SizedInt { kind, bits } => Some(kind.to_i128(*bits) as f64),
             _ => None,
         }
     }
@@ -663,6 +781,11 @@ impl CowValue {
             JsonValue::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     Self::Int(i)
+                } else if let Some(u) = n.as_u64() {
+                    Self::SizedInt {
+                        kind: SizedIntKind::U64,
+                        bits: u,
+                    }
                 } else {
                     Self::Float(n.as_f64().unwrap_or(0.0))
                 }
@@ -686,7 +809,15 @@ impl CowValue {
             Self::None => JsonValue::Null,
             Self::Bool(b) => JsonValue::Bool(*b),
             Self::Int(i) => JsonValue::from(*i),
+            Self::SizedInt { kind, bits } => {
+                if kind.is_unsigned() {
+                    JsonValue::from(kind.normalize_bits(*bits))
+                } else {
+                    JsonValue::from(kind.normalize_bits(*bits) as i64)
+                }
+            }
             Self::Float(f) => JsonValue::from(*f),
+            Self::F32(f) => JsonValue::from(*f as f64),
             Self::Char(c) => JsonValue::String(c.to_string()),
             Self::String(s) => JsonValue::String(s.as_str().to_string()),
             Self::StrSlice(s) => JsonValue::String(s.as_str().to_string()),
@@ -726,11 +857,17 @@ impl PartialEq for CowValue {
         match (self, other) {
             (Self::None, Self::None) => true,
             (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::Int(a), Self::Int(b)) => a == b,
-            (Self::Float(a), Self::Float(b)) => (a - b).abs() < f64::EPSILON,
-            (Self::Int(a), Self::Float(b)) | (Self::Float(b), Self::Int(a)) => {
-                (*a as f64 - b).abs() < f64::EPSILON
+            (Self::Int(_) | Self::SizedInt { .. }, Self::Int(_) | Self::SizedInt { .. }) => {
+                self.as_i128() == other.as_i128()
             }
+            (Self::F32(a), Self::F32(b)) => (a - b).abs() < f32::EPSILON,
+            (
+                Self::Float(_) | Self::F32(_) | Self::Int(_) | Self::SizedInt { .. },
+                Self::Float(_) | Self::F32(_) | Self::Int(_) | Self::SizedInt { .. },
+            ) => match (self.as_f64(), other.as_f64()) {
+                (Some(a), Some(b)) => (a - b).abs() < f64::EPSILON,
+                _ => false,
+            },
             (Self::Char(a), Self::Char(b)) => a == b,
             (Self::Char(c), other) | (other, Self::Char(c)) if other.as_str().is_some() => {
                 let mut chars = other.as_str().unwrap().chars();

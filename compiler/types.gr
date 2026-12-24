@@ -16,6 +16,18 @@ struct Diagnostic {
 enum Ty {
     Int,
     Float,
+    U8,
+    U16,
+    U32,
+    U64,
+    USize,
+    I8,
+    I16,
+    I32,
+    I64,
+    ISize,
+    F32,
+    F64,
     Bool,
     Char,
     String,
@@ -135,6 +147,18 @@ query LowerTypeExpr(te: TypeExpr) -> Ty {
             match name {
                 "Int" => { return Ty::Int },
                 "Float" => { return Ty::Float },
+                "u8" => { return Ty::U8 },
+                "u16" => { return Ty::U16 },
+                "u32" => { return Ty::U32 },
+                "u64" => { return Ty::U64 },
+                "usize" => { return Ty::USize },
+                "i8" => { return Ty::I8 },
+                "i16" => { return Ty::I16 },
+                "i32" => { return Ty::I32 },
+                "i64" => { return Ty::I64 },
+                "isize" => { return Ty::ISize },
+                "f32" => { return Ty::F32 },
+                "f64" => { return Ty::F64 },
                 "Bool" => { return Ty::Bool },
                 "Char" => { return Ty::Char },
                 "String" => { return Ty::String },
@@ -186,6 +210,18 @@ query TyToString(ty: Ty) -> String {
     match ty {
         Ty::Int => { return "Int" },
         Ty::Float => { return "Float" },
+        Ty::U8 => { return "u8" },
+        Ty::U16 => { return "u16" },
+        Ty::U32 => { return "u32" },
+        Ty::U64 => { return "u64" },
+        Ty::USize => { return "usize" },
+        Ty::I8 => { return "i8" },
+        Ty::I16 => { return "i16" },
+        Ty::I32 => { return "i32" },
+        Ty::I64 => { return "i64" },
+        Ty::ISize => { return "isize" },
+        Ty::F32 => { return "f32" },
+        Ty::F64 => { return "f64" },
         Ty::Bool => { return "Bool" },
         Ty::Char => { return "Char" },
         Ty::String => { return "String" },
@@ -325,11 +361,57 @@ query TyBaseName(ty: Ty) -> String? {
     }
 }
 
-query TyIsNumeric(ty: Ty) -> Bool {
+query TyIsUnsignedInt(ty: Ty) -> Bool {
     match StripRef(ty: ty) {
-        Ty::Int | Ty::Float => { return true },
+        Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::USize => { return true },
         _ => { return false }
     }
+}
+
+query TyIsSignedInt(ty: Ty) -> Bool {
+    match StripRef(ty: ty) {
+        Ty::Int | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::ISize => { return true },
+        _ => { return false }
+    }
+}
+
+query TyIsInteger(ty: Ty) -> Bool {
+    return TyIsUnsignedInt(ty: ty) || TyIsSignedInt(ty: ty)
+}
+
+query TyIsFloat(ty: Ty) -> Bool {
+    match StripRef(ty: ty) {
+        Ty::Float | Ty::F32 | Ty::F64 => { return true },
+        _ => { return false }
+    }
+}
+
+query TyIsNumeric(ty: Ty) -> Bool {
+    return TyIsInteger(ty: ty) || TyIsFloat(ty: ty)
+}
+
+query TyCanCast(src: Ty, dst: Ty) -> Bool {
+    let s = StripRef(ty: src)
+    let d = StripRef(ty: dst)
+    if TyIsWildcard(ty: s) || TyIsWildcard(ty: d) {
+        return true
+    }
+    if TyEquals(a: s, b: d) {
+        return true
+    }
+    if TyIsNumeric(ty: s) && TyIsNumeric(ty: d) {
+        return true
+    }
+    if TyToString(ty: s) == "Char" && TyIsInteger(ty: d) {
+        return true
+    }
+    if TyToString(ty: s) == "u8" && TyToString(ty: d) == "Char" {
+        return true
+    }
+    if TyToString(ty: s) == "Bool" && TyIsInteger(ty: d) {
+        return true
+    }
+    return false
 }
 
 query TyIsWildcard(ty: Ty) -> Bool {
@@ -339,11 +421,22 @@ query TyIsWildcard(ty: Ty) -> Bool {
     }
 }
 
+query TyCanonName(ty: Ty) -> String {
+    let s = TyToString(ty: ty)
+    if s == "i64" {
+        return "Int"
+    }
+    if s == "f64" {
+        return "Float"
+    }
+    return s
+}
+
 query TyEquals(a: Ty, b: Ty) -> Bool {
     if TyIsWildcard(ty: a) || TyIsWildcard(ty: b) {
         return true
     }
-    return TyToString(ty: a) == TyToString(ty: b)
+    return TyCanonName(ty: a) == TyCanonName(ty: b)
 }
 
 query TyAssignable(expected: Ty, actual: Ty) -> Bool {
@@ -593,8 +686,55 @@ query LookupBuiltinMethod(recv_ty: Ty, method: String) -> Ty? {
                 _ => { return None }
             }
         },
-        _ => { return None }
+        _ => {
+            if TyIsInteger(ty: base) {
+                match method {
+                    "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                    | "saturating_add" | "saturating_sub" | "saturating_mul" => { return base },
+                    "checked_add" | "checked_sub" | "checked_mul" => { return Ty::Optional(base) },
+                    _ => { return None }
+                }
+            }
+            return None
+        }
     }
+}
+
+query StrEndsWith(s: String, suffix: String) -> Bool {
+    let sl = s.len_bytes()
+    let fl = suffix.len_bytes()
+    if fl > sl {
+        return false
+    }
+    let tail = s.slice_bytes(sl - fl, sl) ?? ""
+    return tail == suffix
+}
+
+query InferIntLitTy(raw: String) -> Ty {
+    if StrEndsWith(s: raw, suffix: "usize") { return Ty::USize }
+    if StrEndsWith(s: raw, suffix: "isize") { return Ty::ISize }
+    if StrEndsWith(s: raw, suffix: "u16") { return Ty::U16 }
+    if StrEndsWith(s: raw, suffix: "u32") { return Ty::U32 }
+    if StrEndsWith(s: raw, suffix: "u64") { return Ty::U64 }
+    if StrEndsWith(s: raw, suffix: "u8") { return Ty::U8 }
+    if StrEndsWith(s: raw, suffix: "i16") { return Ty::I16 }
+    if StrEndsWith(s: raw, suffix: "i32") { return Ty::I32 }
+    if StrEndsWith(s: raw, suffix: "i64") { return Ty::I64 }
+    if StrEndsWith(s: raw, suffix: "i8") { return Ty::I8 }
+    return Ty::Int
+}
+
+query IntLitHasSuffix(raw: String) -> Bool {
+    if StrEndsWith(s: raw, suffix: "usize") || StrEndsWith(s: raw, suffix: "isize") { return true }
+    if StrEndsWith(s: raw, suffix: "u16") || StrEndsWith(s: raw, suffix: "u32") || StrEndsWith(s: raw, suffix: "u64") || StrEndsWith(s: raw, suffix: "u8") { return true }
+    if StrEndsWith(s: raw, suffix: "i16") || StrEndsWith(s: raw, suffix: "i32") || StrEndsWith(s: raw, suffix: "i64") || StrEndsWith(s: raw, suffix: "i8") { return true }
+    return false
+}
+
+query InferFloatLitTy(raw: String) -> Ty {
+    if StrEndsWith(s: raw, suffix: "f32") { return Ty::F32 }
+    if StrEndsWith(s: raw, suffix: "f64") { return Ty::F64 }
+    return Ty::Float
 }
 
 test SelfHostedTypesSmoke {
