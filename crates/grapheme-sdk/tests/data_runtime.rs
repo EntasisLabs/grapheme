@@ -1,7 +1,15 @@
 //! RFC-0018 Phase 2: in-memory driver executes relational queries and mutations.
 
+use grapheme_runtime::PolicyGuard;
 use grapheme_sdk::{GraphemeEngine, TestRunOptions};
 use serde_json::json;
+
+fn data_policy() -> PolicyGuard {
+    PolicyGuard::from_grants(
+        std::path::Path::new("."),
+        &["db.read:*".to_string(), "db.write:*".to_string()],
+    )
+}
 
 const BILLING: &str = r#"
 enum ClaimStatus {
@@ -112,7 +120,9 @@ fn test_blocks_seed_with_given_and_run_queries_and_mutations() {
 
 #[test]
 fn store_session_runs_relational_mutations_and_queries() {
-    let engine = GraphemeEngine::builder().build();
+    let engine = GraphemeEngine::builder()
+        .with_policy_guard(data_policy())
+        .build();
     let session = engine.store_session(BILLING).expect("session");
     session
         .seed_database(
@@ -152,7 +162,9 @@ fn store_session_runs_relational_mutations_and_queries() {
 
 #[test]
 fn store_session_task_can_call_relational_mutation() {
-    let engine = GraphemeEngine::builder().build();
+    let engine = GraphemeEngine::builder()
+        .with_policy_guard(data_policy())
+        .build();
     let mut session = engine.store_session(BILLING).expect("session");
     session
         .seed_database(
@@ -224,4 +236,100 @@ test Trap on Billing {
         failure.contains("returning one matched"),
         "unexpected failure: {failure}"
     );
+}
+
+#[test]
+fn policy_guard_denies_relational_reads_without_grants() {
+    let engine = GraphemeEngine::builder().build();
+    let session = engine.store_session(BILLING).expect("session");
+    session
+        .seed_database(
+            "Billing",
+            json!({
+                "patients": [{ "id": "p1", "name": "Ada" }],
+                "claims": [
+                    { "id": "c1", "patient": "p1", "status": "Pending", "revision": 1 }
+                ]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .expect("seed");
+    let err = session
+        .query_data("Pending", Some(json!({ "patientId": "p1" })))
+        .expect_err("ungranted db.read must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("db.read") && message.contains("denied"),
+        "unexpected error: {message}"
+    );
+}
+
+#[test]
+fn sqlite_sqlx_driver_runs_join_query_through_runtime() {
+    let compiled = grapheme_compiler::compile(BILLING).expect("compile");
+    let driver = grapheme_sdk::SqlxDataDriver::connect("sqlite::memory:", &compiled.mir.databases)
+        .expect("sqlite driver");
+    driver
+        .seed_tables(
+            "Billing",
+            json!({
+                "patients": [{ "id": "p1", "name": "Ada" }],
+                "claims": [
+                    { "id": "c1", "patient": "p1", "status": "Pending", "revision": 1 }
+                ]
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .expect("seed sqlite");
+
+    let engine = GraphemeEngine::builder()
+        .with_policy_guard(data_policy())
+        .with_data_driver(std::sync::Arc::new(driver))
+        .build();
+    let session = engine.store_session(BILLING).expect("session");
+    let joined = session
+        .query_data("PendingWithPatient", None)
+        .expect("join");
+    assert_eq!(joined, json!([{ "claimId": "c1", "patientName": "Ada" }]));
+}
+
+#[test]
+fn capability_module_receives_data_ir_plan_and_params() {
+    use grapheme_runtime::{CapabilityCall, CapabilityHost, HostCallError};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingHost {
+        seen: Arc<Mutex<Vec<CapabilityCall>>>,
+    }
+    impl CapabilityHost for RecordingHost {
+        fn call(&mut self, call: &CapabilityCall) -> Result<serde_json::Value, HostCallError> {
+            self.seen.lock().unwrap().push(call.clone());
+            Ok(json!([]))
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_host = seen.clone();
+    let engine = GraphemeEngine::builder()
+        .with_policy_guard(data_policy())
+        .with_data_capability_module("mssql")
+        .with_host_factory(move || {
+            Box::new(RecordingHost {
+                seen: seen_host.clone(),
+            })
+        })
+        .build();
+    let session = engine.store_session(BILLING).expect("session");
+    let _ = session
+        .query_data("Pending", Some(json!({ "patientId": "p1" })))
+        .expect("capability query");
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].module.as_deref(), Some("mssql"));
+    assert_eq!(calls[0].op, "execute_query");
+    assert_eq!(calls[0].args["$ir"], json!("grapheme-data/1"));
+    assert_eq!(calls[0].args["params"]["patientId"], json!("p1"));
+    assert!(calls[0].args["plan"]["table"] == json!("claims"));
 }

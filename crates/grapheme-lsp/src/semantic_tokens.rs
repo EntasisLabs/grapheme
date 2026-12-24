@@ -11,6 +11,7 @@ use tower_lsp::lsp_types::{
 };
 
 use crate::completion::extract_all_enums;
+use crate::database::index_databases;
 use crate::{index_all_symbols, is_builtin_type, is_ident_char, is_keyword};
 
 const TOK_KEYWORD: u32 = 0;
@@ -63,6 +64,9 @@ struct DocKnowledge {
     functions: HashSet<String>,
     consts: HashSet<String>,
     namespaces: HashSet<String>,
+    databases: HashSet<String>,
+    tables: HashSet<String>,
+    columns: HashSet<String>,
 }
 
 impl DocKnowledge {
@@ -76,7 +80,8 @@ impl DocKnowledge {
 
         for sym in index_all_symbols(text) {
             match sym.kind_label {
-                "struct" | "state" | "state_machine" | "error" | "view" | "theme" | "style" => {
+                "struct" | "state" | "state_machine" | "error" | "view" | "theme" | "style"
+                | "database" => {
                     types.insert(sym.name);
                 }
                 "enum" => {
@@ -134,6 +139,16 @@ impl DocKnowledge {
             }
         }
 
+        let db_index = index_databases(text);
+        let mut tables = HashSet::new();
+        let mut columns = HashSet::new();
+        for table in db_index.tables.values() {
+            tables.insert(table.name.clone());
+            for (column, _) in &table.columns {
+                columns.insert(column.clone());
+            }
+        }
+
         Self {
             types,
             enums,
@@ -141,6 +156,9 @@ impl DocKnowledge {
             functions,
             consts,
             namespaces,
+            databases: db_index.databases,
+            tables,
+            columns,
         }
     }
 }
@@ -479,7 +497,8 @@ fn classify_ident(
             | "proof" => {
                 return (TOK_FUNCTION, MOD_DECLARATION);
             }
-            "struct" | "state" | "state_machine" | "error" | "view" | "theme" | "style" => {
+            "struct" | "state" | "state_machine" | "error" | "view" | "theme" | "style"
+            | "database" => {
                 return (TOK_TYPE, MOD_DECLARATION);
             }
             "enum" => return (TOK_ENUM, MOD_DECLARATION),
@@ -529,8 +548,14 @@ fn classify_ident(
     if kb.enum_members.contains(ident) {
         return (TOK_ENUM_MEMBER, MOD_READONLY);
     }
-    if kb.types.contains(ident) {
+    if kb.types.contains(ident) || kb.databases.contains(ident) {
         return (TOK_TYPE, 0);
+    }
+    if kb.tables.contains(ident) {
+        return (TOK_VARIABLE, 0);
+    }
+    if kb.columns.contains(ident) && prev_char == Some(b'.') {
+        return (TOK_PROPERTY, 0);
     }
     if kb.consts.contains(ident) {
         return (TOK_VARIABLE, MOD_READONLY);

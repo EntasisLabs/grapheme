@@ -1,8 +1,8 @@
 //! Slim MIR walker for Stage B workflow containers.
 
 use grapheme_artifact::{
-    Capability, MemoryDataStore, MirCompareOp, MirFunction, MirInst, MirLoopMergeMode,
-    MirMatchTarget, MirParam, MirProgram, params_from_locals,
+    Capability, DataPlanExecutor, MemoryDataStore, MirCompareOp, MirFunction, MirInst,
+    MirLoopMergeMode, MirMatchTarget, MirParam, MirProgram, params_from_locals,
 };
 use grapheme_stdlib::registry;
 use serde_json::{Map, Value as JsonValue, json};
@@ -152,7 +152,7 @@ fn execute_function(
                     MirInst::DataQuery { plan } => {
                         state.steps += 1;
                         let params = params_from_locals(&frame_locals);
-                        match state.data.execute_query(plan, &params) {
+                        match DataPlanExecutor::execute_query(&mut state.data, plan, &params) {
                             Ok(output) => {
                                 state.current = output;
                             }
@@ -172,7 +172,7 @@ fn execute_function(
                     MirInst::DataMutation { plan } => {
                         state.steps += 1;
                         let params = params_from_locals(&frame_locals);
-                        match state.data.execute_mutation(plan, &params) {
+                        match DataPlanExecutor::execute_mutation(&mut state.data, plan, &params) {
                             Ok(output) => {
                                 state.current = output;
                             }

@@ -2418,6 +2418,7 @@ version = "0.15.0"
 dependencies = [
  "csv",
  "ehttp",
+ "grapheme-artifact 0.15.0",
  "grapheme-signatures 0.15.0",
  "html-to-markdown-rs",
  "lettre",

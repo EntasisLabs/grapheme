@@ -45,6 +45,10 @@ pub mod tcp;
 pub mod email;
 #[cfg(feature = "sql")]
 pub mod sql;
+#[cfg(feature = "sql")]
+pub mod sql_driver;
+#[cfg(feature = "sql")]
+pub mod sql_plan;
 #[cfg(feature = "surreal")]
 pub mod surreal;
 

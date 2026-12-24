@@ -4,6 +4,7 @@
 //! for Grapheme source files over LSP.
 
 mod completion;
+mod database;
 mod diagnostics;
 mod semantic_tokens;
 
@@ -635,6 +636,7 @@ pub(crate) fn index_all_symbols(text: &str) -> Vec<SymbolEntry> {
         "view",
         "enum",
         "test",
+        "database",
     ];
     let mut out = Vec::new();
 
@@ -1025,6 +1027,41 @@ fn hover_for_source(
         )));
     }
 
+    // 6a. Database table / column hover inside `query`/`mutation on Database`.
+    if let Some(db_name) = database::database_target_at(text, position.line as usize) {
+        let index = database::index_databases(text);
+        if index.databases.contains(&db_name) {
+            if let Some(table) = index.tables.get(&symbol) {
+                return Some(markdown_hover(format!(
+                    "**table `{}.{}`**\n\n- row: `{}`\n- key: `{}`\n\n**Columns:**\n{}",
+                    table.database,
+                    table.name,
+                    table.row_type,
+                    table.key_field,
+                    table
+                        .columns
+                        .iter()
+                        .map(|(c, t)| format!("- `{c}: {t}`"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )));
+            }
+            for table in index.tables.values() {
+                if table.database != db_name {
+                    continue;
+                }
+                for (column, ty) in &table.columns {
+                    if column == &symbol {
+                        return Some(markdown_hover(format!(
+                            "**column `{}.{}`** on table `{}`\n\n```grapheme\n{column}: {ty}\n```",
+                            table.name, column, table.name
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     // 6. Store field hover (`$balance` or `old.balance` inside a store-targeted block).
     if let Some(store_name) = enclosing_store_target_at(text, position.line as usize) {
         for (field, ty) in completion::extract_store_fields(text, Some(&store_name)) {
@@ -1063,6 +1100,22 @@ fn format_symbol_hover(text: &str, sym: &SymbolEntry, imported_from: Option<&str
     }
 
     match sym.kind_label {
+        "database" => {
+            let index = database::index_databases(text);
+            let tables = database::tables_for_database(&index, &sym.name);
+            if !tables.is_empty() {
+                md.push_str("\n\n**Tables:**\n");
+                for table in tables {
+                    md.push_str(&format!(
+                        "- `{}`: `Table<{}>` key `{}`\n",
+                        table.name, table.row_type, table.key_field
+                    ));
+                    for (column, ty) in table.columns {
+                        md.push_str(&format!("  - `{column}: {ty}`\n"));
+                    }
+                }
+            }
+        }
         "state" | "struct" => {
             let fields = completion::extract_store_fields(text, Some(&sym.name));
             if !fields.is_empty() {
@@ -2627,6 +2680,24 @@ pub(crate) fn is_keyword(value: &str) -> bool {
             | "true"
             | "false"
             | "None"
+            | "database"
+            | "table"
+            | "key"
+            | "relation"
+            | "join"
+            | "left"
+            | "where"
+            | "order"
+            | "by"
+            | "take"
+            | "skip"
+            | "select"
+            | "insert"
+            | "update"
+            | "delete"
+            | "returning"
+            | "asc"
+            | "desc"
     )
 }
 
@@ -4260,6 +4331,94 @@ query BadPipeline {
             diags[0].message.contains("core.map(op: \"json.parse\")"),
             "expected actionable core.map(op:) hint in LSP diagnostic: {}",
             diags[0].message
+        );
+    }
+
+    #[test]
+    fn database_tables_and_columns_have_tokens_hover_and_completions() {
+        let src = r#"
+struct Patient {
+    id: Id<Patient>
+    name: String
+}
+database Billing {
+    patients: Table<Patient> key id
+}
+query Names() on Billing -> [String] {
+    from patient in patients
+    select patient.name
+}
+"#;
+        let tokens = semantic_tokens::build_tokens(src);
+        assert!(!tokens.is_empty());
+
+        let uri = Url::parse("file:///billing.gr").unwrap();
+        let empty_docs = HashMap::new();
+        let empty_caps = grapheme_compiler::CapabilityCatalog::default();
+        let db_line = src
+            .lines()
+            .position(|l| l.contains("database Billing"))
+            .unwrap() as u32;
+        let hover = hover_for_source(
+            src,
+            &uri,
+            Position::new(db_line, 12),
+            &empty_docs,
+            &[],
+            &empty_caps,
+        )
+        .expect("hover database");
+        let HoverContents::Markup(m) = hover.contents else {
+            panic!("expected markup");
+        };
+        assert!(m.value.contains("patients"), "{}", m.value);
+
+        let from_line = src
+            .lines()
+            .position(|l| l.contains("from patient"))
+            .unwrap() as u32;
+        let items = completion::context_aware_completions(
+            src,
+            &uri,
+            Position::new(from_line, 22),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        assert!(
+            items.iter().any(|i| i.label == "patients"),
+            "expected table completion, got {:?}",
+            items.iter().map(|i| i.label.clone()).collect::<Vec<_>>()
+        );
+
+        let select_line = src
+            .lines()
+            .position(|l| l.contains("select patient.name"))
+            .unwrap() as u32;
+        let col = src
+            .lines()
+            .nth(select_line as usize)
+            .unwrap()
+            .find("patient.")
+            .unwrap() as u32
+            + "patient.".len() as u32;
+        let member_items = completion::context_aware_completions(
+            src,
+            &uri,
+            Position::new(select_line, col),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        assert!(
+            member_items.iter().any(|i| i.label == "name"),
+            "expected column completion, got {:?}",
+            member_items
+                .iter()
+                .map(|i| i.label.clone())
+                .collect::<Vec<_>>()
         );
     }
 }
