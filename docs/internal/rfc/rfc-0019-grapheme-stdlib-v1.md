@@ -17,7 +17,7 @@ Grapheme today has **no standard library written in Grapheme**. What programs ca
 
 This RFC proposes a **Grapheme-authored library of `.gr` modules** that sits **beside** those surfaces. It does not remove existing execution targets, the Rust crate, capability modules, or host policy. Pure algorithms that the language can already express (`compiler/*.gr` already reimplements many of them ad hoc) become importable Grapheme code. Operations that need clocks, entropy, files, sockets, TLS, databases, secrets, or process execution stay **host capabilities**.
 
-The library is a design proposal only. **Grapheme syntax decisions belong to Tom.** Any import spelling, prelude, export marker, or new keyword this document mentions is an **open question**, not a decision.
+The library is a design proposal only. **Grapheme syntax decisions belong to Tom.** The import approach, prelude, and export rule are decided in sections 10 and 12. Only the reserved-prefix spelling stays open. This RFC does not add a new keyword.
 
 ## 1. Motivation
 
@@ -289,7 +289,7 @@ Implications:
 
 1. **Pure library code is the portable subset.** It is the only stdlib that can run on C99, LLVM, Stage B, and the browser without new host ABIs.
 2. **Interpreter and CLI keep the full Rust capability set.** A Grapheme wrapper, if added, still calls those ops.
-3. **Native emit of multi-file programs** must learn to load imports (user files and, if accepted, stdlib files). Today LLVM CLI compile is single-source. That gap exists even without a stdlib; the library makes it unavoidable.
+3. **Native emit of multi-file programs** must learn to load imports (user files and stdlib files). The stdlib location and import approach are decided. Today LLVM CLI compile is single-source. That gap exists even without a stdlib; the library makes it unavoidable.
 4. **Do not require C99/LLVM to grow `http`/`sql` in order to ship a Grapheme stdlib.** Those remain interpreter/host paths.
 
 ## 8. Versioning and Bootstrap
@@ -306,12 +306,12 @@ The self-hosted compiler does not read files. Tests and the CLI supply source st
 
 ### 8.2 Rules if a stdlib is added
 
-1. **Do not add `stdlib/*.gr` to the bootstrap closure until Tom decides the compiler may import it.** User programs can use the library while `compiler/*.gr` stays built-in-only. That keeps the current fixed point intact.
+1. **Do not add `stdlib/*.gr` to the bootstrap closure.** Tom decided `compiler/*.gr` stays on built-ins until a dedicated bootstrap stage. User programs can use the library while `compiler/*.gr` stays built-in-only. That keeps the current fixed point intact.
 2. If the compiler later imports the library, **every imported stdlib file becomes a bootstrap input**. Stage 0, Stage 1, and Stage 2 must compile the same bytes. Native drivers must load those files without consulting a user project tree.
 3. **C runtime files stay bootstrap inputs.** A Grapheme stdlib does not replace `grapheme_rt.c` or `grapheme_llvm_rt.c`. Allocator, ARC, and panic stay in C unless a separate RFC changes that.
 4. Changing a stdlib file that the compiler imports is a **bootstrap-affecting change**, same class as editing `compiler/parser.gr`. Changing a stdlib file the compiler does not import is not.
-5. The Rust crate version (`0.15.0` train today) and the Grapheme library version need a documented relationship. Options are open: lockstep with the CLI, independent semver, or “stdlib ships with the compiler and has no separate version in v1”.
-6. Installed CLIs must ship library sources (or embed them) the same way they already need `compiler/llvm.gr` for `--emit=llvm`. A library that only exists in a git checkout is not available on the release path.
+5. Versioning is decided: no separate version in v1. The library sources ship with the compiler and are embedded in the CLI binary. The Rust crate (`0.15.0` train today) stays on its own crate version.
+6. Embedding the stdlib sources in the CLI binary is the decided shipping choice. Released CLIs currently find `compiler/llvm.gr` only on disk, so embedding is the self-contained choice. A library that only exists in a git checkout is not available on the release path.
 
 ### 8.3 Compatibility
 
@@ -326,8 +326,8 @@ Docs and decisions first. No compiler change in this RFC.
 
 | Stage | Deliverable | Bootstrap impact | Paths |
 | --- | --- | --- | --- |
-| **0 — Decisions** | Tom answers §10. This RFC updated or accepted. | None | All unchanged |
-| **1 — Empty tree + load path** | `stdlib/` (or chosen dir) with a README and one trivial pure module; resolver/driver design notes; still no requirement that `compiler/*.gr` import it | None if compiler does not import | Rust compile of a user file that imports the module; document Wasm/native driver gaps |
+| **0 — Decisions** | Done except the reserved-prefix spelling, which stays open for Tom. Decisions are recorded in §10 and §12. | None | All unchanged |
+| **1 — Empty tree + load path** | `stdlib/` with a README and one trivial pure module; resolver/driver design notes; still no requirement that `compiler/*.gr` import it | None if compiler does not import | Rust compile of a user file that imports the module; document Wasm/native driver gaps |
 | **2 — Pure core library** | Strings + lists + maps written in Grapheme; tests; `compiler/*.gr` still built-in-only | None | Interpreter +, once drivers load multi-file sources, C99/LLVM |
 | **3 — Differential pure ports** | Optional Grapheme `json` / `url` / `encode` hex+base64 vs Rust crate | None unless compiler imports them | Interpreter + Wasm-safe paths |
 | **4 — Typed host wrappers** | Optional `.gr` facades over `http` / `io` / `sql` that still emit capability calls | None | Interpreter / CLI / host Wasm imports; native remains capability-limited |
@@ -401,10 +401,10 @@ Native LLVM/C99 emit and `grapheme-wasm` must load more than one source file bef
 1. The RFC lives at `docs/internal/rfc/rfc-0019-grapheme-stdlib-v1.md` and follows existing RFC numbering.
 2. It inventories current built-ins, `grapheme-stdlib`, runtime host modules, and capability modules.
 3. It separates Grapheme-writable library code from host capabilities.
-4. It proposes a repo location and import approach **without locking syntax**.
+4. It proposes a repo location and import approach **without locking syntax**. Those draft criteria are now recorded as decisions in §10 and §12; only the reserved-prefix spelling stays open.
 5. It covers Rust runtime/SDK, C99, LLVM, Wasm, and AOT without dropping a path.
 6. It records bootstrap constraints for `compiler/*.gr` and the C runtimes.
-7. It lists open decisions for Tom.
+7. It lists open decisions for Tom. The draft decisions are now recorded; only the reserved-prefix spelling remains open.
 8. This change is documentation only.
 
 ## 12. Decision
