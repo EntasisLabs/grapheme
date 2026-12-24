@@ -1,0 +1,428 @@
+# RFC-0019: Grapheme Standard Library Written in Grapheme v1
+
+- **Status:** Draft (design RFC; no implementation in this change)
+- **Authors:** language + runtime
+- **Created:** 2026-12-24
+- **Depends on:** RFC-0005 (Wasm-Compilable Stdlib Layering), RFC-0006 (Runtime-in-Wasm), RFC-0008 (Core Data Types), RFC-0009 (Ownership & Borrowing), RFC-0010 (Generics), RFC-0011 (Contracts & Signs), RFC-0012 (Loops), RFC-0013 (Self-Hosted Compiler), RFC-0014 (Sized Primitives), RFC-0015 (Unboxed LLVM Backend), RFC-0016 (Deterministic ARC), RFC-0018 (First-Class Data / Data IR)
+- **Related in-flight work (out of scope here):** RFC-0018 Phase 2 data runtime support; a separate RFC on hosting the runtime in Grapheme and emitting machine code directly
+
+## Summary
+
+Grapheme today has **no standard library written in Grapheme**. What programs call “stdlib” is:
+
+1. **Language built-ins** — types, operators, and methods lowered by the compiler (`String.len`, `[T].push`, `Map.get`, RFC-0014 overflow methods, `char.*` / `bytes.*` / `str.*` namespaces).
+2. **The Rust crate `grapheme-stdlib`** — JSON-envelope host operations (`core.*`, `json.*`, `http.*`, `sql.*`, …) dispatched by `grapheme-runtime`.
+3. **Runtime-owned host modules** that are not in that crate (`memory`, `secrets`, `docs`, `policy`, `runtime`).
+4. **Capability modules and plugins** (`data`, `media`, `pdf`, `image`, `plot`, plus external `grapheme.capability/v1` packages).
+
+This RFC proposes a **Grapheme-authored library of `.gr` modules** that sits **beside** those surfaces. It does not remove existing execution targets, the Rust crate, capability modules, or host policy. Pure algorithms that the language can already express (`compiler/*.gr` already reimplements many of them ad hoc) become importable Grapheme code. Operations that need clocks, entropy, files, sockets, TLS, databases, secrets, or process execution stay **host capabilities**.
+
+The library is a design proposal only. **Grapheme syntax decisions belong to Donato.** Any import spelling, prelude, export marker, or new keyword this document mentions is an **open question**, not a decision.
+
+## 1. Motivation
+
+The self-hosted compiler (`compiler/*.gr`) is already a multi-thousand-line Grapheme program. It cannot call `core.split`, `json.parse`, or `io.read_text` on the C99 / LLVM native paths, so it reimplements string helpers, list joins, and map lookups with language methods (`len`, `get`, `push`, `slice_chars`, `starts_with_at`, …). User programs on the Rust interpreter path instead call loosely typed `core.*` / `json.*` pipeline ops.
+
+That split has four costs:
+
+1. **No shared Grapheme library.** Helpers live in `compiler/llvm.gr`, `compiler/types.gr`, and similar files, copied rather than imported.
+2. **Two programming models.** Workflow pipelines use `import core from "grapheme/core"` and `$current`. Statement-body programs use typed methods and cannot reuse those pipeline ops as ordinary functions.
+3. **Native and Wasm paths do not share one stdlib story.** Stage B and `grapheme-wasm` execute a Wasm-safe subset of the Rust crate. C99 and LLVM execute language methods plus the C runtimes. A `.gr` library can compile on every path that already compiles Grapheme, provided host calls remain explicit capabilities.
+4. **Bootstrap risk if this is done carelessly.** `compiler/*.gr`, `runtime/grapheme_rt.h`, `runtime/grapheme_rt.c`, and `runtime/grapheme_llvm_rt.c` are part of the byte-for-byte 3-stage fixed point. Pulling a new library into that closure changes the bootstrap inputs.
+
+Donato wants to start looking at a Grapheme stdlib **without** dropping the Rust crate, capability modules, or any current execution path.
+
+## 2. Non-Goals
+
+1. Implementing the library, changing the compiler, runtime, CLI, or `grapheme-stdlib`.
+2. Removing or replacing `crates/grapheme-stdlib`, Wasix plugins, Stage B containers, `grapheme-wasm`, C99, LLVM, AOT, or the Rust SDK interpreter.
+3. Deciding new syntax (export keywords, prelude, package URLs, `std::` paths).
+4. Hosting the MIR runtime or C allocator in Grapheme (separate RFC).
+5. RFC-0018 Phase 2 `DataDriver` / in-memory database execution.
+6. Making `sql` / `http` / TLS / Polars / ffmpeg run inside Stage B or `wasm32-unknown-unknown`.
+7. A package registry for third-party Grapheme libraries (capability packages already exist; this RFC is the **first-party** library).
+
+## 3. What Exists Today
+
+### 3.1 Language built-ins (compiler + runtimes, not a library)
+
+These are part of the language. A Grapheme stdlib should **call** them, not re-specify them.
+
+**Types (RFC-0008 / RFC-0014):** `Int`/`i64`, `Float`/`f64`, sized integers and floats, `Bool`, `Char`, `String`, `Bytes`, `None`, `T?`, `[T]`, `Map<K,V>`, `Set<T>`, tuples, `struct`, payload `enum`, `Any`/`Json`, `Id<T>` / `Table<T>` (RFC-0018).
+
+**Receiver methods** (typed in `crates/grapheme-compiler/src/statements.rs`; evaluated by the SDK and lowered by C99/LLVM):
+
+| Receiver | Methods |
+| --- | --- |
+| `[T]` | `get`, `first`, `last`, `push`, `set`, `len`, `is_empty` |
+| `Map<K,V>` | `get`, `has`, `set`, `remove`, `keys`, `values`, `len`, `is_empty` |
+| `Set<T>` | `has`, `insert`, `remove`, `union`, `intersect`, `diff`, `len`, `is_empty`, `to_list` |
+| `String` | `len`, `is_empty`, `to_string`, `len_bytes`, `byte_at`, `char_at`, `char_at_byte`, `next_char_offset`, `slice_bytes`, `slice_chars`, `slice_ref`, `starts_with_at` |
+| `Char` | `to_int`, `to_string`, `is_ascii_digit`, `is_ascii_alpha`, `is_ascii_alnum`, `is_whitespace` |
+| `Bytes` | `len`, `is_empty`, `get`, `slice`, `concat`, `to_utf8` |
+| integers | `to_string`, `wrapping_*`, `saturating_*`, `checked_*` |
+| floats / `Bool` | `to_string` |
+
+**Builtin namespaces:** `char.to_int` / `from_int` / classifiers / `to_string`; `bytes.empty` / `from_utf8` / `to_utf8` / `from_list` / `len` / `get` / `slice` / `concat`; `str.len_bytes` / `byte_at` / `char_at_byte` / `next_char_offset` / `slice_bytes` / `starts_with_at`.
+
+**Control, ownership, proofs:** `if` / `match` / `for` / `while` / `loop` / `@max`, `move` / `mut` / `ref`, `throws` / `fail` / `?`, `contract` / `sign` / `on`, `proof`, `test`. These stay language, not stdlib.
+
+`compiler/*.gr` currently lives entirely on this built-in surface. It does not `import` any `grapheme/*` capability module.
+
+### 3.2 Rust crate `grapheme-stdlib`
+
+Package `grapheme-stdlib` 0.15.0 (`crates/grapheme-stdlib`). Dispatch is `module` + `op` with JSON args (`src/registry.rs`). Signatures live in `grapheme-signatures`. Runtime manifests live in `grapheme-runtime` (`module_manifest.rs`).
+
+**Always-on (including Wasm-safe profiles):**
+
+| Module | Ops |
+| --- | --- |
+| `core` | `echo`, `tap`, `value`, `assert`, `pack_state_data`, `get_state`, `get_data`, `apply_lane`, `map`, `flat_map`, `filter`, `find`, `reduce`, `group_by`, `merge`, `pick`, `validate_schema`, `add`, `sub`, `inc`, `dec`, `mul`, `div`, `mod`, `abs`, `round`, `floor`, `ceil`, `min`, `max`, `clamp`, `eq`, `neq`, `lt`, `gt`, `gte`, `lte`, `inc_field`, `dec_field`, `set_fields`, `split`, `join`, `replace`, `trim`, `lower`, `upper`, `contains`, `get_path`, `set_path`, `has_path`, `len`, `first`, `last`, `slice`, `take`, `skip`, `reverse`, `sort_by`, `unique`, `flatten`, `concat`, `keys`, `values`, `entries`, `omit`, `coalesce`, `starts_with`, `ends_with`, `lines`, `pad_start`, `pad_end`, `to_string`, `to_number`, `to_int`, `to_bool`, `type_of`, `uuid` |
+| `json` | `parse`, `stringify` |
+| `time` | `now`, `unix`, `parse`, `format`, `add`, `diff`, `sleep` |
+| `url` | `encode`, `decode`, `query_stringify`, `query_parse`, `build`, `parse` |
+| `encode` | `base64`, `base64_decode`, `hex`, `hex_decode`, `sha256`, `hmac_sha256` |
+| `regex` | `test`, `find`, `find_all`, `replace`, `split` |
+| `io` | `read_text`, `write_text`, `append_text`, `list_dir`, `exists`, `stat`, `mkdir`, `remove` |
+| `env` | `get`, `require`, `has`, `list` |
+
+**Feature `transforms` / `wasm` (RFC-0005):** `csv.to_list` / `stringify`; `yaml.to_json` / `stringify`; `html.to_md` / `clean_text` / `select`.
+
+**Feature `host` (default):** `http` (`get`/`post`/`put`/`patch`/`delete`/`head`/`request`); `web` / `websearch`; `tcp`; `smtp`; `email`; `sql`; `surreal`.
+
+**Capability features (`full`):** `data` (Polars), `pdf`, `image`, `plot`, `media` (ffmpeg).
+
+Also in the crate, not always a user-facing module: `envelope` (`grapheme.host.result.envelope/v1`) and `capability`.
+
+RFC-0005 already classified this crate into Wasm-safe core/transforms vs host-net / host-db / host-native. A Grapheme stdlib should **reuse that classification**, not invent a second one.
+
+### 3.3 Runtime host modules outside the crate
+
+`grapheme-runtime` still publishes manifests for:
+
+| Module | Ops | Why it is host |
+| --- | --- | --- |
+| `memory` | `store_context`, `load_context`, `summarize_context` | Persistent agent memory |
+| `secrets` | `get_secret_handle`, `sign_request` | Secret material; Wasix ABI today |
+| `docs` | `native_module_guide`, `native_module_registry`, `native_module_example` | Tooling catalog |
+| `policy` | `check_capability`, `check_data_egress`, `require_approval` | Governance |
+| `runtime` | `retry_with_backoff`, `checkpoint_state`, `emit_event` | Engine control |
+
+These stay runtime/host. A `.gr` library may later offer typed wrappers; it must not become the policy authority.
+
+### 3.4 Import and module syntax that already exists
+
+Grammar (`grapheme.pest`):
+
+```text
+import_decl = {
+    "import" ~ import_list ~ "from" ~ string_lit
+  | "import" ~ import_kind? ~ ident ~ "from" ~ string_lit
+}
+```
+
+Resolved today by `crates/grapheme-compiler/src/modules.rs`:
+
+| Form | Example | Meaning today |
+| --- | --- | --- |
+| Capability namespace | `import core from "grapheme/core"` | Binds a host/stdlib **module id**. Calls are `core.split(...)`. **Not** a `.gr` file. |
+| Relative file | `import { Parse } from "./parser.gr"` | Loads and hygienically links another `.gr` module. |
+| Parent / project | `import loki from "../lib/loki.gr"`, `import { Nav } from "@/shared/site.gr"` | Same linker; `@/` is the nearest `grapheme.toml` root. |
+| Named file import | `import { QueryLogs as Fetch } from "@/lib/loki"` | File paths only. **`import { … } from "grapheme/http"` is rejected.** |
+| Type-only | `import types Domain from "./domain.gr"` | Types from a file module. |
+
+There is **no `export` keyword**. Every top-level `query` / `mutation` / `task` / `iterator` / `struct` / `enum` / `contract` / `error` / `const` / … in a file module is importable. Workflow `glyph`s without a store are entrypoints, not library exports. `compiler/*.gr` already uses named and relative imports (`compiler/llvm.gr` imports `./span.gr`, `./ast.gr`, …).
+
+File import detection (`is_file_import_path`) is true for `./`, `../`, `@/`, or any path ending in `.gr`. A specifier such as `"grapheme/std/strings.gr"` would currently be treated as a **file** import and resolved relative to the importer, which is the wrong place for a toolchain library. `"grapheme/core"` does **not** end in `.gr`, so it stays a capability namespace.
+
+Self-hosted C99/LLVM entrypoints take **already-loaded source strings** (`CompileModulesToC` / `CompileModulesToLlvm`). They do not open the filesystem. Bootstrap tests read `compiler/*.gr` from disk and pass the list in. User `grapheme build --emit=llvm` currently feeds a **single** source string (`CompileSourceToLlvm`). Multi-file user programs on native emit are therefore a driver problem as well as a language problem.
+
+### 3.5 Execution paths that must keep working
+
+| Path | What runs | Stdlib today |
+| --- | --- | --- |
+| **Rust runtime / SDK** | `grapheme-compiler` → MIR artifact → `RuntimeEngine` / `GraphemeEngine` statement evaluator | Full or feature-gated `grapheme-stdlib` + runtime host modules |
+| **CLI** | Thin adapter over SDK (`grapheme run`, `compile`, `build`, `session`, `lint`) | Same as SDK; CLI default features `full` |
+| **C99 native** | `compiler/codegen.gr` + `runtime/grapheme_rt.c` / `.h` | Language built-ins + C runtime. No `http`/`sql` dispatch in the C runtime. |
+| **LLVM native** | `compiler/llvm.gr` + `runtime/grapheme_llvm_rt.c` | Same: unboxed built-ins + ARC runtime. |
+| **Runtime-in-Wasm** | `grapheme-wasm` (RFC-0006) | Wasm-safe crate profile: `core` / `json` / `csv` / `yaml` / `html`. Host-only ops fail closed. |
+| **Stage B AOT** | `grapheme-aot-container` walker | Same Wasm-safe subset locally; other ops become `grapheme.runtime.host.v1::call.capability`. |
+| **Stage A AOT / Wasix plugins** | Native host + optional Wasm plugins | Host adapters or Wasix modules. |
+| **Browser / playground** | `grapheme-wasm` / site Wasm | Same constraints as runtime-in-Wasm. |
+
+A Grapheme stdlib is viable on all of these **only if** pure `.gr` code is compiled into the same artifact or native module graph as the user program, and effectful work remains a capability call the current host already knows how to admit or reject.
+
+## 4. What Can Be Written in Grapheme vs What Must Stay Host
+
+Rule of thumb, aligned with RFC-0005: **if it is a deterministic function of Grapheme values, it can be Grapheme. If it needs a clock, entropy, OS, network, device, secret, or foreign engine, it stays a host capability.** Policy checks stay on the host side of every capability call.
+
+### 4.1 Stay language built-ins (do not move into the library)
+
+- Primitive methods and namespaces in §3.1 (including RFC-0014 overflow methods and UTF-8 scanning).
+- Collection identity operations that runtimes implement with COW (`push`, `set`, `get`, `len`).
+- Operators, casts, `??`, `match`.
+
+Moving these into `.gr` would either lose O(1) runtime hooks or duplicate three backends (SDK evaluator, C99, LLVM). The library should be written **in terms of** these methods.
+
+### 4.2 Good first Grapheme library modules (pure)
+
+These are expressible with current statement-body Grapheme and are already partly open-coded in `compiler/*.gr`:
+
+| Proposed area | Examples | Notes |
+| --- | --- | --- |
+| Strings | `split`, `join`, `trim`, `lower`/`upper` (ASCII first), `contains`, `starts_with`/`ends_with`, `lines`, `pad_*`, `replace` | Today: `core.*` on the interpreter; missing as typed methods. Unicode case-folding needs an explicit later decision. |
+| Lists | `map`/`filter`/`fold` as generic `query`s, `take`/`skip`/`reverse`/`concat`/`unique`, `sort` with `Ord` | RFC-0010 already shows `query First<T>`. Interpreter `core.map(op: "json.parse")` stays a pipeline feature. |
+| Maps / sets | `entries`, `from` helpers, merge | `Map.entries` was specified in RFC-0008; method table today has `keys`/`values`. |
+| Option / result helpers | `unwrap_or`, `ok_or` once error conventions are chosen | Do not add syntax; use existing `T?` and `throws`. |
+| JSON | `parse` / `stringify` for the Grapheme value model | Hard, but pure. Keep the Rust implementation until a differential gate exists. |
+| URL | encode/decode, query parse/build | Pure. |
+| Encode | hex, base64 | Pure. `sha256` / `hmac_sha256` are pure **algorithms** but are easy to get wrong; keep the Rust/host implementation until a Grapheme version is proven. |
+| Time **civil** math | `parse` / `format` / `add` / `diff` on already-obtained timestamps | `time.now` / `unix` / `sleep` stay host. |
+| CSV / YAML / HTML | Wasm-safe transforms from RFC-0005 | Pure, but large. Later phase; do not block the first library on HTML. |
+| Regex | engine in Grapheme | Possible, not v1. Keep `regex.*` as the Rust crate until then. |
+
+Pipeline-only `core` ops (`echo`, `tap`, `get_state`, `apply_lane`, `set_fields`, `pack_state_data`) are **workflow runtime** operations on `AgentState`. They are not a general-purpose Grapheme library and should remain `grapheme/core` capability calls.
+
+### 4.3 Must stay host capabilities
+
+| Surface | Why |
+| --- | --- |
+| `http`, `web`, `websearch`, `tcp`, `smtp`, `email` | Network, TLS, provider credentials |
+| `sql`, `surreal`, RFC-0018 `DataDriver` adapters | Database engines; core stays driver-free |
+| `io.*`, `env.*` | Filesystem and process environment; fail-closed `PolicyGuard` |
+| `time.now`, `time.unix`, `time.sleep` | Clock / timer |
+| `core.uuid` | Entropy |
+| `secrets.*` | Secret handles and signing |
+| `memory.*` | Persistent store |
+| `policy.*`, capability admission | Governance authority |
+| `runtime.*` | Engine control |
+| `data` (Polars), `media` (ffmpeg), `pdf` / `image` / `plot` | Native or plugin engines |
+| External `grapheme.capability/v1` | Out-of-tree packages |
+| C / LLVM allocators, ARC, panic, process entry | Runtime, not library (RFC-0016; separate hosting RFC) |
+
+A Grapheme module **may** wrap a host op in a typed `query` that still lowers to `MirInst::Call { module, op, … }`. The wrapper is library; the op remains a capability. Wrappers must not hide policy, and they must fail closed on paths that do not provide the capability (Stage B host import, Wasm fatal error, native “capability not linked”).
+
+### 4.4 What `compiler/*.gr` should do
+
+Until Donato decides otherwise, **the bootstrap compiler stays on language built-ins only**. After a pure Grapheme stdlib exists and is in the native module graph, compiler files **may** import it — that is a later bootstrap expansion, not a prerequisite for user programs.
+
+## 5. Where a `.gr` Library Would Live
+
+Recommendation for discussion (not a locked path):
+
+```text
+stdlib/                 # first-party Grapheme library sources
+  README.md
+  strings.gr
+  list.gr
+  map.gr
+  json.gr               # later
+  …
+compiler/               # unchanged bootstrap compiler
+runtime/                # unchanged C runtimes
+crates/grapheme-stdlib/ # unchanged Rust capability implementations
+```
+
+Reasons:
+
+- Sibling of `compiler/` and `runtime/`, which are already the Grapheme-authored native tree.
+- Not inside `crates/grapheme-stdlib`, so the Rust crate and the `.gr` library cannot be confused.
+- Easy to embed or ship next to `compiler/*.gr` (`GRAPHEME_ROOT` already locates `compiler/llvm.gr` and `runtime/grapheme_llvm_rt.c`).
+
+Alternatives (open): `lib/`, `std/`, or a future crate that only packages `.gr` files. Do not put the library under `compiler/` — that directory is the bootstrap compiler closure.
+
+The Rust crate **stays**. Over time, pure ops may be **reimplemented** in `stdlib/*.gr` and differentially tested against the crate; the crate remains the interpreter/Wasm implementation until each path compiles the `.gr` library.
+
+## 6. How Programs Would Import It
+
+**No new syntax is proposed as decided.** Existing forms that could work, once a resolver knows where the library lives:
+
+Illustrative only — specifier strings are an open question:
+
+```gr
+// A. Treat library files as ordinary .gr modules (needs a resolver root, not a relative path)
+import { Split, Join } from "<stdlib-specifier>/strings.gr"
+
+// B. Namespace import of a library file (already legal for .gr paths)
+import strings from "<stdlib-specifier>/strings.gr"
+// strings.Split(...)  or  strings::Split(...)
+
+// C. Keep today's capability style for host modules (unchanged)
+import http from "grapheme/http"
+import core from "grapheme/core"
+```
+
+What already works without new grammar:
+
+- Named imports, aliases, namespace imports, `@/` project imports, diamond linking, cycle detection.
+
+What does **not** work today and would need a **resolver / driver** change, which is still a Donato decision:
+
+- Locating first-party library files from an installed CLI, Wasm playground, or native bootstrap, rather than from the user’s directory.
+- Named imports from a non-file `grapheme/...` specifier (currently an error).
+- Implicit prelude (no such feature exists).
+
+Capability imports (`import http from "grapheme/http"`) stay as they are. A Grapheme stdlib must not steal the `grapheme/` prefix without an explicit decision, because that prefix currently means **host module id**.
+
+Native C99/LLVM and Wasm playgrounds need the same resolved source set the Rust compiler sees. That is a **driver** responsibility: load library modules, pass them into `CheckModules` / link, and keep capability imports as capability imports.
+
+## 7. Availability Across Current Execution Paths
+
+Constraint: **do not drop any path.**
+
+| Path | How a `.gr` library is available | Host capabilities |
+| --- | --- | --- |
+| Rust SDK / CLI interpreter | Compile library modules with the user program (same linker as `compiler/*.gr` today). Pure functions become MIR / statement bodies. | Unchanged `grapheme-stdlib` + runtime dispatch + `PolicyGuard`. |
+| `grapheme-wasm` / browser | Bundle library sources into the Wasm compiler’s virtual filesystem (`MemoryModuleResolver` already exists for in-memory `.gr` files). | Wasm-safe crate ops stay; host-only ops still fail closed. |
+| Stage B AOT | Library functions are ordinary MIR in the container. Pure Grapheme needs no new host import. | Host-only ops still `call.capability`. Wasm-safe Rust transforms can remain until Grapheme versions are gated. |
+| Stage A / Wasix | Same MIR artifact as today. | Unchanged. |
+| C99 native | Driver loads library `.gr` files into `CompileModulesToC` alongside user sources; link `runtime/grapheme_rt.c`. | C runtime has no HTTP/SQL. Effectful programs either stay on the interpreter path or gain an explicit native capability ABI later — **out of scope**; do not pretend C99 currently runs `http.get`. |
+| LLVM native | Same as C99 with `CompileModulesToLlvm` + `runtime/grapheme_llvm_rt.c`. | Same honesty: native LLVM today is a language+runtime path, not a full capability host. |
+
+Implications:
+
+1. **Pure library code is the portable subset.** It is the only stdlib that can run on C99, LLVM, Stage B, and the browser without new host ABIs.
+2. **Interpreter and CLI keep the full Rust capability set.** A Grapheme wrapper, if added, still calls those ops.
+3. **Native emit of multi-file programs** must learn to load imports (user files and, if accepted, stdlib files). Today LLVM CLI compile is single-source. That gap exists even without a stdlib; the library makes it unavoidable.
+4. **Do not require C99/LLVM to grow `http`/`sql` in order to ship a Grapheme stdlib.** Those remain interpreter/host paths.
+
+## 8. Versioning and Bootstrap
+
+### 8.1 Bootstrap inputs today
+
+Byte-for-byte fixed points (RFC-0013 / RFC-0015 / RFC-0016 / RFC-0017):
+
+- **C99:** `compiler/{span,token,lexer,ast,parser,types,check,ownership,mir,codegen}.gr` + `runtime/grapheme_rt.h` + `runtime/grapheme_rt.c` → `stage1.c == stage2.c == stage3.c`.
+- **LLVM:** `compiler/{span,…,mir,llvm}.gr` + `runtime/grapheme_llvm_rt.c` → `stage1.ll == stage2.ll == stage3.ll`.
+- `compiler/lint.gr` is gated separately; it is not in the 10-module LLVM bootstrap list.
+
+The self-hosted compiler does not read files. Tests and the CLI supply source strings. Stage 0 is the Rust compiler + SDK evaluator compiling those same `.gr` files.
+
+### 8.2 Rules if a stdlib is added
+
+1. **Do not add `stdlib/*.gr` to the bootstrap closure until Donato decides the compiler may import it.** User programs can use the library while `compiler/*.gr` stays built-in-only. That keeps the current fixed point intact.
+2. If the compiler later imports the library, **every imported stdlib file becomes a bootstrap input**. Stage 0, Stage 1, and Stage 2 must compile the same bytes. Native drivers must load those files without consulting a user project tree.
+3. **C runtime files stay bootstrap inputs.** A Grapheme stdlib does not replace `grapheme_rt.c` or `grapheme_llvm_rt.c`. Allocator, ARC, and panic stay in C unless a separate RFC changes that.
+4. Changing a stdlib file that the compiler imports is a **bootstrap-affecting change**, same class as editing `compiler/parser.gr`. Changing a stdlib file the compiler does not import is not.
+5. The Rust crate version (`0.15.0` train today) and the Grapheme library version need a documented relationship. Options are open: lockstep with the CLI, independent semver, or “stdlib ships with the compiler and has no separate version in v1”.
+6. Installed CLIs must ship library sources (or embed them) the same way they already need `compiler/llvm.gr` for `--emit=llvm`. A library that only exists in a git checkout is not available on the release path.
+
+### 8.3 Compatibility
+
+- Existing `import core from "grapheme/core"` programs keep working.
+- Existing language methods keep working.
+- A Grapheme `Split` does not silently replace `core.split` unless a later compatibility RFC says so.
+- Artifact format stays `grapheme.mir.v1`. Linking library modules is a compile-time concern; the runtime still executes MIR.
+
+## 9. Staged Plan
+
+Docs and decisions first. No compiler change in this RFC.
+
+| Stage | Deliverable | Bootstrap impact | Paths |
+| --- | --- | --- | --- |
+| **0 — Decisions** | Donato answers §10. This RFC updated or accepted. | None | All unchanged |
+| **1 — Empty tree + load path** | `stdlib/` (or chosen dir) with a README and one trivial pure module; resolver/driver design notes; still no requirement that `compiler/*.gr` import it | None if compiler does not import | Rust compile of a user file that imports the module; document Wasm/native driver gaps |
+| **2 — Pure core library** | Strings + lists + maps written in Grapheme; tests; `compiler/*.gr` still built-in-only | None | Interpreter +, once drivers load multi-file sources, C99/LLVM |
+| **3 — Differential pure ports** | Optional Grapheme `json` / `url` / `encode` hex+base64 vs Rust crate | None unless compiler imports them | Interpreter + Wasm-safe paths |
+| **4 — Typed host wrappers** | Optional `.gr` facades over `http` / `io` / `sql` that still emit capability calls | None | Interpreter / CLI / host Wasm imports; native remains capability-limited |
+| **5 — Compiler dogfood (optional)** | `compiler/*.gr` imports selected stdlib modules | **Yes** — expand bootstrap file lists and fixed-point tests | Native bootstrap |
+| **6 — Larger transforms** | CSV / YAML / HTML / regex in Grapheme, if still wanted | Only if imported by the compiler | Wasm-safe paths |
+
+Each implementation stage is a separate change after this RFC. Stages 2+ need the multi-file native driver work called out in §7.
+
+## 10. Open Questions for Donato
+
+Syntax and product choices. Nothing below is decided by this RFC.
+
+### Q1. Library location
+
+- **A.** `stdlib/` at repo root (recommended starting point).
+- **B.** `std/` or `lib/`.
+- **C.** Another layout Donato prefers.
+
+### Q2. Import specifier (existing grammar only)
+
+How should a user name a first-party library module?
+
+- **A.** File-like path with a reserved prefix, e.g. a toolchain root distinct from `@/` (needs resolver rules; `@/` is the **user** project today).
+- **B.** Specifier ending in `.gr` under `grapheme/…` (today this is treated as a relative file import — would need `is_file_import_path` / resolver changes, still not new grammar).
+- **C.** Capability-style `import strings from "grapheme/strings"` with the compiler linking `.gr` behind that id (collides with today’s host-module meaning of `grapheme/`).
+- **D.** Relative imports only in v1 (`./` / `@/` after the user copies or the project vendors the library).
+- **E.** Another spelling Donato wants.
+
+### Q3. Named imports from library modules
+
+Named imports already work for `.gr` files. Should the first-party library use **only** existing named/namespace file imports, or also allow named imports from a non-file `grapheme/…` specifier (currently rejected)?
+
+### Q4. Prelude
+
+- **A.** No prelude; every library use is an explicit `import` (matches `compiler/*.gr` and fail-closed style).
+- **B.** A small implicit prelude of names (would be new language behavior).
+- **C.** Prelude only for the interpreter workflow surface, not for statement-body programs.
+
+### Q5. Export control
+
+Today every top-level definition in a file module is importable.
+
+- **A.** Keep that rule for the stdlib.
+- **B.** Add an export marker later (new syntax — not proposed as decided).
+
+### Q6. Dual surface with `grapheme/core`
+
+- **A.** Keep `core.split` forever as the pipeline op; Grapheme `Split` is a separate typed API.
+- **B.** Eventually implement `core.split` by calling the Grapheme library on the interpreter (behavior must stay compatible).
+- **C.** Deprecate selected `core.*` pure ops after the Grapheme library exists.
+
+### Q7. May `compiler/*.gr` import the stdlib?
+
+- **A.** Not until a dedicated bootstrap stage (recommended).
+- **B.** Yes, as soon as the library exists (expands the fixed-point closure immediately).
+
+### Q8. Versioning
+
+- **A.** Library version equals the Grapheme CLI / language train.
+- **B.** Independent semver for `stdlib/`.
+- **C.** No separate version in v1; sources ship with the compiler.
+
+### Q9. Native capability story
+
+C99 and LLVM do not currently dispatch `http` / `sql` / `io`.
+
+- **A.** Grapheme stdlib v1 is **pure only** on native; effectful programs stay on the Rust runtime paths.
+- **B.** A later native capability ABI is in scope for the stdlib project.
+- **C.** Native emit is out of scope for stdlib until the separate runtime-hosting RFC lands.
+
+### Q10. First modules
+
+Which pure modules are in the first implementation slice?
+
+- **A.** Strings + lists only.
+- **B.** Strings + lists + maps + option helpers.
+- **C.** Include `json.parse` / `stringify` in the first slice.
+- **D.** A different cut Donato names.
+
+### Q11. Unicode
+
+- **A.** v1 string case/trim is ASCII-only, documented as such.
+- **B.** v1 requires Unicode case mapping (much larger; likely stays host or a later phase).
+
+### Q12. Relationship to RFC-0005 Wasm profiles
+
+- **A.** Grapheme ports of `csv` / `yaml` / `html` may eventually replace the Wasm-safe Rust transforms.
+- **B.** Rust transforms remain the Wasm implementation; Grapheme versions are optional extras.
+- **C.** Decide per module after differential tests.
+
+## 11. Acceptance Criteria for This RFC
+
+1. The RFC lives at `docs/internal/rfc/rfc-0019-grapheme-stdlib-v1.md` and follows existing RFC numbering.
+2. It inventories current built-ins, `grapheme-stdlib`, runtime host modules, and capability modules.
+3. It separates Grapheme-writable library code from host capabilities.
+4. It proposes a repo location and import approach **without locking syntax**.
+5. It covers Rust runtime/SDK, C99, LLVM, Wasm, and AOT without dropping a path.
+6. It records bootstrap constraints for `compiler/*.gr` and the C runtimes.
+7. It lists open decisions for Donato.
+8. This change is documentation only.
+
+## 12. Decision
+
+Pending Donato’s answers to §10. Until then: keep `grapheme-stdlib` and all current execution paths; do not add a `.gr` library to the bootstrap closure; do not add syntax.
