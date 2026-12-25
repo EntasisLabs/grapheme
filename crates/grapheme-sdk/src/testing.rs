@@ -18,8 +18,8 @@ use grapheme_compiler::hir::{HirExecutable, HirExecutableKind};
 use grapheme_compiler::{CompilationArtifact, VerificationReport, verify_program};
 use grapheme_runtime::{
     CapabilityCall, CapabilityHost, CowList, CowRecord, CowString, CowValue, DataSession,
-    HostCallError, MemoryDataStore, MockRule, MockingCapabilityHost, PolicyGuard, RecordedCall,
-    RuntimeEngine, SizedIntKind, StoreSession, record_drop, record_move,
+    HostCallError, MemoryDataStore, MockRule, MockingCapabilityHost, ModuleRegistry, PolicyGuard,
+    RecordedCall, RuntimeEngine, SizedIntKind, StoreSession, record_drop, record_move,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
@@ -967,8 +967,13 @@ impl TestCtx<'_> {
         }
 
         let mut base_host = self.make_base_host();
+        let mut policy_host = PolicyCapabilityHost {
+            inner: base_host.as_mut(),
+            guard: self.engine.runtime_options.policy_guard.clone(),
+            registry: self.engine.runtime_options.module_registry.clone(),
+        };
         let mut mock_host = MockingCapabilityHost::new(
-            base_host.as_mut(),
+            &mut policy_host,
             self.mock_rules.clone(),
             Arc::clone(&self.recorded_calls),
         );
@@ -2036,6 +2041,39 @@ fn eval_stmt_block(
         }
     }
     StmtFlow::Next
+}
+
+/// Enforce [`PolicyGuard`] on statement-body capability calls so typed
+/// `std::http` / `std::io` / `std::sql` wrappers cannot bypass host policy.
+struct PolicyCapabilityHost<'a> {
+    inner: &'a mut dyn CapabilityHost,
+    guard: PolicyGuard,
+    registry: ModuleRegistry,
+}
+
+impl CapabilityHost for PolicyCapabilityHost<'_> {
+    fn call(&mut self, call: &CapabilityCall) -> Result<JsonValue, HostCallError> {
+        if let Some(resolved) =
+            self.registry
+                .resolve_call(call.module.as_deref(), &call.op, &call.capability)
+            && let Err(err) = self.guard.check(&resolved, &call.args)
+        {
+            return Err(HostCallError::Fatal(err.to_string()));
+        }
+        self.inner.call(call)
+    }
+
+    fn enter_call(&mut self, name: &str, kind: &grapheme_artifact::MirFunctionKind) {
+        self.inner.enter_call(name, kind);
+    }
+
+    fn leave_call(&mut self, name: &str, failed: bool) -> Result<(), HostCallError> {
+        self.inner.leave_call(name, failed)
+    }
+
+    fn refuse_call(&mut self, module: Option<&str>, op: &str, args: &JsonValue, message: &str) {
+        self.inner.refuse_call(module, op, args, message);
+    }
 }
 
 fn eval_sexpr(
