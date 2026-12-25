@@ -1,4 +1,4 @@
-use grapheme_wasm::{ExecuteRequest, execute, parse_stdin_request};
+use grapheme_wasm::{execute, parse_stdin_request, ExecuteRequest};
 use serde_json::json;
 
 fn hello_world_source() -> String {
@@ -139,6 +139,63 @@ query Main() -> Bool {
     assert!(
         response.ok,
         "wasm execute of std::strings import failed: {:?}",
+        response.error
+    );
+}
+
+#[test]
+fn compiles_and_runs_std_lists_and_maps_imports() {
+    let source = r#"
+import { Split, Trim, Lines, Lower } from "std::strings"
+import { First, Unique, Slice } from "std::lists"
+import { GetOr, Merge } from "std::maps"
+
+query Main() -> Bool {
+    let parts = Split(s: "a::b", sep: "::")
+    let trimmed = Trim(s: "  hi  ")
+    let lines = Lines(s: "a\r\nb\n")
+    let lowered = Lower(s: "AbΩ")
+    let first = First(items: [4, 5]) ?? 0
+    let uniq = Unique(items: [1, 1, 2])
+    let sliced = Slice(items: [9, 8, 7], start: 1, end: 99)
+    let base: Map<String, Int> = Map { "a": 1 }
+    let overlay: Map<String, Int> = Map { "a": 2, "b": 3 }
+    let merged = Merge(base: base, overlay: overlay)
+    let got = GetOr(m: merged, key: "a", fallback: 0)
+    return parts == ["a", "b"]
+        && trimmed == "hi"
+        && lines == ["a", "b"]
+        && lowered == "abΩ"
+        && first == 4
+        && uniq == [1, 2]
+        && sliced == [8, 7]
+        && got == 2
+        && (merged.get("b") ?? 0) == 3
+}
+"#;
+    let compiled = grapheme_compiler::Compiler::compile_source(
+        source,
+        grapheme_compiler::CompilerOptions {
+            compile_options: grapheme_compiler::CompileOptions {
+                module_resolver: Some(std::sync::Arc::new(grapheme_wasm::wasm_module_resolver())),
+                ..grapheme_compiler::CompileOptions::default()
+            },
+            entrypoint: Some("Main".to_string()),
+        },
+    )
+    .expect("grapheme-wasm resolver should compile std::lists and std::maps");
+    assert!(!compiled.artifact.artifact_id.is_empty());
+
+    let response = execute(&ExecuteRequest {
+        source: Some(source.to_string()),
+        artifact: None,
+        initial_current: Some(json!({})),
+        args: None,
+        entrypoint: Some("Main".to_string()),
+    });
+    assert!(
+        response.ok,
+        "wasm execute of std::lists/maps import failed: {:?}",
         response.error
     );
 }

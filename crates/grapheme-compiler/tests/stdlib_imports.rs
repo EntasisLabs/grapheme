@@ -1,11 +1,11 @@
-//! RFC-0019 Stage 1: reserved `std::` imports, non-shadowing, and cross-file generics.
+//! RFC-0019 Stage 2: reserved `std::` imports, non-shadowing, and cross-file generics.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use grapheme_compiler::{
-    CompileOptions, Compiler, CompilerOptions, MemoryModuleResolver, compile, parser,
-    pipeline::compile_program,
+    compile, parser, pipeline::compile_program, CompileOptions, Compiler, CompilerOptions,
+    MemoryModuleResolver,
 };
 
 fn compile_with_resolver(
@@ -99,15 +99,106 @@ query Main() -> Bool {
 fn unknown_std_module_is_rejected() {
     let err = compile_err(
         r#"
-import { Map } from "std::lists"
+import { Parse } from "std::json"
 
 query Main() -> Int { return 1 }
 "#,
     );
     assert!(
-        err.contains("unknown stdlib module 'std::lists'"),
+        err.contains("unknown stdlib module 'std::json'"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn named_import_from_std_lists_and_maps_compiles() {
+    let source = r#"
+import { First, Unique } from "std::lists"
+import { GetOr, Merge, Entry, Entries } from "std::maps"
+
+query Main() -> Int {
+    let first = First(items: [10, 20]) ?? 0
+    let uniq = Unique(items: [1, 1, 2])
+    let base: Map<String, Int> = Map { "a": 1 }
+    let overlay: Map<String, Int> = Map { "a": 2, "b": 3 }
+    let merged = Merge(base: base, overlay: overlay)
+    let entries = Entries(m: merged)
+    let got = GetOr(m: merged, key: "b", fallback: 0)
+    return first + uniq.len() + got + entries.len()
+}
+"#;
+    compile(source).expect("named std::lists and std::maps imports should compile");
+}
+
+#[test]
+fn namespace_import_from_std_lists_and_maps_compiles() {
+    let source = r#"
+import lists from "std::lists"
+import maps from "std::maps"
+import strings from "std::strings"
+
+query Main() -> Int {
+    let first = lists.First(items: [4, 5]) ?? 0
+    let last = lists::Last(items: [4, 5]) ?? 0
+    let m: Map<String, Int> = Map { "n": 7 }
+    let got = maps.GetOr(m: m, key: "n", fallback: 0)
+    let trimmed = strings.Trim(s: "  hi  ")
+    return first + last + got + trimmed.len()
+}
+"#;
+    compile(source).expect("namespace std::lists/maps/strings imports should compile");
+}
+
+#[test]
+fn std_lists_and_maps_are_not_shadowed_by_user_files() {
+    let mut resolver = MemoryModuleResolver::new().with_project_root("/proj");
+    resolver.insert(
+        "/proj/lists.gr",
+        "query First<T>(items: [T]) -> T? { return None }\n",
+    );
+    resolver.insert(
+        "/proj/maps.gr",
+        "query Len<K: Key, V>(m: Map<K, V>) -> Int { return 99 }\n",
+    );
+    compile_with_resolver(
+        r#"
+import { First } from "std::lists"
+import { Len } from "std::maps"
+
+query Main() -> Int {
+    let m: Map<String, Int> = Map { "a": 1 }
+    return (First(items: [8, 9]) ?? 0) + Len(m: m)
+}
+"#,
+        resolver,
+        Some("/proj/main.gr"),
+    )
+    .expect("std::lists and std::maps must resolve to the embedded library");
+}
+
+#[test]
+fn imported_std_lists_generics_work_across_files() {
+    let named = r#"
+import { First, Take } from "std::lists"
+
+query Main() -> Int {
+    let a = First<Int>(items: [7, 8]) ?? 0
+    let b = Take(items: [1, 2, 3], n: 2)
+    return a + b.len()
+}
+"#;
+    compile(named).expect("named import of std::lists generics should compile");
+
+    let namespaced = r#"
+import lists from "std::lists"
+
+query Main() -> Int {
+    let a = lists.First(items: [7, 8]) ?? 0
+    let b = lists::Take(items: [1, 2, 3], n: 2)
+    return a + b.len()
+}
+"#;
+    compile(namespaced).expect("namespace import of std::lists generics should compile");
 }
 
 #[test]
@@ -202,7 +293,11 @@ query Main() -> Int {
 #[test]
 fn is_file_import_path_recognizes_std_prefix() {
     assert!(grapheme_compiler::is_file_import_path("std::strings"));
+    assert!(grapheme_compiler::is_file_import_path("std::lists"));
+    assert!(grapheme_compiler::is_file_import_path("std::maps"));
     assert!(grapheme_compiler::is_stdlib_import_path("std::strings"));
+    assert!(grapheme_compiler::is_stdlib_import_path("std::lists"));
+    assert!(grapheme_compiler::is_stdlib_import_path("std::maps"));
     assert!(!grapheme_compiler::is_file_import_path("grapheme/core"));
 }
 

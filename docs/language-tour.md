@@ -14,7 +14,7 @@ Think in three layers:
 
 ## Building Blocks
 
-- Imports: declare module capabilities (`import core from "grapheme/core"`) or load Grapheme files, including the first-party library (`import { StartsWith } from "std::strings"`).
+- Imports: declare module capabilities (`import core from "grapheme/core"`) or load Grapheme files, including the first-party library (`import { StartsWith } from "std::strings"`, `import { First } from "std::lists"`, `import { Merge } from "std::maps"`). The v1 library is ASCII-only; see `stdlib/README.md`.
 - Executables: define named workflow entry points (`query`, `mutation`, `iterator`, …).
 - **Parameters (0.7.0):** named `$param` lists with defaults on pipeline ops; bind via `call` or CLI `--args-json`.
 - **Statement bodies:** `let`, `throws`, `fail`, `?`, `if value is Error(name)`, and `match` inside `query`, `mutation`, `task`, `iterator`, and `subscription`. Parameters in that body are bare names. `$name` is a tag binding. Pipeline ops still use `$param`.

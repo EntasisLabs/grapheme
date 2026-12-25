@@ -1,13 +1,15 @@
 // RFC-0019 v1 strings helpers.
 //
 // ASCII-only. These queries operate on Grapheme String values with the
-// language's character-indexed methods (`len`, `slice_chars`). They do not
-// case-fold Unicode and they do not trim whitespace.
+// language's character-indexed methods (`len`, `char_at`, `slice_chars`).
+// They do not case-fold Unicode. `Trim` / `TrimStart` / `TrimEnd` strip only
+// ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
 // `Char.is_whitespace` is intentionally unused: v1 stays ASCII-only until that
 // built-in matches on the Rust runtime and the C99/LLVM runtimes.
 //
 // `starts_with_at` is a Rust-compiler built-in that the self-hosted LLVM
-// backend does not emit, so these helpers stay on `len` / `slice_chars`.
+// backend does not emit, so these helpers stay on `len` / `char_at` /
+// `slice_chars`.
 
 query IsEmpty(s: String) -> Bool {
     return s.len() == 0
@@ -55,4 +57,219 @@ query Contains(s: String, needle: String) -> Bool {
 
 query Slice(s: String, start: Int, end: Int) -> String {
     return s.slice_chars(start, end)
+}
+
+query IsAsciiWhitespace(ch: Char) -> Bool {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+query TrimStart(s: String) -> String {
+    let n = s.len()
+    let mut i = 0
+    while i < n {
+        let ch = s.char_at(i)
+        if ch is None {
+            break
+        }
+        if !IsAsciiWhitespace(ch: ch) {
+            break
+        }
+        i = i + 1
+    }
+    return s.slice_chars(i, n)
+}
+
+query TrimEnd(s: String) -> String {
+    let n = s.len()
+    let mut i = n
+    while i > 0 {
+        let ch = s.char_at(i - 1)
+        if ch is None {
+            break
+        }
+        if !IsAsciiWhitespace(ch: ch) {
+            break
+        }
+        i = i - 1
+    }
+    return s.slice_chars(0, i)
+}
+
+query Trim(s: String) -> String {
+    return TrimEnd(s: TrimStart(s: s))
+}
+
+query AsciiLowerChar(ch: Char) -> String {
+    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let lower = "abcdefghijklmnopqrstuvwxyz"
+    let needle = ch.to_string()
+    let mut i = 0
+    while i < 26 {
+        if upper.slice_chars(i, i + 1) == needle {
+            return lower.slice_chars(i, i + 1)
+        }
+        i = i + 1
+    }
+    return needle
+}
+
+query AsciiUpperChar(ch: Char) -> String {
+    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let lower = "abcdefghijklmnopqrstuvwxyz"
+    let needle = ch.to_string()
+    let mut i = 0
+    while i < 26 {
+        if lower.slice_chars(i, i + 1) == needle {
+            return upper.slice_chars(i, i + 1)
+        }
+        i = i + 1
+    }
+    return needle
+}
+
+query Lower(s: String) -> String {
+    let mut out = ""
+    for ch in s {
+        out = out + AsciiLowerChar(ch: ch)
+    }
+    return out
+}
+
+query Upper(s: String) -> String {
+    let mut out = ""
+    for ch in s {
+        out = out + AsciiUpperChar(ch: ch)
+    }
+    return out
+}
+
+query Split(s: String, sep: String) -> [String] {
+    let mut out: [String] = []
+    if sep.len() == 0 {
+        let n = s.len()
+        let mut i = 0
+        while i < n {
+            out = out.push(s.slice_chars(i, i + 1))
+            i = i + 1
+        }
+        return out
+    }
+    let n = s.len()
+    let m = sep.len()
+    let mut start = 0
+    let mut i = 0
+    while i + m <= n {
+        if s.slice_chars(i, i + m) == sep {
+            out = out.push(s.slice_chars(start, i))
+            i = i + m
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    out = out.push(s.slice_chars(start, n))
+    return out
+}
+
+query Join(items: [String], sep: String) -> String {
+    let mut out = ""
+    for item, i in items {
+        if i > 0 {
+            out = out + sep
+        }
+        out = out + item
+    }
+    return out
+}
+
+query Lines(s: String) -> [String] {
+    let mut out: [String] = []
+    let n = s.len()
+    if n == 0 {
+        return out
+    }
+    let mut start = 0
+    let mut i = 0
+    while i < n {
+        let ch = s.char_at(i)
+        if ch is None {
+            break
+        }
+        if ch == '\n' {
+            let mut end = i
+            if end > start {
+                let prev = s.char_at(end - 1) ?? ' '
+                if prev == '\r' {
+                    end = end - 1
+                }
+            }
+            out = out.push(s.slice_chars(start, end))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < n {
+        out = out.push(s.slice_chars(start, n))
+    }
+    return out
+}
+
+query Replace(s: String, from: String, to: String) -> String {
+    if from.len() == 0 {
+        return s
+    }
+    let n = s.len()
+    let m = from.len()
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        if i + m <= n && s.slice_chars(i, i + m) == from {
+            out = out + to
+            i = i + m
+        } else {
+            out = out + s.slice_chars(i, i + 1)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+query PadStart(s: String, width: Int, fill: String) -> String {
+    if width <= s.len() {
+        return s
+    }
+    let mut pad_src = fill
+    if pad_src.len() == 0 {
+        pad_src = " "
+    }
+    let needed = width - s.len()
+    let plen = pad_src.len()
+    let mut pad = ""
+    let mut i = 0
+    while i < needed {
+        let idx = i % plen
+        pad = pad + pad_src.slice_chars(idx, idx + 1)
+        i = i + 1
+    }
+    return pad + s
+}
+
+query PadEnd(s: String, width: Int, fill: String) -> String {
+    if width <= s.len() {
+        return s
+    }
+    let mut pad_src = fill
+    if pad_src.len() == 0 {
+        pad_src = " "
+    }
+    let needed = width - s.len()
+    let plen = pad_src.len()
+    let mut pad = ""
+    let mut i = 0
+    while i < needed {
+        let idx = i % plen
+        pad = pad + pad_src.slice_chars(idx, idx + 1)
+        i = i + 1
+    }
+    return s + pad
 }
