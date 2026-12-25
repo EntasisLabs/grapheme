@@ -1267,6 +1267,45 @@ bool gr_is_variant(GrVal v, const char *tag) {
     return strcmp(v.as.obj->variant_tag, tag) == 0;
 }
 
+static const char *gr_error_tag(const char *name) {
+    /* Tags are interned as static strings from codegen (`error:Name`). */
+    return name;
+}
+
+GrVal gr_error_new(const char *name, size_t count, const char **names, const GrVal *vals) {
+    return gr_obj_make(gr_error_tag(name), count, names, vals);
+}
+
+bool gr_is_error(GrVal v) {
+    if (v.tag != GR_OBJ || !v.as.obj->variant_tag) return false;
+    return strncmp(v.as.obj->variant_tag, "error:", 6) == 0;
+}
+
+bool gr_is_error_named(GrVal v, const char *name) {
+    if (!gr_is_error(v) || !name) return false;
+    return strcmp(v.as.obj->variant_tag, name) == 0;
+}
+
+void gr_panic_error(GrVal err) {
+    if (gr_is_error(err)) {
+        const char *text = "";
+        GrVal msg = gr_none();
+        if (err.as.obj->field_names) {
+            msg = gr_field_get(err, "message");
+            if (msg.tag == GR_STR && msg.as.str && msg.as.str->data) {
+                text = msg.as.str->data;
+            }
+        }
+        fprintf(stderr, "grapheme unhandled error %s: %s\n", err.as.obj->variant_tag, text);
+        gr_dec_rc(msg);
+        gr_dec_rc(err);
+    } else {
+        fprintf(stderr, "grapheme unhandled error\n");
+        gr_dec_rc(err);
+    }
+    exit(1);
+}
+
 GrVal gr_field_get(GrVal obj, const char *name) {
     if (obj.tag != GR_OBJ || !obj.as.obj->field_names) {
         gr_panic("gr_field_get on non-record value");
