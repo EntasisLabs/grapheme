@@ -16,14 +16,14 @@ plus differential ports of hex/Base64, URL, and JSON.
 2. **`std::` import prefix.** Programs name library modules with the reserved
    specifier `std::`, for example `"std::strings"`. The prefix is distinct from
    `@/` and cannot be shadowed by a user directory or file.
-3. **ASCII-only v1.** Helpers in this tree are documented as ASCII-only.
-   Unicode case-folding and Unicode whitespace wait for a later decision.
-   `Trim` / `TrimStart` / `TrimEnd` strip only `' '`, `'\t'`, `'\n'`, and
-   `'\r'`. They are not built on `Char.is_whitespace`, because that built-in
-   does not yet match across the Rust runtime and the C99/LLVM runtimes.
-   `Lower` / `Upper` convert ASCII letters and leave every other character
-   unchanged. JSON and encode scanners skip the same four ASCII whitespace
-   bytes.
+3. **ASCII whitespace and case.** Unicode case-folding and Unicode
+   whitespace wait for a later decision. `Trim` / `TrimStart` / `TrimEnd`
+   strip only `' '`, `'\t'`, `'\n'`, and `'\r'`. They are not built on
+   `Char.is_whitespace`, because that built-in does not yet match across the
+   Rust runtime and the C99/LLVM runtimes. `Lower` / `Upper` convert ASCII
+   letters and leave every other character unchanged. JSON and encode
+   scanners skip the same four ASCII whitespace bytes. Stage 3 decode
+   helpers validate and rebuild full UTF-8.
 4. **No prelude.** Every library use is an explicit `import`. Nothing is
    injected into a program automatically.
 5. **Every top-level definition is importable.** There is no `export` keyword
@@ -86,17 +86,15 @@ several modules export overlapping helper names.
 Generic helpers monomorphize on the interpreter, Wasm, and native LLVM paths.
 Native LLVM does not yet compare lists with `==`; compare length and elements
 when a native binary needs to inspect a returned list.
-Native LLVM also does not yet emit `Char.to_int` or `Char.from_int`, and it
+Native LLVM emits `Char.from_int` / `char.from_int` and `Char.to_int`. It
 does not yet lower `throws` / `?`. Stage 3 helpers therefore scan with
 `len_bytes` / `byte_at` / `slice_bytes` / `next_char_offset` and report
-errors through result structs. ASCII decode rebuilds text from an explicit
-ASCII table. JSON `Parse` copies unescaped UTF-8 from the source string.
-`HexDecode`, `Base64Decode`, percent-decoded non-ASCII, and JSON `\uXXXX`
-above U+007F fail closed until native LLVM emits `Char.from_int`. Use
-`HexDecodeBytes` / `Base64DecodeBytes` when a native binary needs the raw
-payload. Native LLVM can run `HexEncode`, `Base64Encode`, `HexDecodeBytes`,
-`Base64DecodeBytes`, `Encode`, `QueryParse` of ASCII queries, `Parse` of
-JSON whose strings are raw UTF-8 or ASCII escapes, and `Stringify`.
+errors through result structs. Decoded payloads are validated as UTF-8 and
+rebuilt with `char.from_int` on the interpreter, Wasm, and native LLVM
+paths. JSON `Parse` copies unescaped UTF-8 from the source string and
+decodes `\uXXXX` escapes, including surrogate pairs. `HexDecode`,
+`Base64Decode`, `Decode`, `DecodePlus`, `Parse`, and `Stringify` all run on
+native LLVM.
 
 ## What stays in `crates/grapheme-stdlib`
 
@@ -182,12 +180,12 @@ alphabets, optional padding, and the four ASCII whitespace bytes.
 | --- | --- | --- |
 | `HexEncode` | `(s: String) -> String` | Hex-encode the UTF-8 bytes of `s`. |
 | `HexEncodeBytes` | `(bs: [Int]) -> String` | Hex-encode a byte list. |
-| `HexDecodeBytes` | `(s: String) -> EncodeBytesResult` | Decode hex, allowing a leading `0x` after ASCII trim. |
-| `HexDecode` | `(s: String) -> EncodeTextResult` | Decode hex to ASCII text. Non-ASCII payloads fail closed; use `HexDecodeBytes`. |
+| `HexDecodeBytes` | `(s: String) -> EncodeBytesResult` | Decode hex, allowing a leading `0x` or `0X` after ASCII trim. |
+| `HexDecode` | `(s: String) -> EncodeTextResult` | Decode hex to UTF-8 text. Invalid UTF-8 fails closed; use `HexDecodeBytes` for the raw payload. |
 | `Base64Encode` | `(s: String) -> String` | Standard alphabet with padding. |
 | `Base64EncodeUrl` | `(s: String, pad: Bool) -> String` | URL-safe alphabet. |
-| `Base64DecodeBytes` | `(s: String) -> EncodeBytesResult` | Decode Base64 to bytes. |
-| `Base64Decode` | `(s: String) -> EncodeTextResult` | Decode Base64 to ASCII text. Non-ASCII payloads fail closed; use `Base64DecodeBytes`. |
+| `Base64DecodeBytes` | `(s: String) -> EncodeBytesResult` | Decode Base64 to bytes. Padding is stripped the same way as `crates/grapheme-stdlib`. |
+| `Base64Decode` | `(s: String) -> EncodeTextResult` | Decode Base64 to UTF-8 text. Invalid UTF-8 fails closed; use `Base64DecodeBytes` for the raw payload. |
 
 `sha256` and `hmac_sha256` stay in `crates/grapheme-stdlib`.
 
@@ -201,10 +199,10 @@ alphabets, optional padding, and the four ASCII whitespace bytes.
 | --- | --- | --- |
 | `Encode` | `(s: String) -> String` | RFC 3986 component encoding. Unreserved bytes stay literal. |
 | `EncodeUri` | `(s: String) -> String` | Encode while preserving URI reserved bytes. |
-| `Decode` | `(s: String) -> UrlTextResult` | Percent-decode. Literal UTF-8 is copied from the input. Percent-encoded non-ASCII fails closed. `+` stays `+`. |
-| `DecodePlus` | `(s: String) -> UrlTextResult` | Percent-decode and treat `+` as space. |
+| `Decode` | `(s: String) -> UrlTextResult` | Percent-decode to UTF-8, including multi-byte percent sequences. Invalid UTF-8 fails closed. `+` stays `+`. |
+| `DecodePlus` | `(s: String) -> UrlTextResult` | Percent-decode to UTF-8 and treat `+` as space. |
 | `QueryParse` | `(query: String) -> QueryParseResult` | Parse a query string, with or without a leading `?`. Repeated keys keep every value. |
-| `QueryStringify` | `(params: [QueryParam]) -> String` | Deterministic query string with sorted keys. |
+| `QueryStringify` | `(params: [QueryParam]) -> String` | Deterministic query string with sorted keys. Duplicate keys merge every value. |
 | `QueryStringifyMap` | `(params: Map<String, String>) -> String` | Same, from a string map. |
 | `Parse` | `(url: String) -> UrlParseResult` | Split scheme, host, port, path, query, and fragment. |
 | `Build` | `(base: String, path: String, params: [QueryParam], fragment: String) -> UrlTextResult` | Join path, query, and fragment onto `base`. |
@@ -218,6 +216,6 @@ alphabets, optional padding, and the four ASCII whitespace bytes.
 
 | Query | Signature | Behavior |
 | --- | --- | --- |
-| `Parse` | `(text: String) -> JsonParseResult` | Parse one JSON value. ASCII whitespace is skipped. Strings accept `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, and ASCII `\uXXXX`. Unescaped UTF-8 is copied from the source. `\uXXXX` above U+007F fails closed. |
-| `Stringify` | `(value: JsonValue) -> String` | Compact JSON. Object keys follow deterministic map order. |
+| `Parse` | `(text: String) -> JsonParseResult` | Parse one JSON value. ASCII whitespace is skipped. Strings accept `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\uXXXX`, including surrogate pairs. Unescaped UTF-8 is copied from the source. Nesting deeper than 16 and non-finite numbers fail closed. |
+| `Stringify` | `(value: JsonValue) -> String` | Compact JSON. Object keys follow deterministic map order. Non-finite floats emit `null`. |
 | `StringifyPretty` | `(value: JsonValue) -> String` | Two-space indented JSON. |

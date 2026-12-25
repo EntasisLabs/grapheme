@@ -5,9 +5,8 @@
 // `len_bytes` / `byte_at` / `slice_bytes`. `Char.to_int` is unused.
 //
 // Unescaped UTF-8 in a JSON string is copied from the source with
-// `slice_bytes`. ASCII escapes rebuild text from an explicit ASCII table.
-// `\uXXXX` above U+007F fails closed because native LLVM does not emit
-// `Char.from_int`. Compact `Stringify` stays on string copies and ASCII
+// `slice_bytes`. `\uXXXX` escapes, including surrogate pairs, rebuild text
+// with `char.from_int`. Compact `Stringify` stays on string copies and ASCII
 // escapes.
 
 enum JsonValue {
@@ -99,59 +98,12 @@ query HexDigitLower(n: Int) -> String {
     return "0123456789abcdef".slice_bytes(i, i + 1) ?? "0"
 }
 
-query AsciiFromByte(b: Int) -> String {
-    if b == 0 { return "\u0000" }
-    if b == 1 { return "\u0001" }
-    if b == 2 { return "\u0002" }
-    if b == 3 { return "\u0003" }
-    if b == 4 { return "\u0004" }
-    if b == 5 { return "\u0005" }
-    if b == 6 { return "\u0006" }
-    if b == 7 { return "\u0007" }
-    if b == 8 { return "\u0008" }
-    if b == 9 { return "\t" }
-    if b == 10 { return "\n" }
-    if b == 11 { return "\u000b" }
-    if b == 12 { return "\u000c" }
-    if b == 13 { return "\r" }
-    if b == 14 { return "\u000e" }
-    if b == 15 { return "\u000f" }
-    if b == 16 { return "\u0010" }
-    if b == 17 { return "\u0011" }
-    if b == 18 { return "\u0012" }
-    if b == 19 { return "\u0013" }
-    if b == 20 { return "\u0014" }
-    if b == 21 { return "\u0015" }
-    if b == 22 { return "\u0016" }
-    if b == 23 { return "\u0017" }
-    if b == 24 { return "\u0018" }
-    if b == 25 { return "\u0019" }
-    if b == 26 { return "\u001a" }
-    if b == 27 { return "\u001b" }
-    if b == 28 { return "\u001c" }
-    if b == 29 { return "\u001d" }
-    if b == 30 { return "\u001e" }
-    if b == 31 { return "\u001f" }
-    if b == 127 { return "\u007f" }
-    if b >= 32 && b <= 126 {
-        let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
-        return table.slice_bytes(b - 32, b - 31) ?? ""
+query ByteToString(cp: Int) -> JsonTextResult {
+    let ch = char.from_int(n: cp)
+    if ch is None {
+        return JsonTextErr(error: "code point is not a Unicode scalar")
     }
-    return ""
-}
-
-query ByteToString(b: Int) -> JsonTextResult {
-    if b >= 0 && b <= 127 {
-        if b == 0 {
-            return JsonTextOk(text: "\u0000")
-        }
-        let ascii = AsciiFromByte(b: b)
-        if ascii.len_bytes() > 0 {
-            return JsonTextOk(text: ascii)
-        }
-        return JsonTextErr(error: "unsupported ASCII control byte")
-    }
-    return JsonTextErr(error: "non-ASCII \\u escape needs Char.from_int, which native LLVM does not emit yet")
+    return JsonTextOk(text: ch.to_string())
 }
 
 query CopyChar(s: String, i: Int) -> String {
@@ -189,8 +141,8 @@ query ParseHex4(s: String, pos: Int) -> JsonIntResult {
     return JsonIntOk(value: value)
 }
 
-query AppendJsonByte(text: String, b: Int) -> JsonTextResult {
-    let piece = ByteToString(b: b)
+query AppendJsonByte(text: String, cp: Int) -> JsonTextResult {
+    let piece = ByteToString(cp: cp)
     if !piece.ok {
         return piece
     }
@@ -215,42 +167,42 @@ query ParseString(s: String, pos: Int) -> JsonStep {
             }
             let e = s.byte_at(i + 1) ?? -1
             if e == 34 || e == 92 || e == 47 {
-                let next = AppendJsonByte(text: text, b: e)
+                let next = AppendJsonByte(text: text, cp: e)
                 if !next.ok {
                     return JsonStepErr(error: next.error)
                 }
                 text = next.text
                 i = i + 2
             } else if e == 98 {
-                let next = AppendJsonByte(text: text, b: 8)
+                let next = AppendJsonByte(text: text, cp: 8)
                 if !next.ok {
                     return JsonStepErr(error: next.error)
                 }
                 text = next.text
                 i = i + 2
             } else if e == 102 {
-                let next = AppendJsonByte(text: text, b: 12)
+                let next = AppendJsonByte(text: text, cp: 12)
                 if !next.ok {
                     return JsonStepErr(error: next.error)
                 }
                 text = next.text
                 i = i + 2
             } else if e == 110 {
-                let next = AppendJsonByte(text: text, b: 10)
+                let next = AppendJsonByte(text: text, cp: 10)
                 if !next.ok {
                     return JsonStepErr(error: next.error)
                 }
                 text = next.text
                 i = i + 2
             } else if e == 114 {
-                let next = AppendJsonByte(text: text, b: 13)
+                let next = AppendJsonByte(text: text, cp: 13)
                 if !next.ok {
                     return JsonStepErr(error: next.error)
                 }
                 text = next.text
                 i = i + 2
             } else if e == 116 {
-                let next = AppendJsonByte(text: text, b: 9)
+                let next = AppendJsonByte(text: text, cp: 9)
                 if !next.ok {
                     return JsonStepErr(error: next.error)
                 }
@@ -279,7 +231,7 @@ query ParseString(s: String, pos: Int) -> JsonStep {
                 } else if unit.value >= 56320 && unit.value <= 57343 {
                     return JsonStepErr(error: "unpaired JSON surrogate")
                 }
-                let next = AppendJsonByte(text: text, b: cp)
+                let next = AppendJsonByte(text: text, cp: cp)
                 if !next.ok {
                     return JsonStepErr(error: next.error)
                 }
@@ -295,6 +247,35 @@ query ParseString(s: String, pos: Int) -> JsonStep {
         }
     }
     return JsonStepErr(error: "unterminated JSON string")
+}
+
+query IsFiniteFloat(n: Float) -> Bool {
+    if n != n {
+        return false
+    }
+    let delta = n - n
+    if delta != delta {
+        return false
+    }
+    return true
+}
+
+query ScalePow10(value: Float, exp: Int) -> Float {
+    let mut out = value
+    let mut e = 0
+    if exp >= 0 {
+        while e < exp {
+            out = out * 10.0
+            e = e + 1
+        }
+    } else {
+        let steps = 0 - exp
+        while e < steps {
+            out = out / 10.0
+            e = e + 1
+        }
+    }
+    return out
 }
 
 query ParseNumber(s: String, pos: Int) -> JsonStep {
@@ -313,6 +294,8 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
         return JsonStepErr(error: "invalid JSON number")
     }
     let mut int_part = 0
+    let mut mag: Float = 0.0
+    let mut overflowed = false
     let mut digits = 0
     if first == 48 {
         int_part = 0
@@ -330,7 +313,18 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
             if b < 48 || b > 57 {
                 break
             }
-            int_part = int_part * 10 + (b - 48)
+            let digit = b - 48
+            if !overflowed {
+                if int_part > 922337203685477580 || (int_part == 922337203685477580 && digit > 7) {
+                    overflowed = true
+                    mag = int_part as Float
+                } else {
+                    int_part = int_part * 10 + digit
+                }
+            }
+            if overflowed {
+                mag = mag * 10.0 + (digit as Float)
+            }
             digits = digits + 1
             i = i + 1
         }
@@ -339,23 +333,31 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
         return JsonStepErr(error: "invalid JSON number")
     }
     let mut is_float = false
-    let mut frac: Float = 0.0
-    let mut place: Float = 0.1
+    let mut frac_len = 0
     if i < n && (s.byte_at(i) ?? -1) == 46 {
         is_float = true
         i = i + 1
-        let mut frac_digits = 0
         while i < n {
             let b = s.byte_at(i) ?? -1
             if b < 48 || b > 57 {
                 break
             }
-            frac = frac + ((b - 48) as Float) * place
-            place = place * 0.1
-            frac_digits = frac_digits + 1
+            let digit = b - 48
+            if !overflowed {
+                if int_part > 922337203685477580 || (int_part == 922337203685477580 && digit > 7) {
+                    overflowed = true
+                    mag = int_part as Float
+                } else {
+                    int_part = int_part * 10 + digit
+                }
+            }
+            if overflowed {
+                mag = mag * 10.0 + (digit as Float)
+            }
+            frac_len = frac_len + 1
             i = i + 1
         }
-        if frac_digits == 0 {
+        if frac_len == 0 {
             return JsonStepErr(error: "JSON number has a trailing decimal point")
         }
     }
@@ -378,7 +380,9 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
                 if b < 48 || b > 57 {
                     break
                 }
-                exp = exp * 10 + (b - 48)
+                if exp < 1000000 {
+                    exp = exp * 10 + (b - 48)
+                }
                 exp_digits = exp_digits + 1
                 i = i + 1
             }
@@ -387,27 +391,56 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
             }
         }
     }
-    if is_float {
-        let mut value: Float = (int_part as Float) + frac
+    if !is_float && !overflowed {
         if sign < 0 {
-            value = 0.0 - value
+            return JsonStepOk(cursor: JsonCursor { value: JsonValue::Int(0 - int_part), pos: i })
         }
-        let mut e = 0
-        let steps = exp
-        if exp_sign > 0 {
-            while e < steps {
-                value = value * 10.0
-                e = e + 1
-            }
-        } else {
-            while e < steps {
-                value = value / 10.0
-                e = e + 1
-            }
-        }
-        return JsonStepOk(cursor: JsonCursor { value: JsonValue::Float(value), pos: i })
+        return JsonStepOk(cursor: JsonCursor { value: JsonValue::Int(int_part), pos: i })
     }
-    return JsonStepOk(cursor: JsonCursor { value: JsonValue::Int(sign * int_part), pos: i })
+    if overflowed {
+        mag = 0.0
+        let mut scan = pos
+        if (s.byte_at(scan) ?? -1) == 45 {
+            scan = scan + 1
+        }
+        while scan < i {
+            let b = s.byte_at(scan) ?? -1
+            if b >= 48 && b <= 57 {
+                mag = mag * 10.0 + ((b - 48) as Float)
+            }
+            scan = scan + 1
+        }
+    }
+    if !is_float && overflowed && sign < 0 {
+        let min_digits = s.slice_bytes(pos + 1, i) ?? ""
+        if min_digits == "9223372036854775808" {
+            return JsonStepOk(cursor: JsonCursor { value: JsonValue::Int(-9223372036854775807 - 1), pos: i })
+        }
+    }
+    let mut value: Float = mag
+    if !overflowed {
+        value = int_part as Float
+    }
+    if sign < 0 {
+        value = 0.0 - value
+    }
+    let mut scale = 0 - frac_len
+    if exp_sign > 0 {
+        scale = scale + exp
+    } else {
+        scale = scale - exp
+    }
+    if scale > 400 {
+        return JsonStepErr(error: "JSON number out of range")
+    }
+    if scale < -400 {
+        scale = -400
+    }
+    value = ScalePow10(value: value, exp: scale)
+    if !IsFiniteFloat(n: value) {
+        return JsonStepErr(error: "JSON number out of range")
+    }
+    return JsonStepOk(cursor: JsonCursor { value: JsonValue::Float(value), pos: i })
 }
 
 query StartsWithBytes(s: String, pos: Int, lit: String) -> Bool {
@@ -418,7 +451,7 @@ query StartsWithBytes(s: String, pos: Int, lit: String) -> Bool {
     return (s.slice_bytes(pos, pos + m) ?? "") == lit
 }
 
-query ParseArray(s: String, pos: Int) -> JsonStep {
+query ParseArray(s: String, pos: Int, depth: Int) -> JsonStep {
     let n = s.len_bytes()
     let mut i = SkipWs(s: s, pos: pos + 1)
     let mut items: [JsonValue] = []
@@ -427,7 +460,7 @@ query ParseArray(s: String, pos: Int) -> JsonStep {
     }
     let mut going = true
     while going {
-        let parsed = ParseValue(s: s, pos: i)
+        let parsed = ParseValue(s: s, pos: i, depth: depth + 1)
         if !parsed.ok {
             return parsed
         }
@@ -451,7 +484,7 @@ query ParseArray(s: String, pos: Int) -> JsonStep {
     return JsonStepErr(error: "unterminated JSON array")
 }
 
-query ParseObject(s: String, pos: Int) -> JsonStep {
+query ParseObject(s: String, pos: Int, depth: Int) -> JsonStep {
     let n = s.len_bytes()
     let mut i = SkipWs(s: s, pos: pos + 1)
     let mut obj: Map<String, JsonValue> = Map {}
@@ -476,7 +509,7 @@ query ParseObject(s: String, pos: Int) -> JsonStep {
             return JsonStepErr(error: "expected ':' after JSON object key")
         }
         i = SkipWs(s: s, pos: i + 1)
-        let parsed = ParseValue(s: s, pos: i)
+        let parsed = ParseValue(s: s, pos: i, depth: depth + 1)
         if !parsed.ok {
             return parsed
         }
@@ -500,7 +533,10 @@ query ParseObject(s: String, pos: Int) -> JsonStep {
     return JsonStepErr(error: "unterminated JSON object")
 }
 
-query ParseValue(s: String, pos: Int) -> JsonStep {
+query ParseValue(s: String, pos: Int, depth: Int) -> JsonStep {
+    if depth > 16 {
+        return JsonStepErr(error: "JSON nesting exceeds 16")
+    }
     let i = SkipWs(s: s, pos: pos)
     let n = s.len_bytes()
     if i >= n {
@@ -529,10 +565,10 @@ query ParseValue(s: String, pos: Int) -> JsonStep {
         return ParseString(s: s, pos: i)
     }
     if b == 91 {
-        return ParseArray(s: s, pos: i)
+        return ParseArray(s: s, pos: i, depth: depth)
     }
     if b == 123 {
-        return ParseObject(s: s, pos: i)
+        return ParseObject(s: s, pos: i, depth: depth)
     }
     if b == 45 || (b >= 48 && b <= 57) {
         return ParseNumber(s: s, pos: i)
@@ -541,7 +577,7 @@ query ParseValue(s: String, pos: Int) -> JsonStep {
 }
 
 query Parse(text: String) -> JsonParseResult {
-    let parsed = ParseValue(s: text, pos: 0)
+    let parsed = ParseValue(s: text, pos: 0, depth: 0)
     if !parsed.ok {
         return JsonParseResult { ok: false, value: JsonValue::Null, error: parsed.error }
     }
@@ -601,6 +637,13 @@ query EscapeJsonString(s: String) -> String {
     return out + "\""
 }
 
+query StringifyFloat(n: Float) -> String {
+    if !IsFiniteFloat(n: n) {
+        return "null"
+    }
+    return n.to_string()
+}
+
 query Stringify(value: JsonValue) -> String {
     return match value {
         JsonValue::Null => "null",
@@ -609,7 +652,7 @@ query Stringify(value: JsonValue) -> String {
             false => "false"
         },
         JsonValue::Int(n) => n.to_string(),
-        JsonValue::Float(n) => n.to_string(),
+        JsonValue::Float(n) => StringifyFloat(n: n),
         JsonValue::Text(text) => EscapeJsonString(s: text),
         JsonValue::Array(items) => StringifyArray(items: items),
         JsonValue::Object(obj) => StringifyObject(obj: obj)
