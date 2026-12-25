@@ -168,10 +168,8 @@ fn encode_hex_and_base64_match_grapheme_stdlib() {
 
         let hex_text = hex_ref["text"].as_str().unwrap();
         let hex_dec_ref = encode::hex_decode(&json!({ "text": hex_text }));
-        if text.is_ascii() {
-            let hex_dec_got = eval(&engine, &compilation, "DecHex", json!({ "s": hex_text }));
-            assert_eq!(hex_dec_got, hex_dec_ref["text"], "hex decode {hex_text}");
-        }
+        let hex_dec_got = eval(&engine, &compilation, "DecHex", json!({ "s": hex_text }));
+        assert_eq!(hex_dec_got, hex_dec_ref["text"], "hex decode {hex_text}");
 
         let b64_ref = encode::base64(&json!({ "text": text }));
         let b64_got = eval(&engine, &compilation, "EncB64", json!({ "s": text }));
@@ -179,10 +177,8 @@ fn encode_hex_and_base64_match_grapheme_stdlib() {
 
         let b64_text = b64_ref["text"].as_str().unwrap();
         let b64_dec_ref = encode::base64_decode(&json!({ "text": b64_text }));
-        if text.is_ascii() {
-            let b64_dec_got = eval(&engine, &compilation, "DecB64", json!({ "s": b64_text }));
-            assert_eq!(b64_dec_got, b64_dec_ref["text"], "base64 decode {b64_text}");
-        }
+        let b64_dec_got = eval(&engine, &compilation, "DecB64", json!({ "s": b64_text }));
+        assert_eq!(b64_dec_got, b64_dec_ref["text"], "base64 decode {b64_text}");
     }
 
     let upper = eval(&engine, &compilation, "DecHex", json!({ "s": "  0x6772617068656D65  " }));
@@ -373,6 +369,10 @@ fn json_parse_and_stringify_match_grapheme_stdlib() {
         " { \"b\": [1, true, null, \"x\"], \"a\": { \"k\": 2 } } ",
         "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\"",
         "\"café\"",
+        "\"\\u00e9\"",
+        "\"\\u4e2d\"",
+        "\"\\uD83D\\uDE00\"",
+        "-9223372036854775808",
     ] {
         let parsed = json_ops::parse(&json!({ "text": text }));
         assert!(parsed.get("error").is_none(), "reference parse failed for {text}: {parsed}");
@@ -399,4 +399,81 @@ fn json_error_cases_fail_cleanly() {
             "unexpected error for {text:?}: {got}"
         );
     }
+}
+
+#[test]
+fn hardened_stage3_cases_match_or_fail_cleanly() {
+    let (engine, compilation) = engine_and_compilation();
+
+    let utf8_hex = encode::hex_decode(&json!({ "text": "c3a9f09f9880" }));
+    assert_eq!(
+        eval(&engine, &compilation, "DecHex", json!({ "s": "c3a9f09f9880" })),
+        utf8_hex["text"]
+    );
+    let utf8_b64 = encode::base64_decode(&json!({ "text": "w6nwn5iA" }));
+    assert_eq!(
+        eval(&engine, &compilation, "DecB64", json!({ "s": "w6nwn5iA" })),
+        utf8_b64["text"]
+    );
+    assert_eq!(
+        eval(&engine, &compilation, "DecHex", json!({ "s": "0X6772617068656D65" })),
+        json!("grapheme")
+    );
+
+    for pad in ["=", "==", "AB=", "AAA=="] {
+        let reference = encode::base64_decode(&json!({ "text": pad }));
+        let ok = eval(&engine, &compilation, "DecB64Ok", json!({ "s": pad }));
+        if reference.get("error").is_some() {
+            assert_eq!(ok, json!(false), "base64 {pad:?} should fail");
+        } else {
+            assert_eq!(ok, json!(true), "base64 {pad:?} should match crate");
+            assert_eq!(
+                eval(&engine, &compilation, "DecB64", json!({ "s": pad })),
+                reference["text"]
+            );
+        }
+    }
+
+    let pct = url::decode(&json!({ "text": "%C3%A9%F0%9F%98%80" }));
+    assert_eq!(
+        eval(&engine, &compilation, "DecUrl", json!({ "s": "%C3%A9%F0%9F%98%80" })),
+        pct["text"]
+    );
+    let bad_utf8 = url::decode(&json!({ "text": "%FF" }));
+    assert!(bad_utf8.get("error").is_some());
+    assert_eq!(eval(&engine, &compilation, "DecUrlOk", json!({ "s": "%FF" })), json!(false));
+    let overlong = url::decode(&json!({ "text": "%C0%80" }));
+    assert!(overlong.get("error").is_some());
+    assert_eq!(eval(&engine, &compilation, "DecUrlOk", json!({ "s": "%C0%80" })), json!(false));
+
+    assert_eq!(
+        eval(&engine, &compilation, "JsonOk", json!({ "text": "\"\\uD800\"" })),
+        json!(false)
+    );
+    let huge = json_ops::parse(&json!({ "text": "1e999999999" }));
+    assert!(huge.get("error").is_some());
+    assert_eq!(
+        eval(&engine, &compilation, "JsonOk", json!({ "text": "1e999999999" })),
+        json!(false)
+    );
+    let overflow = json_ops::parse(&json!({ "text": "9223372036854775808" }));
+    assert!(overflow.get("error").is_none());
+    assert_eq!(
+        eval(&engine, &compilation, "JsonOk", json!({ "text": "9223372036854775808" })),
+        json!(true)
+    );
+    let overflow_text = eval(&engine, &compilation, "JsonRoundTrip", json!({ "text": "9223372036854775808" }));
+    assert!(
+        overflow_text.as_str().unwrap_or("").chars().all(|c| c.is_ascii_digit() || c == '.' || c == 'e' || c == '+' || c == '-'),
+        "overflow integer should stringify as a finite number: {overflow_text}"
+    );
+
+    let mut deep = String::new();
+    for _ in 0..130 {
+        deep.push('[');
+    }
+    for _ in 0..130 {
+        deep.push(']');
+    }
+    assert_eq!(eval(&engine, &compilation, "JsonOk", json!({ "text": deep })), json!(false));
 }

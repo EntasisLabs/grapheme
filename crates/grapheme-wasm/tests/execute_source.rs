@@ -203,7 +203,7 @@ query Main() -> Bool {
 #[test]
 fn compiles_and_runs_std_encode_url_and_json_imports() {
     let source = r#"
-import { HexEncode, Base64Encode } from "std::encode"
+import { HexEncode, HexDecode, Base64Encode, Base64Decode } from "std::encode"
 import { Encode, Decode } from "std::url"
 import { Parse, Stringify } from "std::json"
 
@@ -214,6 +214,10 @@ query Main() -> Bool {
     let dec = Decode(s: enc)
     let parsed = Parse(text: "{\"ok\":true,\"n\":2}")
     let text = Stringify(value: parsed.value)
+    let cafe = HexDecode(s: "c3a9")
+    let grin = Base64Decode(s: "8J+YgA==")
+    let pct = Decode(s: "%C3%A9")
+    let uni = Parse(text: "\"\\u00e9\\uD83D\\uDE00\"")
     return hexed == "6772617068656d65"
         && b64 == "aGk="
         && enc == "a%20b"
@@ -221,6 +225,14 @@ query Main() -> Bool {
         && dec.text == "a b"
         && parsed.ok
         && text == "{\"n\":2,\"ok\":true}"
+        && cafe.ok
+        && cafe.text == "é"
+        && grin.ok
+        && grin.text == "😀"
+        && pct.ok
+        && pct.text == "é"
+        && uni.ok
+        && Stringify(value: uni.value) == "\"é😀\""
 }
 "#;
     let compiled = grapheme_compiler::Compiler::compile_source(

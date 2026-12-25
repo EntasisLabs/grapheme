@@ -308,35 +308,53 @@ fn grapheme_cli_native_emit_runs_std_encode_url_and_json() {
     std::fs::write(
         &src_path,
         r#"
-import { HexEncode, HexDecodeBytes, Base64Encode, Base64DecodeBytes } from "std::encode"
-import { Encode, EncodeUri, QueryStringifyMap, Parse as ParseUrl } from "std::url"
+import { HexEncode, HexDecode, HexDecodeBytes, Base64Encode, Base64Decode, Base64DecodeBytes } from "std::encode"
+import { Encode, EncodeUri, Decode, QueryStringify, QueryStringifyMap, Parse as ParseUrl, QueryParam } from "std::url"
 import { Parse, Stringify, JsonValue } from "std::json"
 
 query Main() -> Bool {
     let hexed = HexEncode(s: "grapheme")
     let hex_bytes = HexDecodeBytes(s: hexed)
+    let hex_text = HexDecode(s: "c3a9")
     let b64 = Base64Encode(s: "hi")
     let b64_bytes = Base64DecodeBytes(s: b64)
+    let b64_text = Base64Decode(s: "8J+YgA==")
     let enc = Encode(s: "a b")
     let uri = EncodeUri(s: "https://example.com/a b")
+    let pct = Decode(s: "%C3%A9")
     let params: Map<String, String> = Map { "q": "a b" }
     let qs = QueryStringifyMap(params: params)
+    let mut dup: [QueryParam] = []
+    dup = dup.push(QueryParam { key: "tag", values: ["a"] })
+    dup = dup.push(QueryParam { key: "tag", values: ["b"] })
+    let dup_qs = QueryStringify(params: dup)
     let parsed_url = ParseUrl(url: "https://example.com:8080/path?x=1#top")
     let parsed = Parse(text: " { \"b\": [1, true, null], \"a\": \"ok\" } ")
     let text = Stringify(value: parsed.value)
+    let uni = Parse(text: "\"\\u00e9\\u4e2d\\uD83D\\uDE00\"")
+    let huge = Parse(text: "1e999999999")
+    let min_int = Parse(text: "-9223372036854775808")
+    let from = char.from_int(n: 233)
     let mut built: Map<String, JsonValue> = Map {}
     built = built.set("ok", JsonValue::Bool(true))
     return hexed == "6772617068656d65"
         && hex_bytes.ok
         && hex_bytes.bytes.len() == 8
         && (hex_bytes.bytes.get(0) ?? -1) == 103
+        && hex_text.ok
+        && hex_text.text == "é"
         && b64 == "aGk="
         && b64_bytes.ok
         && b64_bytes.bytes.len() == 2
         && (b64_bytes.bytes.get(0) ?? -1) == 104
+        && b64_text.ok
+        && b64_text.text == "😀"
         && enc == "a%20b"
         && uri == "https://example.com/a%20b"
+        && pct.ok
+        && pct.text == "é"
         && qs == "q=a%20b"
+        && dup_qs == "tag=a&tag=b"
         && parsed_url.ok
         && (parsed_url.parsed.host ?? "") == "example.com"
         && (parsed_url.parsed.port ?? 0) == 8080
@@ -344,6 +362,12 @@ query Main() -> Bool {
         && (parsed_url.parsed.fragment ?? "") == "top"
         && parsed.ok
         && text == "{\"a\":\"ok\",\"b\":[1,true,null]}"
+        && uni.ok
+        && Stringify(value: uni.value) == "\"é中😀\""
+        && !huge.ok
+        && min_int.ok
+        && Stringify(value: min_int.value) == "-9223372036854775808"
+        && (from ?? 'x').to_string() == "é"
         && Stringify(value: JsonValue::Object(built)) == "{\"ok\":true}"
 }
 "#,

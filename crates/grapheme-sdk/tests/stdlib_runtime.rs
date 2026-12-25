@@ -359,6 +359,12 @@ test EncodeHelpers {
     assert decoded == "grapheme"
     let decoded_up = run HexDecodeText(s: "  0x6772617068656D65  ")
     assert decoded_up == "grapheme"
+    let decoded_0x = run HexDecodeText(s: "0X6772617068656D65")
+    assert decoded_0x == "grapheme"
+    let cafe = run HexDecodeText(s: "c3a9")
+    assert cafe == "é"
+    let grin = run Base64DecodeText(s: "8J+YgA==")
+    assert grin == "😀"
     let empty_hex = run HexDecodeText(s: "")
     assert empty_hex == ""
     let bytes = run HexDecodeByteList(s: "00ff")
@@ -474,6 +480,10 @@ test UrlHelpers {
     assert plus == "a b"
     let plain_plus = run DecodeText(s: "a+b")
     assert plain_plus == "a+b"
+    let utf8 = run DecodeText(s: "%C3%A9")
+    assert utf8 == "é"
+    let emoji = run DecodeText(s: "%F0%9F%98%80")
+    assert emoji == "😀"
 
     let qs = run StringifySample()
     assert qs == "limit=100&query=%7Bapp%3D%22api%22%7D&since=15m&tag=a&tag=b"
@@ -538,6 +548,92 @@ test JsonHelpers {
     assert escaped == "\"\\/\u0008\u000c\n\r\tA"
     let pretty = run PrettyOk()
     assert pretty == "{\n  \"ok\": true\n}"
+    let e_acute = run ParseAndStringify(text: "\"\\u00e9\"")
+    assert e_acute == "\"é\""
+    let cjk = run ParseAndStringify(text: "\"\\u4e2d\"")
+    assert cjk == "\"中\""
+    let grin = run ParseAndStringify(text: "\"\\uD83D\\uDE00\"")
+    assert grin == "\"😀\""
+    let min_int = run ParseAndStringify(text: "-9223372036854775808")
+    assert min_int == "-9223372036854775808"
+}
+"#,
+    );
+}
+
+#[test]
+fn std_stage3_hardening_cases_execute_on_the_interpreter() {
+    run_stdlib_tests(
+        r#"
+import { HexDecode, Base64Decode } from "std::encode"
+import { Decode, QueryStringify, QueryParam, Parse as ParseUrl } from "std::url"
+import { Parse, Stringify, JsonValue } from "std::json"
+
+query HexOk(s: String) -> Bool {
+    return HexDecode(s: s).ok
+}
+
+query B64Ok(s: String) -> Bool {
+    return Base64Decode(s: s).ok
+}
+
+query UrlOk(s: String) -> Bool {
+    return Decode(s: s).ok
+}
+
+query JsonOk(text: String) -> Bool {
+    return Parse(text: text).ok
+}
+
+query DuplicateKeys() -> String {
+    let mut params: [QueryParam] = []
+    params = params.push(QueryParam { key: "tag", values: ["a"] })
+    params = params.push(QueryParam { key: "tag", values: ["b"] })
+    return QueryStringify(params: params)
+}
+
+query LowerHost() -> String {
+    let parsed = ParseUrl(url: "HTTP://Exämple.COM/")
+    return parsed.parsed.host ?? ""
+}
+
+query Deep() -> String {
+    let mut text = ""
+    let mut i = 0
+    while i < 130 {
+        text = text + "["
+        i = i + 1
+    }
+    i = 0
+    while i < 130 {
+        text = text + "]"
+        i = i + 1
+    }
+    return text
+}
+
+test HardenedStage3 {
+    let hex_ok = run HexOk(s: "c3a9")
+    assert hex_ok == true
+    let bad_hex = run HexOk(s: "ff")
+    assert bad_hex == false
+    let pad = run B64Ok(s: "=")
+    assert pad == true
+    let bad_url = run UrlOk(s: "%FF")
+    assert bad_url == false
+    let unpaired = run JsonOk(text: "\"\\uD800\"")
+    assert unpaired == false
+    let huge = run JsonOk(text: "1e999999999")
+    assert huge == false
+    let overflow = run JsonOk(text: "9223372036854775808")
+    assert overflow == true
+    let keys = run DuplicateKeys()
+    assert keys == "tag=a&tag=b"
+    let host = run LowerHost()
+    assert host == "Exämple.COM"
+    let nested = run Deep()
+    let deep_ok = run JsonOk(text: nested)
+    assert deep_ok == false
 }
 "#,
     );
