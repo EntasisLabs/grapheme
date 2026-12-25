@@ -1,0 +1,386 @@
+// RFC-0019 Stage 3 encode helpers.
+//
+// Pure hex and Base64 encode/decode. `sha256` and `hmac_sha256` stay in
+// `crates/grapheme-stdlib` / the host.
+//
+// Scanning uses `len_bytes` / `byte_at` / `slice_bytes` so native LLVM can
+// lower these helpers. `Char.to_int` is unused. ASCII decode rebuilds text
+// from an explicit ASCII table. Native LLVM does not emit `Char.from_int`,
+// so `HexDecode` / `Base64Decode` rebuild ASCII text only and fail closed on
+// non-ASCII payloads. `HexDecodeBytes` / `Base64DecodeBytes` return `[Int]`
+// for every payload and lower on native LLVM.
+
+struct EncodeTextResult {
+    ok: Bool
+    text: String
+    error: String
+}
+
+struct EncodeBytesResult {
+    ok: Bool
+    bytes: [Int]
+    error: String
+}
+
+query EncodeTextOk(text: String) -> EncodeTextResult {
+    return EncodeTextResult { ok: true, text: text, error: "" }
+}
+
+query EncodeTextErr(error: String) -> EncodeTextResult {
+    return EncodeTextResult { ok: false, text: "", error: error }
+}
+
+query EncodeBytesOk(bytes: [Int]) -> EncodeBytesResult {
+    return EncodeBytesResult { ok: true, bytes: bytes, error: "" }
+}
+
+query EncodeBytesErr(error: String) -> EncodeBytesResult {
+    let empty: [Int] = []
+    return EncodeBytesResult { ok: false, bytes: empty, error: error }
+}
+
+query IsAsciiSpaceByte(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+query HexAlphabet() -> String {
+    return "0123456789abcdef"
+}
+
+query HexAlphabetUpper() -> String {
+    return "0123456789ABCDEF"
+}
+
+query HexDigitLower(n: Int) -> String {
+    let i = n & 15
+    return HexAlphabet().slice_bytes(i, i + 1) ?? "0"
+}
+
+query HexDigitUpper(n: Int) -> String {
+    let i = n & 15
+    return HexAlphabetUpper().slice_bytes(i, i + 1) ?? "0"
+}
+
+query HexNibble(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return b - 97 + 10
+    }
+    if b >= 65 && b <= 70 {
+        return b - 65 + 10
+    }
+    return -1
+}
+
+query AsciiFromByte(b: Int) -> String {
+    if b == 0 { return "\u0000" }
+    if b == 1 { return "\u0001" }
+    if b == 2 { return "\u0002" }
+    if b == 3 { return "\u0003" }
+    if b == 4 { return "\u0004" }
+    if b == 5 { return "\u0005" }
+    if b == 6 { return "\u0006" }
+    if b == 7 { return "\u0007" }
+    if b == 8 { return "\u0008" }
+    if b == 9 { return "\t" }
+    if b == 10 { return "\n" }
+    if b == 11 { return "\u000b" }
+    if b == 12 { return "\u000c" }
+    if b == 13 { return "\r" }
+    if b == 14 { return "\u000e" }
+    if b == 15 { return "\u000f" }
+    if b == 16 { return "\u0010" }
+    if b == 17 { return "\u0011" }
+    if b == 18 { return "\u0012" }
+    if b == 19 { return "\u0013" }
+    if b == 20 { return "\u0014" }
+    if b == 21 { return "\u0015" }
+    if b == 22 { return "\u0016" }
+    if b == 23 { return "\u0017" }
+    if b == 24 { return "\u0018" }
+    if b == 25 { return "\u0019" }
+    if b == 26 { return "\u001a" }
+    if b == 27 { return "\u001b" }
+    if b == 28 { return "\u001c" }
+    if b == 29 { return "\u001d" }
+    if b == 30 { return "\u001e" }
+    if b == 31 { return "\u001f" }
+    if b == 127 { return "\u007f" }
+    if b >= 32 && b <= 126 {
+        let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        return table.slice_bytes(b - 32, b - 31) ?? ""
+    }
+    return ""
+}
+
+query ByteToString(b: Int) -> EncodeTextResult {
+    if b >= 0 && b <= 127 {
+        if b == 0 {
+            return EncodeTextOk(text: "\u0000")
+        }
+        let ascii = AsciiFromByte(b: b)
+        if ascii.len_bytes() > 0 {
+            return EncodeTextOk(text: ascii)
+        }
+        return EncodeTextErr(error: "unsupported ASCII control byte")
+    }
+    return EncodeTextErr(error: "non-ASCII decode needs Char.from_int, which native LLVM does not emit yet")
+}
+
+query Utf8FromBytes(bs: [Int]) -> EncodeTextResult {
+    let n = bs.len()
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        let b0 = bs.get(i) ?? -1
+        if b0 < 0 || b0 > 255 {
+            return EncodeTextErr(error: "decoded byte out of range")
+        }
+        if b0 < 128 {
+            let piece = ByteToString(b: b0)
+            if !piece.ok {
+                return piece
+            }
+            out = out + piece.text
+            i = i + 1
+        } else {
+            return EncodeTextErr(error: "non-ASCII decode needs Char.from_int, which native LLVM does not emit yet")
+        }
+    }
+    return EncodeTextOk(text: out)
+}
+
+query StringBytes(s: String) -> [Int] {
+    let mut out: [Int] = []
+    let n = s.len_bytes()
+    let mut i = 0
+    while i < n {
+        out = out.push(s.byte_at(i) ?? 0)
+        i = i + 1
+    }
+    return out
+}
+
+query HexEncodeBytes(bs: [Int]) -> String {
+    let mut out = ""
+    for b in bs {
+        let v = b & 255
+        out = out + HexDigitLower(n: v >> 4) + HexDigitLower(n: v)
+    }
+    return out
+}
+
+query HexEncode(s: String) -> String {
+    return HexEncodeBytes(bs: StringBytes(s: s))
+}
+
+query TrimAsciiBytes(s: String) -> String {
+    let n = s.len_bytes()
+    let mut start = 0
+    while start < n {
+        let b = s.byte_at(start) ?? -1
+        if !IsAsciiSpaceByte(b: b) {
+            break
+        }
+        start = start + 1
+    }
+    let mut end = n
+    while end > start {
+        let b = s.byte_at(end - 1) ?? -1
+        if !IsAsciiSpaceByte(b: b) {
+            break
+        }
+        end = end - 1
+    }
+    return s.slice_bytes(start, end) ?? ""
+}
+
+query HexDecodeBytes(s: String) -> EncodeBytesResult {
+    let mut text = TrimAsciiBytes(s: s)
+    if text.len_bytes() >= 2 {
+        let b0 = text.byte_at(0) ?? -1
+        let b1 = text.byte_at(1) ?? -1
+        if b0 == 48 && b1 == 120 {
+            text = text.slice_bytes(2, text.len_bytes()) ?? ""
+        }
+    }
+    let n = text.len_bytes()
+    if n % 2 != 0 {
+        return EncodeBytesErr(error: "hex string must have an even number of digits")
+    }
+    let mut out: [Int] = []
+    let mut i = 0
+    while i < n {
+        let hi_b = text.byte_at(i) ?? -1
+        let lo_b = text.byte_at(i + 1) ?? -1
+        let hi = HexNibble(b: hi_b)
+        let lo = HexNibble(b: lo_b)
+        if hi < 0 {
+            return EncodeBytesErr(error: "invalid hex digit")
+        }
+        if lo < 0 {
+            return EncodeBytesErr(error: "invalid hex digit")
+        }
+        out = out.push((hi << 4) | lo)
+        i = i + 2
+    }
+    return EncodeBytesOk(bytes: out)
+}
+
+query HexDecode(s: String) -> EncodeTextResult {
+    let decoded = HexDecodeBytes(s: s)
+    if !decoded.ok {
+        return EncodeTextErr(error: decoded.error)
+    }
+    return Utf8FromBytes(bs: decoded.bytes)
+}
+
+query Base64Alphabet(url_safe: Bool) -> String {
+    if url_safe {
+        return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    }
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+}
+
+query Base64Char(table: String, n: Int) -> String {
+    let i = n & 63
+    return table.slice_bytes(i, i + 1) ?? "A"
+}
+
+query Base64Value(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b - 65
+    }
+    if b >= 97 && b <= 122 {
+        return b - 97 + 26
+    }
+    if b >= 48 && b <= 57 {
+        return b - 48 + 52
+    }
+    if b == 43 || b == 45 {
+        return 62
+    }
+    if b == 47 || b == 95 {
+        return 63
+    }
+    return -1
+}
+
+query Base64EncodeBytesPad(bs: [Int], url_safe: Bool, pad: Bool) -> String {
+    let table = Base64Alphabet(url_safe: url_safe)
+    let n = bs.len()
+    let mut out = ""
+    let mut i = 0
+    while i + 3 <= n {
+        let b0 = (bs.get(i) ?? 0) & 255
+        let b1 = (bs.get(i + 1) ?? 0) & 255
+        let b2 = (bs.get(i + 2) ?? 0) & 255
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out = out + Base64Char(table: table, n: triple >> 18)
+        out = out + Base64Char(table: table, n: triple >> 12)
+        out = out + Base64Char(table: table, n: triple >> 6)
+        out = out + Base64Char(table: table, n: triple)
+        i = i + 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let b0 = (bs.get(i) ?? 0) & 255
+        let triple = b0 << 16
+        out = out + Base64Char(table: table, n: triple >> 18)
+        out = out + Base64Char(table: table, n: triple >> 12)
+        if pad {
+            out = out + "=="
+        }
+    } else if rem == 2 {
+        let b0 = (bs.get(i) ?? 0) & 255
+        let b1 = (bs.get(i + 1) ?? 0) & 255
+        let triple = (b0 << 16) | (b1 << 8)
+        out = out + Base64Char(table: table, n: triple >> 18)
+        out = out + Base64Char(table: table, n: triple >> 12)
+        out = out + Base64Char(table: table, n: triple >> 6)
+        if pad {
+            out = out + "="
+        }
+    }
+    return out
+}
+
+query Base64EncodeBytes(bs: [Int]) -> String {
+    return Base64EncodeBytesPad(bs: bs, url_safe: false, pad: true)
+}
+
+query Base64Encode(s: String) -> String {
+    return Base64EncodeBytes(bs: StringBytes(s: s))
+}
+
+query Base64EncodeUrl(s: String, pad: Bool) -> String {
+    return Base64EncodeBytesPad(bs: StringBytes(s: s), url_safe: true, pad: pad)
+}
+
+query Base64DecodeBytes(s: String) -> EncodeBytesResult {
+    let mut cleaned: [Int] = []
+    let n = s.len_bytes()
+    let mut i = 0
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if !IsAsciiSpaceByte(b: b) {
+            cleaned = cleaned.push(b)
+        }
+        i = i + 1
+    }
+    if cleaned.len() == 0 {
+        let empty: [Int] = []
+        return EncodeBytesOk(bytes: empty)
+    }
+    let mut stripped = cleaned
+    let last = stripped.get(stripped.len() - 1) ?? -1
+    if last == 61 {
+        stripped = StripLast(bs: stripped)
+        if stripped.len() > 0 {
+            let last2 = stripped.get(stripped.len() - 1) ?? -1
+            if last2 == 61 {
+                stripped = StripLast(bs: stripped)
+            }
+        }
+    }
+    if stripped.len() % 4 == 1 {
+        return EncodeBytesErr(error: "invalid base64 length")
+    }
+    let mut out: [Int] = []
+    let mut buf = 0
+    let mut bits = 0
+    for b in stripped {
+        let val = Base64Value(b: b)
+        if val < 0 {
+            return EncodeBytesErr(error: "invalid base64 character")
+        }
+        buf = (buf << 6) | val
+        bits = bits + 6
+        if bits >= 8 {
+            bits = bits - 8
+            out = out.push((buf >> bits) & 255)
+        }
+    }
+    return EncodeBytesOk(bytes: out)
+}
+
+query StripLast(bs: [Int]) -> [Int] {
+    let mut out: [Int] = []
+    let n = bs.len()
+    let mut i = 0
+    while i + 1 < n {
+        out = out.push(bs.get(i) ?? 0)
+        i = i + 1
+    }
+    return out
+}
+
+query Base64Decode(s: String) -> EncodeTextResult {
+    let decoded = Base64DecodeBytes(s: s)
+    if !decoded.ok {
+        return EncodeTextErr(error: decoded.error)
+    }
+    return Utf8FromBytes(bs: decoded.bytes)
+}

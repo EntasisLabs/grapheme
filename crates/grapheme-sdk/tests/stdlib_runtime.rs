@@ -1,4 +1,4 @@
-//! RFC-0019 Stage 2 runtime checks for `std::strings`, `std::lists`, and `std::maps`.
+//! RFC-0019 Stage 2/3 runtime checks for the first-party `std::` library.
 
 use grapheme_sdk::{GraphemeEngine, TestRunOptions};
 
@@ -328,4 +328,217 @@ test CrossFileGenerics {
     let tests = report.tests.expect("test results");
     assert_eq!(tests.failed_count, 0, "unexpected failures: {tests:#?}");
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn std_encode_helpers_execute_on_the_interpreter() {
+    run_stdlib_tests(
+        r#"
+import { HexEncode, HexDecode, HexDecodeBytes, Base64Encode, Base64EncodeUrl, Base64Decode, Base64DecodeBytes } from "std::encode"
+
+query HexDecodeText(s: String) -> String {
+    return HexDecode(s: s).text
+}
+
+query HexDecodeByteList(s: String) -> [Int] {
+    return HexDecodeBytes(s: s).bytes
+}
+
+query Base64DecodeText(s: String) -> String {
+    return Base64Decode(s: s).text
+}
+
+query Base64DecodeByteList(s: String) -> [Int] {
+    return Base64DecodeBytes(s: s).bytes
+}
+
+test EncodeHelpers {
+    let hexed = run HexEncode(s: "grapheme")
+    assert hexed == "6772617068656d65"
+    let decoded = run HexDecodeText(s: "6772617068656d65")
+    assert decoded == "grapheme"
+    let decoded_up = run HexDecodeText(s: "  0x6772617068656D65  ")
+    assert decoded_up == "grapheme"
+    let empty_hex = run HexDecodeText(s: "")
+    assert empty_hex == ""
+    let bytes = run HexDecodeByteList(s: "00ff")
+    assert bytes.len() == 2
+    assert (bytes.get(0) ?? -1) == 0
+    assert (bytes.get(1) ?? -1) == 255
+
+    let b64 = run Base64Encode(s: "user:p@ss+word/1")
+    assert b64 == "dXNlcjpwQHNzK3dvcmQvMQ=="
+    let b64_dec = run Base64DecodeText(s: b64)
+    assert b64_dec == "user:p@ss+word/1"
+    let url_b64 = run Base64EncodeUrl(s: "subjects?_d=1", pad: false)
+    assert url_b64 == "c3ViamVjdHM_X2Q9MQ"
+    let url_dec = run Base64DecodeText(s: url_b64)
+    assert url_dec == "subjects?_d=1"
+    let spaced = run Base64DecodeText(s: "YR==")
+    assert spaced == "a"
+    let empty_b64 = run Base64DecodeText(s: " \n ")
+    assert empty_b64 == ""
+    let raw = run Base64DecodeByteList(s: "Z3JhcGhlbWU=")
+    assert raw.len() == 8
+}
+"#,
+    );
+}
+
+#[test]
+fn std_url_helpers_execute_on_the_interpreter() {
+    run_stdlib_tests(
+        r#"
+import { Encode, EncodeUri, Decode, DecodePlus, QueryParse, QueryStringify, Parse, Build, QueryParam } from "std::url"
+
+query SampleParams() -> [QueryParam] {
+    let mut tag_values: [String] = []
+    tag_values = tag_values.push("a")
+    tag_values = tag_values.push("b")
+    let mut out: [QueryParam] = []
+    out = out.push(QueryParam { key: "query", values: ["{app=\"api\"}"] })
+    out = out.push(QueryParam { key: "limit", values: ["100"] })
+    out = out.push(QueryParam { key: "since", values: ["15m"] })
+    out = out.push(QueryParam { key: "tag", values: tag_values })
+    return out
+}
+
+query ParsedHost() -> String {
+    let parsed = Parse(url: "https://loki.internal:3100/loki/api/v1/query_range?limit=50&query=%7Bjob%3D%22varlogs%22%7D#top")
+    return parsed.parsed.host ?? ""
+}
+
+query ParsedPort() -> Int {
+    let parsed = Parse(url: "https://loki.internal:3100/loki/api/v1/query_range?limit=50")
+    return parsed.parsed.port ?? 0
+}
+
+query ParsedPath() -> String {
+    let parsed = Parse(url: "https://loki.internal:3100/loki/api/v1/query_range?limit=50")
+    return parsed.parsed.path
+}
+
+query ParsedFragment() -> String {
+    let parsed = Parse(url: "https://loki.internal:3100/x#top")
+    return parsed.parsed.fragment ?? ""
+}
+
+query ParsedQueryValue() -> String {
+    let parsed = Parse(url: "https://example.com/?q=a+b")
+    let first = parsed.parsed.params.get(0) ?? QueryParam { key: "", values: [""] }
+    return first.values.get(0) ?? ""
+}
+
+query EncodeLogql() -> String {
+    return Encode(s: "{app=\"api\", env=~\"prod.*\"} |= \"error\"")
+}
+
+query DecodeLogql() -> String {
+    return Decode(s: EncodeLogql()).text
+}
+
+query DecodePlusText(s: String) -> String {
+    return DecodePlus(s: s).text
+}
+
+query DecodeText(s: String) -> String {
+    return Decode(s: s).text
+}
+
+query StringifySample() -> String {
+    return QueryStringify(params: SampleParams())
+}
+
+query ParseSampleQuery() -> [QueryParam] {
+    return QueryParse(query: StringifySample()).params
+}
+
+query BuiltUrl() -> String {
+    let params: Map<String, String> = Map { "query": "{job=\"varlogs\"}", "limit": "50" }
+    let mut list: [QueryParam] = []
+    for (k, v) in params {
+        let mut values: [String] = []
+        values = values.push(v)
+        list = list.push(QueryParam { key: k, values: values })
+    }
+    return Build(base: "https://loki.internal:3100/", path: "/loki/api/v1/query_range", params: list, fragment: "top").text
+}
+
+test UrlHelpers {
+    let encoded = run EncodeLogql()
+    let decoded = run DecodeLogql()
+    assert decoded == "{app=\"api\", env=~\"prod.*\"} |= \"error\""
+    let uri = run EncodeUri(s: "https://example.com/a b")
+    assert uri == "https://example.com/a%20b"
+    let plus = run DecodePlusText(s: "a+b")
+    assert plus == "a b"
+    let plain_plus = run DecodeText(s: "a+b")
+    assert plain_plus == "a+b"
+
+    let qs = run StringifySample()
+    assert qs == "limit=100&query=%7Bapp%3D%22api%22%7D&since=15m&tag=a&tag=b"
+    let parsed_qs = run ParseSampleQuery()
+    assert parsed_qs.len() == 4
+
+    let host = run ParsedHost()
+    assert host == "loki.internal"
+    let port = run ParsedPort()
+    assert port == 3100
+    let path = run ParsedPath()
+    assert path == "/loki/api/v1/query_range"
+    let frag = run ParsedFragment()
+    assert frag == "top"
+    let qv = run ParsedQueryValue()
+    assert qv == "a b"
+    let built = run BuiltUrl()
+    assert built == "https://loki.internal:3100/loki/api/v1/query_range?limit=50&query=%7Bjob%3D%22varlogs%22%7D#top"
+}
+"#,
+    );
+}
+
+#[test]
+fn std_json_helpers_execute_on_the_interpreter() {
+    run_stdlib_tests(
+        r#"
+import { Parse, Stringify, StringifyPretty, JsonValue } from "std::json"
+
+query ParseAndStringify(text: String) -> String {
+    return Stringify(value: Parse(text: text).value)
+}
+
+query Nested() -> String {
+    return ParseAndStringify(text: " { \"b\": [1, true, null, \"x\\n\"], \"a\": { \"k\": 1.5 } } ")
+}
+
+query Escapes() -> String {
+    let parsed = Parse(text: "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\"")
+    return match parsed.value {
+        JsonValue::Text(text) => text,
+        _ => ""
+    }
+}
+
+query PrettyOk() -> String {
+    let mut obj: Map<String, JsonValue> = Map {}
+    obj = obj.set("ok", JsonValue::Bool(true))
+    return StringifyPretty(value: JsonValue::Object(obj))
+}
+
+test JsonHelpers {
+    let n = run ParseAndStringify(text: "null")
+    assert n == "null"
+    let t = run ParseAndStringify(text: "true")
+    assert t == "true"
+    let i = run ParseAndStringify(text: "-12")
+    assert i == "-12"
+    let nested = run Nested()
+    assert nested == "{\"a\":{\"k\":1.5},\"b\":[1,true,null,\"x\\n\"]}"
+    let escaped = run Escapes()
+    assert escaped == "\"\\/\u0008\u000c\n\r\tA"
+    let pretty = run PrettyOk()
+    assert pretty == "{\n  \"ok\": true\n}"
+}
+"#,
+    );
 }

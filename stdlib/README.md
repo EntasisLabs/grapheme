@@ -5,8 +5,8 @@ programs import with the reserved `std::` prefix. It sits beside the language
 built-ins, the Rust crate `crates/grapheme-stdlib`, and host capability modules.
 It does not replace any of those surfaces.
 
-RFC-0019 records the locked v1 decisions. Stage 2 ships the pure core library:
-strings, lists, and maps.
+RFC-0019 records the locked v1 decisions. Stage 3 ships the pure core library
+plus differential ports of hex/Base64, URL, and JSON.
 
 ## v1 rules
 
@@ -22,7 +22,8 @@ strings, lists, and maps.
    `'\r'`. They are not built on `Char.is_whitespace`, because that built-in
    does not yet match across the Rust runtime and the C99/LLVM runtimes.
    `Lower` / `Upper` convert ASCII letters and leave every other character
-   unchanged.
+   unchanged. JSON and encode scanners skip the same four ASCII whitespace
+   bytes.
 4. **No prelude.** Every library use is an explicit `import`. Nothing is
    injected into a program automatically.
 5. **Every top-level definition is importable.** There is no `export` keyword
@@ -42,13 +43,22 @@ strings, lists, and maps.
 import { StartsWith, Split, Join } from "std::strings"
 import { First, Take, Unique } from "std::lists"
 import { GetOr, Merge, Entry } from "std::maps"
+import { HexEncode, Base64Decode } from "std::encode"
+import { Encode, Parse as ParseUrl } from "std::url"
+import { Parse, Stringify, JsonValue } from "std::json"
 
 import strings from "std::strings"
 import lists from "std::lists"
 import maps from "std::maps"
+import encode from "std::encode"
+import url from "std::url"
+import json from "std::json"
 // strings.StartsWith(...)  or  strings::StartsWith(...)
 // lists.First(...)         or  lists::First(...)
 // maps.GetOr(...)          or  maps::GetOr(...)
+// encode.HexEncode(...)    or  encode::HexEncode(...)
+// url.Encode(...)          or  url::Encode(...)
+// json.Parse(...)          or  json::Parse(...)
 
 import core from "grapheme/core"
 ```
@@ -70,11 +80,37 @@ checkout on disk. There is no separate library version in v1.
 Interpreter, SDK, `grapheme-wasm`, and native LLVM emit (`compile --emit=llvm`,
 `build --emit=llvm|native`) all load these modules from the embedded sources.
 Native emit flattens imported modules into one namespace and mangles imported
-top-level names, so a program can import `std::strings`, `std::lists`, and
-`std::maps` together even though several modules export `IsEmpty` and `Len`.
+top-level names, so a program can import `std::strings`, `std::lists`,
+`std::maps`, `std::encode`, `std::url`, and `std::json` together even though
+several modules export overlapping helper names.
 Generic helpers monomorphize on the interpreter, Wasm, and native LLVM paths.
 Native LLVM does not yet compare lists with `==`; compare length and elements
 when a native binary needs to inspect a returned list.
+Native LLVM also does not yet emit `Char.to_int` or `Char.from_int`, and it
+does not yet lower `throws` / `?`. Stage 3 helpers therefore scan with
+`len_bytes` / `byte_at` / `slice_bytes` / `next_char_offset` and report
+errors through result structs. ASCII decode rebuilds text from an explicit
+ASCII table. JSON `Parse` copies unescaped UTF-8 from the source string.
+`HexDecode`, `Base64Decode`, percent-decoded non-ASCII, and JSON `\uXXXX`
+above U+007F fail closed until native LLVM emits `Char.from_int`. Use
+`HexDecodeBytes` / `Base64DecodeBytes` when a native binary needs the raw
+payload. Native LLVM can run `HexEncode`, `Base64Encode`, `HexDecodeBytes`,
+`Base64DecodeBytes`, `Encode`, `QueryParse` of ASCII queries, `Parse` of
+JSON whose strings are raw UTF-8 or ASCII escapes, and `Stringify`.
+
+## What stays in `crates/grapheme-stdlib`
+
+The Rust crate remains the interpreter and Wasm implementation of the
+JSON-envelope host ops. Stage 3 reimplements only the pure ports below.
+These crate ops stay in `crates/grapheme-stdlib`:
+
+- `encode.sha256` and `encode.hmac_sha256`
+- `json.parse` / `json.stringify` pipeline ops
+- `url.*` pipeline ops
+- `csv`, `yaml`, `html`, `regex`, `time`, `io`, `env`, and every host
+  capability (`http`, `sql`, …)
+
+A Grapheme `Parse` does not silently replace `json.parse`.
 
 ## Stage 2 modules
 
@@ -130,3 +166,58 @@ string or `""`.
 | `Keys` / `Values` | `<K: Key, V>(m: Map<K, V>) -> [K]` / `[V]` | Deterministic map order. |
 | `Entries` | `<K: Key, V>(m: Map<K, V>) -> [Entry<K, V>]` | Key/value pairs in deterministic map order. |
 | `Merge` | `<K: Key, V>(base: Map<K, V>, overlay: Map<K, V>) -> Map<K, V>` | Copy `base`, then write every `overlay` key. Overlay values win on duplicate keys. |
+
+## Stage 3 modules
+
+Malformed encode, URL, and JSON input returns a result struct with
+`ok: false` and an `error` message. Native LLVM does not yet lower
+`throws` / `?`, so Stage 3 helpers use these result structs on every path.
+
+### `"std::encode"`
+
+Hex output is lowercase. Base64 decode accepts the standard and URL-safe
+alphabets, optional padding, and the four ASCII whitespace bytes.
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `HexEncode` | `(s: String) -> String` | Hex-encode the UTF-8 bytes of `s`. |
+| `HexEncodeBytes` | `(bs: [Int]) -> String` | Hex-encode a byte list. |
+| `HexDecodeBytes` | `(s: String) -> EncodeBytesResult` | Decode hex, allowing a leading `0x` after ASCII trim. |
+| `HexDecode` | `(s: String) -> EncodeTextResult` | Decode hex to ASCII text. Non-ASCII payloads fail closed; use `HexDecodeBytes`. |
+| `Base64Encode` | `(s: String) -> String` | Standard alphabet with padding. |
+| `Base64EncodeUrl` | `(s: String, pad: Bool) -> String` | URL-safe alphabet. |
+| `Base64DecodeBytes` | `(s: String) -> EncodeBytesResult` | Decode Base64 to bytes. |
+| `Base64Decode` | `(s: String) -> EncodeTextResult` | Decode Base64 to ASCII text. Non-ASCII payloads fail closed; use `Base64DecodeBytes`. |
+
+`sha256` and `hmac_sha256` stay in `crates/grapheme-stdlib`.
+
+### `"std::url"`
+
+`QueryParam` is a struct with `key: String` and `values: [String]`.
+`ParsedUrl` carries `url`, optional `scheme` / `host` / `port` / `query` /
+`fragment`, `path`, and `params`.
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `Encode` | `(s: String) -> String` | RFC 3986 component encoding. Unreserved bytes stay literal. |
+| `EncodeUri` | `(s: String) -> String` | Encode while preserving URI reserved bytes. |
+| `Decode` | `(s: String) -> UrlTextResult` | Percent-decode. Literal UTF-8 is copied from the input. Percent-encoded non-ASCII fails closed. `+` stays `+`. |
+| `DecodePlus` | `(s: String) -> UrlTextResult` | Percent-decode and treat `+` as space. |
+| `QueryParse` | `(query: String) -> QueryParseResult` | Parse a query string, with or without a leading `?`. Repeated keys keep every value. |
+| `QueryStringify` | `(params: [QueryParam]) -> String` | Deterministic query string with sorted keys. |
+| `QueryStringifyMap` | `(params: Map<String, String>) -> String` | Same, from a string map. |
+| `Parse` | `(url: String) -> UrlParseResult` | Split scheme, host, port, path, query, and fragment. |
+| `Build` | `(base: String, path: String, params: [QueryParam], fragment: String) -> UrlTextResult` | Join path, query, and fragment onto `base`. |
+
+### `"std::json"`
+
+`JsonValue` is a payload enum: `Null`, `Bool(Bool)`, `Int(Int)`,
+`Float(Float)`, `Text(String)`, `Array([JsonValue])`, and
+`Object(Map<String, JsonValue>)`. The text variant is named `Text` because
+`String` is already a type name.
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `Parse` | `(text: String) -> JsonParseResult` | Parse one JSON value. ASCII whitespace is skipped. Strings accept `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, and ASCII `\uXXXX`. Unescaped UTF-8 is copied from the source. `\uXXXX` above U+007F fails closed. |
+| `Stringify` | `(value: JsonValue) -> String` | Compact JSON. Object keys follow deterministic map order. |
+| `StringifyPretty` | `(value: JsonValue) -> String` | Two-space indented JSON. |

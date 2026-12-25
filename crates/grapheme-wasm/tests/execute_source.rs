@@ -201,6 +201,56 @@ query Main() -> Bool {
 }
 
 #[test]
+fn compiles_and_runs_std_encode_url_and_json_imports() {
+    let source = r#"
+import { HexEncode, Base64Encode } from "std::encode"
+import { Encode, Decode } from "std::url"
+import { Parse, Stringify } from "std::json"
+
+query Main() -> Bool {
+    let hexed = HexEncode(s: "grapheme")
+    let b64 = Base64Encode(s: "hi")
+    let enc = Encode(s: "a b")
+    let dec = Decode(s: enc)
+    let parsed = Parse(text: "{\"ok\":true,\"n\":2}")
+    let text = Stringify(value: parsed.value)
+    return hexed == "6772617068656d65"
+        && b64 == "aGk="
+        && enc == "a%20b"
+        && dec.ok
+        && dec.text == "a b"
+        && parsed.ok
+        && text == "{\"n\":2,\"ok\":true}"
+}
+"#;
+    let compiled = grapheme_compiler::Compiler::compile_source(
+        source,
+        grapheme_compiler::CompilerOptions {
+            compile_options: grapheme_compiler::CompileOptions {
+                module_resolver: Some(std::sync::Arc::new(grapheme_wasm::wasm_module_resolver())),
+                ..grapheme_compiler::CompileOptions::default()
+            },
+            entrypoint: Some("Main".to_string()),
+        },
+    )
+    .expect("grapheme-wasm resolver should compile std::encode/url/json");
+    assert!(!compiled.artifact.artifact_id.is_empty());
+
+    let response = execute(&ExecuteRequest {
+        source: Some(source.to_string()),
+        artifact: None,
+        initial_current: Some(json!({})),
+        args: None,
+        entrypoint: Some("Main".to_string()),
+    });
+    assert!(
+        response.ok,
+        "wasm execute of std::encode/url/json import failed: {:?}",
+        response.error
+    );
+}
+
+#[test]
 fn rejects_source_and_artifact_together() {
     let compiled = grapheme_compiler::Compiler::compile_source(
         &hello_world_source(),

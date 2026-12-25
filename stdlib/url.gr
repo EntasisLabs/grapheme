@@ -1,0 +1,682 @@
+// RFC-0019 Stage 3 URL helpers.
+//
+// Pure percent-encoding, query parse/stringify, and URL parse/build matching
+// the pure `url.*` ops in `crates/grapheme-stdlib`. Scanning uses
+// `len_bytes` / `byte_at` / `slice_bytes`. ASCII whitespace trim uses
+// `' '`, `'\t'`, `'\n'`, and `'\r'` only.
+//
+// `Decode` / `DecodePlus` copy literal UTF-8 from the input and rebuild
+// percent-decoded ASCII from an explicit ASCII table. Percent-encoded
+// non-ASCII fails closed because native LLVM does not emit `Char.from_int`.
+// `Encode`, `QueryStringify`, and `Build` stay on byte scans and ASCII copies.
+
+struct UrlTextResult {
+    ok: Bool
+    text: String
+    error: String
+}
+
+struct QueryParseResult {
+    ok: Bool
+    params: [QueryParam]
+    error: String
+}
+
+struct UrlParseResult {
+    ok: Bool
+    parsed: ParsedUrl
+    error: String
+}
+
+query EmptyParsedUrl() -> ParsedUrl {
+    let empty_params: [QueryParam] = []
+    return ParsedUrl {
+        url: "",
+        scheme: None,
+        host: None,
+        port: None,
+        path: "",
+        query: None,
+        params: empty_params,
+        fragment: None
+    }
+}
+
+query UrlTextOk(text: String) -> UrlTextResult {
+    return UrlTextResult { ok: true, text: text, error: "" }
+}
+
+query UrlTextErr(error: String) -> UrlTextResult {
+    return UrlTextResult { ok: false, text: "", error: error }
+}
+
+struct QueryParam {
+    key: String
+    values: [String]
+}
+
+struct ParsedUrl {
+    url: String
+    scheme: String?
+    host: String?
+    port: Int?
+    path: String
+    query: String?
+    params: [QueryParam]
+    fragment: String?
+}
+
+query IsAsciiSpaceByte(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+query HexNibble(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return b - 97 + 10
+    }
+    if b >= 65 && b <= 70 {
+        return b - 65 + 10
+    }
+    return -1
+}
+
+query HexDigitUpper(n: Int) -> String {
+    let i = n & 15
+    return "0123456789ABCDEF".slice_bytes(i, i + 1) ?? "0"
+}
+
+query IsUnreserved(b: Int) -> Bool {
+    if b >= 65 && b <= 90 {
+        return true
+    }
+    if b >= 97 && b <= 122 {
+        return true
+    }
+    if b >= 48 && b <= 57 {
+        return true
+    }
+    return b == 45 || b == 46 || b == 95 || b == 126
+}
+
+query IsUriReserved(b: Int) -> Bool {
+    return b == 58 || b == 47 || b == 63 || b == 35 || b == 91 || b == 93 || b == 64 || b == 33 || b == 36 || b == 38 || b == 39 || b == 40 || b == 41 || b == 42 || b == 43 || b == 44 || b == 59 || b == 61
+}
+
+query PercentEncodeWith(s: String, component: Bool) -> String {
+    let n = s.len_bytes()
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        let b = s.byte_at(i) ?? 0
+        let keep = IsUnreserved(b: b) || (!component && IsUriReserved(b: b))
+        if keep {
+            out = out + (s.slice_bytes(i, i + 1) ?? "")
+        } else {
+            out = out + "%" + HexDigitUpper(n: b >> 4) + HexDigitUpper(n: b)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+query Encode(s: String) -> String {
+    return PercentEncodeWith(s: s, component: true)
+}
+
+query EncodeUri(s: String) -> String {
+    return PercentEncodeWith(s: s, component: false)
+}
+
+query AsciiFromByte(b: Int) -> String {
+    if b == 0 { return "\u0000" }
+    if b == 1 { return "\u0001" }
+    if b == 2 { return "\u0002" }
+    if b == 3 { return "\u0003" }
+    if b == 4 { return "\u0004" }
+    if b == 5 { return "\u0005" }
+    if b == 6 { return "\u0006" }
+    if b == 7 { return "\u0007" }
+    if b == 8 { return "\u0008" }
+    if b == 9 { return "\t" }
+    if b == 10 { return "\n" }
+    if b == 11 { return "\u000b" }
+    if b == 12 { return "\u000c" }
+    if b == 13 { return "\r" }
+    if b == 14 { return "\u000e" }
+    if b == 15 { return "\u000f" }
+    if b == 16 { return "\u0010" }
+    if b == 17 { return "\u0011" }
+    if b == 18 { return "\u0012" }
+    if b == 19 { return "\u0013" }
+    if b == 20 { return "\u0014" }
+    if b == 21 { return "\u0015" }
+    if b == 22 { return "\u0016" }
+    if b == 23 { return "\u0017" }
+    if b == 24 { return "\u0018" }
+    if b == 25 { return "\u0019" }
+    if b == 26 { return "\u001a" }
+    if b == 27 { return "\u001b" }
+    if b == 28 { return "\u001c" }
+    if b == 29 { return "\u001d" }
+    if b == 30 { return "\u001e" }
+    if b == 31 { return "\u001f" }
+    if b == 127 { return "\u007f" }
+    if b >= 32 && b <= 126 {
+        let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        return table.slice_bytes(b - 32, b - 31) ?? ""
+    }
+    return ""
+}
+
+query ByteToString(b: Int) -> UrlTextResult {
+    if b >= 0 && b <= 127 {
+        if b == 0 {
+            return UrlTextOk(text: "\u0000")
+        }
+        let ascii = AsciiFromByte(b: b)
+        if ascii.len_bytes() > 0 {
+            return UrlTextOk(text: ascii)
+        }
+        return UrlTextErr(error: "unsupported ASCII control byte")
+    }
+    return UrlTextErr(error: "non-ASCII decode needs Char.from_int, which native LLVM does not emit yet")
+}
+
+query CopyChar(s: String, i: Int) -> String {
+    let next = s.next_char_offset(i) ?? s.len_bytes()
+    return s.slice_bytes(i, next) ?? ""
+}
+
+query DecodeWalk(s: String, plus_as_space: Bool) -> UrlTextResult {
+    let n = s.len_bytes()
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        let b = s.byte_at(i) ?? 0
+        if plus_as_space && b == 43 {
+            out = out + " "
+            i = i + 1
+        } else if b == 37 {
+            if i + 2 >= n {
+                return UrlTextErr(error: "truncated percent-escape")
+            }
+            let hi = HexNibble(b: s.byte_at(i + 1) ?? -1)
+            let lo = HexNibble(b: s.byte_at(i + 2) ?? -1)
+            if hi < 0 || lo < 0 {
+                return UrlTextErr(error: "invalid percent-escape")
+            }
+            let piece = ByteToString(b: (hi << 4) | lo)
+            if !piece.ok {
+                return piece
+            }
+            out = out + piece.text
+            i = i + 3
+        } else {
+            out = out + CopyChar(s: s, i: i)
+            let next = s.next_char_offset(i) ?? n
+            i = next
+        }
+    }
+    return UrlTextOk(text: out)
+}
+
+query Decode(s: String) -> UrlTextResult {
+    return DecodeWalk(s: s, plus_as_space: false)
+}
+
+query DecodePlus(s: String) -> UrlTextResult {
+    return DecodeWalk(s: s, plus_as_space: true)
+}
+
+query TrimAsciiBytes(s: String) -> String {
+    let n = s.len_bytes()
+    let mut start = 0
+    while start < n {
+        let b = s.byte_at(start) ?? -1
+        if !IsAsciiSpaceByte(b: b) {
+            break
+        }
+        start = start + 1
+    }
+    let mut end = n
+    while end > start {
+        let b = s.byte_at(end - 1) ?? -1
+        if !IsAsciiSpaceByte(b: b) {
+            break
+        }
+        end = end - 1
+    }
+    return s.slice_bytes(start, end) ?? ""
+}
+
+query FindByte(s: String, start: Int, target: Int) -> Int {
+    let n = s.len_bytes()
+    let mut i = start
+    while i < n {
+        if (s.byte_at(i) ?? -1) == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+query FindSeq(s: String, start: Int, seq: String) -> Int {
+    let n = s.len_bytes()
+    let m = seq.len_bytes()
+    if m == 0 {
+        return start
+    }
+    let mut i = start
+    while i + m <= n {
+        let slice = s.slice_bytes(i, i + m) ?? ""
+        if slice == seq {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+query SliceBytesOrEmpty(s: String, start: Int, end: Int) -> String {
+    return s.slice_bytes(start, end) ?? ""
+}
+
+query PushQueryValue(params: [QueryParam], key: String, value: String) -> [QueryParam] {
+    let mut out: [QueryParam] = []
+    let mut found = false
+    for item in params {
+        if item.key == key {
+            let mut values = item.values
+            values = values.push(value)
+            out = out.push(QueryParam { key: item.key, values: values })
+            found = true
+        } else {
+            out = out.push(item)
+        }
+    }
+    if !found {
+        let mut values: [String] = []
+        values = values.push(value)
+        out = out.push(QueryParam { key: key, values: values })
+    }
+    return out
+}
+
+query QueryParse(query: String) -> QueryParseResult {
+    let mut raw = TrimAsciiBytes(s: query)
+    if raw.len_bytes() > 0 && (raw.byte_at(0) ?? -1) == 63 {
+        raw = SliceBytesOrEmpty(s: raw, start: 1, end: raw.len_bytes())
+    }
+    let mut out: [QueryParam] = []
+    if raw.len_bytes() == 0 {
+        return QueryParseResult { ok: true, params: out, error: "" }
+    }
+    let n = raw.len_bytes()
+    let mut start = 0
+    let mut i = 0
+    while i <= n {
+        let at_end = i == n
+        let is_amp = !at_end && (raw.byte_at(i) ?? -1) == 38
+        if at_end || is_amp {
+            if i > start {
+                let part = SliceBytesOrEmpty(s: raw, start: start, end: i)
+                let eq = FindByte(s: part, start: 0, target: 61)
+                let mut raw_k = part
+                let mut raw_v = ""
+                if eq >= 0 {
+                    raw_k = SliceBytesOrEmpty(s: part, start: 0, end: eq)
+                    raw_v = SliceBytesOrEmpty(s: part, start: eq + 1, end: part.len_bytes())
+                }
+                let key = DecodePlus(s: raw_k)
+                if !key.ok {
+                    return QueryParseResult { ok: false, params: out, error: key.error }
+                }
+                let val = DecodePlus(s: raw_v)
+                if !val.ok {
+                    return QueryParseResult { ok: false, params: out, error: val.error }
+                }
+                out = PushQueryValue(params: out, key: key.text, value: val.text)
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return QueryParseResult { ok: true, params: out, error: "" }
+}
+
+query QueryStringify(params: [QueryParam]) -> String {
+    let mut keys: [String] = []
+    for item in params {
+        keys = keys.push(item.key)
+    }
+    keys = SortStrings(items: keys)
+    let mut pairs: [String] = []
+    for key in keys {
+        let values = LookupQueryValues(params: params, key: key)
+        let enc_key = Encode(s: key)
+        for value in values {
+            pairs = pairs.push(enc_key + "=" + Encode(s: value))
+        }
+    }
+    return JoinAmp(items: pairs)
+}
+
+query LookupQueryValues(params: [QueryParam], key: String) -> [String] {
+    for item in params {
+        if item.key == key {
+            return item.values
+        }
+    }
+    let empty: [String] = []
+    return empty
+}
+
+query SortStrings(items: [String]) -> [String] {
+    let mut out = items
+    let n = out.len()
+    let mut i = 0
+    while i < n {
+        let mut j = i + 1
+        while j < n {
+            let a = out.get(i) ?? ""
+            let b = out.get(j) ?? ""
+            if b < a {
+                out = out.set(i, b)
+                out = out.set(j, a)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+query JoinAmp(items: [String]) -> String {
+    let mut out = ""
+    for item, i in items {
+        if i > 0 {
+            out = out + "&"
+        }
+        out = out + item
+    }
+    return out
+}
+
+query QueryStringifyMap(params: Map<String, String>) -> String {
+    let mut list: [QueryParam] = []
+    for (k, v) in params {
+        let mut values: [String] = []
+        values = values.push(v)
+        list = list.push(QueryParam { key: k, values: values })
+    }
+    return QueryStringify(params: list)
+}
+
+query TrimEndSlash(s: String) -> String {
+    let n = s.len_bytes()
+    let mut end = n
+    while end > 0 {
+        if (s.byte_at(end - 1) ?? -1) != 47 {
+            break
+        }
+        end = end - 1
+    }
+    return SliceBytesOrEmpty(s: s, start: 0, end: end)
+}
+
+query TrimStartSlash(s: String) -> String {
+    let n = s.len_bytes()
+    let mut start = 0
+    while start < n {
+        if (s.byte_at(start) ?? -1) != 47 {
+            break
+        }
+        start = start + 1
+    }
+    return SliceBytesOrEmpty(s: s, start: start, end: n)
+}
+
+query JoinUrlPath(base: String, path: String) -> String {
+    let q = FindByte(s: base, start: 0, target: 63)
+    let h = FindByte(s: base, start: 0, target: 35)
+    let mut cut = base.len_bytes()
+    if q >= 0 && q < cut {
+        cut = q
+    }
+    if h >= 0 && h < cut {
+        cut = h
+    }
+    let before = SliceBytesOrEmpty(s: base, start: 0, end: cut)
+    let suffix = SliceBytesOrEmpty(s: base, start: cut, end: base.len_bytes())
+    return TrimEndSlash(s: before) + "/" + TrimStartSlash(s: path) + suffix
+}
+
+query AppendQuery(url: String, encoded: String) -> String {
+    if encoded.len_bytes() == 0 {
+        return url
+    }
+    let hash = FindByte(s: url, start: 0, target: 35)
+    let mut before = url
+    let mut frag = ""
+    let mut has_frag = false
+    if hash >= 0 {
+        before = SliceBytesOrEmpty(s: url, start: 0, end: hash)
+        frag = SliceBytesOrEmpty(s: url, start: hash + 1, end: url.len_bytes())
+        has_frag = true
+    }
+    let mut out = before
+    let q = FindByte(s: before, start: 0, target: 63)
+    if q >= 0 {
+        let last = before.byte_at(before.len_bytes() - 1) ?? -1
+        if last != 63 && last != 38 {
+            out = out + "&"
+        }
+    } else {
+        out = out + "?"
+    }
+    out = out + encoded
+    if has_frag {
+        out = out + "#" + frag
+    }
+    return out
+}
+
+query Build(base: String, path: String, params: [QueryParam], fragment: String) -> UrlTextResult {
+    if base.len_bytes() == 0 {
+        return UrlTextErr(error: "url.build requires a 'base' or 'url' string")
+    }
+    let mut out = base
+    if path.len_bytes() > 0 {
+        out = JoinUrlPath(base: out, path: path)
+    }
+    out = AppendQuery(url: out, encoded: QueryStringify(params: params))
+    if fragment.len_bytes() > 0 {
+        let mut clean = fragment
+        if (clean.byte_at(0) ?? -1) == 35 {
+            clean = SliceBytesOrEmpty(s: clean, start: 1, end: clean.len_bytes())
+        }
+        let hash = FindByte(s: out, start: 0, target: 35)
+        if hash >= 0 {
+            out = SliceBytesOrEmpty(s: out, start: 0, end: hash) + "#" + clean
+        } else {
+            out = out + "#" + clean
+        }
+    }
+    return UrlTextOk(text: out)
+}
+
+query AsciiLowerByte(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+query AsciiLower(s: String) -> String {
+    let n = s.len_bytes()
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        let b = s.byte_at(i) ?? 0
+        let lower = AsciiLowerByte(b: b)
+        if lower == b {
+            out = out + (s.slice_bytes(i, i + 1) ?? "")
+        } else {
+            let alphabet = "abcdefghijklmnopqrstuvwxyz"
+            out = out + (alphabet.slice_bytes(lower - 97, lower - 96) ?? "")
+        }
+        i = i + 1
+    }
+    return out
+}
+
+query ParsePort(s: String) -> Int? {
+    if s.len_bytes() == 0 {
+        return None
+    }
+    let n = s.len_bytes()
+    let mut i = 0
+    let mut value = 0
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b < 48 || b > 57 {
+            return None
+        }
+        value = value * 10 + (b - 48)
+        if value > 65535 {
+            return None
+        }
+        i = i + 1
+    }
+    return value
+}
+
+query Parse(url: String) -> UrlParseResult {
+    let trimmed = TrimAsciiBytes(s: url)
+    if trimmed.len_bytes() == 0 {
+        return UrlParseResult { ok: false, parsed: EmptyParsedUrl(), error: "url.parse requires a 'url' or 'text' string" }
+    }
+
+    let hash = FindByte(s: trimmed, start: 0, target: 35)
+    let mut without_frag = trimmed
+    let mut fragment: String? = None
+    if hash >= 0 {
+        without_frag = SliceBytesOrEmpty(s: trimmed, start: 0, end: hash)
+        fragment = SliceBytesOrEmpty(s: trimmed, start: hash + 1, end: trimmed.len_bytes())
+    }
+
+    let q = FindByte(s: without_frag, start: 0, target: 63)
+    let mut without_query = without_frag
+    let mut query: String? = None
+    if q >= 0 {
+        without_query = SliceBytesOrEmpty(s: without_frag, start: 0, end: q)
+        query = SliceBytesOrEmpty(s: without_frag, start: q + 1, end: without_frag.len_bytes())
+    }
+
+    let scheme_sep = FindSeq(s: without_query, start: 0, seq: "://")
+    let mut scheme: String? = None
+    let mut after_scheme = without_query
+    if scheme_sep > 0 {
+        scheme = AsciiLower(s: SliceBytesOrEmpty(s: without_query, start: 0, end: scheme_sep))
+        after_scheme = SliceBytesOrEmpty(s: without_query, start: scheme_sep + 3, end: without_query.len_bytes())
+    }
+
+    let mut authority: String? = None
+    let mut path = after_scheme
+    if scheme_sep > 0 {
+        let slash = FindByte(s: after_scheme, start: 0, target: 47)
+        if slash >= 0 {
+            authority = SliceBytesOrEmpty(s: after_scheme, start: 0, end: slash)
+            path = SliceBytesOrEmpty(s: after_scheme, start: slash, end: after_scheme.len_bytes())
+        } else {
+            authority = after_scheme
+            path = ""
+        }
+    }
+
+    let mut host: String? = None
+    let mut port: Int? = None
+    let mut has_authority = false
+    if authority is None {
+        has_authority = false
+    } else {
+        has_authority = true
+    }
+    if has_authority {
+        let auth = authority ?? ""
+        if auth.len_bytes() > 0 {
+            let mut hostport = auth
+            let at = FindLastByte(s: auth, target: 64)
+            if at >= 0 {
+                hostport = SliceBytesOrEmpty(s: auth, start: at + 1, end: auth.len_bytes())
+            }
+            if (hostport.byte_at(0) ?? -1) == 91 {
+                let rb = FindByte(s: hostport, start: 0, target: 93)
+                if rb >= 0 {
+                    host = SliceBytesOrEmpty(s: hostport, start: 0, end: rb + 1)
+                    let rest = SliceBytesOrEmpty(s: hostport, start: rb + 1, end: hostport.len_bytes())
+                    if rest.len_bytes() > 0 && (rest.byte_at(0) ?? -1) == 58 {
+                        port = ParsePort(s: SliceBytesOrEmpty(s: rest, start: 1, end: rest.len_bytes()))
+                    }
+                } else {
+                    host = hostport
+                }
+            } else {
+                let colon = FindLastByte(s: hostport, target: 58)
+                if colon >= 0 {
+                    let p = ParsePort(s: SliceBytesOrEmpty(s: hostport, start: colon + 1, end: hostport.len_bytes()))
+                    if p is None {
+                        host = hostport
+                    } else {
+                        host = SliceBytesOrEmpty(s: hostport, start: 0, end: colon)
+                        port = p
+                    }
+                } else {
+                    host = hostport
+                }
+            }
+        }
+    }
+
+    let mut params: [QueryParam] = []
+    if query is None {
+        params = []
+    } else {
+        let parsed_query = QueryParse(query: query)
+        if !parsed_query.ok {
+            return UrlParseResult { ok: false, parsed: EmptyParsedUrl(), error: parsed_query.error }
+        }
+        params = parsed_query.params
+    }
+
+    return UrlParseResult {
+        ok: true,
+        parsed: ParsedUrl {
+            url: trimmed,
+            scheme: scheme,
+            host: host,
+            port: port,
+            path: path,
+            query: query,
+            params: params,
+            fragment: fragment
+        },
+        error: ""
+    }
+}
+
+query FindLastByte(s: String, target: Int) -> Int {
+    let n = s.len_bytes()
+    let mut i = n - 1
+    while i >= 0 {
+        if (s.byte_at(i) ?? -1) == target {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}

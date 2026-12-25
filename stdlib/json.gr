@@ -1,0 +1,713 @@
+// RFC-0019 Stage 3 JSON helpers.
+//
+// Pure `Parse` and `Stringify` over a typed `JsonValue` enum. Whitespace is
+// the explicit ASCII set `' '`, `'\t'`, `'\n'`, `'\r'`. Scanning uses
+// `len_bytes` / `byte_at` / `slice_bytes`. `Char.to_int` is unused.
+//
+// Unescaped UTF-8 in a JSON string is copied from the source with
+// `slice_bytes`. ASCII escapes rebuild text from an explicit ASCII table.
+// `\uXXXX` above U+007F fails closed because native LLVM does not emit
+// `Char.from_int`. Compact `Stringify` stays on string copies and ASCII
+// escapes.
+
+enum JsonValue {
+    Null,
+    Bool(Bool),
+    Int(Int),
+    Float(Float),
+    Text(String),
+    Array([JsonValue]),
+    Object(Map<String, JsonValue>)
+}
+
+struct JsonCursor {
+    value: JsonValue
+    pos: Int
+}
+
+struct JsonStep {
+    ok: Bool
+    error: String
+    cursor: JsonCursor
+}
+
+struct JsonTextResult {
+    ok: Bool
+    text: String
+    error: String
+}
+
+struct JsonIntResult {
+    ok: Bool
+    value: Int
+    error: String
+}
+
+struct JsonParseResult {
+    ok: Bool
+    value: JsonValue
+    error: String
+}
+
+query EmptyCursor() -> JsonCursor {
+    return JsonCursor { value: JsonValue::Null, pos: 0 }
+}
+
+query JsonStepOk(cursor: JsonCursor) -> JsonStep {
+    return JsonStep { ok: true, error: "", cursor: cursor }
+}
+
+query JsonStepErr(error: String) -> JsonStep {
+    return JsonStep { ok: false, error: error, cursor: EmptyCursor() }
+}
+
+query JsonTextOk(text: String) -> JsonTextResult {
+    return JsonTextResult { ok: true, text: text, error: "" }
+}
+
+query JsonTextErr(error: String) -> JsonTextResult {
+    return JsonTextResult { ok: false, text: "", error: error }
+}
+
+query JsonIntOk(value: Int) -> JsonIntResult {
+    return JsonIntResult { ok: true, value: value, error: "" }
+}
+
+query JsonIntErr(error: String) -> JsonIntResult {
+    return JsonIntResult { ok: false, value: 0, error: error }
+}
+
+query IsAsciiSpaceByte(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+query HexNibble(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return b - 97 + 10
+    }
+    if b >= 65 && b <= 70 {
+        return b - 65 + 10
+    }
+    return -1
+}
+
+query HexDigitLower(n: Int) -> String {
+    let i = n & 15
+    return "0123456789abcdef".slice_bytes(i, i + 1) ?? "0"
+}
+
+query AsciiFromByte(b: Int) -> String {
+    if b == 0 { return "\u0000" }
+    if b == 1 { return "\u0001" }
+    if b == 2 { return "\u0002" }
+    if b == 3 { return "\u0003" }
+    if b == 4 { return "\u0004" }
+    if b == 5 { return "\u0005" }
+    if b == 6 { return "\u0006" }
+    if b == 7 { return "\u0007" }
+    if b == 8 { return "\u0008" }
+    if b == 9 { return "\t" }
+    if b == 10 { return "\n" }
+    if b == 11 { return "\u000b" }
+    if b == 12 { return "\u000c" }
+    if b == 13 { return "\r" }
+    if b == 14 { return "\u000e" }
+    if b == 15 { return "\u000f" }
+    if b == 16 { return "\u0010" }
+    if b == 17 { return "\u0011" }
+    if b == 18 { return "\u0012" }
+    if b == 19 { return "\u0013" }
+    if b == 20 { return "\u0014" }
+    if b == 21 { return "\u0015" }
+    if b == 22 { return "\u0016" }
+    if b == 23 { return "\u0017" }
+    if b == 24 { return "\u0018" }
+    if b == 25 { return "\u0019" }
+    if b == 26 { return "\u001a" }
+    if b == 27 { return "\u001b" }
+    if b == 28 { return "\u001c" }
+    if b == 29 { return "\u001d" }
+    if b == 30 { return "\u001e" }
+    if b == 31 { return "\u001f" }
+    if b == 127 { return "\u007f" }
+    if b >= 32 && b <= 126 {
+        let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        return table.slice_bytes(b - 32, b - 31) ?? ""
+    }
+    return ""
+}
+
+query ByteToString(b: Int) -> JsonTextResult {
+    if b >= 0 && b <= 127 {
+        if b == 0 {
+            return JsonTextOk(text: "\u0000")
+        }
+        let ascii = AsciiFromByte(b: b)
+        if ascii.len_bytes() > 0 {
+            return JsonTextOk(text: ascii)
+        }
+        return JsonTextErr(error: "unsupported ASCII control byte")
+    }
+    return JsonTextErr(error: "non-ASCII \\u escape needs Char.from_int, which native LLVM does not emit yet")
+}
+
+query CopyChar(s: String, i: Int) -> String {
+    let next = s.next_char_offset(i) ?? s.len_bytes()
+    return s.slice_bytes(i, next) ?? ""
+}
+
+query SkipWs(s: String, pos: Int) -> Int {
+    let n = s.len_bytes()
+    let mut i = pos
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if !IsAsciiSpaceByte(b: b) {
+            break
+        }
+        i = i + 1
+    }
+    return i
+}
+
+query ParseHex4(s: String, pos: Int) -> JsonIntResult {
+    if pos + 4 > s.len_bytes() {
+        return JsonIntErr(error: "truncated \\u escape")
+    }
+    let mut value = 0
+    let mut i = 0
+    while i < 4 {
+        let nibble = HexNibble(b: s.byte_at(pos + i) ?? -1)
+        if nibble < 0 {
+            return JsonIntErr(error: "invalid \\u escape")
+        }
+        value = (value << 4) | nibble
+        i = i + 1
+    }
+    return JsonIntOk(value: value)
+}
+
+query AppendJsonByte(text: String, b: Int) -> JsonTextResult {
+    let piece = ByteToString(b: b)
+    if !piece.ok {
+        return piece
+    }
+    return JsonTextOk(text: text + piece.text)
+}
+
+query ParseString(s: String, pos: Int) -> JsonStep {
+    let n = s.len_bytes()
+    if pos >= n || (s.byte_at(pos) ?? -1) != 34 {
+        return JsonStepErr(error: "expected JSON string")
+    }
+    let mut i = pos + 1
+    let mut text = ""
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == 34 {
+            return JsonStepOk(cursor: JsonCursor { value: JsonValue::Text(text), pos: i + 1 })
+        }
+        if b == 92 {
+            if i + 1 >= n {
+                return JsonStepErr(error: "truncated JSON escape")
+            }
+            let e = s.byte_at(i + 1) ?? -1
+            if e == 34 || e == 92 || e == 47 {
+                let next = AppendJsonByte(text: text, b: e)
+                if !next.ok {
+                    return JsonStepErr(error: next.error)
+                }
+                text = next.text
+                i = i + 2
+            } else if e == 98 {
+                let next = AppendJsonByte(text: text, b: 8)
+                if !next.ok {
+                    return JsonStepErr(error: next.error)
+                }
+                text = next.text
+                i = i + 2
+            } else if e == 102 {
+                let next = AppendJsonByte(text: text, b: 12)
+                if !next.ok {
+                    return JsonStepErr(error: next.error)
+                }
+                text = next.text
+                i = i + 2
+            } else if e == 110 {
+                let next = AppendJsonByte(text: text, b: 10)
+                if !next.ok {
+                    return JsonStepErr(error: next.error)
+                }
+                text = next.text
+                i = i + 2
+            } else if e == 114 {
+                let next = AppendJsonByte(text: text, b: 13)
+                if !next.ok {
+                    return JsonStepErr(error: next.error)
+                }
+                text = next.text
+                i = i + 2
+            } else if e == 116 {
+                let next = AppendJsonByte(text: text, b: 9)
+                if !next.ok {
+                    return JsonStepErr(error: next.error)
+                }
+                text = next.text
+                i = i + 2
+            } else if e == 117 {
+                let unit = ParseHex4(s: s, pos: i + 2)
+                if !unit.ok {
+                    return JsonStepErr(error: unit.error)
+                }
+                i = i + 6
+                let mut cp = unit.value
+                if unit.value >= 55296 && unit.value <= 56319 {
+                    if i + 6 > n || (s.byte_at(i) ?? -1) != 92 || (s.byte_at(i + 1) ?? -1) != 117 {
+                        return JsonStepErr(error: "unpaired JSON surrogate")
+                    }
+                    let low = ParseHex4(s: s, pos: i + 2)
+                    if !low.ok {
+                        return JsonStepErr(error: low.error)
+                    }
+                    if low.value < 56320 || low.value > 57343 {
+                        return JsonStepErr(error: "invalid JSON surrogate pair")
+                    }
+                    cp = 65536 + (((unit.value - 55296) << 10) | (low.value - 56320))
+                    i = i + 6
+                } else if unit.value >= 56320 && unit.value <= 57343 {
+                    return JsonStepErr(error: "unpaired JSON surrogate")
+                }
+                let next = AppendJsonByte(text: text, b: cp)
+                if !next.ok {
+                    return JsonStepErr(error: next.error)
+                }
+                text = next.text
+            } else {
+                return JsonStepErr(error: "invalid JSON escape")
+            }
+        } else if b < 32 {
+            return JsonStepErr(error: "unescaped control character in JSON string")
+        } else {
+            text = text + CopyChar(s: s, i: i)
+            i = s.next_char_offset(i) ?? n
+        }
+    }
+    return JsonStepErr(error: "unterminated JSON string")
+}
+
+query ParseNumber(s: String, pos: Int) -> JsonStep {
+    let n = s.len_bytes()
+    let mut i = pos
+    let mut sign = 1
+    if i < n && (s.byte_at(i) ?? -1) == 45 {
+        sign = -1
+        i = i + 1
+    }
+    if i >= n {
+        return JsonStepErr(error: "invalid JSON number")
+    }
+    let first = s.byte_at(i) ?? -1
+    if first < 48 || first > 57 {
+        return JsonStepErr(error: "invalid JSON number")
+    }
+    let mut int_part = 0
+    let mut digits = 0
+    if first == 48 {
+        int_part = 0
+        digits = 1
+        i = i + 1
+        if i < n {
+            let next = s.byte_at(i) ?? -1
+            if next >= 48 && next <= 57 {
+                return JsonStepErr(error: "JSON number has a leading zero")
+            }
+        }
+    } else {
+        while i < n {
+            let b = s.byte_at(i) ?? -1
+            if b < 48 || b > 57 {
+                break
+            }
+            int_part = int_part * 10 + (b - 48)
+            digits = digits + 1
+            i = i + 1
+        }
+    }
+    if digits == 0 {
+        return JsonStepErr(error: "invalid JSON number")
+    }
+    let mut is_float = false
+    let mut frac: Float = 0.0
+    let mut place: Float = 0.1
+    if i < n && (s.byte_at(i) ?? -1) == 46 {
+        is_float = true
+        i = i + 1
+        let mut frac_digits = 0
+        while i < n {
+            let b = s.byte_at(i) ?? -1
+            if b < 48 || b > 57 {
+                break
+            }
+            frac = frac + ((b - 48) as Float) * place
+            place = place * 0.1
+            frac_digits = frac_digits + 1
+            i = i + 1
+        }
+        if frac_digits == 0 {
+            return JsonStepErr(error: "JSON number has a trailing decimal point")
+        }
+    }
+    let mut exp = 0
+    let mut exp_sign = 1
+    if i < n {
+        let eb = s.byte_at(i) ?? -1
+        if eb == 69 || eb == 101 {
+            is_float = true
+            i = i + 1
+            if i < n && (s.byte_at(i) ?? -1) == 43 {
+                i = i + 1
+            } else if i < n && (s.byte_at(i) ?? -1) == 45 {
+                exp_sign = -1
+                i = i + 1
+            }
+            let mut exp_digits = 0
+            while i < n {
+                let b = s.byte_at(i) ?? -1
+                if b < 48 || b > 57 {
+                    break
+                }
+                exp = exp * 10 + (b - 48)
+                exp_digits = exp_digits + 1
+                i = i + 1
+            }
+            if exp_digits == 0 {
+                return JsonStepErr(error: "JSON number has an empty exponent")
+            }
+        }
+    }
+    if is_float {
+        let mut value: Float = (int_part as Float) + frac
+        if sign < 0 {
+            value = 0.0 - value
+        }
+        let mut e = 0
+        let steps = exp
+        if exp_sign > 0 {
+            while e < steps {
+                value = value * 10.0
+                e = e + 1
+            }
+        } else {
+            while e < steps {
+                value = value / 10.0
+                e = e + 1
+            }
+        }
+        return JsonStepOk(cursor: JsonCursor { value: JsonValue::Float(value), pos: i })
+    }
+    return JsonStepOk(cursor: JsonCursor { value: JsonValue::Int(sign * int_part), pos: i })
+}
+
+query StartsWithBytes(s: String, pos: Int, lit: String) -> Bool {
+    let m = lit.len_bytes()
+    if pos + m > s.len_bytes() {
+        return false
+    }
+    return (s.slice_bytes(pos, pos + m) ?? "") == lit
+}
+
+query ParseArray(s: String, pos: Int) -> JsonStep {
+    let n = s.len_bytes()
+    let mut i = SkipWs(s: s, pos: pos + 1)
+    let mut items: [JsonValue] = []
+    if i < n && (s.byte_at(i) ?? -1) == 93 {
+        return JsonStepOk(cursor: JsonCursor { value: JsonValue::Array(items), pos: i + 1 })
+    }
+    let mut going = true
+    while going {
+        let parsed = ParseValue(s: s, pos: i)
+        if !parsed.ok {
+            return parsed
+        }
+        items = items.push(parsed.cursor.value)
+        i = SkipWs(s: s, pos: parsed.cursor.pos)
+        if i >= n {
+            return JsonStepErr(error: "unterminated JSON array")
+        }
+        let b = s.byte_at(i) ?? -1
+        if b == 93 {
+            return JsonStepOk(cursor: JsonCursor { value: JsonValue::Array(items), pos: i + 1 })
+        }
+        if b != 44 {
+            return JsonStepErr(error: "expected ',' or ']' in JSON array")
+        }
+        i = SkipWs(s: s, pos: i + 1)
+        if i < n && (s.byte_at(i) ?? -1) == 93 {
+            return JsonStepErr(error: "trailing comma in JSON array")
+        }
+    }
+    return JsonStepErr(error: "unterminated JSON array")
+}
+
+query ParseObject(s: String, pos: Int) -> JsonStep {
+    let n = s.len_bytes()
+    let mut i = SkipWs(s: s, pos: pos + 1)
+    let mut obj: Map<String, JsonValue> = Map {}
+    if i < n && (s.byte_at(i) ?? -1) == 125 {
+        return JsonStepOk(cursor: JsonCursor { value: JsonValue::Object(obj), pos: i + 1 })
+    }
+    let mut going = true
+    while going {
+        if i >= n || (s.byte_at(i) ?? -1) != 34 {
+            return JsonStepErr(error: "expected JSON object key")
+        }
+        let key_parsed = ParseString(s: s, pos: i)
+        if !key_parsed.ok {
+            return key_parsed
+        }
+        let key = match key_parsed.cursor.value {
+            JsonValue::Text(text) => text,
+            _ => ""
+        }
+        i = SkipWs(s: s, pos: key_parsed.cursor.pos)
+        if i >= n || (s.byte_at(i) ?? -1) != 58 {
+            return JsonStepErr(error: "expected ':' after JSON object key")
+        }
+        i = SkipWs(s: s, pos: i + 1)
+        let parsed = ParseValue(s: s, pos: i)
+        if !parsed.ok {
+            return parsed
+        }
+        obj = obj.set(key, parsed.cursor.value)
+        i = SkipWs(s: s, pos: parsed.cursor.pos)
+        if i >= n {
+            return JsonStepErr(error: "unterminated JSON object")
+        }
+        let b = s.byte_at(i) ?? -1
+        if b == 125 {
+            return JsonStepOk(cursor: JsonCursor { value: JsonValue::Object(obj), pos: i + 1 })
+        }
+        if b != 44 {
+            return JsonStepErr(error: "expected ',' or '}' in JSON object")
+        }
+        i = SkipWs(s: s, pos: i + 1)
+        if i < n && (s.byte_at(i) ?? -1) == 125 {
+            return JsonStepErr(error: "trailing comma in JSON object")
+        }
+    }
+    return JsonStepErr(error: "unterminated JSON object")
+}
+
+query ParseValue(s: String, pos: Int) -> JsonStep {
+    let i = SkipWs(s: s, pos: pos)
+    let n = s.len_bytes()
+    if i >= n {
+        return JsonStepErr(error: "unexpected end of JSON input")
+    }
+    let b = s.byte_at(i) ?? -1
+    if b == 110 {
+        if StartsWithBytes(s: s, pos: i, lit: "null") {
+            return JsonStepOk(cursor: JsonCursor { value: JsonValue::Null, pos: i + 4 })
+        }
+        return JsonStepErr(error: "invalid JSON literal")
+    }
+    if b == 116 {
+        if StartsWithBytes(s: s, pos: i, lit: "true") {
+            return JsonStepOk(cursor: JsonCursor { value: JsonValue::Bool(true), pos: i + 4 })
+        }
+        return JsonStepErr(error: "invalid JSON literal")
+    }
+    if b == 102 {
+        if StartsWithBytes(s: s, pos: i, lit: "false") {
+            return JsonStepOk(cursor: JsonCursor { value: JsonValue::Bool(false), pos: i + 5 })
+        }
+        return JsonStepErr(error: "invalid JSON literal")
+    }
+    if b == 34 {
+        return ParseString(s: s, pos: i)
+    }
+    if b == 91 {
+        return ParseArray(s: s, pos: i)
+    }
+    if b == 123 {
+        return ParseObject(s: s, pos: i)
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        return ParseNumber(s: s, pos: i)
+    }
+    return JsonStepErr(error: "unexpected character in JSON input")
+}
+
+query Parse(text: String) -> JsonParseResult {
+    let parsed = ParseValue(s: text, pos: 0)
+    if !parsed.ok {
+        return JsonParseResult { ok: false, value: JsonValue::Null, error: parsed.error }
+    }
+    let end = SkipWs(s: text, pos: parsed.cursor.pos)
+    if end != text.len_bytes() {
+        return JsonParseResult { ok: false, value: JsonValue::Null, error: "trailing characters after JSON value" }
+    }
+    return JsonParseResult { ok: true, value: parsed.cursor.value, error: "" }
+}
+
+query EscapeJsonString(s: String) -> String {
+    let n = s.len_bytes()
+    let mut out = "\""
+    let mut i = 0
+    while i < n {
+        let b = s.byte_at(i) ?? 0
+        if b == 34 {
+            out = out + "\\\""
+            i = i + 1
+        } else if b == 92 {
+            out = out + "\\\\"
+            i = i + 1
+        } else if b == 8 {
+            out = out + "\\b"
+            i = i + 1
+        } else if b == 12 {
+            out = out + "\\f"
+            i = i + 1
+        } else if b == 10 {
+            out = out + "\\n"
+            i = i + 1
+        } else if b == 13 {
+            out = out + "\\r"
+            i = i + 1
+        } else if b == 9 {
+            out = out + "\\t"
+            i = i + 1
+        } else if b < 32 {
+            out = out + "\\u00" + HexDigitLower(n: b >> 4) + HexDigitLower(n: b)
+            i = i + 1
+        } else if b < 128 {
+            out = out + (s.slice_bytes(i, i + 1) ?? "")
+            i = i + 1
+        } else {
+            let mut width = 1
+            if b >= 240 {
+                width = 4
+            } else if b >= 224 {
+                width = 3
+            } else if b >= 194 {
+                width = 2
+            }
+            out = out + (s.slice_bytes(i, i + width) ?? "")
+            i = i + width
+        }
+    }
+    return out + "\""
+}
+
+query Stringify(value: JsonValue) -> String {
+    return match value {
+        JsonValue::Null => "null",
+        JsonValue::Bool(flag) => match flag {
+            true => "true",
+            false => "false"
+        },
+        JsonValue::Int(n) => n.to_string(),
+        JsonValue::Float(n) => n.to_string(),
+        JsonValue::Text(text) => EscapeJsonString(s: text),
+        JsonValue::Array(items) => StringifyArray(items: items),
+        JsonValue::Object(obj) => StringifyObject(obj: obj)
+    }
+}
+
+query StringifyArray(items: [JsonValue]) -> String {
+    let mut out = "["
+    for item, i in items {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + Stringify(value: item)
+    }
+    return out + "]"
+}
+
+query SortKeys(items: [String]) -> [String] {
+    let mut out = items
+    let n = out.len()
+    let mut i = 0
+    while i < n {
+        let mut j = i + 1
+        while j < n {
+            let a = out.get(i) ?? ""
+            let b = out.get(j) ?? ""
+            if b < a {
+                out = out.set(i, b)
+                out = out.set(j, a)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+query StringifyObject(obj: Map<String, JsonValue>) -> String {
+    let mut out = "{"
+    let keys = SortKeys(items: obj.keys())
+    for key, i in keys {
+        if i > 0 {
+            out = out + ","
+        }
+        let value = obj.get(key) ?? JsonValue::Null
+        out = out + EscapeJsonString(s: key) + ":" + Stringify(value: value)
+    }
+    return out + "}"
+}
+
+query StringifyPretty(value: JsonValue) -> String {
+    return StringifyPrettyAt(value: value, indent: 0)
+}
+
+query IndentOf(n: Int) -> String {
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        out = out + "  "
+        i = i + 1
+    }
+    return out
+}
+
+query StringifyPrettyAt(value: JsonValue, indent: Int) -> String {
+    return match value {
+        JsonValue::Array(items) => StringifyPrettyArray(items: items, indent: indent),
+        JsonValue::Object(obj) => StringifyPrettyObject(obj: obj, indent: indent),
+        _ => Stringify(value: value)
+    }
+}
+
+query StringifyPrettyArray(items: [JsonValue], indent: Int) -> String {
+    if items.len() == 0 {
+        return "[]"
+    }
+    let mut out = "[\n"
+    for item, i in items {
+        if i > 0 {
+            out = out + ",\n"
+        }
+        out = out + IndentOf(n: indent + 1) + StringifyPrettyAt(value: item, indent: indent + 1)
+    }
+    return out + "\n" + IndentOf(n: indent) + "]"
+}
+
+query StringifyPrettyObject(obj: Map<String, JsonValue>, indent: Int) -> String {
+    if obj.len() == 0 {
+        return "{}"
+    }
+    let mut out = "{\n"
+    let keys = SortKeys(items: obj.keys())
+    for key, i in keys {
+        if i > 0 {
+            out = out + ",\n"
+        }
+        let value = obj.get(key) ?? JsonValue::Null
+        out = out + IndentOf(n: indent + 1) + EscapeJsonString(s: key) + ": " + StringifyPrettyAt(value: value, indent: indent + 1)
+    }
+    return out + "\n" + IndentOf(n: indent) + "}"
+}
