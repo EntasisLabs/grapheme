@@ -521,3 +521,53 @@ query Main() -> Int {
     assert_eq!(value, "742");
     assert_eq!(live, "live=0", "caught ARC error payloads leaked: {stdout}");
 }
+
+#[test]
+fn native_recursive_payload_enum_eq_and_neq() {
+    let (ok, stdout, stderr) = run_with_arc_telemetry(
+        "recursive_enum_eq",
+        r#"
+enum Expr {
+    Num(Int),
+    Name(String),
+    Add(Expr, Expr)
+}
+
+query Main() -> Int {
+    let a = Expr::Add(Expr::Num(1), Expr::Num(2))
+    let b = Expr::Add(Expr::Num(1), Expr::Num(2))
+    let c = Expr::Add(Expr::Num(1), Expr::Num(3))
+    let d = Expr::Num(1)
+    let e = Expr::Add(Expr::Add(Expr::Num(1), Expr::Num(2)), Expr::Num(3))
+    let f = Expr::Add(Expr::Add(Expr::Num(1), Expr::Num(2)), Expr::Num(3))
+    let g = Expr::Add(Expr::Add(Expr::Num(1), Expr::Num(2)), Expr::Num(4))
+    let h = Expr::Name("x")
+    let i = Expr::Name("x")
+    let j = Expr::Name("y")
+    let k = Expr::Add(Expr::Name("x"), Expr::Num(1))
+    let l = Expr::Add(Expr::Name("x"), Expr::Num(1))
+    let m = Expr::Add(Expr::Name("z"), Expr::Num(1))
+    let mut n = 0
+    if a == b { n = n + 1 }
+    if a != c { n = n + 1 }
+    if a != d { n = n + 1 }
+    if e == f { n = n + 1 }
+    if e != g { n = n + 1 }
+    if h == i { n = n + 1 }
+    if h != j { n = n + 1 }
+    if k == l { n = n + 1 }
+    if k != m { n = n + 1 }
+    return n
+}
+"#,
+    );
+    assert!(ok, "recursive payload enum eq failed: {stderr}");
+    let mut lines = stdout.lines();
+    let value = lines.next().unwrap_or("");
+    let live = lines.next().unwrap_or("");
+    assert_eq!(value, "9");
+    assert_eq!(
+        live, "live=0",
+        "recursive enum ARC payloads leaked: {stdout}"
+    );
+}

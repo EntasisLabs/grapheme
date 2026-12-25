@@ -230,6 +230,8 @@ struct LlvmCodegen {
     mono_fn_queue: [MonoFnTask]
     arc_hooks_queued: Set<String>
     arc_hook_queue: [ArcHookTask]
+    enum_eq_queued: Set<String>
+    enum_eq_queue: [String]
     reaches_map: Map<String, Set<String>>
     arc_named_set: Set<String>
 }
@@ -1185,6 +1187,8 @@ on LlvmCodegen {
             mono_fn_queue: [],
             arc_hooks_queued: Set [],
             arc_hook_queue: [],
+            enum_eq_queued: Set [],
+            enum_eq_queue: [],
             reaches_map: rmap,
             arc_named_set: aset
         }
@@ -6351,29 +6355,64 @@ on LlvmCodegen {
         return LlvmVal { reg: val_r, ty: fty }
     }
 
+    query EnsureEnumEqFn(name: String) on mut Self -> String {
+        if !self.enum_eq_queued.has(name) {
+            self.enum_eq_queued = self.enum_eq_queued.insert(name)
+            self.enum_eq_queue = self.enum_eq_queue.push(name)
+        }
+        return "@gr_eq_enum_" + name
+    }
+
+    query DrainEnumEqQueue() on mut Self {
+        let mut idx = 0
+        @max(4096)
+        loop {
+            if idx >= self.enum_eq_queue.len() {
+                break
+            }
+            let name_opt = self.enum_eq_queue.get(idx)
+            idx += 1
+            if name_opt is None {
+                break
+            }
+            self.EmitEnumEqFn(name: name_opt)
+        }
+    }
+
     query EmitEnumEq(lhs: LlvmVal, rhs: LlvmVal, name: String) on mut Self -> String {
         if EnumIsUnitOnly(enum_name: name, symbols: self.symbols) {
             let r = self.FreshReg()
             self.EmitInst(s: r + " = icmp eq i32 " + lhs.reg + ", " + rhs.reg)
             return r
         }
+        let fn_name = self.EnsureEnumEqFn(name: name)
+        let ell = "%enum." + name
+        let r = self.FreshReg()
+        self.EmitInst(s: r + " = call i1 " + fn_name + "(" + ell + " " + lhs.reg + ", " + ell + " " + rhs.reg + ")")
+        return r
+    }
+
+    query EmitEnumEqFn(name: String) on mut Self {
+        self.ResetFnBuffers()
         let e_opt = self.symbols.enums.get(name)
         if e_opt is None {
             let lt = self.FreshReg()
             let rt = self.FreshReg()
-            self.EmitInst(s: lt + " = extractvalue %enum." + name + " " + lhs.reg + ", 0")
-            self.EmitInst(s: rt + " = extractvalue %enum." + name + " " + rhs.reg + ", 0")
+            self.EmitInst(s: lt + " = extractvalue %enum." + name + " %lhs, 0")
+            self.EmitInst(s: rt + " = extractvalue %enum." + name + " %rhs, 0")
             let r = self.FreshReg()
             self.EmitInst(s: r + " = icmp eq i32 " + lt + ", " + rt)
-            return r
+            self.EmitTerm(s: "ret i1 " + r)
+            self.EmitCompletedFn(header: "define internal i1 @gr_eq_enum_" + name + "(%enum." + name + " %lhs, %enum." + name + " %rhs) {")
+            return
         }
         let ell = "%enum." + name
         let lslot = self.FreshReg()
         let rslot = self.FreshReg()
         self.EmitAlloca(s: lslot + " = alloca " + ell)
         self.EmitAlloca(s: rslot + " = alloca " + ell)
-        self.EmitInst(s: "store " + ell + " " + lhs.reg + ", ptr " + lslot)
-        self.EmitInst(s: "store " + ell + " " + rhs.reg + ", ptr " + rslot)
+        self.EmitInst(s: "store " + ell + " %lhs, ptr " + lslot)
+        self.EmitInst(s: "store " + ell + " %rhs, ptr " + rslot)
         let ltag_p = self.FreshReg()
         let rtag_p = self.FreshReg()
         let lt = self.FreshReg()
@@ -6455,7 +6494,8 @@ on LlvmCodegen {
         self.EmitLabel(lbl: end_lbl)
         let out = self.FreshReg()
         self.EmitInst(s: out + " = load i1, ptr " + res_slot)
-        return out
+        self.EmitTerm(s: "ret i1 " + out)
+        self.EmitCompletedFn(header: "define internal i1 @gr_eq_enum_" + name + "(" + ell + " %lhs, " + ell + " %rhs) {")
     }
 
     query EmitPrintVal(val: LlvmVal) on mut Self {
@@ -6616,6 +6656,7 @@ query EmitLlvmForModules(programs: [Program], symbols: ProgramSymbols, main_mode
     cg.EmitMainHarness(main_mode: main_mode)
     let mono_fns = cg.DrainMonoQueue()
     cg.DrainArcHookQueue()
+    cg.DrainEnumEqQueue()
 
     let all_chunks: [String] = [
         JoinChunks(chunks: cg.header_chunks),
