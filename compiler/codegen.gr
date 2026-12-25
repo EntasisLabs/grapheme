@@ -45,6 +45,7 @@ struct Codegen {
     ptr_vars: Set<String>
     self_ty: Ty?
     current_return_ty: Ty
+    current_throws: Bool
 }
 
 // ── String & Literal Helpers ──────────────────────────────────
@@ -441,7 +442,8 @@ on Codegen {
             scopes: [],
             ptr_vars: Set [],
             self_ty: None,
-            current_return_ty: Ty::Void
+            current_return_ty: Ty::Void,
+            current_throws: false
         }
     }
 
@@ -881,6 +883,7 @@ on Codegen {
         self.ptr_vars = Set []
         self.self_ty = owner_ty
         self.current_return_ty = sig.return_ty
+        self.current_throws = sig.throws.len() > 0
         self.PushScope()
 
         let proto = self.EmitFnPrototype(c_name: c_name, f: f)
@@ -1066,10 +1069,8 @@ on Codegen {
                 }
             },
             Stmt::Fail { name, fields, span } => {
-                for f in fields {
-                    let _v = self.EmitExpr(expr: f.value)
-                }
-                self.EmitLine(s: "    gr_panic(" + EscapeCPlainString(s: "fail " + name) + ");")
+                let err = self.EmitErrorValue(name: name, fields: fields)
+                self.EmitLine(s: "    return " + err + ";")
             },
             Stmt::Assert { cond, message, span } => {
                 let cval = self.EmitExpr(expr: cond)
@@ -1445,7 +1446,7 @@ on Codegen {
 
     query EmitMatchStmt(scrutinee: Expr, arms: [MatchArm], out_tmp: String?) on mut Self {
         let scrut_ty = StripRef(ty: self.InferExprType(expr: scrutinee))
-        let sv = self.EmitExpr(expr: scrutinee)
+        let sv = self.EmitExprCatching(expr: scrutinee)
         let scrut_tmp = self.FreshTmp()
         self.EmitLine(s: "    GrVal " + scrut_tmp + " = " + sv + ";")
 
@@ -1714,17 +1715,25 @@ on Codegen {
                 return "gr_tuple_get(" + bv + ", " + index + ")"
             },
             Expr::Question(inner) => {
-                let iv = self.EmitExpr(expr: inner)
+                let iv = self.EmitExprCatching(expr: inner)
                 let tmp = self.FreshTmp()
                 self.EmitLine(s: "    GrVal " + tmp + " = " + iv + ";")
-                self.EmitLine(s: "    if (gr_is_none(" + tmp + ")) return gr_none();")
+                if self.current_throws {
+                    self.EmitLine(s: "    if (gr_is_error(" + tmp + ")) return " + tmp + ";")
+                } else {
+                    self.EmitLine(s: "    if (gr_is_error(" + tmp + ")) gr_panic_error(" + tmp + ");")
+                }
                 return tmp
             },
             Expr::Call { callee, type_args, args } => {
-                return self.EmitCallExpr(callee: callee, call_args: args)
+                let res = self.EmitCallExpr(callee: callee, call_args: args)
+                self.EmitCheckThrownVal(val: res, throws: self.CalleeThrows(callee: callee))
+                return res
             },
             Expr::MethodCall { receiver, method, args } => {
-                return self.EmitMethodCallExpr(receiver: receiver, method: method, call_args: args)
+                let res = self.EmitMethodCallExpr(receiver: receiver, method: method, call_args: args)
+                self.EmitCheckThrownVal(val: res, throws: self.MethodThrows(receiver: receiver, method: method))
+                return res
             },
             Expr::StructLit { name, type_args, fields } => {
                 return self.EmitStructOrRecordLit(tag: None, struct_name: name, fields: fields)
@@ -2110,12 +2119,96 @@ on Codegen {
                     let entry = StrAfterPrefix(s: main_mode, prefix_len: 4)
                     self.EmitLine(s: "int main(void) {")
                     self.EmitLine(s: "    GrVal res = gr_fn_" + entry + "();")
+                    self.EmitLine(s: "    if (gr_is_error(res)) gr_panic_error(res);")
                     self.EmitLine(s: "    gr_print_val(res);")
                     self.EmitLine(s: "    return 0;")
                     self.EmitLine(s: "}")
                 }
             }
         }
+    }
+
+    query EmitExprCatching(expr: Expr) on mut Self -> String {
+        match expr {
+            Expr::Call { callee, type_args, args } => {
+                return self.EmitCallExpr(callee: callee, call_args: args)
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                return self.EmitMethodCallExpr(receiver: receiver, method: method, call_args: args)
+            },
+            _ => {
+                return self.EmitExpr(expr: expr)
+            }
+        }
+    }
+
+    query CalleeThrows(callee: String) on ref Self -> Bool {
+        let msig = self.symbols.methods.get(callee)
+        if msig is None {
+            let fsig = self.symbols.fns.get(callee)
+            if fsig is None {
+                return false
+            }
+            return fsig.throws.len() > 0
+        }
+        return msig.throws.len() > 0
+    }
+
+    query MethodThrows(receiver: Expr, method: String) on mut Self -> Bool {
+        let rty = self.InferExprType(expr: receiver)
+        let bname_opt = TyBaseName(ty: rty)
+        if bname_opt is None {
+            return false
+        }
+        let msig = self.symbols.methods.get(bname_opt + "::" + method)
+        if msig is None {
+            return false
+        }
+        return msig.throws.len() > 0
+    }
+
+    query EmitCheckThrownVal(val: String, throws: Bool) on mut Self {
+        if !throws {
+            return
+        }
+        if self.current_throws {
+            self.EmitLine(s: "    if (gr_is_error(" + val + ")) return " + val + ";")
+        } else {
+            self.EmitLine(s: "    if (gr_is_error(" + val + ")) gr_panic_error(" + val + ");")
+        }
+    }
+
+    query EmitErrorValue(name: String, fields: [FieldInit]) on mut Self -> String {
+        let mut names: [String] = []
+        let mut vals: [String] = []
+        let mut has_msg = false
+        for f in fields {
+            let raw_fv = self.EmitExpr(expr: f.value)
+            let ft = self.FreshTmp()
+            self.EmitLine(s: "    GrVal " + ft + " = " + raw_fv + ";")
+            names = names.push(EscapeCPlainString(s: f.name))
+            vals = vals.push(ft)
+            if f.name == "message" {
+                has_msg = true
+            }
+        }
+        if !has_msg {
+            let ft = self.FreshTmp()
+            self.EmitLine(s: "    GrVal " + ft + " = gr_str_new(" + EscapeCPlainString(s: name) + ");")
+            names = names.push("\"message\"")
+            vals = vals.push(ft)
+        }
+        let res = self.FreshTmp()
+        if names.len() == 0 {
+            self.EmitLine(s: "    GrVal " + res + " = gr_error_new(" + EscapeCPlainString(s: "error:" + name) + ", 0, NULL, NULL);")
+            return res
+        }
+        let narr = self.FreshTmp()
+        let varr = self.FreshTmp()
+        self.EmitLine(s: "    const char *" + narr + "[" + names.len().to_string() + "] = {" + JoinComma(items: names) + "};")
+        self.EmitLine(s: "    GrVal " + varr + "[" + vals.len().to_string() + "] = {" + JoinComma(items: vals) + "};")
+        self.EmitLine(s: "    GrVal " + res + " = gr_error_new(" + EscapeCPlainString(s: "error:" + name) + ", " + vals.len().to_string() + ", " + narr + ", " + varr + ");")
+        return res
     }
 }
 
@@ -2237,7 +2330,7 @@ query EmitPatternCond(pat: MatchPattern, scrut_tmp: String, scrut_ty: Ty) -> Str
             return "gr_is_variant(" + scrut_tmp + ", " + EscapeCPlainString(s: enum_name + "::" + variant) + ")"
         },
         MatchPattern::TypeBind { ty_name, binding } => {
-            return "(!gr_is_none(" + scrut_tmp + "))"
+            return "gr_is_error_named(" + scrut_tmp + ", " + EscapeCPlainString(s: "error:" + ty_name) + ")"
         },
         MatchPattern::Or(pats) => {
             let mut out = "("

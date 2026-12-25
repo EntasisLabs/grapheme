@@ -8,10 +8,10 @@ pub mod host;
 
 use grapheme_artifact::{ArtifactEnvelope, ExecutionOutcome, ExecutionResult};
 use grapheme_compiler::verifier::LintWarning;
-use grapheme_compiler::{embedded_stdlib_modules, Compiler, CompilerOptions, MemoryModuleResolver};
+use grapheme_compiler::{Compiler, CompilerOptions, MemoryModuleResolver, embedded_stdlib_modules};
 use grapheme_runtime::{RuntimeEngine, RuntimeOptions};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value as JsonValue};
+use serde_json::{Value as JsonValue, json};
 use std::sync::Arc;
 
 use host::WasmStdlibHost;
@@ -118,8 +118,10 @@ impl ExecuteResponse {
 
 /// In-memory resolver with embedded RFC-0019 stdlib sources so browser compiles
 /// can import `"std::strings"`, `"std::lists"`, `"std::maps"`, `"std::encode"`,
-/// `"std::url"`, `"std::json"`, `"std::csv"`, `"std::yaml"`, and `"std::html"` without a host
-/// filesystem.
+/// `"std::url"`, `"std::json"`, `"std::http"`, `"std::io"`, `"std::sql"`,
+/// `"std::csv"`, `"std::yaml"`, and `"std::html"` without a host filesystem.
+/// Host-only wrappers still fail closed when the Wasm stdlib profile does not
+/// provide HTTP, IO, or SQL.
 pub fn wasm_module_resolver() -> MemoryModuleResolver {
     let mut resolver = MemoryModuleResolver::new();
     for (name, source) in embedded_stdlib_modules() {

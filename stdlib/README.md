@@ -6,14 +6,16 @@ built-ins, the Rust crate `crates/grapheme-stdlib`, and host capability modules.
 It does not replace any of those surfaces.
 
 RFC-0019 records the locked v1 decisions. Stage 6 ships the pure core library,
-differential ports of hex/Base64, URL, and JSON, and pure CSV / YAML / HTML
-transforms.
+differential ports of hex/Base64, URL, and JSON, typed host wrappers for HTTP,
+IO, and SQL, and pure CSV / YAML / HTML transforms.
 
 ## v1 rules
 
-1. **Pure Grapheme modules.** Files in this directory are ordinary `.gr`
-   sources. They use language built-ins only. Clocks, entropy, files, sockets,
-   TLS, databases, secrets, and process execution stay host capabilities.
+1. **Pure Grapheme modules, plus typed host facades.** Stage 2 and Stage 3
+   files use language built-ins only. Stage 4 `std::http`, `std::io`, and
+   `std::sql` are typed facades that still call the existing host
+   capabilities. Clocks, entropy, files, sockets, TLS, databases, secrets,
+   and process execution stay host capabilities.
 2. **`std::` import prefix.** Programs name library modules with the reserved
    specifier `std::`, for example `"std::strings"`. The prefix is distinct from
    `@/` and cannot be shadowed by a user directory or file.
@@ -47,6 +49,9 @@ import { GetOr, Merge, Entry } from "std::maps"
 import { HexEncode, Base64Decode } from "std::encode"
 import { Encode, Parse as ParseUrl } from "std::url"
 import { Parse, Stringify, JsonValue } from "std::json"
+import { Get, Post } from "std::http"
+import { ReadText, WriteText, Exists } from "std::io"
+import { Query, Exec } from "std::sql"
 import { ToList, StringifyMaps } from "std::csv"
 import { Parse as ParseYaml, Stringify as StringifyYaml, YamlValue } from "std::yaml"
 import { Escape, Unescape, Select, ToMd } from "std::html"
@@ -57,6 +62,9 @@ import maps from "std::maps"
 import encode from "std::encode"
 import url from "std::url"
 import json from "std::json"
+import http from "std::http"
+import io from "std::io"
+import sql from "std::sql"
 import csv from "std::csv"
 import yaml from "std::yaml"
 import html from "std::html"
@@ -66,6 +74,9 @@ import html from "std::html"
 // encode.HexEncode(...)    or  encode::HexEncode(...)
 // url.Encode(...)          or  url::Encode(...)
 // json.Parse(...)          or  json::Parse(...)
+// http.Get(...)            or  http::Get(...)
+// io.ReadText(...)         or  io::ReadText(...)
+// sql.Query(...)           or  sql::Query(...)
 // csv.ToList(...)          or  csv::ToList(...)
 // yaml.Parse(...)          or  yaml::Parse(...)
 // html.Escape(...)         or  html::Escape(...)
@@ -91,8 +102,8 @@ Interpreter, SDK, `grapheme-wasm`, and native LLVM emit (`compile --emit=llvm`,
 `build --emit=llvm|native`) all load these modules from the embedded sources.
 Native emit flattens imported modules into one namespace and mangles imported
 top-level names, so a program can import `std::strings`, `std::lists`,
-`std::maps`, `std::encode`, `std::url`, `std::json`, `std::csv`, `std::yaml`,
-and `std::html` together even though
+`std::maps`, `std::encode`, `std::url`, `std::json`, `std::http`, `std::io`,
+`std::sql`, `std::csv`, `std::yaml`, and `std::html` together even though
 several modules export overlapping helper names.
 Generic helpers monomorphize on the interpreter, Wasm, and native LLVM paths.
 Native LLVM does not yet compare lists with `==`; compare length and elements
@@ -118,6 +129,10 @@ These crate ops stay in `crates/grapheme-stdlib`:
 - `url.*` pipeline ops
 - `csv`, `yaml`, and `html` pipeline ops
 - `regex`, `time`, `io`, `env`, and every host capability (`http`, `sql`, …)
+
+Stage 4 wrappers call those same host ops. They do not reimplement HTTP, IO,
+or SQL, and they do not replace `grapheme/http`, `grapheme/io`, or
+`grapheme/sql`.
 
 A Grapheme `Parse` does not silently replace `json.parse`. Stage 6 Grapheme
 `ToList` / `StringifyMaps` / YAML `Parse` / HTML `ToMd` likewise do not
@@ -232,6 +247,66 @@ alphabets, optional padding, and the four ASCII whitespace bytes.
 | `Parse` | `(text: String) -> JsonParseResult` | Parse one JSON value. ASCII whitespace is skipped. Strings accept `\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, and `\uXXXX`, including surrogate pairs. Unescaped UTF-8 is copied from the source. Nesting deeper than 16 and non-finite numbers fail closed. |
 | `Stringify` | `(value: JsonValue) -> String` | Compact JSON. Object keys follow deterministic map order. Non-finite floats emit `null`. |
 | `StringifyPretty` | `(value: JsonValue) -> String` | Two-space indented JSON. |
+
+## Stage 4 modules
+
+`std::http`, `std::io`, and `std::sql` are typed facades for the interpreter,
+CLI, and host-Wasm paths. Each wrapper emits the existing host capability
+call, so `PolicyGuard` allowlists and fail-closed denials apply identically
+to a direct `grapheme/http`, `grapheme/io`, or `grapheme/sql` call.
+
+Native LLVM/C99 remains capability-limited. Those backends do not execute
+HTTP, SQL, or host IO. Pure `std::strings`, `std::lists`, `std::maps`,
+`std::encode`, `std::url`, `std::json`, `std::csv`, `std::yaml`, and
+`std::html` stay native-portable. Native capability support waits for
+RFC-0020.
+
+Malformed host envelopes surface as result structs with `ok: false` and an
+`error` message. Policy denials and missing capabilities fail closed as
+`CapabilityError` / runtime fatal failures, the same as direct host calls.
+
+### `"std::http"`
+
+Wraps `http.get` / `post` / `put` / `patch` / `delete` / `head` / `request`.
+`HttpResponse` carries `ok`, `status`, `status_line`, `method`, `url`,
+`headers`, `body`, `json`, and `error`.
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `Get` | `(url: String, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) -> HttpResponse` | HTTP GET. |
+| `Head` | same as `Get` | HTTP HEAD. |
+| `Post` / `Put` / `Patch` | `(url: String, body: Any, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) -> HttpResponse` | HTTP POST, PUT, or PATCH. |
+| `Delete` | `(url: String, body: Any = None, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) -> HttpResponse` | HTTP DELETE. |
+| `Request` | `(method: String, url: String, body: Any = None, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) -> HttpResponse` | HTTP request with an explicit method. |
+
+### `"std::io"`
+
+Wraps `io.read_text` / `write_text` / `append_text` / `list_dir` / `exists` /
+`stat` / `mkdir` / `remove`. Empty `PolicyGuard` filesystem roots deny these
+calls.
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `ReadText` | `(path: String) -> IoTextResult` | Read a UTF-8 file. |
+| `WriteText` / `AppendText` | `(path: String, text: String, create_dirs: Bool = false) -> IoWriteResult` | Write or append UTF-8 text. |
+| `ListDir` | `(path: String = ".", recursive: Bool = false) -> IoListResult` | List directory entries. |
+| `Exists` | `(path: String) -> IoExistsResult` | Existence plus file/dir flags. |
+| `Stat` | `(path: String) -> IoStatResult` | Metadata, including optional `modified_ms`. |
+| `Mkdir` | `(path: String, recursive: Bool = true) -> IoPathResult` | Create a directory. |
+| `Remove` | `(path: String, recursive: Bool = false) -> IoRemoveResult` | Remove a file or directory. |
+
+### `"std::sql"`
+
+Wraps `sql.query` / `execute` / `health` / `transaction`. Empty
+`allowed_sql_connections` denies these calls. `Query` and `Exec` take
+`statement` so the imported `sql` module name stays unambiguous.
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `Query` | `(connection: String, statement: String, params: [Any] = []) -> SqlQueryResult` | Run a read query and return typed rows metadata plus `[Any]` rows. |
+| `Exec` | `(connection: String, statement: String, params: [Any] = []) -> SqlExecResult` | Run a mutation and return `rows_affected`. |
+| `Health` | `(connection: String) -> SqlHealthResult` | Check a connection. |
+| `Transaction` | `(connection: String, steps: [SqlStep]) -> SqlTransactionResult` | Run `sql.transaction`. `SqlStep` has `mode`, `sql`, and `params`. |
 
 ## Stage 6 modules
 

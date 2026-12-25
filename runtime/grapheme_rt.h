@@ -222,6 +222,10 @@ GrVal gr_variant_tuple(const char *tag, size_t count, const GrVal *vals);
 GrVal gr_variant_record(const char *tag, size_t count, const char **names, const GrVal *vals);
 
 bool gr_is_variant(GrVal v, const char *tag);
+GrVal gr_error_new(const char *name, size_t count, const char **names, const GrVal *vals);
+bool gr_is_error(GrVal v);
+bool gr_is_error_named(GrVal v, const char *name);
+void gr_panic_error(GrVal err);
 GrVal gr_field_get(GrVal obj, const char *name);
 GrVal gr_field_set(GrVal obj, const char *name, GrVal val);
 GrVal gr_field_set_owned(GrVal obj, const char *name, GrVal val);

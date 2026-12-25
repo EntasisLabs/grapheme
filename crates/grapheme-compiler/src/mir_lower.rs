@@ -1,15 +1,15 @@
 use grapheme_artifact::mir::{MirCompareOp, MirOwnershipMode};
 use grapheme_artifact::{
-    MirBlock, MirErrorDef, MirErrorField, MirFunction, MirFunctionKind, MirInst, MirIntentConfig,
-    MirLifecycle, MirLoopConfig, MirLoopMergeMode, MirLoopUntil, MirMatchCase, MirMatchTarget,
-    MirParam, MirProgram, MirRetryConfig, MirSpan, MirStore, MirStoreField, MirStoreFieldKind,
-    MirTerminator, MirTimeoutConfig,
+    Capability, MirBlock, MirErrorDef, MirErrorField, MirFunction, MirFunctionKind, MirInst,
+    MirIntentConfig, MirLifecycle, MirLoopConfig, MirLoopMergeMode, MirLoopUntil, MirMatchCase,
+    MirMatchTarget, MirParam, MirProgram, MirRetryConfig, MirSpan, MirStore, MirStoreField,
+    MirStoreFieldKind, MirTerminator, MirTimeoutConfig,
 };
-use serde_json::Value as JsonValue;
+use serde_json::{Map, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Cond, ForBinding, ForIterable, SExpr, Stmt, TypeRef};
-use crate::hir::{HirExecutable, HirExecutableKind, HirParam, HirProgram};
+use crate::ast::{Cond, ForBinding, ForIterable, SExpr, Stmt, TypeRef, Value};
+use crate::hir::{HirExecutable, HirExecutableKind, HirParam, HirProgram, value_to_json};
 
 pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
     let ops: HashMap<&str, &HirExecutable> = hir
@@ -22,6 +22,12 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
         .iter()
         .filter(|s| s.is_ref)
         .map(|s| s.name.as_str())
+        .collect();
+    let capability_aliases: HashSet<String> = hir
+        .imports
+        .iter()
+        .filter(|imp| imp.path.starts_with("grapheme/"))
+        .map(|imp| imp.alias.clone())
         .collect();
     let borrowed_fields: HashSet<&str> = hir
         .struct_defs
@@ -52,7 +58,13 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
                     terminator: MirTerminator::ReturnState,
                 }]
             } else if !def.statements.is_empty() && def.pipelines.is_empty() {
-                lower_statements_to_cfg_mir(def, &ops, &ref_structs, &borrowed_fields)
+                lower_statements_to_cfg_mir(
+                    def,
+                    &ops,
+                    &ref_structs,
+                    &borrowed_fields,
+                    &capability_aliases,
+                )
             } else {
                 let mut instructions = Vec::new();
                 for pipeline in &def.pipelines {
@@ -527,6 +539,7 @@ struct StmtCfgBuilder<'a> {
     def: &'a HirExecutable,
     ops: &'a HashMap<&'a str, &'a HirExecutable>,
     borrowed_fields: &'a HashSet<&'a str>,
+    capability_aliases: &'a HashSet<String>,
     param_count: u32,
     next_slot: u32,
     next_block: u32,
@@ -544,6 +557,7 @@ impl<'a> StmtCfgBuilder<'a> {
         ops: &'a HashMap<&'a str, &'a HirExecutable>,
         ref_structs: &HashSet<&str>,
         borrowed_fields: &'a HashSet<&'a str>,
+        capability_aliases: &'a HashSet<String>,
     ) -> Self {
         let mut slots = HashMap::new();
         let mut live_owned = HashSet::new();
@@ -560,6 +574,7 @@ impl<'a> StmtCfgBuilder<'a> {
             def,
             ops,
             borrowed_fields,
+            capability_aliases,
             param_count: next_slot,
             next_slot,
             next_block: 1,
@@ -1615,6 +1630,18 @@ impl<'a> StmtCfgBuilder<'a> {
                     for (_, a) in args {
                         self.lower_expr_effects(a);
                     }
+                    if let Some(module_name) = module.as_deref()
+                        && !matches!(module_name, "char" | "bytes" | "str")
+                    {
+                        self.emit(MirInst::Call {
+                            module: Some(module_name.to_string()),
+                            op: name.clone(),
+                            capability: Capability::from_module_op(module_name, name),
+                            arg_count: args.len() as u16,
+                            args: stmt_call_args_json(args),
+                            stores_state: true,
+                        });
+                    }
                 }
             }
             SExpr::Field { base, .. }
@@ -1644,10 +1671,31 @@ impl<'a> StmtCfgBuilder<'a> {
                     self.lower_expr_effects(v);
                 }
             }
-            SExpr::MethodCall { receiver, args, .. } => {
+            SExpr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
                 self.lower_expr_effects(receiver);
                 for (_, a) in args {
                     self.lower_expr_effects(a);
+                }
+                if let SExpr::Name(mod_name) = receiver.as_ref()
+                    && self.capability_aliases.contains(mod_name)
+                    && !self.env.slots.contains_key(mod_name)
+                {
+                    let named_args: Vec<(String, SExpr)> = args
+                        .iter()
+                        .filter_map(|(name, expr)| name.as_ref().map(|n| (n.clone(), expr.clone())))
+                        .collect();
+                    self.emit(MirInst::Call {
+                        module: Some(mod_name.clone()),
+                        op: method.clone(),
+                        capability: Capability::from_module_op(mod_name, method),
+                        arg_count: named_args.len() as u16,
+                        args: stmt_call_args_json(&named_args),
+                        stores_state: true,
+                    });
                 }
             }
             SExpr::If {
@@ -1709,8 +1757,55 @@ fn lower_statements_to_cfg_mir(
     ops: &HashMap<&str, &HirExecutable>,
     ref_structs: &HashSet<&str>,
     borrowed_fields: &HashSet<&str>,
+    capability_aliases: &HashSet<String>,
 ) -> Vec<MirBlock> {
-    let mut builder = StmtCfgBuilder::new(def, ops, ref_structs, borrowed_fields);
+    let mut builder =
+        StmtCfgBuilder::new(def, ops, ref_structs, borrowed_fields, capability_aliases);
     builder.lower_stmts(&def.statements);
     builder.finish()
+}
+
+fn stmt_call_args_json(args: &[(String, SExpr)]) -> JsonValue {
+    let mut map = Map::new();
+    for (name, expr) in args {
+        map.insert(name.clone(), sexpr_to_mir_json(expr));
+    }
+    JsonValue::Object(map)
+}
+
+fn sexpr_to_mir_json(expr: &SExpr) -> JsonValue {
+    match expr {
+        SExpr::Value(value) => value_to_json(value),
+        SExpr::Name(name) => {
+            let mut object = Map::new();
+            object.insert("$var".to_string(), JsonValue::from(name.clone()));
+            JsonValue::Object(object)
+        }
+        SExpr::List(items) => JsonValue::Array(items.iter().map(sexpr_to_mir_json).collect()),
+        SExpr::Object(fields) => {
+            let mut map = Map::new();
+            for (name, value) in fields {
+                map.insert(name.clone(), sexpr_to_mir_json(value));
+            }
+            JsonValue::Object(map)
+        }
+        SExpr::Map { entries, .. } => {
+            let mut map = Map::new();
+            for (key, value) in entries {
+                if let SExpr::Value(Value::String(name)) = key {
+                    map.insert(name.clone(), sexpr_to_mir_json(value));
+                }
+            }
+            JsonValue::Object(map)
+        }
+        SExpr::Struct { fields, .. } => {
+            let mut map = Map::new();
+            for (name, value) in fields {
+                map.insert(name.clone(), sexpr_to_mir_json(value));
+            }
+            JsonValue::Object(map)
+        }
+        SExpr::Move(inner) | SExpr::Ref(inner) | SExpr::Question(inner) => sexpr_to_mir_json(inner),
+        _ => JsonValue::Null,
+    }
 }

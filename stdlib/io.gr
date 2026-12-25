@@ -1,0 +1,190 @@
+// RFC-0019 Stage 4 typed IO wrappers.
+//
+// These queries are interpreter / CLI / host-Wasm facades. Each one calls the
+// existing `grapheme/io` capability (`read_text`, `write_text`, `append_text`,
+// `list_dir`, `exists`, `stat`, `mkdir`, `remove`) so PolicyGuard fail-closed
+// filesystem grants apply exactly as they do for a direct host call.
+//
+// Native LLVM/C99 does not execute host IO. Pure `std::` modules remain the
+// native-portable subset.
+
+import io from "grapheme/io"
+
+struct IoTextResult {
+    ok: Bool
+    path: String
+    text: String
+    bytes: Int
+    error: String
+}
+
+struct IoWriteResult {
+    ok: Bool
+    path: String
+    bytes: Int
+    error: String
+}
+
+struct IoExistsResult {
+    ok: Bool
+    path: String
+    exists: Bool
+    is_file: Bool
+    is_dir: Bool
+    error: String
+}
+
+struct IoStatResult {
+    ok: Bool
+    path: String
+    exists: Bool
+    is_file: Bool
+    is_dir: Bool
+    size_bytes: Int
+    modified_ms: Int?
+    error: String
+}
+
+struct IoListResult {
+    ok: Bool
+    path: String
+    entries: [String]
+    count: Int
+    error: String
+}
+
+struct IoPathResult {
+    ok: Bool
+    path: String
+    error: String
+}
+
+struct IoRemoveResult {
+    ok: Bool
+    path: String
+    removed: Bool
+    error: String
+}
+
+query AsBool(value: Any, fallback: Bool) -> Bool {
+    if value is None {
+        return fallback
+    }
+    return value as Bool
+}
+
+query AsInt(value: Any, fallback: Int) -> Int {
+    if value is None {
+        return fallback
+    }
+    return value as Int
+}
+
+query AsString(value: Any, fallback: String) -> String {
+    if value is None {
+        return fallback
+    }
+    return value as String
+}
+
+query AsStringList(value: Any) -> [String] {
+    if value is None {
+        let empty: [String] = []
+        return empty
+    }
+    let items: [String] = value
+    return items
+}
+
+query ReadText(path: String) throws CapabilityError -> IoTextResult {
+    let raw = io.read_text(path: path)?
+    return IoTextResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        path: AsString(value: raw.path, fallback: path),
+        text: AsString(value: raw.text, fallback: ""),
+        bytes: AsInt(value: raw.bytes, fallback: 0),
+        error: AsString(value: raw.error, fallback: "")
+    }
+}
+
+query WriteText(path: String, text: String, create_dirs: Bool = false) throws CapabilityError -> IoWriteResult {
+    let raw = io.write_text(path: path, text: text, create_dirs: create_dirs)?
+    return IoWriteResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        path: AsString(value: raw.path, fallback: path),
+        bytes: AsInt(value: raw.bytes, fallback: 0),
+        error: AsString(value: raw.error, fallback: "")
+    }
+}
+
+query AppendText(path: String, text: String, create_dirs: Bool = false) throws CapabilityError -> IoWriteResult {
+    let raw = io.append_text(path: path, text: text, create_dirs: create_dirs)?
+    return IoWriteResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        path: AsString(value: raw.path, fallback: path),
+        bytes: AsInt(value: raw.bytes, fallback: 0),
+        error: AsString(value: raw.error, fallback: "")
+    }
+}
+
+query ListDir(path: String = ".", recursive: Bool = false) throws CapabilityError -> IoListResult {
+    let raw = io.list_dir(path: path, recursive: recursive)?
+    return IoListResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        path: AsString(value: raw.path, fallback: path),
+        entries: AsStringList(value: raw.entries),
+        count: AsInt(value: raw.count, fallback: 0),
+        error: AsString(value: raw.error, fallback: "")
+    }
+}
+
+query Exists(path: String) throws CapabilityError -> IoExistsResult {
+    let raw = io.exists(path: path)?
+    return IoExistsResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        path: AsString(value: raw.path, fallback: path),
+        exists: AsBool(value: raw.exists, fallback: false),
+        is_file: AsBool(value: raw.is_file, fallback: false),
+        is_dir: AsBool(value: raw.is_dir, fallback: false),
+        error: AsString(value: raw.error, fallback: "")
+    }
+}
+
+query Stat(path: String) throws CapabilityError -> IoStatResult {
+    let raw = io.stat(path: path)?
+    let mut modified: Int? = None
+    if raw.modified_ms is None {
+        modified = None
+    } else {
+        modified = raw.modified_ms as Int
+    }
+    return IoStatResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        path: AsString(value: raw.path, fallback: path),
+        exists: AsBool(value: raw.exists, fallback: false),
+        is_file: AsBool(value: raw.is_file, fallback: false),
+        is_dir: AsBool(value: raw.is_dir, fallback: false),
+        size_bytes: AsInt(value: raw.size_bytes, fallback: 0),
+        modified_ms: modified,
+        error: AsString(value: raw.error, fallback: "")
+    }
+}
+
+query Mkdir(path: String, recursive: Bool = true) throws CapabilityError -> IoPathResult {
+    let raw = io.mkdir(path: path, recursive: recursive)?
+    return IoPathResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        path: AsString(value: raw.path, fallback: path),
+        error: AsString(value: raw.error, fallback: "")
+    }
+}
+
+query Remove(path: String, recursive: Bool = false) throws CapabilityError -> IoRemoveResult {
+    let raw = io.remove(path: path, recursive: recursive)?
+    return IoRemoveResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        path: AsString(value: raw.path, fallback: path),
+        removed: AsBool(value: raw.removed, fallback: false),
+        error: AsString(value: raw.error, fallback: "")
+    }
+}
