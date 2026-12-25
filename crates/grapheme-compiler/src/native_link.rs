@@ -3,7 +3,8 @@
 //! The self-hosted compiler (`compiler/*.gr`) takes already-loaded source
 //! strings and uses one flat namespace. This driver loads the user module
 //! graph, including embedded `std::` modules, then either rewrites imports so
-//! the flat namespace can see them or fails cleanly on name collisions.
+//! the flat namespace can see them, mangling imported names so overlapping
+//! stdlib helpers such as `IsEmpty` do not collide.
 //! `compiler/*.gr` is not modified and `stdlib/` is not added to the bootstrap
 //! closure.
 
@@ -12,7 +13,7 @@ use std::sync::Arc;
 
 use crate::ast::{Definition, ImportKind, Program};
 use crate::error::GraphemeError;
-use crate::modules::{ModuleResolver, StdlibFirstResolver, is_file_import_path};
+use crate::modules::{is_file_import_path, ModuleResolver, StdlibFirstResolver};
 use crate::parser;
 use crate::stdlib::is_stdlib_import_path;
 
@@ -72,10 +73,13 @@ pub fn load_module_graph(
 /// Prepare a loaded module graph for `CompileModulesToC` / `CompileModulesToLlvm`.
 ///
 /// The self-hosted checker uses one flat namespace, so this:
-/// - fails if two modules export the same top-level name
+/// - keeps root-module names unchanged
+/// - mangles imported top-level names so `std::strings` and `std::lists` can
+///   both export `IsEmpty` / `Len` without colliding
 /// - rewrites named-import aliases and namespace-qualified references to the
-///   defining module's original names
+///   defining module's flattened names
 /// - leaves capability imports unchanged
+/// - fails only if a mangled name still collides
 pub fn flatten_sources_for_self_hosted(graph: &ModuleGraph) -> Result<Vec<String>, GraphemeError> {
     let modules = &graph.modules;
     if modules.len() == 1
@@ -95,22 +99,45 @@ pub fn flatten_sources_for_self_hosted(graph: &ModuleGraph) -> Result<Vec<String
         parsed.push((module.clone(), program));
     }
 
-    let mut owners: HashMap<String, String> = HashMap::new();
-    for (module, program) in &parsed {
-        for name in top_level_names(program) {
-            if let Some(existing) = owners.get(&name) {
-                return Err(GraphemeError::type_error(format!(
-                    "native emit name collision: '{name}' is defined in both '{existing}' and '{}'; rename one definition or compile with the interpreter path",
-                    module.canonical_id
-                )));
-            }
-            owners.insert(name, module.canonical_id.clone());
+    let root_id = parsed
+        .last()
+        .map(|(module, _)| module.canonical_id.clone())
+        .unwrap_or_default();
+
+    let mut prefixes: HashMap<String, Option<String>> = HashMap::new();
+    let mut import_index = 0usize;
+    for (module, _) in &parsed {
+        if module.canonical_id == root_id {
+            prefixes.insert(module.canonical_id.clone(), None);
+        } else {
+            prefixes.insert(
+                module.canonical_id.clone(),
+                Some(make_native_module_prefix(
+                    import_index,
+                    &module.canonical_id,
+                )),
+            );
+            import_index += 1;
         }
     }
 
     let mut exports_by_id: HashMap<String, HashSet<String>> = HashMap::new();
     for (module, program) in &parsed {
         exports_by_id.insert(module.canonical_id.clone(), top_level_names(program));
+    }
+
+    let mut owners: HashMap<String, String> = HashMap::new();
+    for (module, program) in &parsed {
+        for name in top_level_names(program) {
+            let flat = flatten_symbol_name(&prefixes, &module.canonical_id, &name);
+            if let Some(existing) = owners.get(&flat) {
+                return Err(GraphemeError::type_error(format!(
+                    "native emit name collision: '{flat}' is defined in both '{existing}' and '{}'; rename one definition or compile with the interpreter path",
+                    module.canonical_id
+                )));
+            }
+            owners.insert(flat, module.canonical_id.clone());
+        }
     }
 
     let mut flattened = Vec::new();
@@ -120,9 +147,40 @@ pub fn flatten_sources_for_self_hosted(graph: &ModuleGraph) -> Result<Vec<String
             &program,
             &graph.edges,
             &exports_by_id,
+            &prefixes,
         )?);
     }
     Ok(flattened)
+}
+
+fn make_native_module_prefix(index: usize, canonical_id: &str) -> String {
+    let stem = canonical_id
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(canonical_id)
+        .trim_end_matches(".gr");
+    let sanitized: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(24)
+        .collect();
+    let sanitized = sanitized.trim_matches('_');
+    if sanitized.is_empty() {
+        format!("__m{index}__")
+    } else {
+        format!("__m{index}_{sanitized}__")
+    }
+}
+
+fn flatten_symbol_name(
+    prefixes: &HashMap<String, Option<String>>,
+    module_id: &str,
+    name: &str,
+) -> String {
+    match prefixes.get(module_id).and_then(|prefix| prefix.as_deref()) {
+        Some(prefix) => format!("{prefix}{name}"),
+        None => name.to_string(),
+    }
 }
 
 struct GraphLoader {
@@ -250,9 +308,23 @@ fn rewrite_module_source(
     program: &Program,
     resolved_ids: &HashMap<(String, String), String>,
     exports_by_id: &HashMap<String, HashSet<String>>,
+    prefixes: &HashMap<String, Option<String>>,
 ) -> Result<String, GraphemeError> {
     let mut named_rewrites: HashMap<String, String> = HashMap::new();
-    let mut namespaces: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut namespaces: HashMap<String, HashMap<String, String>> = HashMap::new();
+
+    if prefixes
+        .get(&module.canonical_id)
+        .and_then(|prefix| prefix.as_ref())
+        .is_some()
+    {
+        for name in top_level_names(program) {
+            named_rewrites.insert(
+                name.clone(),
+                flatten_symbol_name(prefixes, &module.canonical_id, &name),
+            );
+        }
+    }
 
     for imp in &program.imports {
         if !is_file_import_path(&imp.path) {
@@ -277,11 +349,19 @@ fn rewrite_module_source(
                         )));
                     }
                     let local = item.alias.clone().unwrap_or_else(|| item.name.clone());
-                    named_rewrites.insert(local, item.name.clone());
+                    named_rewrites
+                        .insert(local, flatten_symbol_name(prefixes, target_id, &item.name));
                 }
             }
             ImportKind::Module | ImportKind::Types => {
-                namespaces.insert(imp.alias.clone(), exports);
+                let mut members = HashMap::new();
+                for name in exports {
+                    members.insert(
+                        name.clone(),
+                        flatten_symbol_name(prefixes, target_id, &name),
+                    );
+                }
+                namespaces.insert(imp.alias.clone(), members);
             }
         }
     }
@@ -296,7 +376,7 @@ fn rewrite_module_source(
 fn rewrite_source_identifiers(
     source: &str,
     named_rewrites: &HashMap<String, String>,
-    namespaces: &HashMap<String, HashSet<String>>,
+    namespaces: &HashMap<String, HashMap<String, String>>,
 ) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
@@ -385,8 +465,8 @@ fn rewrite_source_identifiers(
                             name_end += 1;
                         }
                         let member: String = chars[name_start..name_end].iter().collect();
-                        if exports.contains(&member) {
-                            out.push_str(&member);
+                        if let Some(flat) = exports.get(&member) {
+                            out.push_str(flat);
                             i = name_end;
                             continue;
                         }
@@ -432,12 +512,10 @@ query Main() -> Bool {
 }
 "#;
         let graph = load_module_graph(root, Some("main.gr"), None).expect("load graph");
-        assert!(
-            graph
-                .modules
-                .iter()
-                .any(|m| m.canonical_id == "stdlib/strings.gr")
-        );
+        assert!(graph
+            .modules
+            .iter()
+            .any(|m| m.canonical_id == "stdlib/strings.gr"));
         let flat = flatten_sources_for_self_hosted(&graph).expect("flatten");
         let joined = flat.join("\n");
         assert!(joined.contains("StartsWith(s: \"grapheme\""));
@@ -447,7 +525,29 @@ query Main() -> Bool {
     }
 
     #[test]
-    fn flatten_fails_cleanly_on_name_collision() {
+    fn flatten_mangles_overlapping_stdlib_helper_names() {
+        let root = r#"
+import { IsEmpty as StringEmpty } from "std::strings"
+import { IsEmpty as ListEmpty } from "std::lists"
+import { IsEmpty as MapEmpty } from "std::maps"
+
+query Main() -> Bool {
+    let m: Map<String, Int> = Map {}
+    return StringEmpty(s: "") && ListEmpty(items: [1]) == false && MapEmpty(m: m)
+}
+"#;
+        let graph = load_module_graph(root, Some("main.gr"), None).expect("load graph");
+        let flat = flatten_sources_for_self_hosted(&graph).expect("flatten overlapping names");
+        let joined = flat.join("\n");
+        assert!(joined.contains("query __m"));
+        assert!(joined.contains("IsEmpty"));
+        assert!(!joined.contains("StringEmpty("));
+        assert!(!joined.contains("ListEmpty("));
+        assert!(!joined.contains("MapEmpty("));
+    }
+
+    #[test]
+    fn flatten_mangles_imported_names_that_would_otherwise_collide() {
         let mut resolver = MemoryModuleResolver::new();
         resolver.insert(
             "/proj/helper.gr",
@@ -463,10 +563,10 @@ query Main() -> Bool {
 "#;
         let graph = load_module_graph(root, Some("/proj/main.gr"), Some(Arc::new(resolver)))
             .expect("load graph");
-        let err = flatten_sources_for_self_hosted(&graph).expect_err("collision");
-        assert!(
-            err.to_string().contains("native emit name collision"),
-            "{err}"
-        );
+        let flat =
+            flatten_sources_for_self_hosted(&graph).expect("mangled names should not collide");
+        let joined = flat.join("\n");
+        assert!(!joined.contains("LibStartsWith("));
+        assert!(joined.contains("StartsWith(s: \"a\""));
     }
 }

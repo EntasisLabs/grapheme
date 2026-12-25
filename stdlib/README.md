@@ -5,8 +5,8 @@ programs import with the reserved `std::` prefix. It sits beside the language
 built-ins, the Rust crate `crates/grapheme-stdlib`, and host capability modules.
 It does not replace any of those surfaces.
 
-RFC-0019 records the locked v1 decisions. Stage 1 ships the tree, the load
-path, and one initial module.
+RFC-0019 records the locked v1 decisions. Stage 2 ships the pure core library:
+strings, lists, and maps.
 
 ## v1 rules
 
@@ -18,9 +18,11 @@ path, and one initial module.
    `@/` and cannot be shadowed by a user directory or file.
 3. **ASCII-only v1.** Helpers in this tree are documented as ASCII-only.
    Unicode case-folding and Unicode whitespace wait for a later decision.
-   A Grapheme `Trim` is not built on `Char.is_whitespace` in v1, because that
-   built-in does not yet match across the Rust runtime and the C99/LLVM
-   runtimes.
+   `Trim` / `TrimStart` / `TrimEnd` strip only `' '`, `'\t'`, `'\n'`, and
+   `'\r'`. They are not built on `Char.is_whitespace`, because that built-in
+   does not yet match across the Rust runtime and the C99/LLVM runtimes.
+   `Lower` / `Upper` convert ASCII letters and leave every other character
+   unchanged.
 4. **No prelude.** Every library use is an explicit `import`. Nothing is
    injected into a program automatically.
 5. **Every top-level definition is importable.** There is no `export` keyword
@@ -37,13 +39,23 @@ path, and one initial module.
 ## Import examples
 
 ```gr
-import { StartsWith, Contains } from "std::strings"
+import { StartsWith, Split, Join } from "std::strings"
+import { First, Take, Unique } from "std::lists"
+import { GetOr, Merge, Entry } from "std::maps"
 
 import strings from "std::strings"
+import lists from "std::lists"
+import maps from "std::maps"
 // strings.StartsWith(...)  or  strings::StartsWith(...)
+// lists.First(...)         or  lists::First(...)
+// maps.GetOr(...)          or  maps::GetOr(...)
 
 import core from "grapheme/core"
 ```
+
+Named generic imports work: `First(items: [10, 20])` and `First<Int>(items: [])`.
+Namespace generic helpers should use inferred calls or `ns::Name(...)`.
+`ns.Name<T>(...)` does not parse yet.
 
 Capability imports such as `"grapheme/core"` and `"grapheme/http"` keep their
 current meaning. Specifiers such as `"grapheme/std/strings.gr"` and
@@ -55,8 +67,66 @@ Library sources ship with the compiler and are embedded in the CLI and Wasm
 binaries, so a released toolchain can resolve `"std::strings"` without a git
 checkout on disk. There is no separate library version in v1.
 
-## Stage 1 modules
+Interpreter, SDK, `grapheme-wasm`, and native LLVM emit (`compile --emit=llvm`,
+`build --emit=llvm|native`) all load these modules from the embedded sources.
+Native emit flattens imported modules into one namespace and mangles imported
+top-level names, so a program can import `std::strings`, `std::lists`, and
+`std::maps` together even though several modules export `IsEmpty` and `Len`.
+Generic helpers monomorphize on the interpreter, Wasm, and native LLVM paths.
+Native LLVM does not yet compare lists with `==`; compare length and elements
+when a native binary needs to inspect a returned list.
 
-| Module | Specifier | Notes |
+## Stage 2 modules
+
+### `"std::strings"`
+
+Character indexes follow `String.len` / `slice_chars`. `Slice` uses
+`slice_chars` clamping: out-of-range and inverted bounds become a shorter
+string or `""`.
+
+| Query | Signature | Behavior |
 | --- | --- | --- |
-| `strings.gr` | `"std::strings"` | Minimal ASCII helpers: `IsEmpty`, `Len`, `StartsWith`, `EndsWith`, `Contains`, `Slice`. |
+| `IsEmpty` | `(s: String) -> Bool` | True when `s` has length 0. |
+| `Len` | `(s: String) -> Int` | Character length. |
+| `StartsWith` | `(s: String, prefix: String) -> Bool` | Empty prefix matches every string. |
+| `EndsWith` | `(s: String, suffix: String) -> Bool` | Empty suffix matches every string. |
+| `Contains` | `(s: String, needle: String) -> Bool` | Empty needle matches every string. |
+| `Slice` | `(s: String, start: Int, end: Int) -> String` | Character slice with `slice_chars` clamping. |
+| `IsAsciiWhitespace` | `(ch: Char) -> Bool` | True for `' '`, `'\t'`, `'\n'`, `'\r'` only. |
+| `TrimStart` / `TrimEnd` / `Trim` | `(s: String) -> String` | Strip ASCII whitespace from the start, end, or both. |
+| `Lower` / `Upper` | `(s: String) -> String` | ASCII case conversion. Non-ASCII characters stay unchanged. |
+| `Split` | `(s: String, sep: String) -> [String]` | Split on `sep`, keeping empty parts. Empty `sep` splits into one-character strings; empty `s` with empty `sep` returns `[]`. Empty `s` with non-empty `sep` returns `[""]`. |
+| `Join` | `(items: [String], sep: String) -> String` | Join with `sep`. Empty list returns `""`. |
+| `Lines` | `(s: String) -> [String]` | Split on `\n`, stripping a preceding `\r`. A trailing newline does not produce a final empty line. Empty `s` returns `[]`. A lone `\r` is not a line break. |
+| `Replace` | `(s: String, from: String, to: String) -> String` | Replace every non-overlapping occurrence of `from`. Empty `from` returns `s` unchanged. |
+| `PadStart` / `PadEnd` | `(s: String, width: Int, fill: String) -> String` | Pad to `width` characters. Empty `fill` uses `" "`. If `s` is already at least `width`, return `s`. Multi-character `fill` cycles. |
+
+### `"std::lists"`
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `IsEmpty` | `<T>(items: [T]) -> Bool` | True when the list is empty. |
+| `Len` | `<T>(items: [T]) -> Int` | Length. |
+| `First` / `Last` | `<T>(items: [T]) -> T?` | First or last element, or `None` when empty. |
+| `Take` / `Skip` | `<T>(items: [T], n: Int) -> [T]` | Prefix or suffix. Negative `n` is treated as 0. `n` past the end takes all or skips all. |
+| `Reverse` | `<T>(items: [T]) -> [T]` | Reversed copy. |
+| `Concat` | `<T>(left: [T], right: [T]) -> [T]` | `left` followed by `right`. |
+| `Slice` | `<T>(items: [T], start: Int, end: Int) -> [T]` | Half-open slice. Indexes clamp to `[0, len]`. Inverted bounds return `[]`. |
+| `Contains` | `<T: Eq>(items: [T], target: T) -> Bool` | True when `target` occurs. |
+| `IndexOf` | `<T: Eq>(items: [T], target: T) -> Int?` | First index of `target`, or `None`. |
+| `Unique` | `<T: Eq>(items: [T]) -> [T]` | First occurrence of each value, original order. |
+| `ClampIndex` | `(i: Int, n: Int) -> Int` | Clamp `i` into `[0, n]`. |
+
+### `"std::maps"`
+
+`Entry<K, V>` is a struct with `key: K` and `value: V`.
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `IsEmpty` | `<K: Key, V>(m: Map<K, V>) -> Bool` | True when the map is empty. |
+| `Len` | `<K: Key, V>(m: Map<K, V>) -> Int` | Entry count. |
+| `Has` | `<K: Key, V>(m: Map<K, V>, key: K) -> Bool` | True when `key` is present. |
+| `GetOr` | `<K: Key, V>(m: Map<K, V>, key: K, fallback: V) -> V` | Value for `key`, or `fallback`. |
+| `Keys` / `Values` | `<K: Key, V>(m: Map<K, V>) -> [K]` / `[V]` | Deterministic map order. |
+| `Entries` | `<K: Key, V>(m: Map<K, V>) -> [Entry<K, V>]` | Key/value pairs in deterministic map order. |
+| `Merge` | `<K: Key, V>(base: Map<K, V>, overlay: Map<K, V>) -> Map<K, V>` | Copy `base`, then write every `overlay` key. Overlay values win on duplicate keys. |

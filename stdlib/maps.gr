@@ -1,0 +1,51 @@
+// RFC-0019 v1 map helpers.
+//
+// Pure typed helpers over `Map<K, V>`. Keys must satisfy `K: Key`.
+// `Entries` returns `[Entry<K, V>]` in the map's deterministic key order.
+// `Merge` copies `base`, then writes every key from `overlay`. Overlay values
+// win on duplicate keys. The result keeps deterministic map order.
+
+struct Entry<K, V> {
+    key: K
+    value: V
+}
+
+query IsEmpty<K: Key, V>(m: Map<K, V>) -> Bool {
+    return m.len() == 0
+}
+
+query Len<K: Key, V>(m: Map<K, V>) -> Int {
+    return m.len()
+}
+
+query Has<K: Key, V>(m: Map<K, V>, key: K) -> Bool {
+    return m.has(key)
+}
+
+query GetOr<K: Key, V>(m: Map<K, V>, key: K, fallback: V) -> V {
+    return m.get(key) ?? fallback
+}
+
+query Keys<K: Key, V>(m: Map<K, V>) -> [K] {
+    return m.keys()
+}
+
+query Values<K: Key, V>(m: Map<K, V>) -> [V] {
+    return m.values()
+}
+
+query Entries<K: Key, V>(m: Map<K, V>) -> [Entry<K, V>] {
+    let mut out: [Entry<K, V>] = []
+    for (k, v) in m {
+        out = out.push(Entry { key: k, value: v })
+    }
+    return out
+}
+
+query Merge<K: Key, V>(base: Map<K, V>, overlay: Map<K, V>) -> Map<K, V> {
+    let mut out = base
+    for (k, v) in overlay {
+        out = out.set(k, v)
+    }
+    return out
+}

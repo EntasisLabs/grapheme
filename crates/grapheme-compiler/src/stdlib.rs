@@ -1,7 +1,8 @@
 //! Embedded RFC-0019 Grapheme standard library sources and `std::` resolution.
 //!
 //! The reserved import prefix `std::` resolves to these embedded modules so a
-//! released CLI or Wasm compiler can load `"std::strings"` without a git
+//! released CLI or Wasm compiler can load `"std::strings"`, `"std::lists"`,
+//! and `"std::maps"` without a git
 //! checkout, and so a user directory cannot shadow the library.
 
 use crate::error::GraphemeError;
@@ -18,11 +19,21 @@ struct EmbeddedModule {
     source: &'static str,
 }
 
-/// Stage 1 library modules. Later stages append `lists`, `maps`, and others.
-const EMBEDDED_MODULES: &[EmbeddedModule] = &[EmbeddedModule {
-    name: "strings",
-    source: include_str!("../../../stdlib/strings.gr"),
-}];
+/// Stage 2 library modules: strings, lists, and maps.
+const EMBEDDED_MODULES: &[EmbeddedModule] = &[
+    EmbeddedModule {
+        name: "strings",
+        source: include_str!("../../../stdlib/strings.gr"),
+    },
+    EmbeddedModule {
+        name: "lists",
+        source: include_str!("../../../stdlib/lists.gr"),
+    },
+    EmbeddedModule {
+        name: "maps",
+        source: include_str!("../../../stdlib/maps.gr"),
+    },
+];
 
 /// Returns true when `path` uses the reserved `std::` library prefix.
 pub fn is_stdlib_import_path(path: &str) -> bool {
@@ -121,15 +132,31 @@ mod tests {
         let resolved = resolve_stdlib_module("std::strings").expect("std::strings");
         assert_eq!(resolved.canonical_id, "stdlib/strings.gr");
         assert!(resolved.source.contains("query StartsWith"));
+        assert!(resolved.source.contains("query Split"));
+        assert!(resolved.source.contains("query Trim"));
         assert!(resolved.source.contains("ASCII-only"));
+        assert!(resolved.source.contains("ch == ' '"));
+    }
+
+    #[test]
+    fn resolves_embedded_lists_and_maps_modules() {
+        let lists = resolve_stdlib_module("std::lists").expect("std::lists");
+        assert_eq!(lists.canonical_id, "stdlib/lists.gr");
+        assert!(lists.source.contains("query First<T>"));
+        assert!(lists.source.contains("query Unique<T: Eq>"));
+
+        let maps = resolve_stdlib_module("std::maps").expect("std::maps");
+        assert_eq!(maps.canonical_id, "stdlib/maps.gr");
+        assert!(maps.source.contains("struct Entry<K, V>"));
+        assert!(maps.source.contains("query Merge<K: Key, V>"));
     }
 
     #[test]
     fn rejects_unknown_stdlib_module() {
-        let err = resolve_stdlib_module("std::lists").expect_err("lists is not in stage 1");
+        let err = resolve_stdlib_module("std::json").expect_err("json is not in stage 2");
         assert!(
             err.to_string()
-                .contains("unknown stdlib module 'std::lists'"),
+                .contains("unknown stdlib module 'std::json'"),
             "{err}"
         );
     }
