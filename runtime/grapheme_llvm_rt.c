@@ -43,6 +43,87 @@ void gr_rt_assert_cond(bool cond, const char *msg) {
     }
 }
 
+/* ── throws / fail / ? error channel ───────────────────────────────────── */
+
+void gr_rt_box_release(void *payload_ptr);
+
+static bool gr_rt_err_pending_flag = false;
+static char gr_rt_err_type_buf[128];
+static char gr_rt_err_msg_buf[512];
+static void *gr_rt_err_payload = NULL;
+
+static void gr_rt_err_copy(char *dst, size_t dst_len, const char *src) {
+    if (!dst || dst_len == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = strlen(src);
+    if (n >= dst_len) n = dst_len - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void gr_rt_err_drop_current(void) {
+    if (gr_rt_err_payload) {
+        gr_rt_box_release(gr_rt_err_payload);
+        gr_rt_err_payload = NULL;
+    }
+    gr_rt_err_pending_flag = false;
+    gr_rt_err_type_buf[0] = '\0';
+    gr_rt_err_msg_buf[0] = '\0';
+}
+
+void gr_rt_fail(const char *name, const char *message, void *payload) {
+    gr_rt_err_drop_current();
+    gr_rt_err_pending_flag = true;
+    gr_rt_err_copy(gr_rt_err_type_buf, sizeof(gr_rt_err_type_buf), name ? name : "Error");
+    if (message && message[0] != '\0') {
+        gr_rt_err_copy(gr_rt_err_msg_buf, sizeof(gr_rt_err_msg_buf), message);
+    } else {
+        gr_rt_err_copy(gr_rt_err_msg_buf, sizeof(gr_rt_err_msg_buf), gr_rt_err_type_buf);
+    }
+    gr_rt_err_payload = payload;
+}
+
+bool gr_rt_err_pending(void) {
+    return gr_rt_err_pending_flag;
+}
+
+const char *gr_rt_err_type(void) {
+    return gr_rt_err_type_buf;
+}
+
+const char *gr_rt_err_message_cstr(void) {
+    return gr_rt_err_msg_buf;
+}
+
+void *gr_rt_err_payload_ptr(void) {
+    return gr_rt_err_payload;
+}
+
+void *gr_rt_err_take_payload(void) {
+    void *p = gr_rt_err_payload;
+    gr_rt_err_payload = NULL;
+    return p;
+}
+
+void gr_rt_err_clear(void) {
+    gr_rt_err_drop_current();
+}
+
+void gr_rt_err_panic_unhandled(void) {
+    fprintf(stderr, "grapheme unhandled error %s: %s\n", gr_rt_err_type(), gr_rt_err_message_cstr());
+    gr_rt_err_drop_current();
+    exit(1);
+}
+
+int32_t gr_rt_err_exit_unhandled(void) {
+    fprintf(stderr, "grapheme unhandled error %s: %s\n", gr_rt_err_type(), gr_rt_err_message_cstr());
+    gr_rt_err_drop_current();
+    return 1;
+}
+
 /* ── ARC Heap Allocator, Magic Poison Guards & Telemetry ───────────────── */
 
 #define GR_MAGIC_STR   0x47525354u /* "GRST" */
@@ -347,6 +428,11 @@ GrLlStr *gr_rt_str_from_len(const char *ptr, int64_t byte_len) {
 GrLlStr *gr_rt_str_new(const char *cstr) {
     if (!cstr) return gr_rt_str_from_len("", 0);
     return gr_rt_str_from_len(cstr, (int64_t)strlen(cstr));
+}
+
+const char *gr_rt_str_cstr(const GrLlStr *s) {
+    if (!s || !s->data) return "";
+    return s->data;
 }
 
 GrLlStr *gr_rt_str_retain(GrLlStr *s) {
