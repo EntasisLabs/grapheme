@@ -643,6 +643,23 @@ GrLlStr *gr_rt_char_to_str(uint32_t cp) {
     return gr_rt_str_from_len(tmp, (int64_t)n);
 }
 
+bool gr_rt_char_from_int(int64_t n, uint32_t *out_cp) {
+    if (n < 0 || n > 0x10FFFF) {
+        return false;
+    }
+    if (n >= 0xD800 && n <= 0xDFFF) {
+        return false;
+    }
+    if (out_cp) {
+        *out_cp = (uint32_t)n;
+    }
+    return true;
+}
+
+int64_t gr_rt_char_to_int(uint32_t cp) {
+    return (int64_t)cp;
+}
+
 bool gr_rt_char_is_ascii_digit(uint32_t ch) {
     return ch >= '0' && ch <= '9';
 }

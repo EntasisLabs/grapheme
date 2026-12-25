@@ -1,4 +1,4 @@
-//! RFC-0019 Stage 2 runtime checks for `std::strings`, `std::lists`, and `std::maps`.
+//! RFC-0019 Stage 2/3 runtime checks for the first-party `std::` library.
 
 use grapheme_sdk::{GraphemeEngine, TestRunOptions};
 
@@ -328,4 +328,361 @@ test CrossFileGenerics {
     let tests = report.tests.expect("test results");
     assert_eq!(tests.failed_count, 0, "unexpected failures: {tests:#?}");
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn std_encode_helpers_execute_on_the_interpreter() {
+    run_stdlib_tests(
+        r#"
+import { HexEncode, HexDecode, HexDecodeBytes, Base64Encode, Base64EncodeUrl, Base64Decode, Base64DecodeBytes } from "std::encode"
+
+query HexDecodeText(s: String) -> String {
+    return HexDecode(s: s).text
+}
+
+query HexDecodeByteList(s: String) -> [Int] {
+    return HexDecodeBytes(s: s).bytes
+}
+
+query Base64DecodeText(s: String) -> String {
+    return Base64Decode(s: s).text
+}
+
+query Base64DecodeByteList(s: String) -> [Int] {
+    return Base64DecodeBytes(s: s).bytes
+}
+
+test EncodeHelpers {
+    let hexed = run HexEncode(s: "grapheme")
+    assert hexed == "6772617068656d65"
+    let decoded = run HexDecodeText(s: "6772617068656d65")
+    assert decoded == "grapheme"
+    let decoded_up = run HexDecodeText(s: "  0x6772617068656D65  ")
+    assert decoded_up == "grapheme"
+    let decoded_0x = run HexDecodeText(s: "0X6772617068656D65")
+    assert decoded_0x == "grapheme"
+    let cafe = run HexDecodeText(s: "c3a9")
+    assert cafe == "é"
+    let grin = run Base64DecodeText(s: "8J+YgA==")
+    assert grin == "😀"
+    let empty_hex = run HexDecodeText(s: "")
+    assert empty_hex == ""
+    let bytes = run HexDecodeByteList(s: "00ff")
+    assert bytes.len() == 2
+    assert (bytes.get(0) ?? -1) == 0
+    assert (bytes.get(1) ?? -1) == 255
+
+    let b64 = run Base64Encode(s: "user:p@ss+word/1")
+    assert b64 == "dXNlcjpwQHNzK3dvcmQvMQ=="
+    let b64_dec = run Base64DecodeText(s: b64)
+    assert b64_dec == "user:p@ss+word/1"
+    let url_b64 = run Base64EncodeUrl(s: "subjects?_d=1", pad: false)
+    assert url_b64 == "c3ViamVjdHM_X2Q9MQ"
+    let url_dec = run Base64DecodeText(s: url_b64)
+    assert url_dec == "subjects?_d=1"
+    let spaced = run Base64DecodeText(s: "YR==")
+    assert spaced == "a"
+    let empty_b64 = run Base64DecodeText(s: " \n ")
+    assert empty_b64 == ""
+    let raw = run Base64DecodeByteList(s: "Z3JhcGhlbWU=")
+    assert raw.len() == 8
+}
+"#,
+    );
+}
+
+#[test]
+fn std_url_helpers_execute_on_the_interpreter() {
+    run_stdlib_tests(
+        r#"
+import { Encode, EncodeUri, Decode, DecodePlus, QueryParse, QueryStringify, Parse, Build, QueryParam } from "std::url"
+
+query SampleParams() -> [QueryParam] {
+    let mut tag_values: [String] = []
+    tag_values = tag_values.push("a")
+    tag_values = tag_values.push("b")
+    let mut out: [QueryParam] = []
+    out = out.push(QueryParam { key: "query", values: ["{app=\"api\"}"] })
+    out = out.push(QueryParam { key: "limit", values: ["100"] })
+    out = out.push(QueryParam { key: "since", values: ["15m"] })
+    out = out.push(QueryParam { key: "tag", values: tag_values })
+    return out
+}
+
+query ParsedHost() -> String {
+    let parsed = Parse(url: "https://loki.internal:3100/loki/api/v1/query_range?limit=50&query=%7Bjob%3D%22varlogs%22%7D#top")
+    return parsed.parsed.host ?? ""
+}
+
+query ParsedPort() -> Int {
+    let parsed = Parse(url: "https://loki.internal:3100/loki/api/v1/query_range?limit=50")
+    return parsed.parsed.port ?? 0
+}
+
+query ParsedPath() -> String {
+    let parsed = Parse(url: "https://loki.internal:3100/loki/api/v1/query_range?limit=50")
+    return parsed.parsed.path
+}
+
+query ParsedFragment() -> String {
+    let parsed = Parse(url: "https://loki.internal:3100/x#top")
+    return parsed.parsed.fragment ?? ""
+}
+
+query ParsedQueryValue() -> String {
+    let parsed = Parse(url: "https://example.com/?q=a+b")
+    let first = parsed.parsed.params.get(0) ?? QueryParam { key: "", values: [""] }
+    return first.values.get(0) ?? ""
+}
+
+query EncodeLogql() -> String {
+    return Encode(s: "{app=\"api\", env=~\"prod.*\"} |= \"error\"")
+}
+
+query DecodeLogql() -> String {
+    return Decode(s: EncodeLogql()).text
+}
+
+query DecodePlusText(s: String) -> String {
+    return DecodePlus(s: s).text
+}
+
+query DecodeText(s: String) -> String {
+    return Decode(s: s).text
+}
+
+query StringifySample() -> String {
+    return QueryStringify(params: SampleParams())
+}
+
+query ParseSampleQuery() -> [QueryParam] {
+    return QueryParse(query: StringifySample()).params
+}
+
+query BuiltUrl() -> String {
+    let params: Map<String, String> = Map { "query": "{job=\"varlogs\"}", "limit": "50" }
+    let mut list: [QueryParam] = []
+    for (k, v) in params {
+        let mut values: [String] = []
+        values = values.push(v)
+        list = list.push(QueryParam { key: k, values: values })
+    }
+    return Build(base: "https://loki.internal:3100/", path: "/loki/api/v1/query_range", params: list, fragment: "top").text
+}
+
+test UrlHelpers {
+    let encoded = run EncodeLogql()
+    let decoded = run DecodeLogql()
+    assert decoded == "{app=\"api\", env=~\"prod.*\"} |= \"error\""
+    let uri = run EncodeUri(s: "https://example.com/a b")
+    assert uri == "https://example.com/a%20b"
+    let plus = run DecodePlusText(s: "a+b")
+    assert plus == "a b"
+    let plain_plus = run DecodeText(s: "a+b")
+    assert plain_plus == "a+b"
+    let utf8 = run DecodeText(s: "%C3%A9")
+    assert utf8 == "é"
+    let emoji = run DecodeText(s: "%F0%9F%98%80")
+    assert emoji == "😀"
+
+    let qs = run StringifySample()
+    assert qs == "limit=100&query=%7Bapp%3D%22api%22%7D&since=15m&tag=a&tag=b"
+    let parsed_qs = run ParseSampleQuery()
+    assert parsed_qs.len() == 4
+
+    let host = run ParsedHost()
+    assert host == "loki.internal"
+    let port = run ParsedPort()
+    assert port == 3100
+    let path = run ParsedPath()
+    assert path == "/loki/api/v1/query_range"
+    let frag = run ParsedFragment()
+    assert frag == "top"
+    let qv = run ParsedQueryValue()
+    assert qv == "a b"
+    let built = run BuiltUrl()
+    assert built == "https://loki.internal:3100/loki/api/v1/query_range?limit=50&query=%7Bjob%3D%22varlogs%22%7D#top"
+}
+"#,
+    );
+}
+
+#[test]
+fn std_json_helpers_execute_on_the_interpreter() {
+    run_stdlib_tests(
+        r#"
+import { Parse, Stringify, StringifyPretty, JsonValue } from "std::json"
+
+query ParseAndStringify(text: String) -> String {
+    return Stringify(value: Parse(text: text).value)
+}
+
+query Nested() -> String {
+    return ParseAndStringify(text: " { \"b\": [1, true, null, \"x\\n\"], \"a\": { \"k\": 1.5 } } ")
+}
+
+query Escapes() -> String {
+    let parsed = Parse(text: "\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\"")
+    return match parsed.value {
+        JsonValue::Text(text) => text,
+        _ => ""
+    }
+}
+
+query PrettyOk() -> String {
+    let mut obj: Map<String, JsonValue> = Map {}
+    obj = obj.set("ok", JsonValue::Bool(true))
+    return StringifyPretty(value: JsonValue::Object(obj))
+}
+
+test JsonHelpers {
+    let n = run ParseAndStringify(text: "null")
+    assert n == "null"
+    let t = run ParseAndStringify(text: "true")
+    assert t == "true"
+    let i = run ParseAndStringify(text: "-12")
+    assert i == "-12"
+    let nested = run Nested()
+    assert nested == "{\"a\":{\"k\":1.5},\"b\":[1,true,null,\"x\\n\"]}"
+    let escaped = run Escapes()
+    assert escaped == "\"\\/\u0008\u000c\n\r\tA"
+    let pretty = run PrettyOk()
+    assert pretty == "{\n  \"ok\": true\n}"
+    let e_acute = run ParseAndStringify(text: "\"\\u00e9\"")
+    assert e_acute == "\"é\""
+    let cjk = run ParseAndStringify(text: "\"\\u4e2d\"")
+    assert cjk == "\"中\""
+    let grin = run ParseAndStringify(text: "\"\\uD83D\\uDE00\"")
+    assert grin == "\"😀\""
+    let min_int = run ParseAndStringify(text: "-9223372036854775808")
+    assert min_int == "-9223372036854775808"
+}
+"#,
+    );
+}
+
+#[test]
+fn std_stage3_hardening_cases_execute_on_the_interpreter() {
+    run_stdlib_tests(
+        r#"
+import { HexDecode, Base64Decode } from "std::encode"
+import { Decode, QueryStringify, QueryParam, Parse as ParseUrl } from "std::url"
+import { Parse, Stringify, JsonValue } from "std::json"
+
+query HexOk(s: String) -> Bool {
+    return HexDecode(s: s).ok
+}
+
+query B64Ok(s: String) -> Bool {
+    return Base64Decode(s: s).ok
+}
+
+query UrlOk(s: String) -> Bool {
+    return Decode(s: s).ok
+}
+
+query JsonOk(text: String) -> Bool {
+    return Parse(text: text).ok
+}
+
+query JsonIsInt(text: String) -> Bool {
+    return match Parse(text: text).value {
+        JsonValue::Int(_) => true,
+        _ => false
+    }
+}
+
+query JsonInt(text: String) -> Int {
+    return match Parse(text: text).value {
+        JsonValue::Int(n) => n,
+        _ => 0
+    }
+}
+
+query JsonFloat(text: String) -> Float {
+    return match Parse(text: text).value {
+        JsonValue::Float(n) => n,
+        JsonValue::Int(n) => n as Float,
+        _ => 0.0
+    }
+}
+
+query OverflowFloatsOk() -> Bool {
+    let big = JsonFloat(text: "12345678901234567890")
+    let big_plain = JsonFloat(text: "12345678901234567000.0")
+    let big_exp = JsonFloat(text: "12345678901234567890e2")
+    let big_exp_plain = JsonFloat(text: "1234567890123456789000.0")
+    let big_frac = JsonFloat(text: "12345678901234567890.5e-2")
+    let big_frac_plain = JsonFloat(text: "123456789012345678.905")
+    let big_neg = JsonFloat(text: "-12345678901234567890e-20")
+    let big_neg_plain = JsonFloat(text: "-0.12345678901234567890")
+    let overflow_float = JsonFloat(text: "9223372036854775808")
+    let overflow_plain = JsonFloat(text: "9223372036854775808.0")
+    let min_dot = JsonFloat(text: "-9223372036854775808.0")
+    let min_exp = JsonFloat(text: "-9223372036854775808e0")
+    return big == big_plain && big_exp == big_exp_plain && big_frac == big_frac_plain && big_neg == big_neg_plain && overflow_float == overflow_plain && min_dot == min_exp
+}
+
+query DuplicateKeys() -> String {
+    let mut params: [QueryParam] = []
+    params = params.push(QueryParam { key: "tag", values: ["a"] })
+    params = params.push(QueryParam { key: "tag", values: ["b"] })
+    return QueryStringify(params: params)
+}
+
+query LowerHost() -> String {
+    let parsed = ParseUrl(url: "HTTP://Exämple.COM/")
+    return parsed.parsed.host ?? ""
+}
+
+query Deep() -> String {
+    let mut text = ""
+    let mut i = 0
+    while i < 130 {
+        text = text + "["
+        i = i + 1
+    }
+    i = 0
+    while i < 130 {
+        text = text + "]"
+        i = i + 1
+    }
+    return text
+}
+
+test HardenedStage3 {
+    let hex_ok = run HexOk(s: "c3a9")
+    assert hex_ok == true
+    let bad_hex = run HexOk(s: "ff")
+    assert bad_hex == false
+    let pad = run B64Ok(s: "=")
+    assert pad == true
+    let bad_url = run UrlOk(s: "%FF")
+    assert bad_url == false
+    let unpaired = run JsonOk(text: "\"\\uD800\"")
+    assert unpaired == false
+    let huge = run JsonOk(text: "1e999999999")
+    assert huge == false
+    let overflow = run JsonOk(text: "9223372036854775808")
+    assert overflow == true
+    let min_is_int = run JsonIsInt(text: "-9223372036854775808")
+    assert min_is_int == true
+    let min_int = run JsonInt(text: "-9223372036854775808")
+    assert min_int == -9223372036854775808
+    let min_float = run JsonIsInt(text: "-9223372036854775808.0")
+    assert min_float == false
+    let min_exp = run JsonIsInt(text: "-9223372036854775808e0")
+    assert min_exp == false
+    let floats_ok = run OverflowFloatsOk()
+    assert floats_ok == true
+    let keys = run DuplicateKeys()
+    assert keys == "tag=a&tag=b"
+    let host = run LowerHost()
+    assert host == "Exämple.COM"
+    let nested = run Deep()
+    let deep_ok = run JsonOk(text: nested)
+    assert deep_ok == false
+}
+"#,
+    );
 }

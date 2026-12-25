@@ -2153,6 +2153,8 @@ on LlvmCodegen {
         self.EmitHeader(s: "declare ptr @gr_rt_f64_to_str(double)")
         self.EmitHeader(s: "declare ptr @gr_rt_bool_to_str(i1)")
         self.EmitHeader(s: "declare ptr @gr_rt_char_to_str(i32)")
+        self.EmitHeader(s: "declare i1 @gr_rt_char_from_int(i64, ptr)")
+        self.EmitHeader(s: "declare i64 @gr_rt_char_to_int(i32)")
         self.EmitHeader(s: "declare i1 @gr_rt_char_is_ascii_digit(i32)")
         self.EmitHeader(s: "declare i1 @gr_rt_char_is_ascii_alpha(i32)")
         self.EmitHeader(s: "declare i1 @gr_rt_char_is_ascii_alnum(i32)")
@@ -4856,7 +4858,49 @@ on LlvmCodegen {
         return LlvmVal { reg: r, ty: ret_ty }
     }
 
+    query EmitCharNamespaceCall(method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+        let a0_opt = call_args.get(0)
+        if a0_opt is None {
+            return LlvmVal { reg: "0", ty: Ty::Int }
+        }
+        if method == "from_int" {
+            let n = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+            let out_slot = self.FreshReg()
+            self.EmitAlloca(s: out_slot + " = alloca i32")
+            self.EmitInst(s: "store i32 0, ptr " + out_slot)
+            let ok = self.FreshReg()
+            let ch = self.FreshReg()
+            let o1 = self.FreshReg()
+            let o2 = self.FreshReg()
+            self.EmitInst(s: ok + " = call i1 @gr_rt_char_from_int(i64 " + n.reg + ", ptr " + out_slot + ")")
+            self.EmitInst(s: ch + " = load i32, ptr " + out_slot)
+            self.EmitInst(s: o1 + " = insertvalue { i1, i32 } zeroinitializer, i1 " + ok + ", 0")
+            self.EmitInst(s: o2 + " = insertvalue { i1, i32 } " + o1 + ", i32 " + ch + ", 1")
+            return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Char) }
+        }
+        if method == "to_int" {
+            let c = self.EmitExpr(expr: a0_opt.value, expected: Ty::Char)
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i64 @gr_rt_char_to_int(i32 " + c.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Int }
+        }
+        if method == "to_string" {
+            let c = self.EmitExpr(expr: a0_opt.value, expected: Ty::Char)
+            return self.EmitToString(val: c)
+        }
+        let c = self.EmitExpr(expr: a0_opt.value, expected: Ty::Char)
+        return self.EmitCharMethod(recv: c, method: method)
+    }
+
     query EmitMethodCallExpr(receiver: Expr, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+        match receiver {
+            Expr::Ident(ns) => {
+                if ns == "char" {
+                    return self.EmitCharNamespaceCall(method: method, call_args: call_args)
+                }
+            },
+            _ => {}
+        }
         // 1. Check user method (including monomorphized generic struct methods!)
         let recv_ty_opt = self.PeekReceiverType(receiver: receiver)
         if recv_ty_opt is None {
@@ -5230,6 +5274,11 @@ on LlvmCodegen {
     }
 
     query EmitCharMethod(recv: LlvmVal, method: String) on mut Self -> LlvmVal {
+        if method == "to_int" {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call i64 @gr_rt_char_to_int(i32 " + recv.reg + ")")
+            return LlvmVal { reg: r, ty: Ty::Int }
+        }
         let cfn = match method {
             "is_ascii_digit" => "@gr_rt_char_is_ascii_digit",
             "is_ascii_alpha" => "@gr_rt_char_is_ascii_alpha",

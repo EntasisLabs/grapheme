@@ -99,15 +99,61 @@ query Main() -> Bool {
 fn unknown_std_module_is_rejected() {
     let err = compile_err(
         r#"
-import { Parse } from "std::json"
+import { Parse } from "std::csv"
 
 query Main() -> Int { return 1 }
 "#,
     );
     assert!(
-        err.contains("unknown stdlib module 'std::json'"),
+        err.contains("unknown stdlib module 'std::csv'"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn named_import_from_std_encode_url_and_json_compiles() {
+    let source = r#"
+import { HexEncode, Base64Encode } from "std::encode"
+import { Encode, QueryStringifyMap, Parse as ParseUrl } from "std::url"
+import { Parse, Stringify } from "std::json"
+
+query Main() -> Bool {
+    let hexed = HexEncode(s: "grapheme")
+    let b64 = Base64Encode(s: "hi")
+    let enc = Encode(s: "a b")
+    let params: Map<String, String> = Map { "q": "a b" }
+    let qs = QueryStringifyMap(params: params)
+    let parsed = ParseUrl(url: "https://example.com:8080/path?x=1")
+    let value = Parse(text: "{\"ok\":true}")
+    let text = Stringify(value: value.value)
+    return hexed == "6772617068656d65"
+        && b64 == "aGk="
+        && enc == "a%20b"
+        && qs == "q=a%20b"
+        && parsed.ok
+        && (parsed.parsed.host ?? "") == "example.com"
+        && value.ok
+        && text == "{\"ok\":true}"
+}
+"#;
+    compile(source).expect("named std::encode/url/json imports should compile");
+}
+
+#[test]
+fn namespace_import_from_std_encode_url_and_json_compiles() {
+    let source = r#"
+import encode from "std::encode"
+import url from "std::url"
+import json from "std::json"
+
+query Main() -> String {
+    let hexed = encode.HexEncode(s: "ab")
+    let enc = url::Encode(s: "x y")
+    let value = json.Parse(text: "[1,2]")
+    return hexed + enc + json.Stringify(value: value.value)
+}
+"#;
+    compile(source).expect("namespace std::encode/url/json imports should compile");
 }
 
 #[test]
@@ -295,9 +341,15 @@ fn is_file_import_path_recognizes_std_prefix() {
     assert!(grapheme_compiler::is_file_import_path("std::strings"));
     assert!(grapheme_compiler::is_file_import_path("std::lists"));
     assert!(grapheme_compiler::is_file_import_path("std::maps"));
+    assert!(grapheme_compiler::is_file_import_path("std::encode"));
+    assert!(grapheme_compiler::is_file_import_path("std::url"));
+    assert!(grapheme_compiler::is_file_import_path("std::json"));
     assert!(grapheme_compiler::is_stdlib_import_path("std::strings"));
     assert!(grapheme_compiler::is_stdlib_import_path("std::lists"));
     assert!(grapheme_compiler::is_stdlib_import_path("std::maps"));
+    assert!(grapheme_compiler::is_stdlib_import_path("std::encode"));
+    assert!(grapheme_compiler::is_stdlib_import_path("std::url"));
+    assert!(grapheme_compiler::is_stdlib_import_path("std::json"));
     assert!(!grapheme_compiler::is_file_import_path("grapheme/core"));
 }
 

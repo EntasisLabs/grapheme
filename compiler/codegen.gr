@@ -1937,6 +1937,32 @@ on Codegen {
     }
 
     query EmitMethodCallExpr(receiver: Expr, method: String, call_args: [NamedArg]) on mut Self -> String {
+        match receiver {
+            Expr::Ident(ns) => {
+                if ns == "char" {
+                    let eval_args = self.EmitNamedArgsToTmps(call_args: call_args)
+                    let a0 = eval_args.get(0) ?? "gr_none()"
+                    let res = self.FreshTmp()
+                    if method == "from_int" {
+                        self.EmitLine(s: "    GrVal " + res + " = gr_char_from_int(" + a0 + ");")
+                    } else if method == "to_int" {
+                        self.EmitLine(s: "    GrVal " + res + " = gr_char_to_int(" + a0 + ");")
+                    } else if method == "to_string" {
+                        self.EmitLine(s: "    GrVal " + res + " = gr_to_string(" + a0 + ");")
+                    } else if method == "is_ascii_digit" {
+                        self.EmitLine(s: "    GrVal " + res + " = gr_char_is_ascii_digit(" + a0 + ");")
+                    } else if method == "is_ascii_alpha" {
+                        self.EmitLine(s: "    GrVal " + res + " = gr_char_is_ascii_alpha(" + a0 + ");")
+                    } else if method == "is_ascii_alnum" {
+                        self.EmitLine(s: "    GrVal " + res + " = gr_char_is_ascii_alnum(" + a0 + ");")
+                    } else {
+                        self.EmitLine(s: "    GrVal " + res + " = gr_char_is_whitespace(" + a0 + ");")
+                    }
+                    return res
+                }
+            },
+            _ => {}
+        }
         let rty = self.InferExprType(expr: receiver)
         let bname_opt = TyBaseName(ty: rty)
         if bname_opt is None {

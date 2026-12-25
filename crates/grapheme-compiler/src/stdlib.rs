@@ -2,8 +2,8 @@
 //!
 //! The reserved import prefix `std::` resolves to these embedded modules so a
 //! released CLI or Wasm compiler can load `"std::strings"`, `"std::lists"`,
-//! and `"std::maps"` without a git
-//! checkout, and so a user directory cannot shadow the library.
+//! `"std::maps"`, `"std::encode"`, `"std::url"`, and `"std::json"` without a
+//! git checkout, and so a user directory cannot shadow the library.
 
 use crate::error::GraphemeError;
 use crate::modules::ResolvedModule;
@@ -19,7 +19,7 @@ struct EmbeddedModule {
     source: &'static str,
 }
 
-/// Stage 2 library modules: strings, lists, and maps.
+/// Stage 2 and Stage 3 library modules.
 const EMBEDDED_MODULES: &[EmbeddedModule] = &[
     EmbeddedModule {
         name: "strings",
@@ -32,6 +32,18 @@ const EMBEDDED_MODULES: &[EmbeddedModule] = &[
     EmbeddedModule {
         name: "maps",
         source: include_str!("../../../stdlib/maps.gr"),
+    },
+    EmbeddedModule {
+        name: "encode",
+        source: include_str!("../../../stdlib/encode.gr"),
+    },
+    EmbeddedModule {
+        name: "url",
+        source: include_str!("../../../stdlib/url.gr"),
+    },
+    EmbeddedModule {
+        name: "json",
+        source: include_str!("../../../stdlib/json.gr"),
     },
 ];
 
@@ -152,11 +164,32 @@ mod tests {
     }
 
     #[test]
+    fn resolves_embedded_encode_url_and_json_modules() {
+        let encode = resolve_stdlib_module("std::encode").expect("std::encode");
+        assert_eq!(encode.canonical_id, "stdlib/encode.gr");
+        assert!(encode.source.contains("query HexEncode"));
+        assert!(encode.source.contains("query Base64Decode"));
+        assert!(!encode.source.contains("query Sha256"));
+        assert!(!encode.source.contains("query HmacSha256"));
+
+        let url = resolve_stdlib_module("std::url").expect("std::url");
+        assert_eq!(url.canonical_id, "stdlib/url.gr");
+        assert!(url.source.contains("query QueryParse"));
+        assert!(url.source.contains("struct ParsedUrl"));
+
+        let json = resolve_stdlib_module("std::json").expect("std::json");
+        assert_eq!(json.canonical_id, "stdlib/json.gr");
+        assert!(json.source.contains("enum JsonValue"));
+        assert!(json.source.contains("query Parse"));
+        assert!(json.source.contains("query Stringify"));
+    }
+
+    #[test]
     fn rejects_unknown_stdlib_module() {
-        let err = resolve_stdlib_module("std::json").expect_err("json is not in stage 2");
+        let err = resolve_stdlib_module("std::csv").expect_err("csv is not in stage 3");
         assert!(
             err.to_string()
-                .contains("unknown stdlib module 'std::json'"),
+                .contains("unknown stdlib module 'std::csv'"),
             "{err}"
         );
     }

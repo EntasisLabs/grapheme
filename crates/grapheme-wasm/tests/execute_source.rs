@@ -201,6 +201,94 @@ query Main() -> Bool {
 }
 
 #[test]
+fn compiles_and_runs_std_encode_url_and_json_imports() {
+    let source = r#"
+import { HexEncode, HexDecode, Base64Encode, Base64Decode } from "std::encode"
+import { Encode, Decode } from "std::url"
+import { Parse, Stringify, JsonValue } from "std::json"
+
+query JsonFloat(text: String) -> Float {
+    let parsed = Parse(text: text)
+    return match parsed.value {
+        JsonValue::Float(n) => n,
+        JsonValue::Int(n) => n as Float,
+        _ => 0.0
+    }
+}
+
+query JsonIsInt(text: String) -> Bool {
+    let parsed = Parse(text: text)
+    return match parsed.value {
+        JsonValue::Int(_) => true,
+        _ => false
+    }
+}
+
+query Main() -> Bool {
+    let hexed = HexEncode(s: "grapheme")
+    let b64 = Base64Encode(s: "hi")
+    let enc = Encode(s: "a b")
+    let dec = Decode(s: enc)
+    let parsed = Parse(text: "{\"ok\":true,\"n\":2}")
+    let text = Stringify(value: parsed.value)
+    let cafe = HexDecode(s: "c3a9")
+    let grin = Base64Decode(s: "8J+YgA==")
+    let pct = Decode(s: "%C3%A9")
+    let uni = Parse(text: "\"\\u00e9\\uD83D\\uDE00\"")
+    return hexed == "6772617068656d65"
+        && b64 == "aGk="
+        && enc == "a%20b"
+        && dec.ok
+        && dec.text == "a b"
+        && parsed.ok
+        && text == "{\"n\":2,\"ok\":true}"
+        && cafe.ok
+        && cafe.text == "é"
+        && grin.ok
+        && grin.text == "😀"
+        && pct.ok
+        && pct.text == "é"
+        && uni.ok
+        && Stringify(value: uni.value) == "\"é😀\""
+        && JsonIsInt(text: "-9223372036854775808")
+        && !JsonIsInt(text: "-9223372036854775808.0")
+        && !JsonIsInt(text: "-9223372036854775808e0")
+        && JsonFloat(text: "9223372036854775808") == JsonFloat(text: "9223372036854775808.0")
+        && JsonFloat(text: "12345678901234567890") == JsonFloat(text: "12345678901234567000.0")
+        && JsonFloat(text: "12345678901234567890e2") == JsonFloat(text: "1234567890123456789000.0")
+        && JsonFloat(text: "12345678901234567890.5e-2") == JsonFloat(text: "123456789012345678.905")
+        && JsonFloat(text: "-12345678901234567890e-20") == JsonFloat(text: "-0.12345678901234567890")
+        && JsonFloat(text: "-9223372036854775808.0") == JsonFloat(text: "-9223372036854775808e0")
+}
+"#;
+    let compiled = grapheme_compiler::Compiler::compile_source(
+        source,
+        grapheme_compiler::CompilerOptions {
+            compile_options: grapheme_compiler::CompileOptions {
+                module_resolver: Some(std::sync::Arc::new(grapheme_wasm::wasm_module_resolver())),
+                ..grapheme_compiler::CompileOptions::default()
+            },
+            entrypoint: Some("Main".to_string()),
+        },
+    )
+    .expect("grapheme-wasm resolver should compile std::encode/url/json");
+    assert!(!compiled.artifact.artifact_id.is_empty());
+
+    let response = execute(&ExecuteRequest {
+        source: Some(source.to_string()),
+        artifact: None,
+        initial_current: Some(json!({})),
+        args: None,
+        entrypoint: Some("Main".to_string()),
+    });
+    assert!(
+        response.ok,
+        "wasm execute of std::encode/url/json import failed: {:?}",
+        response.error
+    );
+}
+
+#[test]
 fn rejects_source_and_artifact_together() {
     let compiled = grapheme_compiler::Compiler::compile_source(
         &hello_world_source(),

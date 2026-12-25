@@ -175,6 +175,8 @@ GrVal gr_char_is_ascii_digit(GrVal c);
 GrVal gr_char_is_ascii_alpha(GrVal c);
 GrVal gr_char_is_ascii_alnum(GrVal c);
 GrVal gr_char_is_whitespace(GrVal c);
+GrVal gr_char_from_int(GrVal n);
+GrVal gr_char_to_int(GrVal c);
 GrVal gr_to_string(GrVal v);
 
 /* ── Lists (COW) ───────────────────────────────────────────────────────── */

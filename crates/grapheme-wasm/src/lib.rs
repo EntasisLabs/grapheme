@@ -117,7 +117,8 @@ impl ExecuteResponse {
 }
 
 /// In-memory resolver with embedded RFC-0019 stdlib sources so browser compiles
-/// can import `"std::strings"`, `"std::lists"`, and `"std::maps"` without a host
+/// can import `"std::strings"`, `"std::lists"`, `"std::maps"`, `"std::encode"`,
+/// `"std::url"`, and `"std::json"` without a host
 /// filesystem.
 pub fn wasm_module_resolver() -> MemoryModuleResolver {
     let mut resolver = MemoryModuleResolver::new();
