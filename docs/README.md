@@ -24,7 +24,7 @@ This directory is the product track: outcome-first, language-first, and operator
 6. playbooks.md
 7. capabilities.md
 8. faq.md
-9. ../stdlib/README.md — first-party Grapheme library (`std::strings`, `std::lists`, `std::maps`, `std::encode`, `std::url`, `std::json`, `std::http`, `std::io`, `std::sql`)
+9. ../stdlib/README.md — first-party Grapheme library (`std::strings`, `std::lists`, `std::maps`, `std::encode`, `std::url`, `std::json`, `std::http`, `std::io`, `std::sql`, `std::csv`, `std::yaml`, `std::html`)
 
 ## Who This Is For
 

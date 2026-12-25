@@ -112,7 +112,7 @@ fn grapheme_cli_compile_rejects_unknown_std_module() {
     let src_path = tmp_dir.join("main.gr");
     std::fs::write(
         &src_path,
-        "import { X } from \"std::csv\"\nquery Main() -> Int { return 1 }\n",
+        "import { X } from \"std::regex\"\nquery Main() -> Int { return 1 }\n",
     )
     .expect("write main.gr");
 
@@ -131,7 +131,7 @@ fn grapheme_cli_compile_rejects_unknown_std_module() {
     let stdout = String::from_utf8_lossy(&compile.stdout);
     let combined = format!("{stdout}{stderr}");
     assert!(
-        combined.contains("unknown stdlib module 'std::csv'"),
+        combined.contains("unknown stdlib module 'std::regex'"),
         "unexpected output: {combined}"
     );
 

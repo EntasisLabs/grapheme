@@ -5,9 +5,9 @@ programs import with the reserved `std::` prefix. It sits beside the language
 built-ins, the Rust crate `crates/grapheme-stdlib`, and host capability modules.
 It does not replace any of those surfaces.
 
-RFC-0019 records the locked v1 decisions. Stage 4 ships the pure core library,
-differential ports of hex/Base64, URL, and JSON, and typed host wrappers for
-HTTP, IO, and SQL.
+RFC-0019 records the locked v1 decisions. Stage 6 ships the pure core library,
+differential ports of hex/Base64, URL, and JSON, typed host wrappers for HTTP,
+IO, and SQL, and pure CSV / YAML / HTML transforms.
 
 ## v1 rules
 
@@ -52,6 +52,9 @@ import { Parse, Stringify, JsonValue } from "std::json"
 import { Get, Post } from "std::http"
 import { ReadText, WriteText, Exists } from "std::io"
 import { Query, Exec } from "std::sql"
+import { ToList, StringifyMaps } from "std::csv"
+import { Parse as ParseYaml, Stringify as StringifyYaml, YamlValue } from "std::yaml"
+import { Escape, Unescape, Select, ToMd } from "std::html"
 
 import strings from "std::strings"
 import lists from "std::lists"
@@ -62,6 +65,9 @@ import json from "std::json"
 import http from "std::http"
 import io from "std::io"
 import sql from "std::sql"
+import csv from "std::csv"
+import yaml from "std::yaml"
+import html from "std::html"
 // strings.StartsWith(...)  or  strings::StartsWith(...)
 // lists.First(...)         or  lists::First(...)
 // maps.GetOr(...)          or  maps::GetOr(...)
@@ -71,6 +77,9 @@ import sql from "std::sql"
 // http.Get(...)            or  http::Get(...)
 // io.ReadText(...)         or  io::ReadText(...)
 // sql.Query(...)           or  sql::Query(...)
+// csv.ToList(...)          or  csv::ToList(...)
+// yaml.Parse(...)          or  yaml::Parse(...)
+// html.Escape(...)         or  html::Escape(...)
 
 import core from "grapheme/core"
 ```
@@ -94,8 +103,8 @@ Interpreter, SDK, `grapheme-wasm`, and native LLVM emit (`compile --emit=llvm`,
 Native emit flattens imported modules into one namespace and mangles imported
 top-level names, so a program can import `std::strings`, `std::lists`,
 `std::maps`, `std::encode`, `std::url`, `std::json`, `std::http`, `std::io`,
-and `std::sql` together even though several modules export overlapping helper
-names.
+`std::sql`, `std::csv`, `std::yaml`, and `std::html` together even though
+several modules export overlapping helper names.
 Generic helpers monomorphize on the interpreter, Wasm, and native LLVM paths.
 Native LLVM does not yet compare lists with `==`; compare length and elements
 when a native binary needs to inspect a returned list.
@@ -118,14 +127,16 @@ These crate ops stay in `crates/grapheme-stdlib`:
 - `encode.sha256` and `encode.hmac_sha256`
 - `json.parse` / `json.stringify` pipeline ops
 - `url.*` pipeline ops
-- `csv`, `yaml`, `html`, `regex`, `time`, `io`, `env`, and every host
-  capability (`http`, `sql`, …)
+- `csv`, `yaml`, and `html` pipeline ops
+- `regex`, `time`, `io`, `env`, and every host capability (`http`, `sql`, …)
 
 Stage 4 wrappers call those same host ops. They do not reimplement HTTP, IO,
 or SQL, and they do not replace `grapheme/http`, `grapheme/io`, or
 `grapheme/sql`.
 
-A Grapheme `Parse` does not silently replace `json.parse`.
+A Grapheme `Parse` does not silently replace `json.parse`. Stage 6 Grapheme
+`ToList` / `StringifyMaps` / YAML `Parse` / HTML `ToMd` likewise do not
+replace the crate pipeline ops.
 
 ## Stage 2 modules
 
@@ -246,8 +257,9 @@ to a direct `grapheme/http`, `grapheme/io`, or `grapheme/sql` call.
 
 Native LLVM/C99 remains capability-limited. Those backends do not execute
 HTTP, SQL, or host IO. Pure `std::strings`, `std::lists`, `std::maps`,
-`std::encode`, `std::url`, and `std::json` stay native-portable. Native
-capability support waits for RFC-0020.
+`std::encode`, `std::url`, `std::json`, `std::csv`, `std::yaml`, and
+`std::html` stay native-portable. Native capability support waits for
+RFC-0020.
 
 Malformed host envelopes surface as result structs with `ok: false` and an
 `error` message. Policy denials and missing capabilities fail closed as
@@ -295,3 +307,66 @@ Wraps `sql.query` / `execute` / `health` / `transaction`. Empty
 | `Exec` | `(connection: String, statement: String, params: [Any] = []) -> SqlExecResult` | Run a mutation and return `rows_affected`. |
 | `Health` | `(connection: String) -> SqlHealthResult` | Check a connection. |
 | `Transaction` | `(connection: String, steps: [SqlStep]) -> SqlTransactionResult` | Run `sql.transaction`. `SqlStep` has `mode`, `sql`, and `params`. |
+
+## Stage 6 modules
+
+Malformed CSV, YAML, and HTML input returns a result struct with `ok: false`
+and an `error` message. Native LLVM does not yet lower `throws` / `?`, so
+Stage 6 helpers use these result structs on every path. Nesting deeper than
+16 fails closed.
+
+### `"std::csv"`
+
+RFC 4180 parse and stringify. `ToList` matches `csv.to_list`: comma
+delimiter, first record is headers, every cell is a string, CRLF and LF are
+accepted, quoted fields may contain commas, quotes (`""`), and newlines, and
+a record whose field count differs from the header fails closed. Blank lines
+are skipped.
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `Parse` | `(text: String) -> CsvParseResult` | Parse comma-delimited CSV into `headers` and `records`. |
+| `ParseWith` | `(text: String, delimiter: String) -> CsvParseResult` | Same, with a single ASCII delimiter other than quote or newline. |
+| `ToList` | `(text: String) -> CsvListResult` | Parse into `[Map<String, String>]` using the header row. |
+| `StringifyRecords` | `(records: [[String]], delimiter: String) -> CsvTextResult` | Write records with RFC 4180 quoting. |
+| `StringifyMaps` | `(rows: [Map<String, String>], headers: [String], delimiter: String, include_headers: Bool) -> CsvStringifyResult` | Write map rows. Empty `headers` collects keys in first-seen order. |
+| `StringifyRows` | `(records: [[String]], headers: [String], delimiter: String, include_headers: Bool) -> CsvStringifyResult` | Write array rows, optionally with a header record. |
+
+### `"std::yaml"`
+
+`YamlValue` is a payload enum: `Null`, `Bool(Bool)`, `Int(Int)`,
+`Float(Float)`, `Text(String)`, `Array([YamlValue])`, and
+`Object(Map<String, YamlValue>)`.
+
+Supported subset:
+
+- Block mappings and sequences nested by space indentation
+- Flow mappings `{...}` and sequences `[...]`
+- Scalars: `null` / `Null` / `NULL` / `~`; `true`/`false` and capitalized
+  forms; decimal integers and floats; hex integers `0x` / `0X`
+- Double-quoted strings with `\\`, `\"`, `\n`, `\r`, `\t`, and `\uXXXX`
+- Single-quoted strings with `''` as a literal quote
+- Unquoted strings, UTF-8, comments, optional leading `---`
+
+Intentional boundaries: anchors, aliases, tags, block scalars `|` / `>`,
+multi-document streams, merge keys, complex keys, and tab indentation fail
+closed. `yes` / `no` / `on` stay strings, matching YAML 1.2.
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `Parse` | `(text: String) -> YamlParseResult` | Parse one YAML document in the subset above. Empty input is `null`. |
+| `ToJson` | `(text: String) -> YamlParseResult` | Same as `Parse`; the value model is JSON-compatible. |
+| `Stringify` | `(value: YamlValue) -> YamlTextResult` | Block YAML. Object keys are sorted. Strings that would parse as another scalar type are quoted. |
+| `ToJsonText` | `(value: YamlValue) -> String` | Compact JSON for the parsed value. |
+
+### `"std::html"`
+
+| Query | Signature | Behavior |
+| --- | --- | --- |
+| `Escape` | `(s: String) -> String` | Escape `&`, `<`, `>`, `"`, and `'`. |
+| `Unescape` | `(s: String) -> HtmlTextResult` | Decode named entities and decimal / hex numeric entities with `char.from_int`. Unknown entities stay literal. Invalid numeric scalars fail closed. |
+| `StripTags` | `(html: String) -> HtmlTextResult` | Drop tags and comments, skip `script` / `style` content, decode entities. |
+| `ExtractText` | `(html: String) -> HtmlTextResult` | `StripTags` with ASCII whitespace collapsed. |
+| `CleanText` | `(text: String, max_chars: Int) -> HtmlCleanResult` | Same line filter as `html.clean_text`. Negative `max_chars` keeps the full text. |
+| `Select` | `(html: String, selector: String, attr: String, limit: Int) -> HtmlSelectResult` | Practical selector subset: tag, `#id`, `.class`, `tag.class`, `[attr]`, `[attr=value]`, and descendant combinators. Negative `limit` keeps every match. Empty `attr` uses element text as `values`. |
+| `ToMd` | `(html: String) -> HtmlTextResult` | Practical HTML-to-Markdown subset: headings, paragraphs, lists, emphasis, links, images, code, and entities. |

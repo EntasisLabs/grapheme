@@ -1,0 +1,1257 @@
+// RFC-0019 Stage 6 YAML helpers.
+//
+// Practical YAML subset parse and stringify over `YamlValue`. Scanning uses
+// `len_bytes` / `byte_at` / `slice_bytes` / `next_char_offset`. Nesting deeper
+// than 16 fails closed. Supported:
+//   block mappings and sequences, nested by indentation
+//   flow mappings and sequences
+//   scalars: null (`null`/`Null`/`NULL`/`~`), bool (`true`/`True`/`TRUE` and
+//   false counterparts), decimal int/float, hex int `0x`/`0X`, quoted and
+//   unquoted strings, UTF-8
+//   comments, optional leading `---`
+// Intentional boundaries: no anchors/aliases, tags, block scalars `|`/`>`,
+// multi-document streams, merge keys, or complex keys. Tabs in indentation
+// fail closed.
+//
+// Native LLVM does not yet lower `throws` / `?`, so errors use result structs.
+
+enum YamlValue {
+    Null,
+    Bool(Bool),
+    Int(Int),
+    Float(Float),
+    Text(String),
+    Array([YamlValue]),
+    Object(Map<String, YamlValue>)
+}
+
+struct YamlTextResult {
+    ok: Bool
+    text: String
+    error: String
+}
+
+struct YamlIntResult {
+    ok: Bool
+    value: Int
+    error: String
+}
+
+struct YamlCursor {
+    value: YamlValue
+    pos: Int
+}
+
+struct YamlStep {
+    ok: Bool
+    error: String
+    cursor: YamlCursor
+}
+
+struct YamlParseResult {
+    ok: Bool
+    value: YamlValue
+    error: String
+}
+
+struct YamlLines {
+    ok: Bool
+    lines: [String]
+    indents: [Int]
+    error: String
+}
+
+query EmptyYamlCursor() -> YamlCursor {
+    return YamlCursor { value: YamlValue::Null, pos: 0 }
+}
+
+query YamlStepOk(cursor: YamlCursor) -> YamlStep {
+    return YamlStep { ok: true, error: "", cursor: cursor }
+}
+
+query YamlStepErr(error: String) -> YamlStep {
+    return YamlStep { ok: false, error: error, cursor: EmptyYamlCursor() }
+}
+
+query YamlTextOk(text: String) -> YamlTextResult {
+    return YamlTextResult { ok: true, text: text, error: "" }
+}
+
+query YamlTextErr(error: String) -> YamlTextResult {
+    return YamlTextResult { ok: false, text: "", error: error }
+}
+
+query YamlIntOk(value: Int) -> YamlIntResult {
+    return YamlIntResult { ok: true, value: value, error: "" }
+}
+
+query YamlIntErr(error: String) -> YamlIntResult {
+    return YamlIntResult { ok: false, value: 0, error: error }
+}
+
+query YamlParseErr(error: String) -> YamlParseResult {
+    return YamlParseResult { ok: false, value: YamlValue::Null, error: error }
+}
+
+query CopyChar(s: String, i: Int) -> String {
+    let next = s.next_char_offset(i) ?? s.len_bytes()
+    return s.slice_bytes(i, next) ?? ""
+}
+
+query ByteToString(cp: Int) -> YamlTextResult {
+    let ch = char.from_int(n: cp)
+    if ch is None {
+        return YamlTextErr(error: "code point is not a Unicode scalar")
+    }
+    return YamlTextOk(text: ch.to_string())
+}
+
+query IsAsciiSpaceByte(b: Int) -> Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13
+}
+
+query HexNibble(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return b - 97 + 10
+    }
+    if b >= 65 && b <= 70 {
+        return b - 65 + 10
+    }
+    return -1
+}
+
+query StartsWithBytes(s: String, pos: Int, lit: String) -> Bool {
+    let n = lit.len_bytes()
+    if pos + n > s.len_bytes() {
+        return false
+    }
+    return (s.slice_bytes(pos, pos + n) ?? "") == lit
+}
+
+query SkipSpaces(s: String, pos: Int) -> Int {
+    let n = s.len_bytes()
+    let mut i = pos
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b != 32 && b != 9 {
+            break
+        }
+        i = i + 1
+    }
+    return i
+}
+
+query StripComment(line: String) -> String {
+    let n = line.len_bytes()
+    let mut i = 0
+    let mut quote = 0
+    while i < n {
+        let b = line.byte_at(i) ?? -1
+        if quote == 0 {
+            if b == 34 || b == 39 {
+                quote = b
+            } else if b == 35 {
+                if i == 0 || IsAsciiSpaceByte(b: line.byte_at(i - 1) ?? 0) {
+                    return line.slice_bytes(0, i) ?? ""
+                }
+            }
+        } else if b == quote {
+            if quote == 34 && i > 0 && (line.byte_at(i - 1) ?? -1) == 92 {
+                i = i + 1
+            } else if quote == 39 && i + 1 < n && (line.byte_at(i + 1) ?? -1) == 39 {
+                i = i + 2
+            } else {
+                quote = 0
+            }
+        }
+        i = i + 1
+    }
+    return line
+}
+
+query TrimEndSpaces(s: String) -> String {
+    let n = s.len_bytes()
+    let mut end = n
+    while end > 0 {
+        let b = s.byte_at(end - 1) ?? -1
+        if b != 32 && b != 9 && b != 13 {
+            break
+        }
+        end = end - 1
+    }
+    return s.slice_bytes(0, end) ?? ""
+}
+
+query SplitYamlLines(text: String) -> YamlLines {
+    let n = text.len_bytes()
+    let mut lines: [String] = []
+    let mut indents: [Int] = []
+    let mut i = 0
+    while i < n {
+        let start = i
+        while i < n {
+            let b = text.byte_at(i) ?? -1
+            if b == 10 || b == 13 {
+                break
+            }
+            i = i + 1
+        }
+        let raw = text.slice_bytes(start, i) ?? ""
+        if i < n {
+            let b = text.byte_at(i) ?? -1
+            if b == 13 && i + 1 < n && (text.byte_at(i + 1) ?? -1) == 10 {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+        }
+        let mut indent = 0
+        let rn = raw.len_bytes()
+        let mut j = 0
+        let mut bad_tab = false
+        while j < rn {
+            let b = raw.byte_at(j) ?? -1
+            if b == 32 {
+                indent = indent + 1
+                j = j + 1
+            } else if b == 9 {
+                bad_tab = true
+                break
+            } else {
+                break
+            }
+        }
+        if bad_tab {
+            let empty_l: [String] = []
+            let empty_i: [Int] = []
+            return YamlLines { ok: false, lines: empty_l, indents: empty_i, error: "YAML indentation cannot use tabs" }
+        }
+        let body = TrimEndSpaces(s: StripComment(line: raw.slice_bytes(j, rn) ?? ""))
+        if body.len_bytes() == 0 {
+            continue
+        }
+        if body == "---" || body == "..." {
+            continue
+        }
+        lines = lines.push(body)
+        indents = indents.push(indent)
+    }
+    return YamlLines { ok: true, lines: lines, indents: indents, error: "" }
+}
+
+query ParseHex4(s: String, pos: Int) -> YamlIntResult {
+    if pos + 4 > s.len_bytes() {
+        return YamlIntErr(error: "truncated \\u escape")
+    }
+    let mut value = 0
+    let mut i = 0
+    while i < 4 {
+        let nibble = HexNibble(b: s.byte_at(pos + i) ?? -1)
+        if nibble < 0 {
+            return YamlIntErr(error: "invalid \\u escape")
+        }
+        value = (value << 4) | nibble
+        i = i + 1
+    }
+    return YamlIntOk(value: value)
+}
+
+query ParseDoubleQuoted(s: String, pos: Int) -> YamlStep {
+    let n = s.len_bytes()
+    if pos >= n || (s.byte_at(pos) ?? -1) != 34 {
+        return YamlStepErr(error: "expected YAML double-quoted string")
+    }
+    let mut i = pos + 1
+    let mut text = ""
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == 34 {
+            return YamlStepOk(cursor: YamlCursor { value: YamlValue::Text(text), pos: i + 1 })
+        }
+        if b == 92 {
+            if i + 1 >= n {
+                return YamlStepErr(error: "truncated YAML escape")
+            }
+            let e = s.byte_at(i + 1) ?? -1
+            if e == 34 || e == 92 || e == 47 {
+                let piece = ByteToString(cp: e)
+                if !piece.ok {
+                    return YamlStepErr(error: piece.error)
+                }
+                text = text + piece.text
+                i = i + 2
+            } else if e == 110 {
+                text = text + "\n"
+                i = i + 2
+            } else if e == 114 {
+                text = text + "\r"
+                i = i + 2
+            } else if e == 116 {
+                text = text + "\t"
+                i = i + 2
+            } else if e == 117 {
+                let unit = ParseHex4(s: s, pos: i + 2)
+                if !unit.ok {
+                    return YamlStepErr(error: unit.error)
+                }
+                let piece = ByteToString(cp: unit.value)
+                if !piece.ok {
+                    return YamlStepErr(error: piece.error)
+                }
+                text = text + piece.text
+                i = i + 6
+            } else {
+                return YamlStepErr(error: "invalid YAML escape")
+            }
+        } else if b < 32 {
+            return YamlStepErr(error: "unescaped control character in YAML string")
+        } else {
+            text = text + CopyChar(s: s, i: i)
+            i = s.next_char_offset(i) ?? n
+        }
+    }
+    return YamlStepErr(error: "unterminated YAML double-quoted string")
+}
+
+query ParseSingleQuoted(s: String, pos: Int) -> YamlStep {
+    let n = s.len_bytes()
+    if pos >= n || (s.byte_at(pos) ?? -1) != 39 {
+        return YamlStepErr(error: "expected YAML single-quoted string")
+    }
+    let mut i = pos + 1
+    let mut text = ""
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == 39 {
+            if i + 1 < n && (s.byte_at(i + 1) ?? -1) == 39 {
+                text = text + "'"
+                i = i + 2
+            } else {
+                return YamlStepOk(cursor: YamlCursor { value: YamlValue::Text(text), pos: i + 1 })
+            }
+        } else {
+            text = text + CopyChar(s: s, i: i)
+            i = s.next_char_offset(i) ?? n
+        }
+    }
+    return YamlStepErr(error: "unterminated YAML single-quoted string")
+}
+
+query IsPlainStop(b: Int, flow: Bool) -> Bool {
+    if b == 35 {
+        return true
+    }
+    if flow && (b == 44 || b == 93 || b == 125 || b == 58) {
+        return true
+    }
+    return false
+}
+
+query ParsePlain(s: String, pos: Int, flow: Bool) -> YamlStep {
+    let n = s.len_bytes()
+    let mut i = pos
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if IsPlainStop(b: b, flow: flow) {
+            break
+        }
+        if !flow && (b == 10 || b == 13) {
+            break
+        }
+        i = s.next_char_offset(i) ?? n
+    }
+    let raw = TrimEndSpaces(s: s.slice_bytes(pos, i) ?? "")
+    return YamlStepOk(cursor: YamlCursor { value: InterpretPlain(text: raw), pos: i })
+}
+
+query LooksLikeInt(text: String) -> Bool {
+    let n = text.len_bytes()
+    if n == 0 {
+        return false
+    }
+    let mut i = 0
+    let first = text.byte_at(0) ?? -1
+    if first == 45 || first == 43 {
+        i = 1
+    }
+    if i >= n {
+        return false
+    }
+    if StartsWithBytes(s: text, pos: i, lit: "0x") || StartsWithBytes(s: text, pos: i, lit: "0X") {
+        i = i + 2
+        if i >= n {
+            return false
+        }
+        while i < n {
+            if HexNibble(b: text.byte_at(i) ?? -1) < 0 {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    let mut digits = 0
+    while i < n {
+        let b = text.byte_at(i) ?? -1
+        if b < 48 || b > 57 {
+            return false
+        }
+        digits = digits + 1
+        i = i + 1
+    }
+    return digits > 0
+}
+
+query LooksLikeFloat(text: String) -> Bool {
+    let n = text.len_bytes()
+    let mut i = 0
+    let mut digits = 0
+    let mut seen_dot = false
+    let mut seen_exp = false
+    if n == 0 {
+        return false
+    }
+    let first = text.byte_at(0) ?? -1
+    if first == 45 || first == 43 {
+        i = 1
+    }
+    while i < n {
+        let b = text.byte_at(i) ?? -1
+        if b >= 48 && b <= 57 {
+            digits = digits + 1
+            i = i + 1
+        } else if b == 46 && !seen_dot && !seen_exp {
+            seen_dot = true
+            i = i + 1
+        } else if (b == 101 || b == 69) && !seen_exp && digits > 0 {
+            seen_exp = true
+            i = i + 1
+            if i < n {
+                let s = text.byte_at(i) ?? -1
+                if s == 45 || s == 43 {
+                    i = i + 1
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    return digits > 0 && (seen_dot || seen_exp)
+}
+
+query ParseIntText(text: String) -> YamlValue {
+    let n = text.len_bytes()
+    let mut i = 0
+    let mut sign = 1
+    let first = text.byte_at(0) ?? -1
+    if first == 45 {
+        sign = -1
+        i = 1
+    } else if first == 43 {
+        i = 1
+    }
+    if StartsWithBytes(s: text, pos: i, lit: "0x") || StartsWithBytes(s: text, pos: i, lit: "0X") {
+        i = i + 2
+        let mut value = 0
+        let mut overflowed = false
+        while i < n {
+            let nibble = HexNibble(b: text.byte_at(i) ?? -1)
+            if value > 576460752303423487 {
+                overflowed = true
+            } else {
+                value = (value << 4) | nibble
+            }
+            i = i + 1
+        }
+        if overflowed {
+            return YamlValue::Float(ParseFloatText(text: text))
+        }
+        if sign < 0 {
+            if value == 0 {
+                return YamlValue::Int(0)
+            }
+            return YamlValue::Int(0 - value)
+        }
+        return YamlValue::Int(value)
+    }
+    let mut value = 0
+    let mut overflowed = false
+    while i < n {
+        let digit = (text.byte_at(i) ?? 48) - 48
+        if value > 922337203685477580 || (value == 922337203685477580 && digit > 7) {
+            overflowed = true
+        } else {
+            value = value * 10 + digit
+        }
+        i = i + 1
+    }
+    if overflowed {
+        return YamlValue::Float(ParseFloatText(text: text))
+    }
+    if sign < 0 {
+        if value == 0 {
+            return YamlValue::Int(0)
+        }
+        if value == 9223372036854775807 && first == 45 {
+            return YamlValue::Int(-9223372036854775807)
+        }
+        return YamlValue::Int(0 - value)
+    }
+    return YamlValue::Int(value)
+}
+
+query ParseFloatText(text: String) -> Float {
+    let n = text.len_bytes()
+    let mut i = 0
+    let mut sign = 1.0
+    if n > 0 && (text.byte_at(0) ?? -1) == 45 {
+        sign = -1.0
+        i = 1
+    } else if n > 0 && (text.byte_at(0) ?? -1) == 43 {
+        i = 1
+    }
+    if StartsWithBytes(s: text, pos: i, lit: "0x") || StartsWithBytes(s: text, pos: i, lit: "0X") {
+        i = i + 2
+        let mut hex_value = 0.0
+        while i < n {
+            let nibble = HexNibble(b: text.byte_at(i) ?? -1)
+            hex_value = hex_value * 16.0 + (nibble as Float)
+            i = i + 1
+        }
+        return sign * hex_value
+    }
+    let mut value = 0.0
+    while i < n {
+        let b = text.byte_at(i) ?? -1
+        if b < 48 || b > 57 {
+            break
+        }
+        value = value * 10.0 + ((b - 48) as Float)
+        i = i + 1
+    }
+    if i < n && (text.byte_at(i) ?? -1) == 46 {
+        i = i + 1
+        let mut place = 0.1
+        while i < n {
+            let b = text.byte_at(i) ?? -1
+            if b < 48 || b > 57 {
+                break
+            }
+            value = value + ((b - 48) as Float) * place
+            place = place / 10.0
+            i = i + 1
+        }
+    }
+    if i < n && ((text.byte_at(i) ?? -1) == 101 || (text.byte_at(i) ?? -1) == 69) {
+        i = i + 1
+        let mut exp_sign = 1
+        if i < n && (text.byte_at(i) ?? -1) == 45 {
+            exp_sign = -1
+            i = i + 1
+        } else if i < n && (text.byte_at(i) ?? -1) == 43 {
+            i = i + 1
+        }
+        let mut exp = 0
+        while i < n {
+            let b = text.byte_at(i) ?? -1
+            if b < 48 || b > 57 {
+                break
+            }
+            if exp < 400 {
+                exp = exp * 10 + (b - 48)
+            }
+            i = i + 1
+        }
+        let mut k = 0
+        while k < exp {
+            if exp_sign > 0 {
+                value = value * 10.0
+            } else {
+                value = value / 10.0
+            }
+            k = k + 1
+        }
+    }
+    return sign * value
+}
+
+query InterpretPlain(text: String) -> YamlValue {
+    if text == "" || text == "~" || text == "null" || text == "Null" || text == "NULL" {
+        return YamlValue::Null
+    }
+    if text == "true" || text == "True" || text == "TRUE" {
+        return YamlValue::Bool(true)
+    }
+    if text == "false" || text == "False" || text == "FALSE" {
+        return YamlValue::Bool(false)
+    }
+    if LooksLikeInt(text: text) {
+        return ParseIntText(text: text)
+    }
+    if LooksLikeFloat(text: text) {
+        return YamlValue::Float(ParseFloatText(text: text))
+    }
+    return YamlValue::Text(text)
+}
+
+query ParseFlowValue(s: String, pos: Int, depth: Int) -> YamlStep {
+    if depth > 16 {
+        return YamlStepErr(error: "YAML nesting exceeds 16")
+    }
+    let i = SkipSpaces(s: s, pos: pos)
+    let n = s.len_bytes()
+    if i >= n {
+        return YamlStepErr(error: "unexpected end of YAML flow input")
+    }
+    let b = s.byte_at(i) ?? -1
+    if b == 34 {
+        return ParseDoubleQuoted(s: s, pos: i)
+    }
+    if b == 39 {
+        return ParseSingleQuoted(s: s, pos: i)
+    }
+    if b == 91 {
+        return ParseFlowSeq(s: s, pos: i, depth: depth)
+    }
+    if b == 123 {
+        return ParseFlowMap(s: s, pos: i, depth: depth)
+    }
+    if b == 38 || b == 42 || b == 33 || b == 124 || b == 62 {
+        return YamlStepErr(error: "YAML anchors, aliases, tags, and block scalars are not supported")
+    }
+    return ParsePlain(s: s, pos: i, flow: true)
+}
+
+query ParseFlowSeq(s: String, pos: Int, depth: Int) -> YamlStep {
+    let n = s.len_bytes()
+    let mut i = SkipSpaces(s: s, pos: pos + 1)
+    let mut items: [YamlValue] = []
+    if i < n && (s.byte_at(i) ?? -1) == 93 {
+        return YamlStepOk(cursor: YamlCursor { value: YamlValue::Array(items), pos: i + 1 })
+    }
+    let mut going = true
+    while going {
+        let parsed = ParseFlowValue(s: s, pos: i, depth: depth + 1)
+        if !parsed.ok {
+            return parsed
+        }
+        items = items.push(parsed.cursor.value)
+        i = SkipSpaces(s: s, pos: parsed.cursor.pos)
+        if i >= n {
+            return YamlStepErr(error: "unterminated YAML flow sequence")
+        }
+        let b = s.byte_at(i) ?? -1
+        if b == 93 {
+            return YamlStepOk(cursor: YamlCursor { value: YamlValue::Array(items), pos: i + 1 })
+        }
+        if b != 44 {
+            return YamlStepErr(error: "expected ',' or ']' in YAML flow sequence")
+        }
+        i = SkipSpaces(s: s, pos: i + 1)
+        if i < n && (s.byte_at(i) ?? -1) == 93 {
+            return YamlStepOk(cursor: YamlCursor { value: YamlValue::Array(items), pos: i + 1 })
+        }
+    }
+    return YamlStepErr(error: "unterminated YAML flow sequence")
+}
+
+query ParseFlowKey(s: String, pos: Int) -> YamlStep {
+    let i = SkipSpaces(s: s, pos: pos)
+    let n = s.len_bytes()
+    if i >= n {
+        return YamlStepErr(error: "expected YAML flow mapping key")
+    }
+    let b = s.byte_at(i) ?? -1
+    if b == 34 {
+        return ParseDoubleQuoted(s: s, pos: i)
+    }
+    if b == 39 {
+        return ParseSingleQuoted(s: s, pos: i)
+    }
+    let mut j = i
+    while j < n {
+        let c = s.byte_at(j) ?? -1
+        if c == 58 || c == 44 || c == 125 || c == 32 || c == 9 {
+            break
+        }
+        j = s.next_char_offset(j) ?? n
+    }
+    let key = TrimEndSpaces(s: s.slice_bytes(i, j) ?? "")
+    if key == "" {
+        return YamlStepErr(error: "expected YAML flow mapping key")
+    }
+    return YamlStepOk(cursor: YamlCursor { value: YamlValue::Text(key), pos: j })
+}
+
+query KeyText(value: YamlValue) -> String {
+    return match value {
+        YamlValue::Text(text) => text,
+        YamlValue::Int(n) => n.to_string(),
+        YamlValue::Bool(flag) => match flag {
+            true => "true",
+            false => "false"
+        },
+        YamlValue::Null => "null",
+        YamlValue::Float(n) => n.to_string(),
+        _ => ""
+    }
+}
+
+query ParseFlowMap(s: String, pos: Int, depth: Int) -> YamlStep {
+    let n = s.len_bytes()
+    let mut i = SkipSpaces(s: s, pos: pos + 1)
+    let mut obj: Map<String, YamlValue> = Map {}
+    if i < n && (s.byte_at(i) ?? -1) == 125 {
+        return YamlStepOk(cursor: YamlCursor { value: YamlValue::Object(obj), pos: i + 1 })
+    }
+    let mut going = true
+    while going {
+        let key_parsed = ParseFlowKey(s: s, pos: i)
+        if !key_parsed.ok {
+            return key_parsed
+        }
+        let key = KeyText(value: key_parsed.cursor.value)
+        i = SkipSpaces(s: s, pos: key_parsed.cursor.pos)
+        if i >= n || (s.byte_at(i) ?? -1) != 58 {
+            return YamlStepErr(error: "expected ':' after YAML flow mapping key")
+        }
+        i = SkipSpaces(s: s, pos: i + 1)
+        let parsed = ParseFlowValue(s: s, pos: i, depth: depth + 1)
+        if !parsed.ok {
+            return parsed
+        }
+        obj = obj.set(key, parsed.cursor.value)
+        i = SkipSpaces(s: s, pos: parsed.cursor.pos)
+        if i >= n {
+            return YamlStepErr(error: "unterminated YAML flow mapping")
+        }
+        let b = s.byte_at(i) ?? -1
+        if b == 125 {
+            return YamlStepOk(cursor: YamlCursor { value: YamlValue::Object(obj), pos: i + 1 })
+        }
+        if b != 44 {
+            return YamlStepErr(error: "expected ',' or '}' in YAML flow mapping")
+        }
+        i = SkipSpaces(s: s, pos: i + 1)
+        if i < n && (s.byte_at(i) ?? -1) == 125 {
+            return YamlStepOk(cursor: YamlCursor { value: YamlValue::Object(obj), pos: i + 1 })
+        }
+    }
+    return YamlStepErr(error: "unterminated YAML flow mapping")
+}
+
+query FindMapColon(line: String) -> Int {
+    let n = line.len_bytes()
+    let mut i = 0
+    let mut quote = 0
+    if n > 0 && ((line.byte_at(0) ?? -1) == 34 || (line.byte_at(0) ?? -1) == 39) {
+        let parsed = match line.byte_at(0) ?? -1 {
+            34 => ParseDoubleQuoted(s: line, pos: 0),
+            _ => ParseSingleQuoted(s: line, pos: 0)
+        }
+        if parsed.ok {
+            i = SkipSpaces(s: line, pos: parsed.cursor.pos)
+            if i < n && (line.byte_at(i) ?? -1) == 58 {
+                return i
+            }
+            return -1
+        }
+    }
+    while i < n {
+        let b = line.byte_at(i) ?? -1
+        if quote == 0 {
+            if b == 34 || b == 39 {
+                quote = b
+            } else if b == 58 {
+                if i + 1 == n || (line.byte_at(i + 1) ?? -1) == 32 || (line.byte_at(i + 1) ?? -1) == 9 {
+                    return i
+                }
+            }
+        } else if b == quote {
+            quote = 0
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+query ParseKeyText(line: String, colon: Int) -> YamlStep {
+    let key_raw = TrimEndSpaces(s: line.slice_bytes(0, colon) ?? "")
+    if key_raw.len_bytes() == 0 {
+        return YamlStepErr(error: "expected YAML mapping key")
+    }
+    let b = key_raw.byte_at(0) ?? -1
+    if b == 34 {
+        return ParseDoubleQuoted(s: key_raw, pos: 0)
+    }
+    if b == 39 {
+        return ParseSingleQuoted(s: key_raw, pos: 0)
+    }
+    return YamlStepOk(cursor: YamlCursor { value: YamlValue::Text(key_raw), pos: colon })
+}
+
+query ParseInlineValue(text: String, depth: Int) -> YamlStep {
+    let s = TrimEndSpaces(s: text)
+    if s.len_bytes() == 0 {
+        return YamlStepOk(cursor: YamlCursor { value: YamlValue::Null, pos: 0 })
+    }
+    let b = s.byte_at(0) ?? -1
+    if b == 38 || b == 42 || b == 33 {
+        return YamlStepErr(error: "YAML anchors, aliases, and tags are not supported")
+    }
+    if b == 124 || b == 62 {
+        return YamlStepErr(error: "YAML block scalars are not supported")
+    }
+    if b == 91 || b == 123 || b == 34 || b == 39 {
+        let parsed = ParseFlowValue(s: s, pos: 0, depth: depth)
+        if !parsed.ok {
+            return parsed
+        }
+        let end = SkipSpaces(s: s, pos: parsed.cursor.pos)
+        if end != s.len_bytes() {
+            return YamlStepErr(error: "trailing characters after YAML value")
+        }
+        return parsed
+    }
+    return ParsePlain(s: s, pos: 0, flow: false)
+}
+
+query ParseBlock(lines: [String], indents: [Int], idx: Int, indent: Int, depth: Int) -> YamlStep {
+    if depth > 16 {
+        return YamlStepErr(error: "YAML nesting exceeds 16")
+    }
+    if idx >= lines.len() {
+        return YamlStepOk(cursor: YamlCursor { value: YamlValue::Null, pos: idx })
+    }
+    let cur_indent = indents.get(idx) ?? 0
+    if cur_indent < indent {
+        return YamlStepOk(cursor: YamlCursor { value: YamlValue::Null, pos: idx })
+    }
+    if cur_indent > indent {
+        return YamlStepErr(error: "unexpected YAML indentation")
+    }
+    let line = lines.get(idx) ?? ""
+    let first = line.byte_at(0) ?? -1
+    if first == 123 || first == 91 || first == 34 || first == 39 {
+        let parsed = ParseInlineValue(text: line, depth: depth)
+        if !parsed.ok {
+            return parsed
+        }
+        return YamlStepOk(cursor: YamlCursor { value: parsed.cursor.value, pos: idx + 1 })
+    }
+    if StartsWithBytes(s: line, pos: 0, lit: "- ") || line == "-" {
+        return ParseBlockSeq(lines: lines, indents: indents, idx: idx, indent: indent, depth: depth)
+    }
+    if FindMapColon(line: line) >= 0 {
+        return ParseBlockMap(lines: lines, indents: indents, idx: idx, indent: indent, depth: depth)
+    }
+    let parsed = ParseInlineValue(text: line, depth: depth)
+    if !parsed.ok {
+        return parsed
+    }
+    return YamlStepOk(cursor: YamlCursor { value: parsed.cursor.value, pos: idx + 1 })
+}
+
+query ParseBlockSeq(lines: [String], indents: [Int], idx: Int, indent: Int, depth: Int) -> YamlStep {
+    let mut items: [YamlValue] = []
+    let mut i = idx
+    while i < lines.len() {
+        let cur_indent = indents.get(i) ?? 0
+        if cur_indent < indent {
+            break
+        }
+        if cur_indent > indent {
+            return YamlStepErr(error: "unexpected YAML indentation in sequence")
+        }
+        let line = lines.get(i) ?? ""
+        if !(StartsWithBytes(s: line, pos: 0, lit: "- ") || line == "-") {
+            break
+        }
+        let rest = TrimEndSpaces(s: line.slice_bytes(1, line.len_bytes()) ?? "")
+        let rest_trim_start = SkipSpaces(s: rest, pos: 0)
+        let item_text = rest.slice_bytes(rest_trim_start, rest.len_bytes()) ?? ""
+        if item_text.len_bytes() == 0 {
+            if i + 1 < lines.len() && (indents.get(i + 1) ?? 0) > indent {
+                let nested = ParseBlock(lines: lines, indents: indents, idx: i + 1, indent: indents.get(i + 1) ?? 0, depth: depth + 1)
+                if !nested.ok {
+                    return nested
+                }
+                items = items.push(nested.cursor.value)
+                i = nested.cursor.pos
+            } else {
+                items = items.push(YamlValue::Null)
+                i = i + 1
+            }
+        } else if FindMapColon(line: item_text) >= 0 {
+            let mut synth_lines: [String] = []
+            let mut synth_indents: [Int] = []
+            synth_lines = synth_lines.push(item_text)
+            synth_indents = synth_indents.push(indent + 2)
+            let mut j = i + 1
+            while j < lines.len() && (indents.get(j) ?? 0) > indent {
+                synth_lines = synth_lines.push(lines.get(j) ?? "")
+                synth_indents = synth_indents.push(indents.get(j) ?? 0)
+                j = j + 1
+            }
+            let nested = ParseBlockMap(lines: synth_lines, indents: synth_indents, idx: 0, indent: indent + 2, depth: depth + 1)
+            if !nested.ok {
+                return nested
+            }
+            items = items.push(nested.cursor.value)
+            i = j
+        } else {
+            let parsed = ParseInlineValue(text: item_text, depth: depth + 1)
+            if !parsed.ok {
+                return parsed
+            }
+            items = items.push(parsed.cursor.value)
+            i = i + 1
+        }
+    }
+    return YamlStepOk(cursor: YamlCursor { value: YamlValue::Array(items), pos: i })
+}
+
+query ParseBlockMap(lines: [String], indents: [Int], idx: Int, indent: Int, depth: Int) -> YamlStep {
+    let mut obj: Map<String, YamlValue> = Map {}
+    let mut i = idx
+    while i < lines.len() {
+        let cur_indent = indents.get(i) ?? 0
+        if cur_indent < indent {
+            break
+        }
+        if cur_indent > indent {
+            return YamlStepErr(error: "unexpected YAML indentation in mapping")
+        }
+        let line = lines.get(i) ?? ""
+        if StartsWithBytes(s: line, pos: 0, lit: "- ") || line == "-" {
+            break
+        }
+        let colon = FindMapColon(line: line)
+        if colon < 0 {
+            return YamlStepErr(error: "expected YAML mapping key")
+        }
+        let key_parsed = ParseKeyText(line: line, colon: colon)
+        if !key_parsed.ok {
+            return key_parsed
+        }
+        let key = KeyText(value: key_parsed.cursor.value)
+        let after = SkipSpaces(s: line, pos: colon + 1)
+        let value_text = line.slice_bytes(after, line.len_bytes()) ?? ""
+        if value_text.len_bytes() == 0 {
+            let next_indent = indents.get(i + 1) ?? -1
+            let next_line = lines.get(i + 1) ?? ""
+            let next_is_seq = StartsWithBytes(s: next_line, pos: 0, lit: "- ") || next_line == "-"
+            if i + 1 < lines.len() && next_indent > indent {
+                let nested = ParseBlock(lines: lines, indents: indents, idx: i + 1, indent: next_indent, depth: depth + 1)
+                if !nested.ok {
+                    return nested
+                }
+                obj = obj.set(key, nested.cursor.value)
+                i = nested.cursor.pos
+            } else if i + 1 < lines.len() && next_indent == indent && next_is_seq {
+                let nested = ParseBlockSeq(lines: lines, indents: indents, idx: i + 1, indent: indent, depth: depth + 1)
+                if !nested.ok {
+                    return nested
+                }
+                obj = obj.set(key, nested.cursor.value)
+                i = nested.cursor.pos
+            } else {
+                obj = obj.set(key, YamlValue::Null)
+                i = i + 1
+            }
+        } else {
+            let parsed = ParseInlineValue(text: value_text, depth: depth + 1)
+            if !parsed.ok {
+                return parsed
+            }
+            obj = obj.set(key, parsed.cursor.value)
+            i = i + 1
+        }
+    }
+    return YamlStepOk(cursor: YamlCursor { value: YamlValue::Object(obj), pos: i })
+}
+
+query Parse(text: String) -> YamlParseResult {
+    let split = SplitYamlLines(text: text)
+    if !split.ok {
+        return YamlParseErr(error: split.error)
+    }
+    if split.lines.len() == 0 {
+        return YamlParseResult { ok: true, value: YamlValue::Null, error: "" }
+    }
+    let first_indent = split.indents.get(0) ?? 0
+    if first_indent != 0 {
+        return YamlParseErr(error: "YAML document cannot start indented")
+    }
+    let parsed = ParseBlock(lines: split.lines, indents: split.indents, idx: 0, indent: 0, depth: 0)
+    if !parsed.ok {
+        return YamlParseErr(error: parsed.error)
+    }
+    if parsed.cursor.pos != split.lines.len() {
+        return YamlParseErr(error: "trailing YAML content")
+    }
+    return YamlParseResult { ok: true, value: parsed.cursor.value, error: "" }
+}
+
+query ToJson(text: String) -> YamlParseResult {
+    return Parse(text: text)
+}
+
+query NeedsYamlQuotes(text: String) -> Bool {
+    if text == "" {
+        return true
+    }
+    let interpreted = InterpretPlain(text: text)
+    let plain_is_text = match interpreted {
+        YamlValue::Text(_) => true,
+        _ => false
+    }
+    if plain_is_text {
+        let n = text.len_bytes()
+        let first = text.byte_at(0) ?? -1
+        if first == 32 || first == 45 || first == 63 || first == 58 || first == 35 {
+            return true
+        }
+        let last = text.byte_at(n - 1) ?? -1
+        if last == 32 {
+            return true
+        }
+        let mut i = 0
+        while i < n {
+            let b = text.byte_at(i) ?? -1
+            if b == 58 && i + 1 < n && (text.byte_at(i + 1) ?? -1) == 32 {
+                return true
+            }
+            if b == 35 && i > 0 && (text.byte_at(i - 1) ?? -1) == 32 {
+                return true
+            }
+            if b == 10 || b == 13 || b == 34 || b == 39 || b == 91 || b == 93 || b == 123 || b == 125 || b == 44 {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+    return true
+}
+
+query EscapeYamlDouble(text: String) -> String {
+    let n = text.len_bytes()
+    let mut out = "\""
+    let mut i = 0
+    while i < n {
+        let b = text.byte_at(i) ?? -1
+        if b == 34 {
+            out = out + "\\\""
+            i = i + 1
+        } else if b == 92 {
+            out = out + "\\\\"
+            i = i + 1
+        } else if b == 10 {
+            out = out + "\\n"
+            i = i + 1
+        } else if b == 13 {
+            out = out + "\\r"
+            i = i + 1
+        } else if b == 9 {
+            out = out + "\\t"
+            i = i + 1
+        } else if b < 128 {
+            out = out + (text.slice_bytes(i, i + 1) ?? "")
+            i = i + 1
+        } else {
+            out = out + CopyChar(s: text, i: i)
+            i = text.next_char_offset(i) ?? n
+        }
+    }
+    return out + "\""
+}
+
+query StringifyScalar(value: YamlValue) -> String {
+    return match value {
+        YamlValue::Null => "null",
+        YamlValue::Bool(flag) => match flag {
+            true => "true",
+            false => "false"
+        },
+        YamlValue::Int(n) => n.to_string(),
+        YamlValue::Float(n) => n.to_string(),
+        YamlValue::Text(text) => match NeedsYamlQuotes(text: text) {
+            true => EscapeYamlDouble(text: text),
+            false => text
+        },
+        _ => ""
+    }
+}
+
+query IndentOf(n: Int) -> String {
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
+
+query IsScalar(value: YamlValue) -> Bool {
+    return match value {
+        YamlValue::Array(_) => false,
+        YamlValue::Object(_) => false,
+        _ => true
+    }
+}
+
+query StringifyAt(value: YamlValue, indent: Int) -> String {
+    return match value {
+        YamlValue::Array(items) => StringifySeq(items: items, indent: indent),
+        YamlValue::Object(obj) => StringifyMap(obj: obj, indent: indent),
+        _ => StringifyScalar(value: value)
+    }
+}
+
+query StringifySeq(items: [YamlValue], indent: Int) -> String {
+    if items.len() == 0 {
+        return "[]"
+    }
+    let mut out = ""
+    for item, i in items {
+        if i > 0 {
+            out = out + "\n"
+        }
+        out = out + IndentOf(n: indent) + "-"
+        if IsScalar(value: item) {
+            out = out + " " + StringifyScalar(value: item)
+        } else {
+            let nested = StringifyAt(value: item, indent: indent + 2)
+            out = out + "\n" + nested
+        }
+    }
+    return out
+}
+
+query SortKeys(items: [String]) -> [String] {
+    let mut out = items
+    let n = out.len()
+    let mut i = 0
+    while i < n {
+        let mut j = i + 1
+        while j < n {
+            let a = out.get(i) ?? ""
+            let b = out.get(j) ?? ""
+            if b < a {
+                out = out.set(i, b)
+                out = out.set(j, a)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+query StringifyMap(obj: Map<String, YamlValue>, indent: Int) -> String {
+    if obj.len() == 0 {
+        return "{}"
+    }
+    let mut out = ""
+    let keys = SortKeys(items: obj.keys())
+    for key, i in keys {
+        if i > 0 {
+            out = out + "\n"
+        }
+        let rendered_key = match NeedsYamlQuotes(text: key) {
+            true => EscapeYamlDouble(text: key),
+            false => key
+        }
+        let value = obj.get(key) ?? YamlValue::Null
+        out = out + IndentOf(n: indent) + rendered_key + ":"
+        if IsScalar(value: value) {
+            out = out + " " + StringifyScalar(value: value)
+        } else {
+            out = out + "\n" + StringifyAt(value: value, indent: indent + 2)
+        }
+    }
+    return out
+}
+
+query Stringify(value: YamlValue) -> YamlTextResult {
+    let text = StringifyAt(value: value, indent: 0)
+    return YamlTextOk(text: text + "\n")
+}
+
+query ToJsonText(value: YamlValue) -> String {
+    return match value {
+        YamlValue::Null => "null",
+        YamlValue::Bool(flag) => match flag {
+            true => "true",
+            false => "false"
+        },
+        YamlValue::Int(n) => n.to_string(),
+        YamlValue::Float(n) => n.to_string(),
+        YamlValue::Text(text) => EscapeJson(s: text),
+        YamlValue::Array(items) => ToJsonArray(items: items),
+        YamlValue::Object(obj) => ToJsonObject(obj: obj)
+    }
+}
+
+query EscapeJson(s: String) -> String {
+    let n = s.len_bytes()
+    let mut out = "\""
+    let mut i = 0
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == 34 {
+            out = out + "\\\""
+            i = i + 1
+        } else if b == 92 {
+            out = out + "\\\\"
+            i = i + 1
+        } else if b == 10 {
+            out = out + "\\n"
+            i = i + 1
+        } else if b == 13 {
+            out = out + "\\r"
+            i = i + 1
+        } else if b == 9 {
+            out = out + "\\t"
+            i = i + 1
+        } else if b < 32 {
+            out = out + "?"
+            i = i + 1
+        } else if b < 128 {
+            out = out + (s.slice_bytes(i, i + 1) ?? "")
+            i = i + 1
+        } else {
+            out = out + CopyChar(s: s, i: i)
+            i = s.next_char_offset(i) ?? n
+        }
+    }
+    return out + "\""
+}
+
+query ToJsonArray(items: [YamlValue]) -> String {
+    let mut out = "["
+    for item, i in items {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + ToJsonText(value: item)
+    }
+    return out + "]"
+}
+
+query ToJsonObject(obj: Map<String, YamlValue>) -> String {
+    let mut out = "{"
+    let keys = SortKeys(items: obj.keys())
+    for key, i in keys {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + EscapeJson(s: key) + ":" + ToJsonText(value: obj.get(key) ?? YamlValue::Null)
+    }
+    return out + "}"
+}
