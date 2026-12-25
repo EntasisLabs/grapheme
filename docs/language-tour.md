@@ -14,7 +14,7 @@ Think in three layers:
 
 ## Building Blocks
 
-- Imports: declare module capabilities (`import core from "grapheme/core"`) or load Grapheme files, including the first-party library (`import { StartsWith } from "std::strings"`, `import { First } from "std::lists"`, `import { Merge } from "std::maps"`, `import { HexEncode } from "std::encode"`, `import { Encode } from "std::url"`, `import { Parse } from "std::json"`). Stage 3 decode helpers accept full UTF-8; see `stdlib/README.md`. Pipeline `json.*` / `url.*` / `encode.*` ops stay in `crates/grapheme-stdlib`.
+- Imports: declare module capabilities (`import core from "grapheme/core"`) or load Grapheme files, including the first-party library (`import { StartsWith } from "std::strings"`, `import { First } from "std::lists"`, `import { Merge } from "std::maps"`, `import { HexEncode } from "std::encode"`, `import { Encode } from "std::url"`, `import { Parse } from "std::json"`, `import { ToList } from "std::csv"`, `import { Parse as ParseYaml } from "std::yaml"`, `import { Escape } from "std::html"`). Stage 3 decode helpers accept full UTF-8; see `stdlib/README.md`. Pipeline `json.*` / `url.*` / `encode.*` / `csv.*` / `yaml.*` / `html.*` ops stay in `crates/grapheme-stdlib`.
 - Executables: define named workflow entry points (`query`, `mutation`, `iterator`, …).
 - **Parameters (0.7.0):** named `$param` lists with defaults on pipeline ops; bind via `call` or CLI `--args-json`.
 - **Statement bodies:** `let`, `throws`, `fail`, `?`, `if value is Error(name)`, and `match` inside `query`, `mutation`, `task`, `iterator`, and `subscription`. Parameters in that body are bare names. `$name` is a tag binding. Pipeline ops still use `$param`.

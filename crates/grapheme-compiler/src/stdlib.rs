@@ -2,7 +2,8 @@
 //!
 //! The reserved import prefix `std::` resolves to these embedded modules so a
 //! released CLI or Wasm compiler can load `"std::strings"`, `"std::lists"`,
-//! `"std::maps"`, `"std::encode"`, `"std::url"`, and `"std::json"` without a
+//! `"std::maps"`, `"std::encode"`, `"std::url"`, `"std::json"`, `"std::csv"`,
+//! `"std::yaml"`, and `"std::html"` without a
 //! git checkout, and so a user directory cannot shadow the library.
 
 use crate::error::GraphemeError;
@@ -19,7 +20,7 @@ struct EmbeddedModule {
     source: &'static str,
 }
 
-/// Stage 2 and Stage 3 library modules.
+/// Stage 2, Stage 3, and Stage 6 library modules.
 const EMBEDDED_MODULES: &[EmbeddedModule] = &[
     EmbeddedModule {
         name: "strings",
@@ -44,6 +45,18 @@ const EMBEDDED_MODULES: &[EmbeddedModule] = &[
     EmbeddedModule {
         name: "json",
         source: include_str!("../../../stdlib/json.gr"),
+    },
+    EmbeddedModule {
+        name: "csv",
+        source: include_str!("../../../stdlib/csv.gr"),
+    },
+    EmbeddedModule {
+        name: "yaml",
+        source: include_str!("../../../stdlib/yaml.gr"),
+    },
+    EmbeddedModule {
+        name: "html",
+        source: include_str!("../../../stdlib/html.gr"),
     },
 ];
 
@@ -185,11 +198,33 @@ mod tests {
     }
 
     #[test]
+    fn resolves_embedded_csv_yaml_and_html_modules() {
+        let csv = resolve_stdlib_module("std::csv").expect("std::csv");
+        assert_eq!(csv.canonical_id, "stdlib/csv.gr");
+        assert!(csv.source.contains("query Parse"));
+        assert!(csv.source.contains("query ToList"));
+        assert!(csv.source.contains("query StringifyMaps"));
+
+        let yaml = resolve_stdlib_module("std::yaml").expect("std::yaml");
+        assert_eq!(yaml.canonical_id, "stdlib/yaml.gr");
+        assert!(yaml.source.contains("enum YamlValue"));
+        assert!(yaml.source.contains("query Parse"));
+        assert!(yaml.source.contains("query Stringify"));
+
+        let html = resolve_stdlib_module("std::html").expect("std::html");
+        assert_eq!(html.canonical_id, "stdlib/html.gr");
+        assert!(html.source.contains("query Escape"));
+        assert!(html.source.contains("query Unescape"));
+        assert!(html.source.contains("query Select"));
+        assert!(html.source.contains("query ToMd"));
+    }
+
+    #[test]
     fn rejects_unknown_stdlib_module() {
-        let err = resolve_stdlib_module("std::csv").expect_err("csv is not in stage 3");
+        let err = resolve_stdlib_module("std::regex").expect_err("regex is not in stage 6");
         assert!(
             err.to_string()
-                .contains("unknown stdlib module 'std::csv'"),
+                .contains("unknown stdlib module 'std::regex'"),
             "{err}"
         );
     }

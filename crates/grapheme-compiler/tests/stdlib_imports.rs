@@ -99,13 +99,13 @@ query Main() -> Bool {
 fn unknown_std_module_is_rejected() {
     let err = compile_err(
         r#"
-import { Parse } from "std::csv"
+import { Parse } from "std::regex"
 
 query Main() -> Int { return 1 }
 "#,
     );
     assert!(
-        err.contains("unknown stdlib module 'std::csv'"),
+        err.contains("unknown stdlib module 'std::regex'"),
         "unexpected error: {err}"
     );
 }

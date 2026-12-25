@@ -1,0 +1,1203 @@
+// RFC-0019 Stage 6 HTML helpers.
+//
+// Escape / unescape (named + decimal/hex numeric entities via `char.from_int`),
+// tag stripping, text extraction, `CleanText` matching `html.clean_text`,
+// a practical `Select` subset, and a practical `ToMd` subset.
+//
+// Scanning uses `len_bytes` / `byte_at` / `slice_bytes` / `next_char_offset`.
+// Nesting deeper than 16 fails closed. Native LLVM does not yet lower
+// `throws` / `?`, so errors use result structs.
+//
+// `Select` supports tag, `#id`, `.class`, `tag.class`, `[attr]`,
+// `[attr=value]`, and descendant combinators (spaces). `ToMd` covers
+// headings, paragraphs, lists, emphasis, links, code, and entities.
+
+struct HtmlTextResult {
+    ok: Bool
+    text: String
+    error: String
+}
+
+struct HtmlCleanResult {
+    ok: Bool
+    text: String
+    length: Int
+    error: String
+}
+
+struct HtmlNode {
+    tag: String
+    attrs: Map<String, String>
+    children: [HtmlNode]
+    text: String
+    html: String
+    inner_html: String
+}
+
+struct HtmlParseResult {
+    ok: Bool
+    nodes: [HtmlNode]
+    error: String
+}
+
+struct HtmlMatch {
+    tag: String
+    text: String
+    html: String
+    inner_html: String
+    attrs: Map<String, String>
+    attr: String?
+}
+
+struct HtmlSelectResult {
+    ok: Bool
+    matches: [HtmlMatch]
+    texts: [String]
+    values: [String]
+    count: Int
+    error: String
+}
+
+struct HtmlTag {
+    ok: Bool
+    name: String
+    attrs: Map<String, String>
+    closing: Bool
+    self_closing: Bool
+    pos: Int
+    error: String
+}
+
+struct HtmlNumEntity {
+    ok: Bool
+    text: String
+    pos: Int
+    error: String
+}
+
+query HtmlTextOk(text: String) -> HtmlTextResult {
+    return HtmlTextResult { ok: true, text: text, error: "" }
+}
+
+query HtmlTextErr(error: String) -> HtmlTextResult {
+    return HtmlTextResult { ok: false, text: "", error: error }
+}
+
+query CopyChar(s: String, i: Int) -> String {
+    let next = s.next_char_offset(i) ?? s.len_bytes()
+    return s.slice_bytes(i, next) ?? ""
+}
+
+query ByteToString(cp: Int) -> HtmlTextResult {
+    let ch = char.from_int(n: cp)
+    if ch is None {
+        return HtmlTextErr(error: "code point is not a Unicode scalar")
+    }
+    return HtmlTextOk(text: ch.to_string())
+}
+
+query AsciiLowerByte(b: Int) -> Int {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    return b
+}
+
+query AsciiLower(s: String) -> String {
+    let n = s.len_bytes()
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b >= 65 && b <= 90 {
+            let piece = ByteToString(cp: b + 32)
+            if piece.ok {
+                out = out + piece.text
+            }
+            i = i + 1
+        } else if b < 128 {
+            out = out + (s.slice_bytes(i, i + 1) ?? "")
+            i = i + 1
+        } else {
+            out = out + CopyChar(s: s, i: i)
+            i = s.next_char_offset(i) ?? n
+        }
+    }
+    return out
+}
+
+query StartsWithAt(s: String, pos: Int, lit: String) -> Bool {
+    let n = lit.len_bytes()
+    if pos + n > s.len_bytes() {
+        return false
+    }
+    return (s.slice_bytes(pos, pos + n) ?? "") == lit
+}
+
+query StartsWithAtIgnoreCase(s: String, pos: Int, lit: String) -> Bool {
+    let n = lit.len_bytes()
+    if pos + n > s.len_bytes() {
+        return false
+    }
+    let mut i = 0
+    while i < n {
+        let a = AsciiLowerByte(b: s.byte_at(pos + i) ?? -1)
+        let b = AsciiLowerByte(b: lit.byte_at(i) ?? -2)
+        if a != b {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+query HexNibble(b: Int) -> Int {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 97 && b <= 102 {
+        return b - 97 + 10
+    }
+    if b >= 65 && b <= 70 {
+        return b - 65 + 10
+    }
+    return -1
+}
+
+query NamedEntity(name: String) -> HtmlTextResult {
+    if name == "amp" {
+        return HtmlTextOk(text: "&")
+    }
+    if name == "lt" {
+        return HtmlTextOk(text: "<")
+    }
+    if name == "gt" {
+        return HtmlTextOk(text: ">")
+    }
+    if name == "quot" {
+        return HtmlTextOk(text: "\"")
+    }
+    if name == "apos" {
+        return HtmlTextOk(text: "'")
+    }
+    if name == "nbsp" {
+        return ByteToString(cp: 160)
+    }
+    if name == "copy" {
+        return ByteToString(cp: 169)
+    }
+    if name == "reg" {
+        return ByteToString(cp: 174)
+    }
+    if name == "trade" {
+        return ByteToString(cp: 8482)
+    }
+    if name == "mdash" {
+        return ByteToString(cp: 8212)
+    }
+    if name == "ndash" {
+        return ByteToString(cp: 8211)
+    }
+    if name == "hellip" {
+        return ByteToString(cp: 8230)
+    }
+    if name == "lsquo" {
+        return ByteToString(cp: 8216)
+    }
+    if name == "rsquo" {
+        return ByteToString(cp: 8217)
+    }
+    if name == "ldquo" {
+        return ByteToString(cp: 8220)
+    }
+    if name == "rdquo" {
+        return ByteToString(cp: 8221)
+    }
+    if name == "bull" {
+        return ByteToString(cp: 8226)
+    }
+    if name == "middot" {
+        return ByteToString(cp: 183)
+    }
+    if name == "euro" {
+        return ByteToString(cp: 8364)
+    }
+    if name == "yen" {
+        return ByteToString(cp: 165)
+    }
+    if name == "pound" {
+        return ByteToString(cp: 163)
+    }
+    if name == "cent" {
+        return ByteToString(cp: 162)
+    }
+    if name == "deg" {
+        return ByteToString(cp: 176)
+    }
+    if name == "times" {
+        return ByteToString(cp: 215)
+    }
+    if name == "divide" {
+        return ByteToString(cp: 247)
+    }
+    return HtmlTextErr(error: "unknown entity")
+}
+
+query Escape(s: String) -> String {
+    let n = s.len_bytes()
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == 38 {
+            out = out + "&amp;"
+            i = i + 1
+        } else if b == 60 {
+            out = out + "&lt;"
+            i = i + 1
+        } else if b == 62 {
+            out = out + "&gt;"
+            i = i + 1
+        } else if b == 34 {
+            out = out + "&quot;"
+            i = i + 1
+        } else if b == 39 {
+            out = out + "&apos;"
+            i = i + 1
+        } else if b < 128 {
+            out = out + (s.slice_bytes(i, i + 1) ?? "")
+            i = i + 1
+        } else {
+            out = out + CopyChar(s: s, i: i)
+            i = s.next_char_offset(i) ?? n
+        }
+    }
+    return out
+}
+
+query ParseNumericEntity(s: String, pos: Int) -> HtmlNumEntity {
+    let n = s.len_bytes()
+    let mut i = pos
+    let mut hex = false
+    if i < n && ((s.byte_at(i) ?? -1) == 120 || (s.byte_at(i) ?? -1) == 88) {
+        hex = true
+        i = i + 1
+    }
+    let start = i
+    let mut value = 0
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if hex {
+            let nibble = HexNibble(b: b)
+            if nibble < 0 {
+                break
+            }
+            if value > 131071 {
+                return HtmlNumEntity { ok: false, text: "", pos: i, error: "numeric entity is out of range" }
+            }
+            value = (value << 4) | nibble
+        } else {
+            if b < 48 || b > 57 {
+                break
+            }
+            if value > 131071 {
+                return HtmlNumEntity { ok: false, text: "", pos: i, error: "numeric entity is out of range" }
+            }
+            value = value * 10 + (b - 48)
+        }
+        i = i + 1
+    }
+    if i == start {
+        return HtmlNumEntity { ok: false, text: "", pos: i, error: "empty numeric entity" }
+    }
+    if i < n && (s.byte_at(i) ?? -1) == 59 {
+        i = i + 1
+    }
+    let piece = ByteToString(cp: value)
+    if !piece.ok {
+        return HtmlNumEntity { ok: false, text: "", pos: i, error: piece.error }
+    }
+    return HtmlNumEntity { ok: true, text: piece.text, pos: i, error: "" }
+}
+
+query Unescape(s: String) -> HtmlTextResult {
+    let n = s.len_bytes()
+    let mut out = ""
+    let mut i = 0
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b != 38 {
+            if b < 128 {
+                out = out + (s.slice_bytes(i, i + 1) ?? "")
+                i = i + 1
+            } else {
+                out = out + CopyChar(s: s, i: i)
+                i = s.next_char_offset(i) ?? n
+            }
+        } else if i + 1 < n && (s.byte_at(i + 1) ?? -1) == 35 {
+            let parsed = ParseNumericEntity(s: s, pos: i + 2)
+            if !parsed.ok {
+                out = out + "&"
+                i = i + 1
+            } else {
+                out = out + parsed.text
+                i = parsed.pos
+            }
+        } else {
+            let mut j = i + 1
+            while j < n {
+                let c = s.byte_at(j) ?? -1
+                if c == 59 {
+                    break
+                }
+                if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) {
+                    break
+                }
+                j = j + 1
+            }
+            if j < n && (s.byte_at(j) ?? -1) == 59 {
+                let name = s.slice_bytes(i + 1, j) ?? ""
+                let named = NamedEntity(name: name)
+                if named.ok {
+                    out = out + named.text
+                    i = j + 1
+                } else {
+                    out = out + "&"
+                    i = i + 1
+                }
+            } else {
+                out = out + "&"
+                i = i + 1
+            }
+        }
+    }
+    return HtmlTextOk(text: out)
+}
+
+query IsVoidTag(name: String) -> Bool {
+    let t = AsciiLower(s: name)
+    return t == "area" || t == "base" || t == "br" || t == "col" || t == "embed" || t == "hr" || t == "img" || t == "input" || t == "link" || t == "meta" || t == "param" || t == "source" || t == "track" || t == "wbr"
+}
+
+query IsSkipTag(name: String) -> Bool {
+    let t = AsciiLower(s: name)
+    return t == "script" || t == "style"
+}
+
+query SkipWsBytes(s: String, pos: Int) -> Int {
+    let n = s.len_bytes()
+    let mut i = pos
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            break
+        }
+        i = i + 1
+    }
+    return i
+}
+
+query ParseTag(s: String, pos: Int) -> HtmlTag {
+    let empty_attrs: Map<String, String> = Map {}
+    let n = s.len_bytes()
+    if pos >= n || (s.byte_at(pos) ?? -1) != 60 {
+        return HtmlTag { ok: false, name: "", attrs: empty_attrs, closing: false, self_closing: false, pos: pos, error: "expected HTML tag" }
+    }
+    if StartsWithAt(s: s, pos: pos, lit: "<!--") {
+        let mut i = pos + 4
+        while i + 2 < n {
+            if StartsWithAt(s: s, pos: i, lit: "-->") {
+                return HtmlTag { ok: true, name: "", attrs: empty_attrs, closing: false, self_closing: true, pos: i + 3, error: "" }
+            }
+            i = i + 1
+        }
+        return HtmlTag { ok: false, name: "", attrs: empty_attrs, closing: false, self_closing: false, pos: n, error: "unterminated HTML comment" }
+    }
+    let mut i = pos + 1
+    let mut closing = false
+    if i < n && (s.byte_at(i) ?? -1) == 47 {
+        closing = true
+        i = i + 1
+    }
+    i = SkipWsBytes(s: s, pos: i)
+    let name_start = i
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 58 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if i == name_start {
+        return HtmlTag { ok: true, name: "", attrs: empty_attrs, closing: false, self_closing: true, pos: pos + 1, error: "" }
+    }
+    let name = AsciiLower(s: s.slice_bytes(name_start, i) ?? "")
+    let mut attrs: Map<String, String> = Map {}
+    let mut going = true
+    while going {
+        i = SkipWsBytes(s: s, pos: i)
+        if i >= n {
+            return HtmlTag { ok: false, name: name, attrs: attrs, closing: closing, self_closing: false, pos: i, error: "unterminated HTML tag" }
+        }
+        let b = s.byte_at(i) ?? -1
+        if b == 62 {
+            return HtmlTag { ok: true, name: name, attrs: attrs, closing: closing, self_closing: false, pos: i + 1, error: "" }
+        }
+        if b == 47 && i + 1 < n && (s.byte_at(i + 1) ?? -1) == 62 {
+            return HtmlTag { ok: true, name: name, attrs: attrs, closing: closing, self_closing: true, pos: i + 2, error: "" }
+        }
+        let attr_start = i
+        while i < n {
+            let c = s.byte_at(i) ?? -1
+            if c == 61 || c == 62 || c == 47 || c == 32 || c == 9 || c == 10 || c == 13 {
+                break
+            }
+            i = i + 1
+        }
+        if i == attr_start {
+            i = i + 1
+        } else {
+            let attr_name = AsciiLower(s: s.slice_bytes(attr_start, i) ?? "")
+            i = SkipWsBytes(s: s, pos: i)
+            let mut attr_val = ""
+            if i < n && (s.byte_at(i) ?? -1) == 61 {
+                i = SkipWsBytes(s: s, pos: i + 1)
+                if i < n && ((s.byte_at(i) ?? -1) == 34 || (s.byte_at(i) ?? -1) == 39) {
+                    let q = s.byte_at(i) ?? -1
+                    i = i + 1
+                    let vstart = i
+                    while i < n && (s.byte_at(i) ?? -1) != q {
+                        i = i + 1
+                    }
+                    attr_val = s.slice_bytes(vstart, i) ?? ""
+                    if i < n {
+                        i = i + 1
+                    }
+                } else {
+                    let vstart = i
+                    while i < n {
+                        let c = s.byte_at(i) ?? -1
+                        if c == 32 || c == 9 || c == 10 || c == 13 || c == 62 {
+                            break
+                        }
+                        i = i + 1
+                    }
+                    attr_val = s.slice_bytes(vstart, i) ?? ""
+                }
+                let decoded = Unescape(s: attr_val)
+                if decoded.ok {
+                    attr_val = decoded.text
+                }
+            }
+            attrs = attrs.set(attr_name, attr_val)
+        }
+    }
+    return HtmlTag { ok: false, name: name, attrs: attrs, closing: closing, self_closing: false, pos: i, error: "unterminated HTML tag" }
+}
+
+query EmptyNodes() -> [HtmlNode] {
+    let empty: [HtmlNode] = []
+    return empty
+}
+
+query NodeText(node: HtmlNode) -> String {
+    if node.tag == "" {
+        return node.text
+    }
+    let mut out = node.text
+    for child in node.children {
+        out = out + NodeText(node: child)
+    }
+    return out
+}
+
+query CollapseWs(s: String) -> String {
+    let n = s.len_bytes()
+    let mut out = ""
+    let mut i = 0
+    let mut pending = false
+    let mut started = false
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            if started {
+                pending = true
+            }
+            i = i + 1
+        } else {
+            if pending {
+                out = out + " "
+                pending = false
+            }
+            started = true
+            if b < 128 {
+                out = out + (s.slice_bytes(i, i + 1) ?? "")
+                i = i + 1
+            } else {
+                out = out + CopyChar(s: s, i: i)
+                i = s.next_char_offset(i) ?? n
+            }
+        }
+    }
+    return out
+}
+
+query ParseFragment(s: String, pos: Int, stop: String, depth: Int) -> HtmlParseResult {
+    if depth > 16 {
+        return HtmlParseResult { ok: false, nodes: EmptyNodes(), error: "HTML nesting exceeds 16" }
+    }
+    let n = s.len_bytes()
+    let mut i = pos
+    let mut nodes: [HtmlNode] = []
+    while i < n {
+        if stop != "" && StartsWithAtIgnoreCase(s: s, pos: i, lit: "</" + stop) {
+            return HtmlParseResult { ok: true, nodes: nodes, error: "" }
+        }
+        let b = s.byte_at(i) ?? -1
+        if b == 60 {
+            let tag = ParseTag(s: s, pos: i)
+            if !tag.ok {
+                return HtmlParseResult { ok: false, nodes: EmptyNodes(), error: tag.error }
+            }
+            if tag.name == "" {
+                i = tag.pos
+            } else if tag.closing {
+                return HtmlParseResult { ok: true, nodes: nodes, error: "" }
+            } else if tag.self_closing || IsVoidTag(name: tag.name) {
+                let html = s.slice_bytes(i, tag.pos) ?? ""
+                let empty_attrs: Map<String, String> = tag.attrs
+                nodes = nodes.push(HtmlNode { tag: tag.name, attrs: empty_attrs, children: EmptyNodes(), text: "", html: html, inner_html: "" })
+                i = tag.pos
+            } else if IsSkipTag(name: tag.name) {
+                let inner_start = tag.pos
+                let mut j = inner_start
+                let closer = "</" + tag.name
+                while j < n && !StartsWithAtIgnoreCase(s: s, pos: j, lit: closer) {
+                    j = j + 1
+                }
+                if j < n {
+                    let end_tag = ParseTag(s: s, pos: j)
+                    j = end_tag.pos
+                }
+                let html = s.slice_bytes(i, j) ?? ""
+                let inner = s.slice_bytes(inner_start, j) ?? ""
+                nodes = nodes.push(HtmlNode { tag: tag.name, attrs: tag.attrs, children: EmptyNodes(), text: "", html: html, inner_html: inner })
+                i = j
+            } else {
+                let inner_start = tag.pos
+                let nested = ParseFragment(s: s, pos: inner_start, stop: tag.name, depth: depth + 1)
+                if !nested.ok {
+                    return nested
+                }
+                let mut j = inner_start
+                // Advance to the matching close tag by rescanning from inner_start.
+                let mut depth_here = 1
+                while j < n && depth_here > 0 {
+                    if (s.byte_at(j) ?? -1) == 60 {
+                        let inner_tag = ParseTag(s: s, pos: j)
+                        if inner_tag.ok && inner_tag.name == tag.name && !inner_tag.closing && !inner_tag.self_closing && !IsVoidTag(name: inner_tag.name) {
+                            depth_here = depth_here + 1
+                            j = inner_tag.pos
+                        } else if inner_tag.ok && inner_tag.name == tag.name && inner_tag.closing {
+                            depth_here = depth_here - 1
+                            j = inner_tag.pos
+                        } else if inner_tag.ok {
+                            j = inner_tag.pos
+                        } else {
+                            j = j + 1
+                        }
+                    } else {
+                        j = j + 1
+                    }
+                }
+                let inner_end = j
+                let mut close_pos = j
+                if j < n && StartsWithAtIgnoreCase(s: s, pos: j, lit: "</") {
+                    // already consumed
+                }
+                // Recompute inner_html end: find close start.
+                let mut k = inner_start
+                let mut d = 1
+                let mut inner_close = n
+                while k < n && d > 0 {
+                    if (s.byte_at(k) ?? -1) == 60 {
+                        let inner_tag = ParseTag(s: s, pos: k)
+                        if inner_tag.ok && inner_tag.name == tag.name && !inner_tag.closing && !inner_tag.self_closing && !IsVoidTag(name: inner_tag.name) {
+                            d = d + 1
+                            k = inner_tag.pos
+                        } else if inner_tag.ok && inner_tag.name == tag.name && inner_tag.closing {
+                            d = d - 1
+                            if d == 0 {
+                                inner_close = k
+                            }
+                            k = inner_tag.pos
+                        } else if inner_tag.ok {
+                            k = inner_tag.pos
+                        } else {
+                            k = k + 1
+                        }
+                    } else {
+                        k = k + 1
+                    }
+                }
+                close_pos = k
+                let html = s.slice_bytes(i, close_pos) ?? ""
+                let inner_html = s.slice_bytes(inner_start, inner_close) ?? ""
+                let mut text = ""
+                for child in nested.nodes {
+                    text = text + NodeText(node: child)
+                }
+                nodes = nodes.push(HtmlNode { tag: tag.name, attrs: tag.attrs, children: nested.nodes, text: "", html: html, inner_html: inner_html })
+                i = close_pos
+            }
+        } else {
+            let start = i
+            while i < n && (s.byte_at(i) ?? -1) != 60 {
+                i = i + 1
+            }
+            let raw = s.slice_bytes(start, i) ?? ""
+            let decoded = Unescape(s: raw)
+            let text = match decoded.ok {
+                true => decoded.text,
+                false => raw
+            }
+            let empty_attrs: Map<String, String> = Map {}
+            nodes = nodes.push(HtmlNode { tag: "", attrs: empty_attrs, children: EmptyNodes(), text: text, html: raw, inner_html: raw })
+        }
+    }
+    return HtmlParseResult { ok: true, nodes: nodes, error: "" }
+}
+
+query ParseHtml(html: String) -> HtmlParseResult {
+    return ParseFragment(s: html, pos: 0, stop: "", depth: 0)
+}
+
+query CollectText(nodes: [HtmlNode], skip_script: Bool) -> String {
+    let mut out = ""
+    for node in nodes {
+        if node.tag == "" {
+            out = out + node.text
+        } else if skip_script && IsSkipTag(name: node.tag) {
+            out = out + ""
+        } else {
+            if node.tag == "br" || node.tag == "p" || node.tag == "div" || node.tag == "li" || node.tag == "tr" || node.tag == "h1" || node.tag == "h2" || node.tag == "h3" || node.tag == "h4" || node.tag == "h5" || node.tag == "h6" {
+                if out.len_bytes() > 0 {
+                    out = out + " "
+                }
+            }
+            out = out + CollectText(nodes: node.children, skip_script: skip_script)
+        }
+    }
+    return out
+}
+
+query StripTags(html: String) -> HtmlTextResult {
+    let parsed = ParseHtml(html: html)
+    if !parsed.ok {
+        return HtmlTextErr(error: parsed.error)
+    }
+    return HtmlTextOk(text: CollectText(nodes: parsed.nodes, skip_script: true))
+}
+
+query ExtractText(html: String) -> HtmlTextResult {
+    let stripped = StripTags(html: html)
+    if !stripped.ok {
+        return stripped
+    }
+    return HtmlTextOk(text: CollapseWs(s: stripped.text))
+}
+
+query ContainsText(s: String, needle: String) -> Bool {
+    if needle.len_bytes() == 0 {
+        return true
+    }
+    let n = s.len_bytes()
+    let m = needle.len_bytes()
+    if m > n {
+        return false
+    }
+    let mut i = 0
+    while i + m <= n {
+        if (s.slice_bytes(i, i + m) ?? "") == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+query FindText(s: String, needle: String) -> Int {
+    let n = s.len_bytes()
+    let m = needle.len_bytes()
+    if m == 0 || m > n {
+        return -1
+    }
+    let mut i = 0
+    while i + m <= n {
+        if (s.slice_bytes(i, i + m) ?? "") == needle {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+query TrimAscii(s: String) -> String {
+    let n = s.len_bytes()
+    let mut start = 0
+    while start < n {
+        let b = s.byte_at(start) ?? -1
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            break
+        }
+        start = start + 1
+    }
+    let mut end = n
+    while end > start {
+        let b = s.byte_at(end - 1) ?? -1
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            break
+        }
+        end = end - 1
+    }
+    return s.slice_bytes(start, end) ?? ""
+}
+
+query SplitLinesKeep(s: String) -> [String] {
+    let n = s.len_bytes()
+    let mut lines: [String] = []
+    let mut i = 0
+    let mut start = 0
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == 10 {
+            lines = lines.push(s.slice_bytes(start, i) ?? "")
+            i = i + 1
+            start = i
+        } else if b == 13 {
+            lines = lines.push(s.slice_bytes(start, i) ?? "")
+            if i + 1 < n && (s.byte_at(i + 1) ?? -1) == 10 {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    if start < n {
+        lines = lines.push(s.slice_bytes(start, n) ?? "")
+    }
+    return lines
+}
+
+query CleanText(text: String, max_chars: Int) -> HtmlCleanResult {
+    let lines = SplitLinesKeep(s: text)
+    let mut kept: [String] = []
+    let mut in_code = false
+    for original in lines {
+        let line = TrimAscii(s: original)
+        if StartsWithAt(s: line, pos: 0, lit: "```") {
+            in_code = !in_code
+        } else if in_code || line == "" {
+            kept = kept
+        } else {
+            let mut candidate = line
+            let markers: [String] = [
+                " const ",
+                " window.",
+                " document.",
+                " function ",
+                " @media ",
+                " input[type=",
+                " { font-family",
+                "::-webkit",
+                " appearance:",
+                " let ",
+                " var "
+            ]
+            let mut cut = false
+            for marker in markers {
+                if !cut {
+                    let idx = FindText(s: candidate, needle: marker)
+                    if idx >= 0 {
+                        if idx > 20 {
+                            candidate = candidate.slice_bytes(0, idx) ?? ""
+                        } else {
+                            candidate = ""
+                        }
+                        cut = true
+                    }
+                }
+            }
+            candidate = TrimAscii(s: candidate)
+            if candidate != "" {
+                let lower = AsciiLower(s: candidate)
+                let noisy = StartsWithAt(s: lower, pos: 0, lit: "skip to")
+                    || ContainsText(s: lower, needle: "cookie")
+                    || ContainsText(s: lower, needle: "privacy policy")
+                    || ContainsText(s: lower, needle: "terms of service")
+                    || StartsWithAt(s: lower, pos: 0, lit: "open menu")
+                    || ContainsText(s: lower, needle: "keyboard shortcuts")
+                    || StartsWithAt(s: lower, pos: 0, lit: "sign in")
+                    || StartsWithAt(s: lower, pos: 0, lit: "sign up")
+                    || StartsWithAt(s: lower, pos: 0, lit: "footer")
+                    || StartsWithAt(s: lower, pos: 0, lit: "copyright")
+                    || StartsWithAt(s: candidate, pos: 0, lit: "window.")
+                    || StartsWithAt(s: candidate, pos: 0, lit: "document.")
+                    || StartsWithAt(s: candidate, pos: 0, lit: "function ")
+                    || StartsWithAt(s: candidate, pos: 0, lit: "const ")
+                    || StartsWithAt(s: candidate, pos: 0, lit: "let ")
+                    || StartsWithAt(s: candidate, pos: 0, lit: "var ")
+                    || StartsWithAt(s: candidate, pos: 0, lit: "@media")
+                if !noisy {
+                    kept = kept.push(candidate)
+                }
+            }
+        }
+    }
+    let mut cleaned = ""
+    for item, i in kept {
+        if i > 0 {
+            cleaned = cleaned + "\n"
+        }
+        cleaned = cleaned + item
+    }
+    if max_chars >= 0 {
+        let mut count = 0
+        let mut i = 0
+        let n = cleaned.len_bytes()
+        while i < n && count < max_chars {
+            i = cleaned.next_char_offset(i) ?? n
+            count = count + 1
+        }
+        cleaned = cleaned.slice_bytes(0, i) ?? ""
+    }
+    let mut length = 0
+    let mut p = 0
+    while p < cleaned.len_bytes() {
+        p = cleaned.next_char_offset(p) ?? cleaned.len_bytes()
+        length = length + 1
+    }
+    return HtmlCleanResult { ok: true, text: cleaned, length: length, error: "" }
+}
+
+struct SelectorPart {
+    tag: String
+    id: String
+    class_name: String
+    attr: String
+    attr_value: String
+    has_attr_value: Bool
+}
+
+query ParseSelectorPart(raw: String) -> SelectorPart {
+    let s = TrimAscii(s: raw)
+    let n = s.len_bytes()
+    let mut i = 0
+    let mut tag = ""
+    let mut id = ""
+    let mut class_name = ""
+    let mut attr = ""
+    let mut attr_value = ""
+    let mut has_attr_value = false
+    if i < n {
+        let b = s.byte_at(i) ?? -1
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+            let start = i
+            while i < n {
+                let c = s.byte_at(i) ?? -1
+                if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 {
+                    i = i + 1
+                } else {
+                    break
+                }
+            }
+            tag = AsciiLower(s: s.slice_bytes(start, i) ?? "")
+        }
+    }
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == 35 {
+            i = i + 1
+            let start = i
+            while i < n {
+                let c = s.byte_at(i) ?? -1
+                if c == 46 || c == 35 || c == 91 {
+                    break
+                }
+                i = i + 1
+            }
+            id = s.slice_bytes(start, i) ?? ""
+        } else if b == 46 {
+            i = i + 1
+            let start = i
+            while i < n {
+                let c = s.byte_at(i) ?? -1
+                if c == 46 || c == 35 || c == 91 {
+                    break
+                }
+                i = i + 1
+            }
+            class_name = s.slice_bytes(start, i) ?? ""
+        } else if b == 91 {
+            i = i + 1
+            let start = i
+            while i < n && (s.byte_at(i) ?? -1) != 93 && (s.byte_at(i) ?? -1) != 61 {
+                i = i + 1
+            }
+            attr = AsciiLower(s: TrimAscii(s: s.slice_bytes(start, i) ?? ""))
+            if i < n && (s.byte_at(i) ?? -1) == 61 {
+                has_attr_value = true
+                i = i + 1
+                if i < n && ((s.byte_at(i) ?? -1) == 34 || (s.byte_at(i) ?? -1) == 39) {
+                    let q = s.byte_at(i) ?? -1
+                    i = i + 1
+                    let vstart = i
+                    while i < n && (s.byte_at(i) ?? -1) != q {
+                        i = i + 1
+                    }
+                    attr_value = s.slice_bytes(vstart, i) ?? ""
+                    if i < n {
+                        i = i + 1
+                    }
+                } else {
+                    let vstart = i
+                    while i < n && (s.byte_at(i) ?? -1) != 93 {
+                        i = i + 1
+                    }
+                    attr_value = TrimAscii(s: s.slice_bytes(vstart, i) ?? "")
+                }
+            }
+            if i < n && (s.byte_at(i) ?? -1) == 93 {
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    return SelectorPart { tag: tag, id: id, class_name: class_name, attr: attr, attr_value: attr_value, has_attr_value: has_attr_value }
+}
+
+query SplitSelector(selector: String) -> [SelectorPart] {
+    let mut parts: [SelectorPart] = []
+    let n = selector.len_bytes()
+    let mut i = 0
+    let mut start = 0
+    while i <= n {
+        let at_end = i == n
+        let b = match at_end {
+            true => 32,
+            false => selector.byte_at(i) ?? 32
+        }
+        if at_end || b == 32 || b == 9 {
+            if i > start {
+                parts = parts.push(ParseSelectorPart(raw: selector.slice_bytes(start, i) ?? ""))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return parts
+}
+
+query ClassListHas(classes: String, target: String) -> Bool {
+    let n = classes.len_bytes()
+    let mut i = 0
+    while i < n {
+        while i < n && ((classes.byte_at(i) ?? -1) == 32 || (classes.byte_at(i) ?? -1) == 9) {
+            i = i + 1
+        }
+        let start = i
+        while i < n && (classes.byte_at(i) ?? -1) != 32 && (classes.byte_at(i) ?? -1) != 9 {
+            i = i + 1
+        }
+        if i > start && (classes.slice_bytes(start, i) ?? "") == target {
+            return true
+        }
+    }
+    return false
+}
+
+query NodeMatches(node: HtmlNode, part: SelectorPart) -> Bool {
+    if node.tag == "" {
+        return false
+    }
+    if part.tag != "" && node.tag != part.tag {
+        return false
+    }
+    if part.id != "" && (node.attrs.get("id") ?? "") != part.id {
+        return false
+    }
+    if part.class_name != "" && !ClassListHas(classes: node.attrs.get("class") ?? "", target: part.class_name) {
+        return false
+    }
+    if part.attr != "" {
+        if !node.attrs.has(part.attr) {
+            return false
+        }
+        if part.has_attr_value && (node.attrs.get(part.attr) ?? "") != part.attr_value {
+            return false
+        }
+    }
+    if part.tag == "" && part.id == "" && part.class_name == "" && part.attr == "" {
+        return false
+    }
+    return true
+}
+
+query CollectMatches(nodes: [HtmlNode], parts: [SelectorPart], depth_matched: Int, limit: Int, attr: String, acc: [HtmlMatch]) -> [HtmlMatch] {
+    let mut out = acc
+    if limit >= 0 && out.len() >= limit {
+        return out
+    }
+    for node in nodes {
+        if node.tag != "" {
+            let mut next_depth = depth_matched
+            if depth_matched < parts.len() && NodeMatches(node: node, part: parts.get(depth_matched) ?? SelectorPart { tag: "", id: "", class_name: "", attr: "", attr_value: "", has_attr_value: false }) {
+                next_depth = depth_matched + 1
+            }
+            if next_depth == parts.len() {
+                let text = CollapseWs(s: NodeText(node: node))
+                let mut chosen: String? = None
+                if attr != "" {
+                    if node.attrs.has(attr) {
+                        chosen = node.attrs.get(attr)
+                    }
+                }
+                out = out.push(HtmlMatch { tag: node.tag, text: text, html: node.html, inner_html: node.inner_html, attrs: node.attrs, attr: chosen })
+                if limit >= 0 && out.len() >= limit {
+                    return out
+                }
+            }
+            out = CollectMatches(nodes: node.children, parts: parts, depth_matched: next_depth, limit: limit, attr: attr, acc: out)
+            if limit >= 0 && out.len() >= limit {
+                return out
+            }
+            // Also search descendants from the original depth for descendant combinators.
+            if next_depth != depth_matched {
+                out = CollectMatches(nodes: node.children, parts: parts, depth_matched: depth_matched, limit: limit, attr: attr, acc: out)
+            }
+        }
+    }
+    return out
+}
+
+query Select(html: String, selector: String, attr: String, limit: Int) -> HtmlSelectResult {
+    let empty_matches: [HtmlMatch] = []
+    let empty_texts: [String] = []
+    if TrimAscii(s: selector) == "" {
+        return HtmlSelectResult { ok: false, matches: empty_matches, texts: empty_texts, values: empty_texts, count: 0, error: "html.select requires a non-empty 'selector'" }
+    }
+    let parts = SplitSelector(selector: selector)
+    if parts.len() == 0 {
+        return HtmlSelectResult { ok: false, matches: empty_matches, texts: empty_texts, values: empty_texts, count: 0, error: "html.select requires a non-empty 'selector'" }
+    }
+    let parsed = ParseHtml(html: html)
+    if !parsed.ok {
+        return HtmlSelectResult { ok: false, matches: empty_matches, texts: empty_texts, values: empty_texts, count: 0, error: parsed.error }
+    }
+    let matches = CollectMatches(nodes: parsed.nodes, parts: parts, depth_matched: 0, limit: limit, attr: attr, acc: empty_matches)
+    let mut texts: [String] = []
+    let mut values: [String] = []
+    for item in matches {
+        texts = texts.push(item.text)
+        if attr != "" {
+            values = values.push(item.attr ?? "")
+        } else {
+            values = values.push(item.text)
+        }
+    }
+    return HtmlSelectResult { ok: true, matches: matches, texts: texts, values: values, count: matches.len(), error: "" }
+}
+
+query ToMdNodes(nodes: [HtmlNode], list_kind: String) -> String {
+    let mut out = ""
+    for node in nodes {
+        if node.tag == "" {
+            out = out + node.text
+        } else if IsSkipTag(name: node.tag) {
+            out = out + ""
+        } else if node.tag == "br" {
+            out = out + "\n"
+        } else if node.tag == "hr" {
+            out = out + "\n---\n"
+        } else if node.tag == "h1" || node.tag == "h2" || node.tag == "h3" || node.tag == "h4" || node.tag == "h5" || node.tag == "h6" {
+            let mut level = 1
+            if node.tag == "h2" {
+                level = 2
+            } else if node.tag == "h3" {
+                level = 3
+            } else if node.tag == "h4" {
+                level = 4
+            } else if node.tag == "h5" {
+                level = 5
+            } else if node.tag == "h6" {
+                level = 6
+            }
+            let mut hashes = ""
+            let mut k = 0
+            while k < level {
+                hashes = hashes + "#"
+                k = k + 1
+            }
+            out = out + hashes + " " + CollapseWs(s: ToMdNodes(nodes: node.children, list_kind: "")) + "\n\n"
+        } else if node.tag == "p" || node.tag == "div" || node.tag == "section" || node.tag == "article" || node.tag == "main" {
+            let inner = ToMdNodes(nodes: node.children, list_kind: "")
+            if TrimAscii(s: inner) != "" {
+                out = out + inner + "\n\n"
+            }
+        } else if node.tag == "ul" {
+            out = out + ToMdNodes(nodes: node.children, list_kind: "ul")
+        } else if node.tag == "ol" {
+            out = out + ToMdNodes(nodes: node.children, list_kind: "ol")
+        } else if node.tag == "li" {
+            let inner = CollapseWs(s: ToMdNodes(nodes: node.children, list_kind: ""))
+            if list_kind == "ol" {
+                out = out + "1. " + inner + "\n"
+            } else {
+                out = out + "- " + inner + "\n"
+            }
+        } else if node.tag == "strong" || node.tag == "b" {
+            out = out + "**" + ToMdNodes(nodes: node.children, list_kind: "") + "**"
+        } else if node.tag == "em" || node.tag == "i" {
+            out = out + "*" + ToMdNodes(nodes: node.children, list_kind: "") + "*"
+        } else if node.tag == "code" {
+            out = out + "`" + NodeText(node: node) + "`"
+        } else if node.tag == "pre" {
+            out = out + "```\n" + NodeText(node: node) + "\n```\n"
+        } else if node.tag == "blockquote" {
+            out = out + "> " + CollapseWs(s: ToMdNodes(nodes: node.children, list_kind: "")) + "\n"
+        } else if node.tag == "a" {
+            let href = node.attrs.get("href") ?? ""
+            let label = CollapseWs(s: ToMdNodes(nodes: node.children, list_kind: ""))
+            if href == "" {
+                out = out + label
+            } else {
+                out = out + "[" + label + "](" + href + ")"
+            }
+        } else if node.tag == "img" {
+            let alt = node.attrs.get("alt") ?? ""
+            let src = node.attrs.get("src") ?? ""
+            out = out + "![" + alt + "](" + src + ")"
+        } else {
+            out = out + ToMdNodes(nodes: node.children, list_kind: list_kind)
+        }
+    }
+    return out
+}
+
+query ToMd(html: String) -> HtmlTextResult {
+    let parsed = ParseHtml(html: html)
+    if !parsed.ok {
+        return HtmlTextErr(error: parsed.error)
+    }
+    let mut text = ToMdNodes(nodes: parsed.nodes, list_kind: "")
+    text = TrimAscii(s: text)
+    if text != "" {
+        text = text + "\n"
+    }
+    return HtmlTextOk(text: text)
+}
