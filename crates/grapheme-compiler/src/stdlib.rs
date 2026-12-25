@@ -1,0 +1,155 @@
+//! Embedded RFC-0019 Grapheme standard library sources and `std::` resolution.
+//!
+//! The reserved import prefix `std::` resolves to these embedded modules so a
+//! released CLI or Wasm compiler can load `"std::strings"` without a git
+//! checkout, and so a user directory cannot shadow the library.
+
+use crate::error::GraphemeError;
+use crate::modules::ResolvedModule;
+
+/// Reserved first-party library import prefix locked by RFC-0019.
+pub const STD_IMPORT_PREFIX: &str = "std::";
+
+/// Canonical virtual id prefix for embedded stdlib modules.
+pub const STD_CANONICAL_PREFIX: &str = "stdlib/";
+
+struct EmbeddedModule {
+    name: &'static str,
+    source: &'static str,
+}
+
+/// Stage 1 library modules. Later stages append `lists`, `maps`, and others.
+const EMBEDDED_MODULES: &[EmbeddedModule] = &[EmbeddedModule {
+    name: "strings",
+    source: include_str!("../../../stdlib/strings.gr"),
+}];
+
+/// Returns true when `path` uses the reserved `std::` library prefix.
+pub fn is_stdlib_import_path(path: &str) -> bool {
+    path.starts_with(STD_IMPORT_PREFIX)
+}
+
+/// Embedded `(module_name, source)` pairs shipped with the compiler.
+pub fn embedded_stdlib_modules() -> Vec<(&'static str, &'static str)> {
+    EMBEDDED_MODULES
+        .iter()
+        .map(|module| (module.name, module.source))
+        .collect()
+}
+
+/// Resolve a `"std::..."` specifier to an embedded library module.
+///
+/// Accepts only `std::<name>` where `<name>` is a single identifier
+/// (`[A-Za-z_][A-Za-z0-9_]*`). Path separators, `..`, extra `::` segments, and
+/// `.gr` suffixes are rejected so library imports cannot escape the embedded
+/// tree.
+pub fn resolve_stdlib_module(specifier: &str) -> Result<ResolvedModule, GraphemeError> {
+    let Some(name) = stdlib_module_name(specifier)? else {
+        return Err(GraphemeError::type_error(format!(
+            "cannot resolve import '{specifier}': not a stdlib specifier"
+        )));
+    };
+
+    for module in EMBEDDED_MODULES {
+        if module.name == name {
+            return Ok(ResolvedModule {
+                canonical_id: format!("{STD_CANONICAL_PREFIX}{name}.gr"),
+                source: module.source.to_string(),
+            });
+        }
+    }
+
+    Err(GraphemeError::type_error(format!(
+        "unknown stdlib module '{specifier}'"
+    )))
+}
+
+/// Parse and validate a `std::` specifier, returning the module name.
+///
+/// `Ok(None)` means the specifier is not a stdlib import. Invalid `std::`
+/// forms (traversal, empty name, extra segments) return a type error.
+pub fn stdlib_module_name(specifier: &str) -> Result<Option<&str>, GraphemeError> {
+    let Some(rest) = specifier.strip_prefix(STD_IMPORT_PREFIX) else {
+        return Ok(None);
+    };
+
+    if rest.is_empty() {
+        return Err(GraphemeError::type_error(
+            "invalid stdlib import 'std::': expected a module name such as 'std::strings'"
+                .to_string(),
+        ));
+    }
+
+    if rest.contains('/')
+        || rest.contains('\\')
+        || rest.contains("..")
+        || rest.contains("::")
+        || rest.contains('.')
+        || rest.contains('\0')
+    {
+        return Err(GraphemeError::type_error(format!(
+            "invalid stdlib import '{specifier}': path traversal and nested paths are not allowed"
+        )));
+    }
+
+    if !is_stdlib_module_ident(rest) {
+        return Err(GraphemeError::type_error(format!(
+            "invalid stdlib import '{specifier}': module name must be an identifier"
+        )));
+    }
+
+    Ok(Some(rest))
+}
+
+fn is_stdlib_module_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_embedded_strings_module() {
+        let resolved = resolve_stdlib_module("std::strings").expect("std::strings");
+        assert_eq!(resolved.canonical_id, "stdlib/strings.gr");
+        assert!(resolved.source.contains("query StartsWith"));
+        assert!(resolved.source.contains("ASCII-only"));
+    }
+
+    #[test]
+    fn rejects_unknown_stdlib_module() {
+        let err = resolve_stdlib_module("std::lists").expect_err("lists is not in stage 1");
+        assert!(
+            err.to_string()
+                .contains("unknown stdlib module 'std::lists'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_nested_stdlib_specifiers() {
+        for specifier in [
+            "std::../strings",
+            "std::strings/../maps",
+            "std::foo/bar",
+            "std::strings.gr",
+            "std::",
+            "std::strings::extra",
+        ] {
+            let err = resolve_stdlib_module(specifier).expect_err(specifier);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("invalid stdlib import") || msg.contains("unknown stdlib module"),
+                "{specifier}: {msg}"
+            );
+        }
+    }
+}

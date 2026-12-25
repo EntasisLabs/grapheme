@@ -1,0 +1,58 @@
+// RFC-0019 v1 strings helpers.
+//
+// ASCII-only. These queries operate on Grapheme String values with the
+// language's character-indexed methods (`len`, `slice_chars`). They do not
+// case-fold Unicode and they do not trim whitespace.
+// `Char.is_whitespace` is intentionally unused: v1 stays ASCII-only until that
+// built-in matches on the Rust runtime and the C99/LLVM runtimes.
+//
+// `starts_with_at` is a Rust-compiler built-in that the self-hosted LLVM
+// backend does not emit, so these helpers stay on `len` / `slice_chars`.
+
+query IsEmpty(s: String) -> Bool {
+    return s.len() == 0
+}
+
+query Len(s: String) -> Int {
+    return s.len()
+}
+
+query StartsWith(s: String, prefix: String) -> Bool {
+    let m = prefix.len()
+    if m > s.len() {
+        return false
+    }
+    return s.slice_chars(0, m) == prefix
+}
+
+query EndsWith(s: String, suffix: String) -> Bool {
+    let n = s.len()
+    let m = suffix.len()
+    if m > n {
+        return false
+    }
+    return s.slice_chars(n - m, n) == suffix
+}
+
+query Contains(s: String, needle: String) -> Bool {
+    if needle.len() == 0 {
+        return true
+    }
+    let n = s.len()
+    let m = needle.len()
+    if m > n {
+        return false
+    }
+    let mut i = 0
+    while i + m <= n {
+        if s.slice_chars(i, i + m) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+query Slice(s: String, start: Int, end: Int) -> String {
+    return s.slice_chars(start, end)
+}

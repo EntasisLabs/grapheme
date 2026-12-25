@@ -8,10 +8,11 @@ pub mod host;
 
 use grapheme_artifact::{ArtifactEnvelope, ExecutionOutcome, ExecutionResult};
 use grapheme_compiler::verifier::LintWarning;
-use grapheme_compiler::{Compiler, CompilerOptions};
+use grapheme_compiler::{Compiler, CompilerOptions, MemoryModuleResolver, embedded_stdlib_modules};
 use grapheme_runtime::{RuntimeEngine, RuntimeOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
+use std::sync::Arc;
 
 use host::WasmStdlibHost;
 
@@ -115,6 +116,26 @@ impl ExecuteResponse {
     }
 }
 
+/// In-memory resolver with embedded RFC-0019 stdlib sources so browser compiles
+/// can import `"std::strings"` without a host filesystem.
+pub fn wasm_module_resolver() -> MemoryModuleResolver {
+    let mut resolver = MemoryModuleResolver::new();
+    for (name, source) in embedded_stdlib_modules() {
+        resolver.insert(format!("stdlib/{name}.gr"), source);
+    }
+    resolver
+}
+
+fn wasm_compiler_options(entrypoint: Option<String>) -> CompilerOptions {
+    CompilerOptions {
+        compile_options: grapheme_compiler::CompileOptions {
+            module_resolver: Some(Arc::new(wasm_module_resolver())),
+            ..grapheme_compiler::CompileOptions::default()
+        },
+        entrypoint,
+    }
+}
+
 /// Compile (if needed) and execute using the in-Wasm `RuntimeEngine`.
 pub fn execute(request: &ExecuteRequest) -> ExecuteResponse {
     let (artifact, lint_warnings) = match resolve_artifact(request) {
@@ -180,10 +201,7 @@ fn resolve_artifact(
 ) -> Result<(ArtifactEnvelope, Vec<LintWarning>), ExecuteResponse> {
     match (&request.source, &request.artifact) {
         (Some(source), None) => {
-            let options = CompilerOptions {
-                entrypoint: request.entrypoint.clone(),
-                ..CompilerOptions::default()
-            };
+            let options = wasm_compiler_options(request.entrypoint.clone());
             match Compiler::compile_source(source, options) {
                 Ok(compiled) => Ok((compiled.artifact, compiled.compilation.lint_warnings)),
                 Err(err) => Err(ExecuteResponse::fail("COMPILE_ERROR", err.to_string())),

@@ -19,9 +19,11 @@
 /// ─────────────────────────────────────────────────────────────
 use grapheme_artifact::{ExecutionOutcome, ExecutionResult, MirFunctionKind, MirInst};
 use grapheme_compiler::ast::Definition;
+use grapheme_compiler::parser;
 use grapheme_compiler::verifier::{ExecutableKindPolicyMode, LintWarning};
 use grapheme_compiler::{
-    CapabilityCatalog, Compiler, CompilerError, CompilerOptions, ElementCatalog,
+    CapabilityCatalog, Compiler, CompilerError, CompilerOptions, ElementCatalog, FsModuleResolver,
+    flatten_sources_for_self_hosted, is_file_import_path, load_module_graph,
 };
 use grapheme_runtime::ModuleLoadError;
 use grapheme_runtime::{
@@ -3348,7 +3350,7 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
     let source = read_source(&file_path)?;
     if emit_target == "llvm" {
         let main_mode = resolve_llvm_main_mode(&source, llvm_entry.as_deref());
-        let ir = compile_source_to_llvm_ir(&source, &main_mode)?;
+        let ir = compile_file_to_llvm_ir(&file_path, &source, &main_mode)?;
         print!("{ir}");
         return Ok(());
     }
@@ -3473,10 +3475,42 @@ fn resolve_llvm_main_mode(source: &str, entry: Option<&str>) -> String {
     }
 }
 
-fn compile_source_to_llvm_ir(source: &str, main_mode: &str) -> Result<String, CompilerError> {
+fn source_needs_module_graph(source: &str) -> Result<bool, CompilerError> {
+    let program = parser::parse(source)?;
+    Ok(program
+        .imports
+        .iter()
+        .any(|imp| is_file_import_path(&imp.path)))
+}
+
+fn load_native_emit_sources(file_path: &str, source: &str) -> Result<Vec<String>, CompilerError> {
+    if !source_needs_module_graph(source)? {
+        return Ok(vec![source.to_string()]);
+    }
+    let path = PathBuf::from(file_path);
+    let resolver = FsModuleResolver::for_file(&path);
+    let root_id = path.to_string_lossy().replace('\\', "/");
+    let graph = load_module_graph(source, Some(&root_id), Some(std::sync::Arc::new(resolver)))
+        .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+    flatten_sources_for_self_hosted(&graph).map_err(|e| CompilerError::RuntimeError(e.to_string()))
+}
+
+fn compile_file_to_llvm_ir(
+    file_path: &str,
+    source: &str,
+    main_mode: &str,
+) -> Result<String, CompilerError> {
+    let sources = load_native_emit_sources(file_path, source)?;
+    compile_modules_to_llvm_ir(&sources, main_mode)
+}
+
+fn compile_modules_to_llvm_ir(
+    sources: &[String],
+    main_mode: &str,
+) -> Result<String, CompilerError> {
     let root = locate_self_hosted_compiler_root()?;
     let llvm_gr = root.join("compiler/llvm.gr");
-    let source_owned = source.to_string();
+    let sources_owned = sources.to_vec();
     let mode_owned = main_mode.to_string();
 
     std::thread::Builder::new()
@@ -3490,8 +3524,8 @@ fn compile_source_to_llvm_ir(source: &str, main_mode: &str) -> Result<String, Co
             let out = engine
                 .eval_statement_op(
                     &comp,
-                    "CompileSourceToLlvm",
-                    &json!({ "source": source_owned, "main_mode": mode_owned }),
+                    "CompileModulesToLlvm",
+                    &json!({ "sources": sources_owned, "main_mode": mode_owned }),
                 )
                 .map_err(|e| CompilerError::RuntimeError(format!("LLVM codegen failed: {e}")))?;
 
@@ -3612,7 +3646,7 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
 
     if emit_target == "llvm" || emit_target == "native" {
         let main_mode = resolve_llvm_main_mode(&source, llvm_entry.as_deref());
-        let ir = compile_source_to_llvm_ir(&source, &main_mode)?;
+        let ir = compile_file_to_llvm_ir(&file_path, &source, &main_mode)?;
         if emit_target == "llvm" {
             let out_path = output_path.unwrap_or_else(|| PathBuf::from(format!("{file_path}.ll")));
             if let Some(parent) = out_path.parent()
