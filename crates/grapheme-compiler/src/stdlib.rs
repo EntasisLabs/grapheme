@@ -2,8 +2,9 @@
 //!
 //! The reserved import prefix `std::` resolves to these embedded modules so a
 //! released CLI or Wasm compiler can load `"std::strings"`, `"std::lists"`,
-//! `"std::maps"`, `"std::encode"`, `"std::url"`, and `"std::json"` without a
-//! git checkout, and so a user directory cannot shadow the library.
+//! `"std::maps"`, `"std::encode"`, `"std::url"`, `"std::json"`, `"std::http"`,
+//! `"std::io"`, and `"std::sql"` without a git checkout, and so a user
+//! directory cannot shadow the library.
 
 use crate::error::GraphemeError;
 use crate::modules::ResolvedModule;
@@ -19,7 +20,7 @@ struct EmbeddedModule {
     source: &'static str,
 }
 
-/// Stage 2 and Stage 3 library modules.
+/// Stage 2, Stage 3, and Stage 4 library modules.
 const EMBEDDED_MODULES: &[EmbeddedModule] = &[
     EmbeddedModule {
         name: "strings",
@@ -44,6 +45,18 @@ const EMBEDDED_MODULES: &[EmbeddedModule] = &[
     EmbeddedModule {
         name: "json",
         source: include_str!("../../../stdlib/json.gr"),
+    },
+    EmbeddedModule {
+        name: "http",
+        source: include_str!("../../../stdlib/http.gr"),
+    },
+    EmbeddedModule {
+        name: "io",
+        source: include_str!("../../../stdlib/io.gr"),
+    },
+    EmbeddedModule {
+        name: "sql",
+        source: include_str!("../../../stdlib/sql.gr"),
     },
 ];
 
@@ -185,11 +198,31 @@ mod tests {
     }
 
     #[test]
+    fn resolves_embedded_http_io_and_sql_modules() {
+        let http = resolve_stdlib_module("std::http").expect("std::http");
+        assert_eq!(http.canonical_id, "stdlib/http.gr");
+        assert!(http.source.contains("query Get"));
+        assert!(http.source.contains("http.get"));
+        assert!(http.source.contains("grapheme/http"));
+
+        let io = resolve_stdlib_module("std::io").expect("std::io");
+        assert_eq!(io.canonical_id, "stdlib/io.gr");
+        assert!(io.source.contains("query ReadText"));
+        assert!(io.source.contains("io.read_text"));
+        assert!(io.source.contains("grapheme/io"));
+
+        let sql = resolve_stdlib_module("std::sql").expect("std::sql");
+        assert_eq!(sql.canonical_id, "stdlib/sql.gr");
+        assert!(sql.source.contains("query Query"));
+        assert!(sql.source.contains("sql.query"));
+        assert!(sql.source.contains("grapheme/sql"));
+    }
+
+    #[test]
     fn rejects_unknown_stdlib_module() {
         let err = resolve_stdlib_module("std::csv").expect_err("csv is not in stage 3");
         assert!(
-            err.to_string()
-                .contains("unknown stdlib module 'std::csv'"),
+            err.to_string().contains("unknown stdlib module 'std::csv'"),
             "{err}"
         );
     }
