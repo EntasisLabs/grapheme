@@ -260,22 +260,265 @@ query IsFiniteFloat(n: Float) -> Bool {
     return true
 }
 
-query ScalePow10(value: Float, exp: Int) -> Float {
-    let mut out = value
-    let mut e = 0
+query BigTrim(a: [Int]) -> [Int] {
+    let mut out = a
+    while out.len() > 1 && (out.get(out.len() - 1) ?? 0) == 0 {
+        let mut next: [Int] = []
+        let mut i = 0
+        while i + 1 < out.len() {
+            next = next.push(out.get(i) ?? 0)
+            i = i + 1
+        }
+        out = next
+    }
+    if out.len() == 0 {
+        return [0]
+    }
+    return out
+}
+
+query BigIsZero(a: [Int]) -> Bool {
+    for limb in a {
+        if limb != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+query BigCmp(a: [Int], b: [Int]) -> Int {
+    let aa = BigTrim(a: a)
+    let bb = BigTrim(a: b)
+    if aa.len() != bb.len() {
+        if aa.len() < bb.len() {
+            return -1
+        }
+        return 1
+    }
+    let mut i = aa.len() - 1
+    while i >= 0 {
+        let av = aa.get(i) ?? 0
+        let bv = bb.get(i) ?? 0
+        if av != bv {
+            if av < bv {
+                return -1
+            }
+            return 1
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+query BigMulSmall(a: [Int], m: Int) -> [Int] {
+    let mut out: [Int] = []
+    let mut carry = 0
+    for limb in a {
+        let prod = limb * m + carry
+        out = out.push(prod % 1000000000)
+        carry = prod / 1000000000
+    }
+    if carry > 0 {
+        out = out.push(carry)
+    }
+    return BigTrim(a: out)
+}
+
+query BigMul2(a: [Int]) -> [Int] {
+    return BigMulSmall(a: a, m: 2)
+}
+
+query BigAdd(a: [Int], b: [Int]) -> [Int] {
+    let mut out: [Int] = []
+    let mut n = a.len()
+    if b.len() > n {
+        n = b.len()
+    }
+    let mut i = 0
+    let mut carry = 0
+    while i < n {
+        let sum = (a.get(i) ?? 0) + (b.get(i) ?? 0) + carry
+        out = out.push(sum % 1000000000)
+        carry = sum / 1000000000
+        i = i + 1
+    }
+    if carry > 0 {
+        out = out.push(carry)
+    }
+    return BigTrim(a: out)
+}
+
+query BigSub(a: [Int], b: [Int]) -> [Int] {
+    let mut out: [Int] = []
+    let mut i = 0
+    let mut borrow = 0
+    while i < a.len() {
+        let mut diff = (a.get(i) ?? 0) - (b.get(i) ?? 0) - borrow
+        if diff < 0 {
+            diff = diff + 1000000000
+            borrow = 1
+        } else {
+            borrow = 0
+        }
+        out = out.push(diff)
+        i = i + 1
+    }
+    return BigTrim(a: out)
+}
+
+query BigMulPow10(a: [Int], k: Int) -> [Int] {
+    let mut out = a
+    let mut left = k
+    while left >= 9 {
+        out = BigMulSmall(a: out, m: 1000000000)
+        left = left - 9
+    }
+    if left > 0 {
+        let mut m = 1
+        let mut i = 0
+        while i < left {
+            m = m * 10
+            i = i + 1
+        }
+        out = BigMulSmall(a: out, m: m)
+    }
+    return out
+}
+
+query BigFromDigits(s: String, start: Int, end: Int) -> [Int] {
+    let mut out: [Int] = [0]
+    let mut i = start
+    while i < end {
+        let b = s.byte_at(i) ?? -1
+        if b >= 48 && b <= 57 {
+            out = BigMulSmall(a: out, m: 10)
+            out = BigAdd(a: out, b: [b - 48])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+query BigBitLen(a: [Int]) -> Int {
+    let mut v = BigTrim(a: a)
+    if BigIsZero(a: v) {
+        return 0
+    }
+    let mut bits = 0
+    while !BigIsZero(a: v) {
+        v = BigDiv2(a: v)
+        bits = bits + 1
+    }
+    return bits
+}
+
+query BigDiv2(a: [Int]) -> [Int] {
+    let mut out: [Int] = []
+    let mut i = a.len() - 1
+    let mut carry = 0
+    while i >= 0 {
+        let cur = carry * 1000000000 + (a.get(i) ?? 0)
+        out = out.push(cur / 2)
+        carry = cur % 2
+        i = i - 1
+    }
+    let mut rev: [Int] = []
+    let mut j = out.len() - 1
+    while j >= 0 {
+        rev = rev.push(out.get(j) ?? 0)
+        j = j - 1
+    }
+    return BigTrim(a: rev)
+}
+
+query Pow2Float(exp: Int) -> Float {
+    let mut out: Float = 1.0
+    let mut i = 0
     if exp >= 0 {
-        while e < exp {
-            out = out * 10.0
-            e = e + 1
+        while i < exp {
+            out = out * 2.0
+            i = i + 1
         }
     } else {
         let steps = 0 - exp
-        while e < steps {
-            out = out / 10.0
-            e = e + 1
+        while i < steps {
+            out = out / 2.0
+            i = i + 1
         }
     }
     return out
+}
+
+query RationalToFloat(num: [Int], den: [Int]) -> Float {
+    if BigIsZero(a: num) || BigIsZero(a: den) {
+        return 0.0
+    }
+    let mut n = num
+    let mut d = den
+    let mut exp = BigBitLen(a: n) - BigBitLen(a: d)
+    // Normalize so n/d is in [1, 2) after accounting for exponent.
+    if exp >= 0 {
+        d = BigMulPow2(a: d, k: exp)
+    } else {
+        n = BigMulPow2(a: n, k: 0 - exp)
+    }
+    if BigCmp(a: n, b: d) < 0 {
+        n = BigMul2(a: n)
+        exp = exp - 1
+    }
+    // n/d is in [1, 2). Keep the leading 1 and extract 53 more bits, including the round bit.
+    let mut rem = BigSub(a: n, b: d)
+    let mut sig = 1
+    let mut produced = 0
+    while produced < 53 {
+        rem = BigMul2(a: rem)
+        sig = sig * 2
+        if BigCmp(a: rem, b: d) >= 0 {
+            rem = BigSub(a: rem, b: d)
+            sig = sig + 1
+        }
+        produced = produced + 1
+    }
+    let round_bit = sig % 2
+    sig = sig / 2
+    if round_bit == 1 {
+        if !BigIsZero(a: rem) || (sig % 2) == 1 {
+            sig = sig + 1
+        }
+    }
+    if sig >= 9007199254740992 {
+        sig = sig / 2
+        exp = exp + 1
+    }
+    let mut value = sig as Float
+    let shift = exp - 52
+    value = value * Pow2Float(exp: shift)
+    return value
+}
+
+query BigMulPow2(a: [Int], k: Int) -> [Int] {
+    let mut out = a
+    let mut i = 0
+    while i < k {
+        out = BigMul2(a: out)
+        i = i + 1
+    }
+    return out
+}
+
+query DecimalToFloat(s: String, start: Int, end: Int, scale: Int, sign: Int) -> Float {
+    let mut num = BigFromDigits(s: s, start: start, end: end)
+    let mut den: [Int] = [1]
+    if scale >= 0 {
+        num = BigMulPow10(a: num, k: scale)
+    } else {
+        den = BigMulPow10(a: den, k: 0 - scale)
+    }
+    let mut value = RationalToFloat(num: num, den: den)
+    if sign < 0 {
+        value = 0.0 - value
+    }
+    return value
 }
 
 query ParseNumber(s: String, pos: Int) -> JsonStep {
@@ -294,7 +537,6 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
         return JsonStepErr(error: "invalid JSON number")
     }
     let mut int_part = 0
-    let mut mag: Float = 0.0
     let mut overflowed = false
     let mut digits = 0
     if first == 48 {
@@ -317,13 +559,9 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
             if !overflowed {
                 if int_part > 922337203685477580 || (int_part == 922337203685477580 && digit > 7) {
                     overflowed = true
-                    mag = int_part as Float
                 } else {
                     int_part = int_part * 10 + digit
                 }
-            }
-            if overflowed {
-                mag = mag * 10.0 + (digit as Float)
             }
             digits = digits + 1
             i = i + 1
@@ -346,13 +584,9 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
             if !overflowed {
                 if int_part > 922337203685477580 || (int_part == 922337203685477580 && digit > 7) {
                     overflowed = true
-                    mag = int_part as Float
                 } else {
                     int_part = int_part * 10 + digit
                 }
-            }
-            if overflowed {
-                mag = mag * 10.0 + (digit as Float)
             }
             frac_len = frac_len + 1
             i = i + 1
@@ -360,6 +594,11 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
         if frac_len == 0 {
             return JsonStepErr(error: "JSON number has a trailing decimal point")
         }
+    }
+    let mant_end = i
+    let mut digit_start = pos
+    if sign < 0 {
+        digit_start = pos + 1
     }
     let mut exp = 0
     let mut exp_sign = 1
@@ -397,32 +636,11 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
         }
         return JsonStepOk(cursor: JsonCursor { value: JsonValue::Int(int_part), pos: i })
     }
-    if overflowed {
-        mag = 0.0
-        let mut scan = pos
-        if (s.byte_at(scan) ?? -1) == 45 {
-            scan = scan + 1
-        }
-        while scan < i {
-            let b = s.byte_at(scan) ?? -1
-            if b >= 48 && b <= 57 {
-                mag = mag * 10.0 + ((b - 48) as Float)
-            }
-            scan = scan + 1
-        }
-    }
     if !is_float && overflowed && sign < 0 {
         let min_digits = s.slice_bytes(pos + 1, i) ?? ""
         if min_digits == "9223372036854775808" {
             return JsonStepOk(cursor: JsonCursor { value: JsonValue::Int(-9223372036854775807 - 1), pos: i })
         }
-    }
-    let mut value: Float = mag
-    if !overflowed {
-        value = int_part as Float
-    }
-    if sign < 0 {
-        value = 0.0 - value
     }
     let mut scale = 0 - frac_len
     if exp_sign > 0 {
@@ -436,7 +654,7 @@ query ParseNumber(s: String, pos: Int) -> JsonStep {
     if scale < -400 {
         scale = -400
     }
-    value = ScalePow10(value: value, exp: scale)
+    let value = DecimalToFloat(s: s, start: digit_start, end: mant_end, scale: scale, sign: sign)
     if !IsFiniteFloat(n: value) {
         return JsonStepErr(error: "JSON number out of range")
     }

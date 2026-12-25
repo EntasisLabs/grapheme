@@ -312,6 +312,21 @@ import { HexEncode, HexDecode, HexDecodeBytes, Base64Encode, Base64Decode, Base6
 import { Encode, EncodeUri, Decode, QueryStringify, QueryStringifyMap, Parse as ParseUrl, QueryParam } from "std::url"
 import { Parse, Stringify, JsonValue } from "std::json"
 
+query JsonIsInt(text: String) -> Bool {
+    return match Parse(text: text).value {
+        JsonValue::Int(_) => true,
+        _ => false
+    }
+}
+
+query JsonFloat(text: String) -> Float {
+    return match Parse(text: text).value {
+        JsonValue::Float(n) => n,
+        JsonValue::Int(n) => n as Float,
+        _ => 0.0
+    }
+}
+
 query Main() -> Bool {
     let hexed = HexEncode(s: "grapheme")
     let hex_bytes = HexDecodeBytes(s: hexed)
@@ -334,6 +349,18 @@ query Main() -> Bool {
     let uni = Parse(text: "\"\\u00e9\\u4e2d\\uD83D\\uDE00\"")
     let huge = Parse(text: "1e999999999")
     let min_int = Parse(text: "-9223372036854775808")
+    let min_float = Parse(text: "-9223372036854775808.0")
+    let min_exp = Parse(text: "-9223372036854775808e0")
+    let overflow = Parse(text: "9223372036854775808")
+    let big = Parse(text: "12345678901234567890")
+    let big_exp = Parse(text: "12345678901234567890e2")
+    let big_frac = Parse(text: "12345678901234567890.5e-2")
+    let big_neg = Parse(text: "-12345678901234567890e-20")
+    let big_plain = Parse(text: "12345678901234567000.0")
+    let big_exp_plain = Parse(text: "1234567890123456789000.0")
+    let big_frac_plain = Parse(text: "123456789012345678.905")
+    let big_neg_plain = Parse(text: "-0.12345678901234567890")
+    let overflow_plain = Parse(text: "9223372036854775808.0")
     let from = char.from_int(n: 233)
     let mut built: Map<String, JsonValue> = Map {}
     built = built.set("ok", JsonValue::Bool(true))
@@ -367,6 +394,15 @@ query Main() -> Bool {
         && !huge.ok
         && min_int.ok
         && Stringify(value: min_int.value) == "-9223372036854775808"
+        && JsonIsInt(text: "-9223372036854775808")
+        && !JsonIsInt(text: "-9223372036854775808.0")
+        && !JsonIsInt(text: "-9223372036854775808e0")
+        && JsonFloat(text: "-9223372036854775808.0") == JsonFloat(text: "-9223372036854775808e0")
+        && JsonFloat(text: "9223372036854775808") == JsonFloat(text: "9223372036854775808.0")
+        && JsonFloat(text: "12345678901234567890") == JsonFloat(text: "12345678901234567000.0")
+        && JsonFloat(text: "12345678901234567890e2") == JsonFloat(text: "1234567890123456789000.0")
+        && JsonFloat(text: "12345678901234567890.5e-2") == JsonFloat(text: "123456789012345678.905")
+        && JsonFloat(text: "-12345678901234567890e-20") == JsonFloat(text: "-0.12345678901234567890")
         && (from ?? 'x').to_string() == "é"
         && Stringify(value: JsonValue::Object(built)) == "{\"ok\":true}"
 }

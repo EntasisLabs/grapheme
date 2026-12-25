@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 const DRIVER: &str = r#"
 import { HexEncode, HexDecode, Base64Encode, Base64Decode } from "std::encode"
 import { Encode, EncodeUri, Decode, DecodePlus, QueryParse, QueryStringifyMap, Parse as ParseUrl, Build, QueryParam } from "std::url"
-import { Parse as ParseJson, Stringify } from "std::json"
+import { Parse as ParseJson, Stringify, JsonValue } from "std::json"
 
 query EncHex(s: String) -> String {
     return HexEncode(s: s)
@@ -144,6 +144,37 @@ query JsonOk(text: String) -> Bool {
 
 query JsonErr(text: String) -> String {
     return ParseJson(text: text).error
+}
+
+query JsonIsInt(text: String) -> Bool {
+    return match ParseJson(text: text).value {
+        JsonValue::Int(_) => true,
+        _ => false
+    }
+}
+
+query JsonInt(text: String) -> Int {
+    return match ParseJson(text: text).value {
+        JsonValue::Int(n) => n,
+        _ => 0
+    }
+}
+
+query JsonFloat(text: String) -> Float {
+    return match ParseJson(text: text).value {
+        JsonValue::Float(n) => n,
+        JsonValue::Int(n) => n as Float,
+        _ => 0.0
+    }
+}
+
+query JsonRoundTripFloat(text: String) -> Float {
+    let once = Stringify(value: ParseJson(text: text).value)
+    return match ParseJson(text: once).value {
+        JsonValue::Float(n) => n,
+        JsonValue::Int(n) => n as Float,
+        _ => 0.0
+    }
 }
 "#;
 
@@ -462,11 +493,44 @@ fn hardened_stage3_cases_match_or_fail_cleanly() {
         eval(&engine, &compilation, "JsonOk", json!({ "text": "9223372036854775808" })),
         json!(true)
     );
-    let overflow_text = eval(&engine, &compilation, "JsonRoundTrip", json!({ "text": "9223372036854775808" }));
-    assert!(
-        overflow_text.as_str().unwrap_or("").chars().all(|c| c.is_ascii_digit() || c == '.' || c == 'e' || c == '+' || c == '-'),
-        "overflow integer should stringify as a finite number: {overflow_text}"
+    assert_eq!(
+        eval(&engine, &compilation, "JsonIsInt", json!({ "text": "-9223372036854775808" })),
+        json!(true)
     );
+    assert_eq!(
+        eval(&engine, &compilation, "JsonInt", json!({ "text": "-9223372036854775808" })),
+        json!(i64::MIN)
+    );
+
+    for text in [
+        "-9223372036854775808.0",
+        "-9223372036854775808e0",
+        "9223372036854775808",
+        "12345678901234567890",
+        "12345678901234567890e2",
+        "12345678901234567890.5e-2",
+        "-12345678901234567890e-20",
+    ] {
+        let parsed = json_ops::parse(&json!({ "text": text }));
+        assert!(parsed.get("error").is_none(), "reference parse failed for {text}: {parsed}");
+        let expected = text.parse::<f64>().expect("correctly rounded reference");
+        let serde_f = parsed.as_f64().expect("serde number");
+        assert!(
+            serde_f.to_bits().abs_diff(expected.to_bits()) <= 1,
+            "serde drifted more than 1 ulp for {text}: serde {serde_f} rust {expected}"
+        );
+        assert_eq!(
+            eval(&engine, &compilation, "JsonIsInt", json!({ "text": text })),
+            json!(false),
+            "{text} should parse as Float"
+        );
+        let got = eval(&engine, &compilation, "JsonFloat", json!({ "text": text }));
+        let got_f = got.as_f64().expect("parsed float");
+        assert_eq!(got_f.to_bits(), expected.to_bits(), "json float {text}: got {got_f} expected {expected}");
+        let round = eval(&engine, &compilation, "JsonRoundTripFloat", json!({ "text": text }));
+        let round_f = round.as_f64().expect("round-trip float");
+        assert_eq!(round_f.to_bits(), expected.to_bits(), "json round trip float {text}: got {round_f} expected {expected}");
+    }
 
     let mut deep = String::new();
     for _ in 0..130 {

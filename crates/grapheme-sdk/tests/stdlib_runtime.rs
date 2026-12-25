@@ -585,6 +585,44 @@ query JsonOk(text: String) -> Bool {
     return Parse(text: text).ok
 }
 
+query JsonIsInt(text: String) -> Bool {
+    return match Parse(text: text).value {
+        JsonValue::Int(_) => true,
+        _ => false
+    }
+}
+
+query JsonInt(text: String) -> Int {
+    return match Parse(text: text).value {
+        JsonValue::Int(n) => n,
+        _ => 0
+    }
+}
+
+query JsonFloat(text: String) -> Float {
+    return match Parse(text: text).value {
+        JsonValue::Float(n) => n,
+        JsonValue::Int(n) => n as Float,
+        _ => 0.0
+    }
+}
+
+query OverflowFloatsOk() -> Bool {
+    let big = JsonFloat(text: "12345678901234567890")
+    let big_plain = JsonFloat(text: "12345678901234567000.0")
+    let big_exp = JsonFloat(text: "12345678901234567890e2")
+    let big_exp_plain = JsonFloat(text: "1234567890123456789000.0")
+    let big_frac = JsonFloat(text: "12345678901234567890.5e-2")
+    let big_frac_plain = JsonFloat(text: "123456789012345678.905")
+    let big_neg = JsonFloat(text: "-12345678901234567890e-20")
+    let big_neg_plain = JsonFloat(text: "-0.12345678901234567890")
+    let overflow_float = JsonFloat(text: "9223372036854775808")
+    let overflow_plain = JsonFloat(text: "9223372036854775808.0")
+    let min_dot = JsonFloat(text: "-9223372036854775808.0")
+    let min_exp = JsonFloat(text: "-9223372036854775808e0")
+    return big == big_plain && big_exp == big_exp_plain && big_frac == big_frac_plain && big_neg == big_neg_plain && overflow_float == overflow_plain && min_dot == min_exp
+}
+
 query DuplicateKeys() -> String {
     let mut params: [QueryParam] = []
     params = params.push(QueryParam { key: "tag", values: ["a"] })
@@ -627,6 +665,16 @@ test HardenedStage3 {
     assert huge == false
     let overflow = run JsonOk(text: "9223372036854775808")
     assert overflow == true
+    let min_is_int = run JsonIsInt(text: "-9223372036854775808")
+    assert min_is_int == true
+    let min_int = run JsonInt(text: "-9223372036854775808")
+    assert min_int == -9223372036854775808
+    let min_float = run JsonIsInt(text: "-9223372036854775808.0")
+    assert min_float == false
+    let min_exp = run JsonIsInt(text: "-9223372036854775808e0")
+    assert min_exp == false
+    let floats_ok = run OverflowFloatsOk()
+    assert floats_ok == true
     let keys = run DuplicateKeys()
     assert keys == "tag=a&tag=b"
     let host = run LowerHost()

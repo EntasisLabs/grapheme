@@ -205,7 +205,24 @@ fn compiles_and_runs_std_encode_url_and_json_imports() {
     let source = r#"
 import { HexEncode, HexDecode, Base64Encode, Base64Decode } from "std::encode"
 import { Encode, Decode } from "std::url"
-import { Parse, Stringify } from "std::json"
+import { Parse, Stringify, JsonValue } from "std::json"
+
+query JsonFloat(text: String) -> Float {
+    let parsed = Parse(text: text)
+    return match parsed.value {
+        JsonValue::Float(n) => n,
+        JsonValue::Int(n) => n as Float,
+        _ => 0.0
+    }
+}
+
+query JsonIsInt(text: String) -> Bool {
+    let parsed = Parse(text: text)
+    return match parsed.value {
+        JsonValue::Int(_) => true,
+        _ => false
+    }
+}
 
 query Main() -> Bool {
     let hexed = HexEncode(s: "grapheme")
@@ -233,6 +250,15 @@ query Main() -> Bool {
         && pct.text == "é"
         && uni.ok
         && Stringify(value: uni.value) == "\"é😀\""
+        && JsonIsInt(text: "-9223372036854775808")
+        && !JsonIsInt(text: "-9223372036854775808.0")
+        && !JsonIsInt(text: "-9223372036854775808e0")
+        && JsonFloat(text: "9223372036854775808") == JsonFloat(text: "9223372036854775808.0")
+        && JsonFloat(text: "12345678901234567890") == JsonFloat(text: "12345678901234567000.0")
+        && JsonFloat(text: "12345678901234567890e2") == JsonFloat(text: "1234567890123456789000.0")
+        && JsonFloat(text: "12345678901234567890.5e-2") == JsonFloat(text: "123456789012345678.905")
+        && JsonFloat(text: "-12345678901234567890e-20") == JsonFloat(text: "-0.12345678901234567890")
+        && JsonFloat(text: "-9223372036854775808.0") == JsonFloat(text: "-9223372036854775808e0")
 }
 "#;
     let compiled = grapheme_compiler::Compiler::compile_source(
