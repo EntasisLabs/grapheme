@@ -200,7 +200,12 @@ fn csv_to_list_matches_grapheme_stdlib() {
             reference.get("error").is_none(),
             "reference csv parse failed for {text:?}: {reference}"
         );
-        let got = eval(&engine, &compilation, "CsvListJson", json!({ "text": text }));
+        let got = eval(
+            &engine,
+            &compilation,
+            "CsvListJson",
+            json!({ "text": text }),
+        );
         assert_eq!(
             got.as_str().unwrap_or(""),
             csv_rows_json(&reference),
@@ -214,7 +219,10 @@ fn csv_error_cases_fail_cleanly() {
     let (engine, compilation) = engine_and_compilation();
     for text in ["a,b\n1,2,3\n", "a,b\n1\n", "a,b\n\"oops,2\n"] {
         let reference = csv::to_list(&json!({ "text": text }));
-        assert!(reference.get("error").is_some(), "reference should reject {text:?}");
+        assert!(
+            reference.get("error").is_some(),
+            "reference should reject {text:?}"
+        );
         assert_eq!(
             eval(&engine, &compilation, "CsvOk", json!({ "text": text })),
             json!(false)
@@ -269,7 +277,8 @@ fn yaml_parse_matches_grapheme_stdlib_subset() {
             "reference yaml parse failed for {text:?}: {reference}"
         );
         let got = eval(&engine, &compilation, "YamlJson", json!({ "text": text }));
-        let got_json: Value = serde_json::from_str(got.as_str().unwrap_or("null")).expect("yaml json");
+        let got_json: Value =
+            serde_json::from_str(got.as_str().unwrap_or("null")).expect("yaml json");
         assert_eq!(got_json, reference, "yaml parse {text:?}");
     }
 }
@@ -302,7 +311,12 @@ fn yaml_stringify_roundtrips_through_grapheme_stdlib() {
 fn yaml_unsupported_or_malformed_input_fails_closed() {
     let (engine, compilation) = engine_and_compilation();
     assert_eq!(
-        eval(&engine, &compilation, "YamlOk", json!({ "text": ":\n  - [" })),
+        eval(
+            &engine,
+            &compilation,
+            "YamlOk",
+            json!({ "text": ":\n  - [" })
+        ),
         json!(false)
     );
     assert_eq!(

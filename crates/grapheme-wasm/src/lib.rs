@@ -8,10 +8,10 @@ pub mod host;
 
 use grapheme_artifact::{ArtifactEnvelope, ExecutionOutcome, ExecutionResult};
 use grapheme_compiler::verifier::LintWarning;
-use grapheme_compiler::{Compiler, CompilerOptions, MemoryModuleResolver, embedded_stdlib_modules};
+use grapheme_compiler::{embedded_stdlib_modules, Compiler, CompilerOptions, MemoryModuleResolver};
 use grapheme_runtime::{RuntimeEngine, RuntimeOptions};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value as JsonValue, json};
+use serde_json::{json, Value as JsonValue};
 use std::sync::Arc;
 
 use host::WasmStdlibHost;
