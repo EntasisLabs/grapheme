@@ -1482,6 +1482,27 @@ on TypeChecker {
                 return self.CheckCallWithSig(sig: msig, type_args: type_args, call_args: args, arg_tys: arg_tys, span: span)
             },
             Expr::MethodCall { receiver, method, args } => {
+                match receiver {
+                    Expr::Ident(ns) => {
+                        if ns == "char" {
+                            let mut arg_tys: [Ty] = []
+                            for a in args {
+                                arg_tys = arg_tys.push(self.CheckExpr(expr: a.value, span: span))
+                            }
+                            if method == "from_int" {
+                                return Ty::Optional(Ty::Char)
+                            }
+                            if method == "to_int" {
+                                return Ty::Int
+                            }
+                            if method == "to_string" {
+                                return Ty::String
+                            }
+                            return Ty::Bool
+                        }
+                    },
+                    _ => {}
+                }
                 let rty = self.CheckExpr(expr: receiver, span: span)
                 let mut arg_tys: [Ty] = []
                 for a in args {

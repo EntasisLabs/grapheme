@@ -615,6 +615,26 @@ GrVal gr_char_is_whitespace(GrVal c) {
     return gr_bool(ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v');
 }
 
+static bool gr_is_unicode_scalar(int64_t n) {
+    if (n < 0 || n > 0x10FFFF) return false;
+    if (n >= 0xD800 && n <= 0xDFFF) return false;
+    return true;
+}
+
+GrVal gr_char_from_int(GrVal n) {
+    int64_t v = 0;
+    if (n.tag == GR_INT) v = n.as.i;
+    else if (gr_is_any_int_tag(n.tag)) v = (int64_t)n.as.u;
+    else return gr_none();
+    if (!gr_is_unicode_scalar(v)) return gr_none();
+    return gr_char((uint32_t)v);
+}
+
+GrVal gr_char_to_int(GrVal c) {
+    if (c.tag != GR_CHAR) return gr_int(0);
+    return gr_int((int64_t)c.as.ch);
+}
+
 GrVal gr_to_string(GrVal v) {
     char buf[64];
     switch (v.tag) {
@@ -1719,6 +1739,7 @@ GrVal gr_builtin_method0(GrVal recv, const char *method) {
             if (strcmp(method, "is_ascii_alpha") == 0) return gr_char_is_ascii_alpha(recv);
             if (strcmp(method, "is_ascii_alnum") == 0) return gr_char_is_ascii_alnum(recv);
             if (strcmp(method, "is_whitespace") == 0) return gr_char_is_whitespace(recv);
+            if (strcmp(method, "to_int") == 0) return gr_char_to_int(recv);
             break;
         case GR_LIST:
             if (strcmp(method, "len") == 0) return gr_list_len(recv);
