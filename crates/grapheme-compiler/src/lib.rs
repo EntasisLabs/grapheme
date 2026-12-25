@@ -18,11 +18,13 @@ pub mod layout;
 pub mod mir_lower;
 pub mod mir_verify;
 pub mod modules;
+pub mod native_link;
 pub mod ownership;
 pub mod parser;
 pub mod pipeline;
 pub mod proofs;
 mod statements;
+pub mod stdlib;
 mod stores;
 mod style;
 pub mod types;
@@ -47,11 +49,15 @@ pub use error::{CompilerError, Diagnostic, SourceSpan};
 pub use modules::{FsModuleResolver, find_project_root};
 pub use modules::{
     MemoryModuleResolver, ModuleResolver, OverlayModuleResolver, ResolvedModule,
-    is_file_import_path,
+    StdlibFirstResolver, is_file_import_path,
+};
+pub use native_link::{
+    LoadedSource, ModuleGraph, flatten_sources_for_self_hosted, load_module_graph,
 };
 pub use parser::parse;
 pub use pipeline::{CompilationArtifact, CompileOptions, compile_program};
 pub use proofs::{ClauseReport, ClauseStatus, ProofReport, VerificationReport, verify_program};
+pub use stdlib::{embedded_stdlib_modules, is_stdlib_import_path, resolve_stdlib_module};
 
 /// Parse and compile Grapheme source into a verified compilation artifact.
 pub fn compile(source: &str) -> Result<CompilationArtifact, CompilerError> {

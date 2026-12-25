@@ -1,0 +1,472 @@
+//! Multi-file source loading for the self-hosted C99/LLVM emit path.
+//!
+//! The self-hosted compiler (`compiler/*.gr`) takes already-loaded source
+//! strings and uses one flat namespace. This driver loads the user module
+//! graph, including embedded `std::` modules, then either rewrites imports so
+//! the flat namespace can see them or fails cleanly on name collisions.
+//! `compiler/*.gr` is not modified and `stdlib/` is not added to the bootstrap
+//! closure.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::ast::{Definition, ImportKind, Program};
+use crate::error::GraphemeError;
+use crate::modules::{ModuleResolver, StdlibFirstResolver, is_file_import_path};
+use crate::parser;
+use crate::stdlib::is_stdlib_import_path;
+
+/// One loaded `.gr` module in a native emit graph.
+#[derive(Debug, Clone)]
+pub struct LoadedSource {
+    pub canonical_id: String,
+    pub source: String,
+}
+
+/// Loaded module graph for native emit, including resolved file/`std::` edges.
+#[derive(Debug, Clone)]
+pub struct ModuleGraph {
+    /// Dependency order, with the root module last.
+    pub modules: Vec<LoadedSource>,
+    /// `(from_canonical_id, import_specifier) -> target_canonical_id`.
+    pub edges: HashMap<(String, String), String>,
+}
+
+/// Load `root_source` and every file / `std::` import reachable from it.
+///
+/// Returned modules are in dependency order, with the root module last.
+pub fn load_module_graph(
+    root_source: &str,
+    root_id: Option<&str>,
+    resolver: Option<Arc<dyn ModuleResolver>>,
+) -> Result<ModuleGraph, GraphemeError> {
+    let root_program = parser::parse(root_source)?;
+    let resolver: Arc<dyn ModuleResolver> = Arc::new(StdlibFirstResolver::new(resolver));
+    let root_label = root_id.unwrap_or("<root>").to_string();
+
+    let mut loader = GraphLoader {
+        resolver,
+        loaded: HashMap::new(),
+        topo_order: Vec::new(),
+        active_stack: vec![root_label.clone()],
+        edges: HashMap::new(),
+    };
+    loader.load_imports_for(&root_program.imports, root_id, &root_label)?;
+    loader.active_stack.pop();
+
+    let mut modules: Vec<LoadedSource> = loader
+        .topo_order
+        .into_iter()
+        .map(|id| loader.loaded.remove(&id).expect("loaded module"))
+        .collect();
+    modules.push(LoadedSource {
+        canonical_id: root_label,
+        source: root_source.to_string(),
+    });
+    Ok(ModuleGraph {
+        modules,
+        edges: loader.edges,
+    })
+}
+
+/// Prepare a loaded module graph for `CompileModulesToC` / `CompileModulesToLlvm`.
+///
+/// The self-hosted checker uses one flat namespace, so this:
+/// - fails if two modules export the same top-level name
+/// - rewrites named-import aliases and namespace-qualified references to the
+///   defining module's original names
+/// - leaves capability imports unchanged
+pub fn flatten_sources_for_self_hosted(graph: &ModuleGraph) -> Result<Vec<String>, GraphemeError> {
+    let modules = &graph.modules;
+    if modules.len() == 1
+        && parser::parse(&modules[0].source)?
+            .imports
+            .iter()
+            .all(|imp| !is_file_import_path(&imp.path))
+    {
+        return Ok(vec![modules[0].source.clone()]);
+    }
+
+    let mut parsed: Vec<(LoadedSource, Program)> = Vec::new();
+    for module in modules {
+        let program = parser::parse(&module.source).map_err(|err| {
+            GraphemeError::parse_error(format!("in module '{}': {err}", module.canonical_id))
+        })?;
+        parsed.push((module.clone(), program));
+    }
+
+    let mut owners: HashMap<String, String> = HashMap::new();
+    for (module, program) in &parsed {
+        for name in top_level_names(program) {
+            if let Some(existing) = owners.get(&name) {
+                return Err(GraphemeError::type_error(format!(
+                    "native emit name collision: '{name}' is defined in both '{existing}' and '{}'; rename one definition or compile with the interpreter path",
+                    module.canonical_id
+                )));
+            }
+            owners.insert(name, module.canonical_id.clone());
+        }
+    }
+
+    let mut exports_by_id: HashMap<String, HashSet<String>> = HashMap::new();
+    for (module, program) in &parsed {
+        exports_by_id.insert(module.canonical_id.clone(), top_level_names(program));
+    }
+
+    let mut flattened = Vec::new();
+    for (module, program) in parsed {
+        flattened.push(rewrite_module_source(
+            &module,
+            &program,
+            &graph.edges,
+            &exports_by_id,
+        )?);
+    }
+    Ok(flattened)
+}
+
+struct GraphLoader {
+    resolver: Arc<dyn ModuleResolver>,
+    loaded: HashMap<String, LoadedSource>,
+    topo_order: Vec<String>,
+    active_stack: Vec<String>,
+    edges: HashMap<(String, String), String>,
+}
+
+impl GraphLoader {
+    fn load_imports_for(
+        &mut self,
+        imports: &[crate::ast::ImportDecl],
+        from_module: Option<&str>,
+        from_id: &str,
+    ) -> Result<(), GraphemeError> {
+        for imp in imports {
+            if !is_file_import_path(&imp.path) {
+                if matches!(imp.kind, ImportKind::Named) {
+                    return Err(GraphemeError::type_error(format!(
+                        "named import from '{}' requires a local or project file path ('./', '../', '@/', '*.gr', or reserved stdlib prefix 'std::')",
+                        imp.path
+                    )));
+                }
+                continue;
+            }
+            let target = self.load_module(&imp.path, from_module)?;
+            self.edges
+                .insert((from_id.to_string(), imp.path.clone()), target);
+        }
+        Ok(())
+    }
+
+    fn load_module(
+        &mut self,
+        specifier: &str,
+        from_module: Option<&str>,
+    ) -> Result<String, GraphemeError> {
+        let resolved = if is_stdlib_import_path(specifier) {
+            crate::stdlib::resolve_stdlib_module(specifier)?
+        } else {
+            self.resolver.resolve(specifier, from_module)?
+        };
+        let canonical_id = resolved.canonical_id;
+
+        if let Some(pos) = self.active_stack.iter().position(|id| id == &canonical_id) {
+            let mut chain: Vec<&str> = self.active_stack[pos..]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            chain.push(&canonical_id);
+            return Err(GraphemeError::type_error(format!(
+                "import cycle detected: {}",
+                chain.join(" -> ")
+            )));
+        }
+
+        if self.loaded.contains_key(&canonical_id) {
+            return Ok(canonical_id);
+        }
+
+        let program = parser::parse(&resolved.source).map_err(|err| {
+            GraphemeError::parse_error(format!("in imported module '{specifier}': {err}"))
+        })?;
+
+        self.active_stack.push(canonical_id.clone());
+        self.load_imports_for(&program.imports, Some(&canonical_id), &canonical_id)?;
+        self.active_stack.pop();
+
+        self.loaded.insert(
+            canonical_id.clone(),
+            LoadedSource {
+                canonical_id: canonical_id.clone(),
+                source: resolved.source,
+            },
+        );
+        self.topo_order.push(canonical_id.clone());
+        Ok(canonical_id)
+    }
+}
+
+fn top_level_names(program: &Program) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for def in &program.definitions {
+        if let Some(name) = definition_name(def) {
+            names.insert(name.to_string());
+        }
+    }
+    names
+}
+
+fn definition_name(def: &Definition) -> Option<&str> {
+    match def {
+        Definition::Query(d) => Some(&d.name),
+        Definition::Mutation(d) => Some(&d.name),
+        Definition::Task(d) => Some(&d.name),
+        Definition::Iterator(d) => Some(&d.name),
+        Definition::Subscription(d) => Some(&d.name),
+        Definition::Fragment(d) => Some(&d.name),
+        Definition::Struct(d) => Some(&d.name),
+        Definition::Enum(d) => Some(&d.name),
+        Definition::Contract(d) => Some(&d.name),
+        Definition::Error(d) => Some(&d.name),
+        Definition::StateMachine(d) => Some(&d.name),
+        Definition::Store(d) => Some(&d.name),
+        Definition::Database(d) => Some(&d.name),
+        Definition::Const(d) => Some(&d.name),
+        Definition::Theme(d) => Some(&d.name),
+        Definition::NamedStyle(d) => Some(&d.name),
+        Definition::View(d) => Some(&d.name),
+        Definition::Tag(d) => Some(&d.name),
+        Definition::Glyph(d) => Some(&d.name),
+        Definition::Test(_)
+        | Definition::Proof(_)
+        | Definition::Sign(_)
+        | Definition::Using(_)
+        | Definition::Schema(_)
+        | Definition::ModuleProposal(_) => None,
+    }
+}
+
+fn rewrite_module_source(
+    module: &LoadedSource,
+    program: &Program,
+    resolved_ids: &HashMap<(String, String), String>,
+    exports_by_id: &HashMap<String, HashSet<String>>,
+) -> Result<String, GraphemeError> {
+    let mut named_rewrites: HashMap<String, String> = HashMap::new();
+    let mut namespaces: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for imp in &program.imports {
+        if !is_file_import_path(&imp.path) {
+            continue;
+        }
+        let target_id = resolved_ids
+            .get(&(module.canonical_id.clone(), imp.path.clone()))
+            .ok_or_else(|| {
+                GraphemeError::type_error(format!(
+                    "cannot flatten import '{}' from '{}'",
+                    imp.path, module.canonical_id
+                ))
+            })?;
+        let exports = exports_by_id.get(target_id).cloned().unwrap_or_default();
+        match imp.kind {
+            ImportKind::Named => {
+                for item in &imp.items {
+                    if !exports.contains(&item.name) {
+                        return Err(GraphemeError::type_error(format!(
+                            "module '{}' has no exported definition '{}'",
+                            imp.path, item.name
+                        )));
+                    }
+                    let local = item.alias.clone().unwrap_or_else(|| item.name.clone());
+                    named_rewrites.insert(local, item.name.clone());
+                }
+            }
+            ImportKind::Module | ImportKind::Types => {
+                namespaces.insert(imp.alias.clone(), exports);
+            }
+        }
+    }
+
+    Ok(rewrite_source_identifiers(
+        &module.source,
+        &named_rewrites,
+        &namespaces,
+    ))
+}
+
+fn rewrite_source_identifiers(
+    source: &str,
+    named_rewrites: &HashMap<String, String>,
+    namespaces: &HashMap<String, HashSet<String>>,
+) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '\n' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if c == '\'' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if is_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < chars.len() && is_ident_continue(chars[i]) {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+
+            if let Some(exports) = namespaces.get(&ident) {
+                let mut j = i;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let qualified = if j + 1 < chars.len() && chars[j] == ':' && chars[j + 1] == ':' {
+                    Some(("::", j + 2))
+                } else if j < chars.len() && chars[j] == '.' {
+                    Some((".", j + 1))
+                } else {
+                    None
+                };
+                if let Some((_, name_start_raw)) = qualified {
+                    let mut name_start = name_start_raw;
+                    while name_start < chars.len() && chars[name_start].is_whitespace() {
+                        name_start += 1;
+                    }
+                    if name_start < chars.len() && is_ident_start(chars[name_start]) {
+                        let mut name_end = name_start + 1;
+                        while name_end < chars.len() && is_ident_continue(chars[name_end]) {
+                            name_end += 1;
+                        }
+                        let member: String = chars[name_start..name_end].iter().collect();
+                        if exports.contains(&member) {
+                            out.push_str(&member);
+                            i = name_end;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if let Some(original) = named_rewrites.get(&ident) {
+                out.push_str(original);
+            } else {
+                out.push_str(&ident);
+            }
+            continue;
+        }
+
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::MemoryModuleResolver;
+
+    #[test]
+    fn flatten_rewrites_namespace_and_named_stdlib_imports() {
+        let root = r#"
+import strings from "std::strings"
+import { Contains as Has } from "std::strings"
+
+query Main() -> Bool {
+    return strings.StartsWith(s: "grapheme", prefix: "graph") && Has(s: "abcd", needle: "bc")
+}
+"#;
+        let graph = load_module_graph(root, Some("main.gr"), None).expect("load graph");
+        assert!(
+            graph
+                .modules
+                .iter()
+                .any(|m| m.canonical_id == "stdlib/strings.gr")
+        );
+        let flat = flatten_sources_for_self_hosted(&graph).expect("flatten");
+        let joined = flat.join("\n");
+        assert!(joined.contains("StartsWith(s: \"grapheme\""));
+        assert!(joined.contains("Contains(s: \"abcd\""));
+        assert!(!joined.contains("strings.StartsWith"));
+        assert!(!joined.contains("Has(s:"));
+    }
+
+    #[test]
+    fn flatten_fails_cleanly_on_name_collision() {
+        let mut resolver = MemoryModuleResolver::new();
+        resolver.insert(
+            "/proj/helper.gr",
+            "query StartsWith(s: String, prefix: String) -> Bool { return false }\n",
+        );
+        let root = r#"
+import { StartsWith as LibStartsWith } from "std::strings"
+import { StartsWith } from "./helper.gr"
+
+query Main() -> Bool {
+    return LibStartsWith(s: "a", prefix: "a") && StartsWith(s: "a", prefix: "a")
+}
+"#;
+        let graph = load_module_graph(root, Some("/proj/main.gr"), Some(Arc::new(resolver)))
+            .expect("load graph");
+        let err = flatten_sources_for_self_hosted(&graph).expect_err("collision");
+        assert!(
+            err.to_string().contains("native emit name collision"),
+            "{err}"
+        );
+    }
+}

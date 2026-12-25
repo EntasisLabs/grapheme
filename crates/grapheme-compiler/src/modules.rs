@@ -1,7 +1,8 @@
 //! Multi-file module resolution and hygienic AST linking.
 //!
-//! Resolves local (`./...`, `../...`, `*.gr`) and project-root (`@/...`)
-//! imports into a single verified `ast::Program`, supporting:
+//! Resolves local (`./...`, `../...`, `*.gr`), project-root (`@/...`), and
+//! reserved stdlib (`std::...`) imports into a single verified `ast::Program`,
+//! supporting:
 //! - Namespace imports (`import loki from "./lib/loki.gr"`): call executables
 //!   via `loki.QueryLogs(...)` or `call loki::QueryLogs(...)`, reference types,
 //!   views, styles, themes, consts, and stores via `loki::Name` (or `loki.Theme.tok`).
@@ -33,6 +34,7 @@ use crate::ast::{
 use crate::error::GraphemeError;
 use crate::parser;
 use crate::pipeline::CompileOptions;
+use crate::stdlib::{is_stdlib_import_path, resolve_stdlib_module};
 
 /// A resolved `.gr` module returned by [`ModuleResolver`].
 #[derive(Debug, Clone)]
@@ -54,14 +56,18 @@ pub trait ModuleResolver: Send + Sync + fmt::Debug {
     ) -> Result<ResolvedModule, GraphemeError>;
 }
 
-/// Returns true if an import path targets a `.gr` source file (rather than a
-/// runtime/stdlib capability namespace such as `"grapheme/http"`).
+/// Returns true if an import path targets a `.gr` source file or an embedded
+/// stdlib module (rather than a runtime capability namespace such as
+/// `"grapheme/http"`).
 pub fn is_file_import_path(path: &str) -> bool {
-    path.starts_with("./")
+    is_stdlib_import_path(path)
+        || path.starts_with("./")
         || path.starts_with("../")
         || path.starts_with("@/")
         || path.ends_with(".gr")
 }
+
+const FILE_IMPORT_PATH_HINT: &str = "'./', '../', '@/', '*.gr', or reserved stdlib prefix 'std::'";
 
 /// Walk up from `start` to locate the nearest directory containing `grapheme.toml`.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -161,6 +167,9 @@ impl ModuleResolver for FsModuleResolver {
         specifier: &str,
         from_module: Option<&str>,
     ) -> Result<ResolvedModule, GraphemeError> {
+        if is_stdlib_import_path(specifier) {
+            return resolve_stdlib_module(specifier);
+        }
         let resolved_path = self.resolve_path(specifier, from_module)?;
         let source = std::fs::read_to_string(&resolved_path).map_err(|err| {
             GraphemeError::type_error(format!(
@@ -246,6 +255,9 @@ impl ModuleResolver for MemoryModuleResolver {
         specifier: &str,
         from_module: Option<&str>,
     ) -> Result<ResolvedModule, GraphemeError> {
+        if is_stdlib_import_path(specifier) {
+            return resolve_stdlib_module(specifier);
+        }
         let base = if let Some(rest) = specifier.strip_prefix("@/") {
             join_virtual_path(&self.project_root, rest)
         } else {
@@ -292,9 +304,44 @@ impl ModuleResolver for OverlayModuleResolver {
         specifier: &str,
         from_module: Option<&str>,
     ) -> Result<ResolvedModule, GraphemeError> {
+        if is_stdlib_import_path(specifier) {
+            return resolve_stdlib_module(specifier);
+        }
         self.primary
             .resolve(specifier, from_module)
             .or_else(|_| self.fallback.resolve(specifier, from_module))
+    }
+}
+
+/// Resolver that always serves embedded `std::` modules first, then delegates
+/// other file imports to an optional inner resolver. User files cannot shadow
+/// the reserved prefix.
+#[derive(Debug, Clone)]
+pub struct StdlibFirstResolver {
+    inner: Option<Arc<dyn ModuleResolver>>,
+}
+
+impl StdlibFirstResolver {
+    pub fn new(inner: Option<Arc<dyn ModuleResolver>>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ModuleResolver for StdlibFirstResolver {
+    fn resolve(
+        &self,
+        specifier: &str,
+        from_module: Option<&str>,
+    ) -> Result<ResolvedModule, GraphemeError> {
+        if is_stdlib_import_path(specifier) {
+            return resolve_stdlib_module(specifier);
+        }
+        match &self.inner {
+            Some(inner) => inner.resolve(specifier, from_module),
+            None => Err(GraphemeError::type_error(format!(
+                "cannot resolve file import '{specifier}' without a source path or module resolver"
+            ))),
+        }
     }
 }
 
@@ -397,14 +444,24 @@ enum ResolvedImportEdge {
 }
 
 fn effective_resolver(options: &CompileOptions) -> Option<Arc<dyn ModuleResolver>> {
-    if let Some(resolver) = &options.module_resolver {
-        return Some(Arc::clone(resolver));
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    if let Some(path) = &options.source_path {
-        return Some(Arc::new(FsModuleResolver::for_file(path)));
-    }
-    None
+    let inner = if let Some(resolver) = &options.module_resolver {
+        Some(Arc::clone(resolver))
+    } else {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            options
+                .source_path
+                .as_ref()
+                .map(|path| Arc::new(FsModuleResolver::for_file(path)) as Arc<dyn ModuleResolver>)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            None
+        }
+    };
+    // Always wrap so `std::` resolves from the embedded library even when the
+    // caller supplied a custom resolver or no filesystem path (Wasm / `compile`).
+    Some(Arc::new(StdlibFirstResolver::new(inner)))
 }
 
 /// Resolve all local/project `.gr` imports in `root` and link them into one
@@ -422,34 +479,58 @@ pub fn link_program(root: Program, options: &CompileOptions) -> Result<Program, 
             .find(|i| matches!(i.kind, ImportKind::Named))
         {
             return Err(GraphemeError::type_error(format!(
-                "named import from '{}' requires a local or project file path ('./', '../', '@/', or '*.gr')",
+                "named import from '{}' requires a local or project file path ({FILE_IMPORT_PATH_HINT})",
                 bad.path
             )));
         }
         return Ok(root);
     }
 
-    let Some(resolver) = effective_resolver(options) else {
+    let resolver = effective_resolver(options).expect("stdlib-first resolver is always available");
+    let has_non_stdlib_file_imports = root
+        .imports
+        .iter()
+        .any(|i| is_file_import_path(&i.path) && !is_stdlib_import_path(&i.path));
+    let has_inner_resolver = options.module_resolver.is_some() || {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            options.source_path.is_some()
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            false
+        }
+    };
+    if has_non_stdlib_file_imports && !has_inner_resolver {
         // Preserve legacy string-only `import types Alias from "./domain.gr"` tests
         // when no filesystem or virtual resolver was supplied.
         let all_legacy_types = root
             .imports
             .iter()
-            .filter(|i| is_file_import_path(&i.path))
+            .filter(|i| is_file_import_path(&i.path) && !is_stdlib_import_path(&i.path))
             .all(|i| matches!(i.kind, ImportKind::Types));
-        if all_legacy_types {
+        if all_legacy_types && !root.imports.iter().any(|i| is_stdlib_import_path(&i.path)) {
             return Ok(root);
         }
         let first = root
             .imports
             .iter()
-            .find(|i| is_file_import_path(&i.path) && !matches!(i.kind, ImportKind::Types))
+            .find(|i| {
+                is_file_import_path(&i.path)
+                    && !is_stdlib_import_path(&i.path)
+                    && !matches!(i.kind, ImportKind::Types)
+            })
+            .or_else(|| {
+                root.imports
+                    .iter()
+                    .find(|i| is_file_import_path(&i.path) && !is_stdlib_import_path(&i.path))
+            })
             .unwrap();
         return Err(GraphemeError::type_error(format!(
             "cannot resolve file import '{}' without a source path or module resolver",
             first.path
         )));
-    };
+    }
 
     let root_id = options
         .source_path
@@ -569,7 +650,7 @@ impl ModuleLoader {
             if !is_file_import_path(&imp.path) {
                 if matches!(imp.kind, ImportKind::Named) {
                     return Err(GraphemeError::type_error(format!(
-                        "named import from '{}' requires a local or project file path ('./', '../', '@/', or '*.gr')",
+                        "named import from '{}' requires a local or project file path ({FILE_IMPORT_PATH_HINT})",
                         imp.path
                     )));
                 }
@@ -620,7 +701,11 @@ impl ModuleLoader {
         specifier: &str,
         from_module: Option<&str>,
     ) -> Result<String, GraphemeError> {
-        let resolved = self.resolver.resolve(specifier, from_module)?;
+        let resolved = if is_stdlib_import_path(specifier) {
+            resolve_stdlib_module(specifier)?
+        } else {
+            self.resolver.resolve(specifier, from_module)?
+        };
         let canonical_id = resolved.canonical_id;
 
         if let Some(pos) = self.active_stack.iter().position(|id| id == &canonical_id) {

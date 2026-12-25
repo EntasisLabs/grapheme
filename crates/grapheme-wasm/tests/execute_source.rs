@@ -108,6 +108,42 @@ fn hello_world_artifact_executes_through_runtime_engine() {
 }
 
 #[test]
+fn compiles_and_runs_std_strings_import() {
+    let source = r#"
+import { StartsWith, Contains } from "std::strings"
+
+query Main() -> Bool {
+    return StartsWith(s: "grapheme", prefix: "graph") && Contains(s: "stdlib", needle: "lib")
+}
+"#;
+    let compiled = grapheme_compiler::Compiler::compile_source(
+        source,
+        grapheme_compiler::CompilerOptions {
+            compile_options: grapheme_compiler::CompileOptions {
+                module_resolver: Some(std::sync::Arc::new(grapheme_wasm::wasm_module_resolver())),
+                ..grapheme_compiler::CompileOptions::default()
+            },
+            entrypoint: Some("Main".to_string()),
+        },
+    )
+    .expect("grapheme-wasm resolver should compile std::strings");
+    assert!(!compiled.artifact.artifact_id.is_empty());
+
+    let response = execute(&ExecuteRequest {
+        source: Some(source.to_string()),
+        artifact: None,
+        initial_current: Some(json!({})),
+        args: None,
+        entrypoint: Some("Main".to_string()),
+    });
+    assert!(
+        response.ok,
+        "wasm execute of std::strings import failed: {:?}",
+        response.error
+    );
+}
+
+#[test]
 fn rejects_source_and_artifact_together() {
     let compiled = grapheme_compiler::Compiler::compile_source(
         &hello_world_source(),
