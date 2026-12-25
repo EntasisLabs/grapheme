@@ -230,6 +230,8 @@ struct LlvmCodegen {
     mono_fn_queue: [MonoFnTask]
     arc_hooks_queued: Set<String>
     arc_hook_queue: [ArcHookTask]
+    enum_eq_queued: Set<String>
+    enum_eq_queue: [String]
     reaches_map: Map<String, Set<String>>
     arc_named_set: Set<String>
 }
@@ -1093,6 +1095,21 @@ query ComputeArcNamedSet(symbols: ProgramSymbols, reaches_map: Map<String, Set<S
                 }
             }
         }
+        for (err_name, err_sym) in symbols.errors {
+            if !arc_set.has(err_name) {
+                let mut needs = false
+                for f in err_sym.fields {
+                    if TyNeedsArcWithSet(ty: f.ty, arc_set: arc_set) {
+                        needs = true
+                        break
+                    }
+                }
+                if needs {
+                    arc_set = arc_set.insert(err_name)
+                    changed = true
+                }
+            }
+        }
         for (ename, esym) in symbols.enums {
             if !arc_set.has(ename) && !EnumIsUnitOnly(enum_name: ename, symbols: symbols) {
                 let mut needs = false
@@ -1170,6 +1187,8 @@ on LlvmCodegen {
             mono_fn_queue: [],
             arc_hooks_queued: Set [],
             arc_hook_queue: [],
+            enum_eq_queued: Set [],
+            enum_eq_queue: [],
             reaches_map: rmap,
             arc_named_set: aset
         }
@@ -1665,7 +1684,14 @@ on LlvmCodegen {
             },
             Ty::Named(n) => {
                 let s_opt = self.symbols.structs.get(n)
+                let err_opt = self.symbols.errors.get(n)
+                let mut is_struct_or_error = true
                 if s_opt is None {
+                    if err_opt is None {
+                        is_struct_or_error = false
+                    }
+                }
+                if !is_struct_or_error {
                     let e_opt = self.symbols.enums.get(n)
                     if e_opt is None {
                         self.EmitTerm(s: "ret void")
@@ -1749,8 +1775,18 @@ on LlvmCodegen {
                     }
                 } else {
                     let sll = "%struct." + n
+                    let mut fields: [FieldSym] = []
+                    if s_opt is None {
+                        if err_opt is None {
+                            // unreachable: Named type is a struct or error
+                        } else {
+                            fields = err_opt.fields
+                        }
+                    } else {
+                        fields = s_opt.fields
+                    }
                     let mut fi = 0
-                    for f in s_opt.fields {
+                    for f in fields {
                         let fty = StripRef(ty: self.MaterializeConcreteTy(ty: f.ty))
                         if self.TyNeedsArc(ty: fty, depth: 0) {
                             let fp = self.FreshReg()
@@ -2145,7 +2181,7 @@ on LlvmCodegen {
         self.EmitHeader(s: "declare void @gr_rt_panic(ptr) noreturn")
         self.EmitHeader(s: "declare void @gr_rt_trap_max_loop(i64) noreturn")
         self.EmitHeader(s: "declare void @gr_rt_assert_cond(i1, ptr)")
-        self.EmitHeader(s: "declare void @gr_rt_fail(ptr, ptr, ptr)")
+        self.EmitHeader(s: "declare void @gr_rt_fail(ptr, ptr, ptr, ptr)")
         self.EmitHeader(s: "declare i32 @strcmp(ptr, ptr)")
         self.EmitHeader(s: "declare i1 @gr_rt_err_pending()")
         self.EmitHeader(s: "declare ptr @gr_rt_err_type()")
@@ -6003,7 +6039,21 @@ on LlvmCodegen {
             }
         }
         let name_ptr = self.InternCString(s: name)
-        self.EmitInst(s: "call void @gr_rt_fail(ptr " + name_ptr + ", ptr " + msg_reg + ", ptr " + boxp + ")")
+        let (_, drop_fn) = self.GetArcHookFns(ty: Ty::Named(name))
+        self.EmitInst(s: "call void @gr_rt_fail(ptr " + name_ptr + ", ptr " + msg_reg + ", ptr " + boxp + ", ptr " + drop_fn + ")")
+        // Drop the original field temporaries; the boxed payload owns the retained ARC share.
+        if e_opt is None {
+            // no fields
+        } else {
+            for ef in e_opt.fields {
+                if self.TyNeedsArc(ty: ef.ty, depth: 0) {
+                    let (fidx, _) = self.LookupFieldIndexAndTy(struct_name: name, field: ef.name)
+                    let fp = self.FreshReg()
+                    self.EmitInst(s: fp + " = getelementptr inbounds " + sll + ", ptr " + slot + ", i32 0, i32 " + fidx.to_string())
+                    self.EmitDropPtr(ptr_reg: fp, ty: ef.ty)
+                }
+            }
+        }
         self.EmitDummyRet()
     }
 
@@ -6053,6 +6103,9 @@ on LlvmCodegen {
                         let sll = "%struct." + ty_name
                         let loaded = self.FreshReg()
                         self.EmitInst(s: loaded + " = load " + sll + ", ptr " + pay)
+                        // Retain ARC fields so the match binding and the error-channel
+                        // drop_fn each own a distinct share of the payload.
+                        self.EmitRetainVal(val: LlvmVal { reg: loaded, ty: Ty::Named(ty_name) })
                         let bslot = self.FreshReg()
                         self.EmitAlloca(s: bslot + " = alloca " + sll)
                         self.EmitInst(s: "store " + sll + " " + loaded + ", ptr " + bslot)
@@ -6284,19 +6337,165 @@ on LlvmCodegen {
         return acc
     }
 
+    query EmitEnumPayloadFieldVal(enum_name: String, variant: String, pay_p: String, fi: Int, ft: Ty) on mut Self -> LlvmVal {
+        let fty = self.ResolveTy(ty: ft)
+        let fll = TyToLlvm(ty: fty, symbols: self.symbols)
+        let vtype = "%enum." + enum_name + "." + variant
+        let fp = self.FreshReg()
+        self.EmitInst(s: fp + " = getelementptr inbounds " + vtype + ", ptr " + pay_p + ", i32 0, i32 " + fi.to_string())
+        if TyReachesEnumFast(ty: fty, target_enum: enum_name, reaches_map: self.reaches_map) {
+            let box_p = self.FreshReg()
+            let val_r = self.FreshReg()
+            self.EmitInst(s: box_p + " = load ptr, ptr " + fp)
+            self.EmitInst(s: val_r + " = load " + fll + ", ptr " + box_p)
+            return LlvmVal { reg: val_r, ty: fty }
+        }
+        let val_r = self.FreshReg()
+        self.EmitInst(s: val_r + " = load " + fll + ", ptr " + fp)
+        return LlvmVal { reg: val_r, ty: fty }
+    }
+
+    query EnsureEnumEqFn(name: String) on mut Self -> String {
+        if !self.enum_eq_queued.has(name) {
+            self.enum_eq_queued = self.enum_eq_queued.insert(name)
+            self.enum_eq_queue = self.enum_eq_queue.push(name)
+        }
+        return "@gr_eq_enum_" + name
+    }
+
+    query DrainEnumEqQueue() on mut Self {
+        let mut idx = 0
+        @max(4096)
+        loop {
+            if idx >= self.enum_eq_queue.len() {
+                break
+            }
+            let name_opt = self.enum_eq_queue.get(idx)
+            idx += 1
+            if name_opt is None {
+                break
+            }
+            self.EmitEnumEqFn(name: name_opt)
+        }
+    }
+
     query EmitEnumEq(lhs: LlvmVal, rhs: LlvmVal, name: String) on mut Self -> String {
         if EnumIsUnitOnly(enum_name: name, symbols: self.symbols) {
             let r = self.FreshReg()
             self.EmitInst(s: r + " = icmp eq i32 " + lhs.reg + ", " + rhs.reg)
             return r
         }
+        let fn_name = self.EnsureEnumEqFn(name: name)
+        let ell = "%enum." + name
+        let r = self.FreshReg()
+        self.EmitInst(s: r + " = call i1 " + fn_name + "(" + ell + " " + lhs.reg + ", " + ell + " " + rhs.reg + ")")
+        return r
+    }
+
+    query EmitEnumEqFn(name: String) on mut Self {
+        self.ResetFnBuffers()
+        let e_opt = self.symbols.enums.get(name)
+        if e_opt is None {
+            let lt = self.FreshReg()
+            let rt = self.FreshReg()
+            self.EmitInst(s: lt + " = extractvalue %enum." + name + " %lhs, 0")
+            self.EmitInst(s: rt + " = extractvalue %enum." + name + " %rhs, 0")
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = icmp eq i32 " + lt + ", " + rt)
+            self.EmitTerm(s: "ret i1 " + r)
+            self.EmitCompletedFn(header: "define internal i1 @gr_eq_enum_" + name + "(%enum." + name + " %lhs, %enum." + name + " %rhs) {")
+            return
+        }
+        let ell = "%enum." + name
+        let lslot = self.FreshReg()
+        let rslot = self.FreshReg()
+        self.EmitAlloca(s: lslot + " = alloca " + ell)
+        self.EmitAlloca(s: rslot + " = alloca " + ell)
+        self.EmitInst(s: "store " + ell + " %lhs, ptr " + lslot)
+        self.EmitInst(s: "store " + ell + " %rhs, ptr " + rslot)
+        let ltag_p = self.FreshReg()
+        let rtag_p = self.FreshReg()
         let lt = self.FreshReg()
         let rt = self.FreshReg()
-        self.EmitInst(s: lt + " = extractvalue %enum." + name + " " + lhs.reg + ", 0")
-        self.EmitInst(s: rt + " = extractvalue %enum." + name + " " + rhs.reg + ", 0")
-        let r = self.FreshReg()
-        self.EmitInst(s: r + " = icmp eq i32 " + lt + ", " + rt)
-        return r
+        self.EmitInst(s: ltag_p + " = getelementptr inbounds " + ell + ", ptr " + lslot + ", i32 0, i32 0")
+        self.EmitInst(s: rtag_p + " = getelementptr inbounds " + ell + ", ptr " + rslot + ", i32 0, i32 0")
+        self.EmitInst(s: lt + " = load i32, ptr " + ltag_p)
+        self.EmitInst(s: rt + " = load i32, ptr " + rtag_p)
+        let tags_eq = self.FreshReg()
+        self.EmitInst(s: tags_eq + " = icmp eq i32 " + lt + ", " + rt)
+        let res_slot = self.FreshReg()
+        self.EmitAlloca(s: res_slot + " = alloca i1")
+        self.EmitInst(s: "store i1 false, ptr " + res_slot)
+        let same_lbl = self.FreshLbl(prefix: "enumeq.same")
+        let end_lbl = self.FreshLbl(prefix: "enumeq.end")
+        self.EmitTerm(s: "br i1 " + tags_eq + ", label %" + same_lbl + ", label %" + end_lbl)
+        self.EmitLabel(lbl: same_lbl)
+
+        let mut case_indices: [Int] = []
+        let mut case_labels: [String] = []
+        let mut vi = 0
+        for v in e_opt.variants {
+            case_indices = case_indices.push(vi)
+            case_labels = case_labels.push(self.FreshLbl(prefix: "enumeq.v" + vi.to_string()))
+            vi += 1
+        }
+        let mut sw = "switch i32 " + lt + ", label %" + end_lbl + " ["
+        for idx_v, ci in case_indices {
+            let lbl_v = case_labels.get(ci) ?? end_lbl
+            sw = sw + " i32 " + idx_v.to_string() + ", label %" + lbl_v
+        }
+        sw = sw + " ]"
+        self.EmitTerm(s: sw)
+
+        vi = 0
+        for v in e_opt.variants {
+            let lbl_v = case_labels.get(vi) ?? end_lbl
+            self.EmitLabel(lbl: lbl_v)
+            match v.payload {
+                VariantPayloadSym::Unit => {
+                    self.EmitInst(s: "store i1 true, ptr " + res_slot)
+                },
+                VariantPayloadSym::Tuple(ts) => {
+                    let lpay = self.FreshReg()
+                    let rpay = self.FreshReg()
+                    self.EmitInst(s: lpay + " = getelementptr inbounds " + ell + ", ptr " + lslot + ", i32 0, i32 1")
+                    self.EmitInst(s: rpay + " = getelementptr inbounds " + ell + ", ptr " + rslot + ", i32 0, i32 1")
+                    let mut acc = "true"
+                    for ft, fi in ts {
+                        let lv = self.EmitEnumPayloadFieldVal(enum_name: name, variant: v.name, pay_p: lpay, fi: fi, ft: ft)
+                        let rv = self.EmitEnumPayloadFieldVal(enum_name: name, variant: v.name, pay_p: rpay, fi: fi, ft: ft)
+                        let eq = self.EmitValEq(lhs: lv, rhs: rv)
+                        let nxt = self.FreshReg()
+                        self.EmitInst(s: nxt + " = and i1 " + acc + ", " + eq)
+                        acc = nxt
+                    }
+                    self.EmitInst(s: "store i1 " + acc + ", ptr " + res_slot)
+                },
+                VariantPayloadSym::Record(fs) => {
+                    let lpay = self.FreshReg()
+                    let rpay = self.FreshReg()
+                    self.EmitInst(s: lpay + " = getelementptr inbounds " + ell + ", ptr " + lslot + ", i32 0, i32 1")
+                    self.EmitInst(s: rpay + " = getelementptr inbounds " + ell + ", ptr " + rslot + ", i32 0, i32 1")
+                    let mut acc = "true"
+                    for f, fi in fs {
+                        let lv = self.EmitEnumPayloadFieldVal(enum_name: name, variant: v.name, pay_p: lpay, fi: fi, ft: f.ty)
+                        let rv = self.EmitEnumPayloadFieldVal(enum_name: name, variant: v.name, pay_p: rpay, fi: fi, ft: f.ty)
+                        let eq = self.EmitValEq(lhs: lv, rhs: rv)
+                        let nxt = self.FreshReg()
+                        self.EmitInst(s: nxt + " = and i1 " + acc + ", " + eq)
+                        acc = nxt
+                    }
+                    self.EmitInst(s: "store i1 " + acc + ", ptr " + res_slot)
+                }
+            }
+            self.EmitTerm(s: "br label %" + end_lbl)
+            vi += 1
+        }
+        self.EmitLabel(lbl: end_lbl)
+        let out = self.FreshReg()
+        self.EmitInst(s: out + " = load i1, ptr " + res_slot)
+        self.EmitTerm(s: "ret i1 " + out)
+        self.EmitCompletedFn(header: "define internal i1 @gr_eq_enum_" + name + "(" + ell + " %lhs, " + ell + " %rhs) {")
     }
 
     query EmitPrintVal(val: LlvmVal) on mut Self {
@@ -6457,6 +6656,7 @@ query EmitLlvmForModules(programs: [Program], symbols: ProgramSymbols, main_mode
     cg.EmitMainHarness(main_mode: main_mode)
     let mono_fns = cg.DrainMonoQueue()
     cg.DrainArcHookQueue()
+    cg.DrainEnumEqQueue()
 
     let all_chunks: [String] = [
         JoinChunks(chunks: cg.header_chunks),

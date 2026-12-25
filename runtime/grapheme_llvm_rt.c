@@ -47,10 +47,21 @@ void gr_rt_assert_cond(bool cond, const char *msg) {
 
 void gr_rt_box_release(void *payload_ptr);
 
-static bool gr_rt_err_pending_flag = false;
-static char gr_rt_err_type_buf[128];
-static char gr_rt_err_msg_buf[512];
-static void *gr_rt_err_payload = NULL;
+typedef void (*GrLlErrDropFn)(void *payload_ptr);
+
+#if defined(_MSC_VER)
+#define GR_RT_THREAD_LOCAL __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+#define GR_RT_THREAD_LOCAL __thread
+#else
+#define GR_RT_THREAD_LOCAL _Thread_local
+#endif
+
+static GR_RT_THREAD_LOCAL bool gr_rt_err_pending_flag = false;
+static GR_RT_THREAD_LOCAL char gr_rt_err_type_buf[128];
+static GR_RT_THREAD_LOCAL char gr_rt_err_msg_buf[512];
+static GR_RT_THREAD_LOCAL void *gr_rt_err_payload = NULL;
+static GR_RT_THREAD_LOCAL GrLlErrDropFn gr_rt_err_drop_fn = NULL;
 
 static void gr_rt_err_copy(char *dst, size_t dst_len, const char *src) {
     if (!dst || dst_len == 0) return;
@@ -66,15 +77,19 @@ static void gr_rt_err_copy(char *dst, size_t dst_len, const char *src) {
 
 static void gr_rt_err_drop_current(void) {
     if (gr_rt_err_payload) {
+        if (gr_rt_err_drop_fn) {
+            gr_rt_err_drop_fn(gr_rt_err_payload);
+        }
         gr_rt_box_release(gr_rt_err_payload);
         gr_rt_err_payload = NULL;
     }
+    gr_rt_err_drop_fn = NULL;
     gr_rt_err_pending_flag = false;
     gr_rt_err_type_buf[0] = '\0';
     gr_rt_err_msg_buf[0] = '\0';
 }
 
-void gr_rt_fail(const char *name, const char *message, void *payload) {
+void gr_rt_fail(const char *name, const char *message, void *payload, GrLlErrDropFn drop_fn) {
     gr_rt_err_drop_current();
     gr_rt_err_pending_flag = true;
     gr_rt_err_copy(gr_rt_err_type_buf, sizeof(gr_rt_err_type_buf), name ? name : "Error");
@@ -84,6 +99,7 @@ void gr_rt_fail(const char *name, const char *message, void *payload) {
         gr_rt_err_copy(gr_rt_err_msg_buf, sizeof(gr_rt_err_msg_buf), gr_rt_err_type_buf);
     }
     gr_rt_err_payload = payload;
+    gr_rt_err_drop_fn = drop_fn;
 }
 
 bool gr_rt_err_pending(void) {
@@ -105,6 +121,7 @@ void *gr_rt_err_payload_ptr(void) {
 void *gr_rt_err_take_payload(void) {
     void *p = gr_rt_err_payload;
     gr_rt_err_payload = NULL;
+    gr_rt_err_drop_fn = NULL;
     return p;
 }
 

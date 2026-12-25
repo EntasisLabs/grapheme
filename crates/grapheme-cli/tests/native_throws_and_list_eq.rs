@@ -330,3 +330,244 @@ query Main() -> Int {
     assert!(ok, "rich list eq failed: {stderr}");
     assert_eq!(stdout, "13");
 }
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn compile_llvm_without_main(src: &Path, ll_path: &Path) {
+    let output = Command::new(grapheme_bin())
+        .arg("build")
+        .arg(src)
+        .arg("--emit=llvm")
+        .arg("--entry")
+        .arg("none")
+        .arg("--out")
+        .arg(ll_path)
+        .output()
+        .expect("run grapheme build --emit=llvm --entry none");
+    assert!(
+        output.status.success(),
+        "llvm build failed for {}:\nstdout:\n{}\nstderr:\n{}",
+        src.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_with_arc_telemetry(tag: &str, src: &str) -> (bool, String, String) {
+    let dir = tmp_dir(tag);
+    let src_path = write_src(&dir, "main.gr", src);
+    let ll_path = dir.join("main.ll");
+    compile_llvm_without_main(&src_path, &ll_path);
+    let ir = std::fs::read_to_string(&ll_path).expect("read llvm ir");
+    let exported = ir.replace(
+        "define internal i64 @gr_fn_Main()",
+        "define i64 @gr_fn_Main()",
+    );
+    assert!(
+        exported.contains("define i64 @gr_fn_Main()"),
+        "expected exported gr_fn_Main in LLVM IR"
+    );
+    std::fs::write(&ll_path, exported).expect("rewrite llvm ir");
+    let harness_path = dir.join("harness.c");
+    std::fs::write(
+        &harness_path,
+        r#"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern int64_t gr_fn_Main(void);
+extern int64_t gr_rt_live_allocs(void);
+extern bool gr_rt_err_pending(void);
+
+int main(void) {
+    int64_t value = gr_fn_Main();
+    if (gr_rt_err_pending()) {
+        fprintf(stderr, "pending error after Main\n");
+        return 2;
+    }
+    printf("%lld\n", (long long)value);
+    printf("live=%lld\n", (long long)gr_rt_live_allocs());
+    return 0;
+}
+"#,
+    )
+    .expect("write telemetry harness");
+    let bin_path = dir.join("main_bin");
+    let rt_c = repo_root().join("runtime/grapheme_llvm_rt.c");
+    let clang = Command::new("clang")
+        .arg("-O2")
+        .arg("-Wno-override-module")
+        .arg(&ll_path)
+        .arg(&rt_c)
+        .arg(&harness_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("clang telemetry binary");
+    assert!(
+        clang.status.success(),
+        "clang failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&clang.stdout),
+        String::from_utf8_lossy(&clang.stderr)
+    );
+    let result = run_native(&bin_path);
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+#[test]
+fn native_payload_enum_eq_and_neq() {
+    let (ok, stdout, stderr) = compile_and_run(
+        "payload_enum_eq",
+        r#"
+enum Shape {
+    Point,
+    Circle(Int),
+    Label(String),
+    Rect { w: Int, h: Int }
+}
+
+enum Wrap {
+    Empty,
+    Inner(Shape)
+}
+
+query Main() -> Int {
+    let a = Shape::Circle(3)
+    let b = Shape::Circle(3)
+    let c = Shape::Circle(4)
+    let d = Shape::Point
+    let e = Shape::Label("hi")
+    let f = Shape::Label("hi")
+    let g = Shape::Label("bye")
+    let r1 = Shape::Rect { w: 1, h: 2 }
+    let r2 = Shape::Rect { w: 1, h: 2 }
+    let r3 = Shape::Rect { w: 9, h: 2 }
+    let w1 = Wrap::Inner(Shape::Circle(3))
+    let w2 = Wrap::Inner(Shape::Circle(3))
+    let w3 = Wrap::Inner(Shape::Circle(8))
+    let xs = [Shape::Circle(1), Shape::Label("a")]
+    let ys = [Shape::Circle(1), Shape::Label("a")]
+    let zs = [Shape::Circle(1), Shape::Label("b")]
+    let mut n = 0
+    if a == b { n = n + 1 }
+    if a != c { n = n + 1 }
+    if a != d { n = n + 1 }
+    if e == f { n = n + 1 }
+    if e != g { n = n + 1 }
+    if r1 == r2 { n = n + 1 }
+    if r1 != r3 { n = n + 1 }
+    if w1 == w2 { n = n + 1 }
+    if w1 != w3 { n = n + 1 }
+    if xs == ys { n = n + 1 }
+    if xs != zs { n = n + 1 }
+    return n
+}
+"#,
+    );
+    assert!(ok, "payload enum eq failed: {stderr}");
+    assert_eq!(stdout, "11");
+}
+
+#[test]
+fn native_throws_arc_strings_caught_in_loop_without_leak() {
+    let (ok, stdout, stderr) = run_with_arc_telemetry(
+        "throws_arc_loop",
+        r#"
+error E { code: Int }
+
+query Boom(i: Int) throws E -> Int {
+    fail E { code: i, message: "boom-" + i.to_string() }
+}
+
+query CatchBind(i: Int) -> Int {
+    return match Boom(i: i) {
+        E(e) => e.code + e.message.len(),
+        _ => 0
+    }
+}
+
+query CatchWild(i: Int) -> Int {
+    return match Boom(i: i) {
+        _ => 1
+    }
+}
+
+query Main() -> Int {
+    let mut i = 0
+    let mut n = 0
+    while i < 32 {
+        n = n + CatchBind(i: i) + CatchWild(i: i)
+        i = i + 1
+    }
+    return n
+}
+"#,
+    );
+    assert!(ok, "ARC catch loop failed: {stderr}");
+    let mut lines = stdout.lines();
+    let value = lines.next().unwrap_or("");
+    let live = lines.next().unwrap_or("");
+    // CatchBind: code i plus len("boom-" + i). i in 0..32 => extra 1-digit 0-9 and 2-digit 10-31.
+    // CatchWild always adds 1. Sum i=0..31 of i = 496; message lens: 10*6 + 22*7 = 60+154 = 214; wild 32.
+    // Total 496+214+32 = 742.
+    assert_eq!(value, "742");
+    assert_eq!(live, "live=0", "caught ARC error payloads leaked: {stdout}");
+}
+
+#[test]
+fn native_recursive_payload_enum_eq_and_neq() {
+    let (ok, stdout, stderr) = run_with_arc_telemetry(
+        "recursive_enum_eq",
+        r#"
+enum Expr {
+    Num(Int),
+    Name(String),
+    Add(Expr, Expr)
+}
+
+query Main() -> Int {
+    let a = Expr::Add(Expr::Num(1), Expr::Num(2))
+    let b = Expr::Add(Expr::Num(1), Expr::Num(2))
+    let c = Expr::Add(Expr::Num(1), Expr::Num(3))
+    let d = Expr::Num(1)
+    let e = Expr::Add(Expr::Add(Expr::Num(1), Expr::Num(2)), Expr::Num(3))
+    let f = Expr::Add(Expr::Add(Expr::Num(1), Expr::Num(2)), Expr::Num(3))
+    let g = Expr::Add(Expr::Add(Expr::Num(1), Expr::Num(2)), Expr::Num(4))
+    let h = Expr::Name("x")
+    let i = Expr::Name("x")
+    let j = Expr::Name("y")
+    let k = Expr::Add(Expr::Name("x"), Expr::Num(1))
+    let l = Expr::Add(Expr::Name("x"), Expr::Num(1))
+    let m = Expr::Add(Expr::Name("z"), Expr::Num(1))
+    let mut n = 0
+    if a == b { n = n + 1 }
+    if a != c { n = n + 1 }
+    if a != d { n = n + 1 }
+    if e == f { n = n + 1 }
+    if e != g { n = n + 1 }
+    if h == i { n = n + 1 }
+    if h != j { n = n + 1 }
+    if k == l { n = n + 1 }
+    if k != m { n = n + 1 }
+    return n
+}
+"#,
+    );
+    assert!(ok, "recursive payload enum eq failed: {stderr}");
+    let mut lines = stdout.lines();
+    let value = lines.next().unwrap_or("");
+    let live = lines.next().unwrap_or("");
+    assert_eq!(value, "9");
+    assert_eq!(
+        live, "live=0",
+        "recursive enum ARC payloads leaked: {stdout}"
+    );
+}
