@@ -7,6 +7,7 @@ mod completion;
 mod database;
 mod diagnostics;
 mod semantic_tokens;
+mod stdlib;
 
 use std::collections::HashMap;
 use std::fs;
@@ -511,12 +512,8 @@ impl LanguageServer for Backend {
             }
         };
 
-        let mut actions = diagnostics::build_code_actions(
-            &uri,
-            &text,
-            params.range,
-            &params.context.diagnostics,
-        );
+        let mut actions =
+            diagnostics::build_code_actions(&uri, &text, params.range, &params.context.diagnostics);
 
         let existing_defs = index_definitions(&text)
             .into_iter()
@@ -698,7 +695,7 @@ pub(crate) fn parse_imported_file_bindings(text: &str) -> HashMap<String, String
     parse_type_imports(text)
 }
 
-fn parse_named_file_imports(text: &str) -> HashMap<String, (String, String)> {
+pub(crate) fn parse_named_file_imports(text: &str) -> HashMap<String, (String, String)> {
     let mut out = HashMap::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -743,6 +740,9 @@ fn resolve_import_target_uri(
     import_path: &str,
     workspace_roots: &[PathBuf],
 ) -> Option<Url> {
+    if stdlib::is_stdlib_import(import_path) {
+        return stdlib::definition_uri(import_path, current_uri, workspace_roots);
+    }
     let current_file = current_uri.to_file_path().ok()?;
     let candidate = if let Some(rel) = import_path.strip_prefix("@/") {
         let project_root = grapheme_compiler::find_project_root(&current_file)
@@ -761,6 +761,14 @@ fn resolve_import_uri_and_text(
     open_docs: &HashMap<Url, String>,
     workspace_roots: &[PathBuf],
 ) -> Option<(Url, String)> {
+    // Reserved `std::` imports always resolve to the embedded library sources.
+    // Local files never shadow this prefix. Navigation may still point at a
+    // workspace `stdlib/<mod>.gr` copy when that file is present.
+    if stdlib::is_stdlib_import(import_path) {
+        let source = stdlib::embedded_source(import_path)?;
+        let target_uri = stdlib::definition_uri(import_path, current_uri, workspace_roots)?;
+        return Some((target_uri, source));
+    }
     let target_uri = resolve_import_target_uri(current_uri, import_path, workspace_roots)?;
     if let Some(text) = open_docs.get(&target_uri) {
         return Some((target_uri, text.clone()));
@@ -789,7 +797,7 @@ fn quoted_import_path_at(line: &str, col: usize) -> Option<String> {
     let q_end = line[q_start + 1..].find('"')? + q_start + 1;
     if col >= q_start && col <= q_end {
         let path = &line[q_start + 1..q_end];
-        if grapheme_compiler::is_file_import_path(path) {
+        if grapheme_compiler::is_file_import_path(path) || stdlib::is_stdlib_import(path) {
             return Some(path.to_string());
         }
     }
@@ -907,6 +915,18 @@ fn hover_for_source(
     let line = line_at(text, position.line as usize)?;
     let col = position.character as usize;
 
+    // 0. Hover on an import path string, including reserved `"std::..."` modules.
+    if let Some(import_path) = quoted_import_path_at(line, col) {
+        if let Some(markdown) = stdlib::module_hover_markdown(&import_path) {
+            return Some(markdown_hover(markdown));
+        }
+        if grapheme_compiler::is_file_import_path(&import_path) {
+            return Some(markdown_hover(format!(
+                "**import** `\"{import_path}\"`\n\nGrapheme file module."
+            )));
+        }
+    }
+
     // 1. `module.op` — stdlib, mounted capability, or imported `.gr` namespace symbol.
     if let Some((module, op)) = op_at_position(line, col) {
         if let Some(spec) = find_op_spec(module, op) {
@@ -986,8 +1006,19 @@ fn hover_for_source(
         return Some(markdown_hover(markdown));
     }
 
-    // 3. `ns::Type` hover.
+    // 3. `ns::Type` / `ns::Member` hover.
     if let Some((namespace, type_name)) = namespaced_type_at_position(line, col) {
+        let file_bindings = parse_imported_file_bindings(text);
+        if let Some(import_path) = file_bindings.get(&namespace)
+            && let Some((_, target_text)) =
+                resolve_import_uri_and_text(uri, import_path, open_docs, workspace_roots)
+            && let Some(sym) = index_all_symbols(&target_text)
+                .into_iter()
+                .find(|s| s.name == type_name)
+        {
+            let card = format_symbol_hover(&target_text, &sym, Some(import_path));
+            return Some(markdown_hover(card));
+        }
         let imported = resolve_imported_type_fields(text, uri, &namespace, &type_name);
         if !imported.is_empty() {
             let mut markdown = format!(
@@ -1009,6 +1040,19 @@ fn hover_for_source(
         .find(|s| s.name == symbol)
     {
         return Some(markdown_hover(format_symbol_hover(text, &sym, None)));
+    }
+
+    // 4b. Namespace alias imported from a `.gr` / `std::` module (`import strings from "std::strings"`).
+    let file_bindings = parse_imported_file_bindings(text);
+    if let Some(import_path) = file_bindings.get(&symbol) {
+        if let Some(markdown) = stdlib::module_hover_markdown(import_path) {
+            return Some(markdown_hover(format!(
+                "**{symbol}** — namespace for `\"{import_path}\"`\n\n{markdown}"
+            )));
+        }
+        return Some(markdown_hover(format!(
+            "**{symbol}**\n\nImported namespace from `\"{import_path}\"`."
+        )));
     }
 
     // 5. Named import symbol hover.
@@ -1098,6 +1142,11 @@ fn format_symbol_hover(text: &str, sym: &SymbolEntry, imported_from: Option<&str
     if let Some(path) = imported_from {
         md.push_str(&format!("\n\n*Imported from `\"{path}\"`*"));
     }
+    let docs = stdlib::doc_comment_above(text, sym.line);
+    if !docs.is_empty() {
+        md.push_str("\n\n");
+        md.push_str(&docs);
+    }
 
     match sym.kind_label {
         "database" => {
@@ -1117,6 +1166,11 @@ fn format_symbol_hover(text: &str, sym: &SymbolEntry, imported_from: Option<&str
             }
         }
         "state" | "struct" => {
+            if let Some(def) = extract_type_definition(text, sym.kind_label, &sym.name) {
+                md.push_str("\n\n```grapheme\n");
+                md.push_str(&def);
+                md.push_str("\n```");
+            }
             let fields = completion::extract_store_fields(text, Some(&sym.name));
             if !fields.is_empty() {
                 md.push_str("\n\n**Fields:**\n");
@@ -1126,7 +1180,11 @@ fn format_symbol_hover(text: &str, sym: &SymbolEntry, imported_from: Option<&str
             }
         }
         "enum" => {
-            if let Some((_, variants)) = completion::extract_all_enums(text)
+            if let Some(def) = extract_type_definition(text, "enum", &sym.name) {
+                md.push_str("\n\n```grapheme\n");
+                md.push_str(&def);
+                md.push_str("\n```");
+            } else if let Some((_, variants)) = completion::extract_all_enums(text)
                 .into_iter()
                 .find(|(name, _)| name == &sym.name)
                 && !variants.is_empty()
@@ -1154,6 +1212,52 @@ fn format_symbol_hover(text: &str, sym: &SymbolEntry, imported_from: Option<&str
     }
 
     md
+}
+
+fn extract_type_definition(text: &str, kind: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut start = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let no_priv = trimmed.strip_prefix("private ").unwrap_or(trimmed);
+        let Some(rest) = no_priv.strip_prefix(kind).and_then(|r| r.strip_prefix(' ')) else {
+            continue;
+        };
+        let raw_name = rest
+            .split(|c: char| c.is_ascii_whitespace() || c == '{' || c == '<')
+            .next()
+            .unwrap_or("");
+        if raw_name == name {
+            start = Some(idx);
+            break;
+        }
+    }
+    let start = start?;
+    let mut depth = 0i32;
+    let mut seen_brace = false;
+    let mut out = Vec::new();
+    for line in lines.iter().skip(start) {
+        out.push(line.trim_end());
+        for ch in line.chars() {
+            if ch == '{' {
+                depth += 1;
+                seen_brace = true;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+        if seen_brace && depth <= 0 {
+            break;
+        }
+        if !seen_brace && out.len() > 1 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join("\n"))
+    }
 }
 
 fn enclosing_store_target_at(text: &str, line_number: usize) -> Option<String> {
@@ -1199,32 +1303,84 @@ fn enclosing_store_target_at(text: &str, line_number: usize) -> Option<String> {
 
 fn keyword_hover_doc(kw: &str) -> Option<&'static str> {
     match kw {
-        "proof" => Some("**`proof <Name> on <Target>`**\n\nStatic verification block checked by `grapheme verify` and live in the editor."),
-        "test" => Some("**`test <Name> [on <Target>]`**\n\nExecutable test block run by `grapheme test`. Supports `mock`, `deny`, `given`, `run`, `assert`, `forall`, and `fuzz`."),
-        "pure" => Some("**`pure`** *(proof clause)*\n\nProves the target performs no side effects (network, IO, secrets, or external state)."),
-        "terminates" => Some("**`terminates`** *(proof clause)*\n\nProves the target has no unbounded loops or recursive cycles."),
-        "requires" => Some("**`requires <expr>`** *(proof clause)*\n\nAssumes a precondition on parameters or pre-state fields when checking `ensures` and `invariant`."),
-        "ensures" => Some("**`ensures <expr>`** *(proof clause)*\n\nStatically proves a postcondition over `result`, post-state fields, and pre-state `old.<field>` / `old(expr)`."),
-        "invariant" => Some("**`invariant <expr>`** *(proof clause)*\n\nProves a property holds on the initial state and is preserved across every mutation on the store."),
-        "old" => Some("**`old.<field>` / `old(<expr>)`** *(proof pre-state)*\n\nRefers to a store field or expression value *before* a mutation ran, enabling relational proofs like `ensures balance == old.balance + amount`."),
-        "forbids" => Some("**`forbids <cap>`** *(proof clause)*\n\nProves the target never invokes operations requiring the named capability or module."),
-        "allows_only" => Some("**`allows_only <cap, ...>`** *(proof clause)*\n\nProves all effects performed by the target belong to the listed allow-set."),
-        "never_throws" => Some("**`never_throws`** *(proof clause)*\n\nProves the target has no reachable `fail` / error path."),
-        "throws_only" => Some("**`throws_only <Error, ...>`** *(proof clause)*\n\nProves every thrown error is in the allowed error set."),
-        "no_dead_states" => Some("**`no_dead_states`** *(proof clause)*\n\nProves every non-terminal state in a `state_machine` has at least one outgoing transition."),
-        "all_transitions_valid" => Some("**`all_transitions_valid`** *(proof clause)*\n\nProves every `transition -> State` in a store's mutations is declared in the store's `state_machine`."),
-        "reachable" => Some("**`reachable <State>`** *(proof clause)*\n\nProves `<State>` is reachable from the initial state of the `state_machine`."),
-        "never" => Some("**`never <State>`** *(proof clause)*\n\nProves `<State>` is unreachable from the initial state."),
-        "forall" => Some("**`forall x in <domain> { ... }`** *(test statement)*\n\nProperty-based test over `Int in a..b`, `Bool`, enum variants, or a literal list, with automatic shrinking on failure."),
-        "fuzz" => Some("**`fuzz <N> steps [seed: <S>]`** *(test statement)*\n\nRuns deterministic random mutation walks against a `state` store and checks all store invariants after each step."),
-        "mock" => Some("**`mock <mod.op> => <value>`** *(test statement)*\n\nIntercepts a capability call inside a test and returns a deterministic mock value."),
-        "deny" => Some("**`deny <mod|cap>`** *(test statement)*\n\nDenies a capability inside a test so you can assert refusal behavior."),
-        "given" => Some("**`given { field: value, ... }`** *(test statement)*\n\nOverrides initial store fields for the remainder of the test."),
-        "assert" => Some("**`assert <expr> [, \"message\"]`**\n\nChecks a condition at runtime (and feeds path-sensitive facts into static `proof` analysis)."),
-        "refused" => Some("**`refused <cap>`** *(test predicate)*\n\nEvaluates to `true` when the last `run(...)` was refused by policy for the given capability."),
-        "called" => Some("**`called <mod.op>`** *(test predicate)*\n\nEvaluates to `true` when the mocked operation was invoked during the test."),
-        "state_machine" => Some("**`state_machine <Name> on <Enum>`**\n\nDeclares valid state transitions (`From -> To`), initial state, and `terminal` states checked statically by the compiler and `proof`."),
-        "transition" => Some("**`transition -> <Variant>`**\n\nTransitions a `state` store's state machine to the target enum variant."),
+        "proof" => Some(
+            "**`proof <Name> on <Target>`**\n\nStatic verification block checked by `grapheme verify` and live in the editor.",
+        ),
+        "test" => Some(
+            "**`test <Name> [on <Target>]`**\n\nExecutable test block run by `grapheme test`. Supports `mock`, `deny`, `given`, `run`, `assert`, `forall`, and `fuzz`.",
+        ),
+        "pure" => Some(
+            "**`pure`** *(proof clause)*\n\nProves the target performs no side effects (network, IO, secrets, or external state).",
+        ),
+        "terminates" => Some(
+            "**`terminates`** *(proof clause)*\n\nProves the target has no unbounded loops or recursive cycles.",
+        ),
+        "requires" => Some(
+            "**`requires <expr>`** *(proof clause)*\n\nAssumes a precondition on parameters or pre-state fields when checking `ensures` and `invariant`.",
+        ),
+        "ensures" => Some(
+            "**`ensures <expr>`** *(proof clause)*\n\nStatically proves a postcondition over `result`, post-state fields, and pre-state `old.<field>` / `old(expr)`.",
+        ),
+        "invariant" => Some(
+            "**`invariant <expr>`** *(proof clause)*\n\nProves a property holds on the initial state and is preserved across every mutation on the store.",
+        ),
+        "old" => Some(
+            "**`old.<field>` / `old(<expr>)`** *(proof pre-state)*\n\nRefers to a store field or expression value *before* a mutation ran, enabling relational proofs like `ensures balance == old.balance + amount`.",
+        ),
+        "forbids" => Some(
+            "**`forbids <cap>`** *(proof clause)*\n\nProves the target never invokes operations requiring the named capability or module.",
+        ),
+        "allows_only" => Some(
+            "**`allows_only <cap, ...>`** *(proof clause)*\n\nProves all effects performed by the target belong to the listed allow-set.",
+        ),
+        "never_throws" => Some(
+            "**`never_throws`** *(proof clause)*\n\nProves the target has no reachable `fail` / error path.",
+        ),
+        "throws_only" => Some(
+            "**`throws_only <Error, ...>`** *(proof clause)*\n\nProves every thrown error is in the allowed error set.",
+        ),
+        "no_dead_states" => Some(
+            "**`no_dead_states`** *(proof clause)*\n\nProves every non-terminal state in a `state_machine` has at least one outgoing transition.",
+        ),
+        "all_transitions_valid" => Some(
+            "**`all_transitions_valid`** *(proof clause)*\n\nProves every `transition -> State` in a store's mutations is declared in the store's `state_machine`.",
+        ),
+        "reachable" => Some(
+            "**`reachable <State>`** *(proof clause)*\n\nProves `<State>` is reachable from the initial state of the `state_machine`.",
+        ),
+        "never" => Some(
+            "**`never <State>`** *(proof clause)*\n\nProves `<State>` is unreachable from the initial state.",
+        ),
+        "forall" => Some(
+            "**`forall x in <domain> { ... }`** *(test statement)*\n\nProperty-based test over `Int in a..b`, `Bool`, enum variants, or a literal list, with automatic shrinking on failure.",
+        ),
+        "fuzz" => Some(
+            "**`fuzz <N> steps [seed: <S>]`** *(test statement)*\n\nRuns deterministic random mutation walks against a `state` store and checks all store invariants after each step.",
+        ),
+        "mock" => Some(
+            "**`mock <mod.op> => <value>`** *(test statement)*\n\nIntercepts a capability call inside a test and returns a deterministic mock value.",
+        ),
+        "deny" => Some(
+            "**`deny <mod|cap>`** *(test statement)*\n\nDenies a capability inside a test so you can assert refusal behavior.",
+        ),
+        "given" => Some(
+            "**`given { field: value, ... }`** *(test statement)*\n\nOverrides initial store fields for the remainder of the test.",
+        ),
+        "assert" => Some(
+            "**`assert <expr> [, \"message\"]`**\n\nChecks a condition at runtime (and feeds path-sensitive facts into static `proof` analysis).",
+        ),
+        "refused" => Some(
+            "**`refused <cap>`** *(test predicate)*\n\nEvaluates to `true` when the last `run(...)` was refused by policy for the given capability.",
+        ),
+        "called" => Some(
+            "**`called <mod.op>`** *(test predicate)*\n\nEvaluates to `true` when the mocked operation was invoked during the test.",
+        ),
+        "state_machine" => Some(
+            "**`state_machine <Name> on <Enum>`**\n\nDeclares valid state transitions (`From -> To`), initial state, and `terminal` states checked statically by the compiler and `proof`.",
+        ),
+        "transition" => Some(
+            "**`transition -> <Variant>`**\n\nTransitions a `state` store's state machine to the target enum variant.",
+        ),
         _ => None,
     }
 }
@@ -1261,7 +1417,7 @@ fn active_call_at(line: &str, cursor: usize) -> Option<(Option<String>, String, 
         return None;
     }
     let mut start = end;
-    while start > 0 && is_ident_or_dot(bytes[start - 1]) {
+    while start > 0 && is_ident_or_dot_or_colon(bytes[start - 1]) {
         start -= 1;
     }
     let token = &call_head[start..end];
@@ -1285,6 +1441,13 @@ fn active_call_at(line: &str, cursor: usize) -> Option<(Option<String>, String, 
     }
 
     if let Some((module, op)) = token.split_once('.') {
+        if is_ident(module) && is_ident(op) {
+            return Some((Some(module.to_string()), op.to_string(), commas));
+        }
+        return None;
+    }
+
+    if let Some((module, op)) = token.split_once("::") {
         if is_ident(module) && is_ident(op) {
             return Some((Some(module.to_string()), op.to_string(), commas));
         }
@@ -1373,8 +1536,7 @@ fn signature_help_for_source(
     mounted_caps: &grapheme_compiler::CapabilityCatalog,
 ) -> Option<SignatureHelp> {
     let line = line_at(text, position.line as usize)?;
-    let (module_opt, callee, active_parameter) =
-        active_call_at(line, position.character as usize)?;
+    let (module_opt, callee, active_parameter) = active_call_at(line, position.character as usize)?;
 
     if let Some(module) = module_opt {
         if let Some(spec) = find_op_spec(&module, &callee) {
@@ -1559,6 +1721,10 @@ fn op_at_position(line: &str, character: usize) -> Option<(&str, &str)> {
 
 fn is_ident_or_dot(byte: u8) -> bool {
     is_ident_char(byte) || byte == b'.'
+}
+
+fn is_ident_or_dot_or_colon(byte: u8) -> bool {
+    is_ident_or_dot(byte) || byte == b':'
 }
 
 pub(crate) fn is_ident_char(byte: u8) -> bool {
@@ -1879,24 +2045,46 @@ pub(crate) fn signature_summary(spec: &OpSpec) -> &'static str {
             "Replaces regex matches in text (supports $1/$name capture expansion)."
         }
         ("regex", "split") => "Splits text on matches of a regular expression pattern.",
-        ("core", "uuid") => "Generates an RFC 9562 UUID (v4 random by default, or v7 time-ordered).",
-        ("env", "get") => "Reads an environment variable (policy-gated) with optional default fallback.",
-        ("env", "require") => "Reads a required environment variable (policy-gated), returning ok: false if missing.",
+        ("core", "uuid") => {
+            "Generates an RFC 9562 UUID (v4 random by default, or v7 time-ordered)."
+        }
+        ("env", "get") => {
+            "Reads an environment variable (policy-gated) with optional default fallback."
+        }
+        ("env", "require") => {
+            "Reads a required environment variable (policy-gated), returning ok: false if missing."
+        }
         ("env", "has") => "Checks whether an environment variable is set (policy-gated).",
-        ("env", "list") => "Lists environment variables (policy-gated), optionally filtered by prefix.",
+        ("env", "list") => {
+            "Lists environment variables (policy-gated), optionally filtered by prefix."
+        }
         ("io", "read_text") => "Reads a UTF-8 text file (policy-gated to allowed roots).",
         ("io", "write_text") => "Writes UTF-8 text to a file (policy-gated, optional create_dirs).",
-        ("io", "append_text") => "Appends UTF-8 text to a file (policy-gated, optional create_dirs).",
-        ("io", "list_dir") => "Lists sorted directory entries (policy-gated, optional recursive walk).",
-        ("io", "exists") => "Checks whether a filesystem path exists and whether it is a file or directory.",
+        ("io", "append_text") => {
+            "Appends UTF-8 text to a file (policy-gated, optional create_dirs)."
+        }
+        ("io", "list_dir") => {
+            "Lists sorted directory entries (policy-gated, optional recursive walk)."
+        }
+        ("io", "exists") => {
+            "Checks whether a filesystem path exists and whether it is a file or directory."
+        }
         ("io", "stat") => "Returns file size, type, and modification timestamp in milliseconds.",
         ("io", "mkdir") => "Creates a directory (recursive by default, policy-gated).",
-        ("io", "remove") => "Removes a file or directory (policy-gated; recursive required for non-empty dirs).",
+        ("io", "remove") => {
+            "Removes a file or directory (policy-gated; recursive required for non-empty dirs)."
+        }
         ("csv", "stringify") => "Serializes an array of objects or rows into RFC 4180 CSV text.",
         ("yaml", "stringify") => "Serializes any JSON/Grapheme value into YAML text.",
-        ("html", "select") => "Queries HTML with a CSS selector, returning matched elements, texts, and attributes.",
-        ("core", "map") => "Maps an array by extracting a nested field/index path (`field: \"stream.app\"` or `\"1\"`) and/or applying a pure stdlib op (`op: \"json.parse\"`) to each element.",
-        ("core", "flat_map") => "Extracts a field/path from each array element and flattens one level of nested arrays (e.g. Loki `values` rows).",
+        ("html", "select") => {
+            "Queries HTML with a CSS selector, returning matched elements, texts, and attributes."
+        }
+        ("core", "map") => {
+            "Maps an array by extracting a nested field/index path (`field: \"stream.app\"` or `\"1\"`) and/or applying a pure stdlib op (`op: \"json.parse\"`) to each element."
+        }
+        ("core", "flat_map") => {
+            "Extracts a field/path from each array element and flattens one level of nested arrays (e.g. Loki `values` rows)."
+        }
         _ => "Operation from shared signature registry.",
     }
 }
@@ -2252,7 +2440,10 @@ pub(crate) fn current_field_completion_detail(
     Some(format!("field on {scope} from `{module}.{op}`"))
 }
 
-pub(crate) fn namespace_type_prefix_at_position(line: &str, character: usize) -> Option<(&str, &str)> {
+pub(crate) fn namespace_type_prefix_at_position(
+    line: &str,
+    character: usize,
+) -> Option<(&str, &str)> {
     if line.is_empty() {
         return None;
     }
@@ -2360,6 +2551,9 @@ fn parse_type_imports(text: &str) -> HashMap<String, String> {
 }
 
 pub(crate) fn read_imported_file_text(current_uri: &Url, import_path: &str) -> Option<String> {
+    if let Some(source) = stdlib::read_import_source(import_path) {
+        return Some(source);
+    }
     let current_file = current_uri.to_file_path().ok()?;
     let resolver = grapheme_compiler::FsModuleResolver::for_file(&current_file);
     let from = current_file.to_string_lossy().replace('\\', "/");
@@ -2373,11 +2567,12 @@ fn parse_struct_names(text: &str) -> Vec<String> {
         .filter_map(|line| {
             let trimmed = line.trim();
             let rest = trimmed.strip_prefix("struct ")?;
-            let name = rest
-                .split(|c: char| c.is_ascii_whitespace() || c == '{')
-                .next()
-                .unwrap_or("")
-                .trim();
+            let name = stdlib::bare_symbol_name(
+                rest.split(|c: char| c.is_ascii_whitespace() || c == '{')
+                    .next()
+                    .unwrap_or("")
+                    .trim(),
+            );
             if is_ident(name) {
                 Some(name.to_string())
             } else {
@@ -3678,8 +3873,12 @@ test ClampWorks on Clamp {
     assert out == 10
 }
 "#;
-        let diags = diagnostics_for_source(src, None, grapheme_compiler::CapabilityCatalog::empty());
-        assert!(diags.is_empty(), "expected clean diagnostics, got: {diags:?}");
+        let diags =
+            diagnostics_for_source(src, None, grapheme_compiler::CapabilityCatalog::empty());
+        assert!(
+            diags.is_empty(),
+            "expected clean diagnostics, got: {diags:?}"
+        );
 
         let defs = index_definitions(src);
         let names: Vec<(&str, &str)> = defs
@@ -3739,20 +3938,29 @@ test SafeWorks on Safe {
     assert y == 10
 }
 "#;
-        let diags = diagnostics_for_source(src, None, grapheme_compiler::CapabilityCatalog::empty());
-        assert_eq!(diags.len(), 2, "expected 1 refuted ERROR + 1 unprovable WARNING: {diags:?}");
+        let diags =
+            diagnostics_for_source(src, None, grapheme_compiler::CapabilityCatalog::empty());
+        assert_eq!(
+            diags.len(),
+            2,
+            "expected 1 refuted ERROR + 1 unprovable WARNING: {diags:?}"
+        );
         assert!(
-            diags.iter().any(|d| d.severity == Some(DiagnosticSeverity::ERROR)
-                && d.source.as_deref() == Some("grapheme-proof")
-                && d.message.contains("SafeRefuted")
-                && d.message.contains("refuted")),
+            diags
+                .iter()
+                .any(|d| d.severity == Some(DiagnosticSeverity::ERROR)
+                    && d.source.as_deref() == Some("grapheme-proof")
+                    && d.message.contains("SafeRefuted")
+                    && d.message.contains("refuted")),
             "expected refuted ERROR diagnostic: {diags:?}"
         );
         assert!(
-            diags.iter().any(|d| d.severity == Some(DiagnosticSeverity::WARNING)
-                && d.source.as_deref() == Some("grapheme-proof")
-                && d.message.contains("RemoteUnprovable")
-                && d.message.contains("unprovable")),
+            diags
+                .iter()
+                .any(|d| d.severity == Some(DiagnosticSeverity::WARNING)
+                    && d.source.as_deref() == Some("grapheme-proof")
+                    && d.message.contains("RemoteUnprovable")
+                    && d.message.contains("unprovable")),
             "expected unprovable WARNING diagnostic: {diags:?}"
         );
 
@@ -3769,15 +3977,22 @@ test SafeWorks on Safe {
             .filter_map(|l| l.command.as_ref().map(|c| c.title.as_str()))
             .collect();
         assert!(
-            titles.iter().any(|t| t.starts_with("✓ Proof SafeProved: 2/2")),
+            titles
+                .iter()
+                .any(|t| t.starts_with("✓ Proof SafeProved: 2/2")),
             "expected proved badge: {titles:?}"
         );
         assert!(
-            titles.iter().any(|t| t.starts_with("✗ Proof SafeRefuted: 0/1") && t.contains("1 refuted")),
+            titles
+                .iter()
+                .any(|t| t.starts_with("✗ Proof SafeRefuted: 0/1") && t.contains("1 refuted")),
             "expected refuted badge: {titles:?}"
         );
         assert!(
-            titles.iter().any(|t| t.starts_with("? Proof RemoteUnprovable: 0/1") && t.contains("1 unprovable")),
+            titles
+                .iter()
+                .any(|t| t.starts_with("? Proof RemoteUnprovable: 0/1")
+                    && t.contains("1 unprovable")),
             "expected unprovable badge: {titles:?}"
         );
         assert!(
@@ -3830,7 +4045,9 @@ test SafeWorks on Safe {
             full_document_range(missing_import_src),
         );
         assert!(
-            missing_diag.message.contains("import http from \"grapheme/http\""),
+            missing_diag
+                .message
+                .contains("import http from \"grapheme/http\""),
             "expected help hint in missing-import diagnostic: {}",
             missing_diag.message
         );
@@ -3862,12 +4079,8 @@ test SafeWorks on Safe {
             "expected fuzzy suggestion for http.gett: {}",
             typo_diags[0].message
         );
-        let typo_actions = diagnostics::build_code_actions(
-            &uri,
-            typo_src,
-            typo_diags[0].range,
-            &typo_diags,
-        );
+        let typo_actions =
+            diagnostics::build_code_actions(&uri, typo_src, typo_diags[0].range, &typo_diags);
         assert!(
             typo_actions.iter().any(|a| match a {
                 CodeActionOrCommand::CodeAction(ca) => ca.title.contains("Replace with"),
@@ -3980,15 +4193,8 @@ proof DepositSafe on Deposit {
             "proof body should not include http.get: {proof_labels:?}"
         );
 
-        let old_line = proof_src
-            .lines()
-            .position(|l| l.contains("old."))
-            .unwrap() as u32;
-        let old_col = proof_src
-            .lines()
-            .nth(old_line as usize)
-            .unwrap()
-            .len() as u32;
+        let old_line = proof_src.lines().position(|l| l.contains("old.")).unwrap() as u32;
+        let old_col = proof_src.lines().nth(old_line as usize).unwrap().len() as u32;
         let old_items = completion::context_aware_completions(
             proof_src,
             &uri,
@@ -4040,7 +4246,8 @@ proof DepositSafe on Deposit {
         );
 
         // 6. Transition target: offers enum variants.
-        let sm_src = "enum OrderStatus { Open, Closed }\nmutation Close on Order {\n  transition -> \n}\n";
+        let sm_src =
+            "enum OrderStatus { Open, Closed }\nmutation Close on Order {\n  transition -> \n}\n";
         let tr_items = completion::context_aware_completions(
             sm_src,
             &uri,
@@ -4055,7 +4262,8 @@ proof DepositSafe on Deposit {
         assert!(tr_labels.contains(&"Closed"), "{tr_labels:?}");
 
         // 7. View & Style blocks.
-        let ui_src = "state Counter { count: Int = 0 }\nview App on Counter {\n  \n}\nstyle Card {\n  \n}\n";
+        let ui_src =
+            "state Counter { count: Int = 0 }\nview App on Counter {\n  \n}\nstyle Card {\n  \n}\n";
         let view_items = completion::context_aware_completions(
             ui_src,
             &uri,
@@ -4154,13 +4362,20 @@ query Fetch(user: String) {
         // Line 1: enum Status { Open, Closed }
         let line1: Vec<_> = decoded.iter().filter(|t| t.0 == 1).collect();
         assert!(line1.iter().any(|t| t.3 == enum_ty), "{line1:?}");
-        assert!(line1.iter().filter(|t| t.3 == member_ty).count() >= 2, "{line1:?}");
+        assert!(
+            line1.iter().filter(|t| t.3 == member_ty).count() >= 2,
+            "{line1:?}"
+        );
 
         // Line 2: @pure decorator
         assert!(decoded.iter().any(|t| t.0 == 2 && t.3 == decorator_ty));
 
         // Line 5: fluid length 1.5rem as NUMBER
-        assert!(decoded.iter().any(|t| t.0 == 5 && t.3 == number_ty && t.2 == 6));
+        assert!(
+            decoded
+                .iter()
+                .any(|t| t.0 == 5 && t.3 == number_ty && t.2 == 6)
+        );
     }
 
     #[test]
@@ -4321,11 +4536,8 @@ query BadPipeline {
   |> json.parse()
 }
 "#;
-        let diags = diagnostics_for_source(
-            bad_src,
-            None,
-            grapheme_compiler::CapabilityCatalog::empty(),
-        );
+        let diags =
+            diagnostics_for_source(bad_src, None, grapheme_compiler::CapabilityCatalog::empty());
         assert_eq!(diags.len(), 1, "expected 1 compile diagnostic: {diags:?}");
         assert!(
             diags[0].message.contains("core.map(op: \"json.parse\")"),
@@ -4420,5 +4632,549 @@ query Names() on Billing -> [String] {
                 .map(|i| i.label.clone())
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn hover_markdown(hover: Hover) -> String {
+        match hover.contents {
+            HoverContents::Markup(m) => m.value,
+            HoverContents::Scalar(MarkedString::String(s)) => s,
+            HoverContents::Scalar(MarkedString::LanguageString(s)) => s.value,
+            HoverContents::Array(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    MarkedString::String(s) => s,
+                    MarkedString::LanguageString(s) => s.value,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    fn completion_labels(items: &[CompletionItem]) -> Vec<String> {
+        items.iter().map(|i| i.label.clone()).collect()
+    }
+
+    #[test]
+    fn stdlib_import_path_completion_lists_embedded_modules() {
+        let uri = Url::parse("file:///tmp/std_complete.gr").unwrap();
+        let empty_caps = grapheme_compiler::CapabilityCatalog::empty();
+        let empty_docs = HashMap::new();
+
+        for (src, needle) in [
+            ("import strings from \"std\"\n", "std"),
+            ("import strings from \"std::\"\n", "std::"),
+            ("import strings from \"std::st\"\n", "std::st"),
+        ] {
+            let col = src.find(needle).unwrap() as u32 + needle.len() as u32;
+            let items = completion::context_aware_completions(
+                src,
+                &uri,
+                Position::new(0, col),
+                &empty_docs,
+                &[],
+                None,
+                &empty_caps,
+            );
+            let labels = completion_labels(&items);
+            assert!(
+                labels.iter().any(|l| l == "std::strings"),
+                "expected std::strings for prefix {needle:?}, got {labels:?}"
+            );
+            if needle != "std::st" {
+                assert!(
+                    labels.iter().any(|l| l == "std::json"),
+                    "expected std::json for prefix {needle:?}, got {labels:?}"
+                );
+            }
+            assert_eq!(
+                labels.iter().filter(|l| l.starts_with("std::")).count(),
+                if needle == "std::st" { 1 } else { 12 },
+                "unexpected std:: completion set for {needle:?}: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stdlib_import_path_completion_replaces_typed_prefix() {
+        let uri = Url::parse("file:///tmp/std_complete_edit.gr").unwrap();
+        let empty_caps = grapheme_compiler::CapabilityCatalog::empty();
+        let empty_docs = HashMap::new();
+
+        for (src, needle) in [
+            ("import strings from \"std::\"\n", "std::"),
+            ("import strings from \"std::st\"\n", "std::st"),
+        ] {
+            let quote = src.find('"').expect("opening quote") as u32;
+            let col = src.find(needle).unwrap() as u32 + needle.len() as u32;
+            let items = completion::context_aware_completions(
+                src,
+                &uri,
+                Position::new(0, col),
+                &empty_docs,
+                &[],
+                None,
+                &empty_caps,
+            );
+            let item = items
+                .iter()
+                .find(|i| i.label == "std::strings")
+                .unwrap_or_else(|| panic!("missing std::strings for {needle:?}: {items:?}"));
+            assert_eq!(item.filter_text.as_deref(), Some("std::strings"));
+            let Some(CompletionTextEdit::Edit(edit)) = item.text_edit.as_ref() else {
+                panic!(
+                    "expected text_edit for {needle:?}, got {:?}",
+                    item.text_edit
+                );
+            };
+            assert_eq!(edit.new_text, "std::strings");
+            assert_eq!(edit.range.start, Position::new(0, quote + 1));
+            assert_eq!(edit.range.end, Position::new(0, col));
+        }
+    }
+
+    #[test]
+    fn stdlib_named_and_namespace_member_completions_include_signatures() {
+        let uri = Url::parse("file:///tmp/std_members.gr").unwrap();
+        let empty_caps = grapheme_compiler::CapabilityCatalog::empty();
+        let empty_docs = HashMap::new();
+
+        let named_src = "import {  } from \"std::strings\"\n";
+        let named_col = named_src.find("{ ").unwrap() as u32 + 2;
+        let named_items = completion::context_aware_completions(
+            named_src,
+            &uri,
+            Position::new(0, named_col),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        let starts = named_items
+            .iter()
+            .find(|i| i.label == "StartsWith")
+            .expect("StartsWith named completion");
+        assert!(
+            starts
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("StartsWith") && d.contains("prefix")),
+            "expected StartsWith signature detail, got {:?}",
+            starts.detail
+        );
+
+        let ns_src = "import strings from \"std::strings\"\nquery Main() -> Bool {\n    return strings.\n}\n";
+        let ns_line = ns_src.lines().position(|l| l.contains("strings.")).unwrap() as u32;
+        let ns_col = ns_src
+            .lines()
+            .nth(ns_line as usize)
+            .unwrap()
+            .find("strings.")
+            .unwrap() as u32
+            + "strings.".len() as u32;
+        let ns_items = completion::context_aware_completions(
+            ns_src,
+            &uri,
+            Position::new(ns_line, ns_col),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        let ns_starts = ns_items
+            .iter()
+            .find(|i| i.label == "StartsWith")
+            .expect("strings.StartsWith completion");
+        assert!(
+            ns_starts
+                .insert_text
+                .as_deref()
+                .is_some_and(|t| t.contains("s:") && t.contains("prefix:")),
+            "expected named-parameter snippet, got {:?}",
+            ns_starts.insert_text
+        );
+
+        let colon_src = "import strings from \"std::strings\"\nquery Main() -> Bool {\n    return strings::\n}\n";
+        let colon_line = colon_src
+            .lines()
+            .position(|l| l.contains("strings::"))
+            .unwrap() as u32;
+        let colon_col = colon_src
+            .lines()
+            .nth(colon_line as usize)
+            .unwrap()
+            .find("strings::")
+            .unwrap() as u32
+            + "strings::".len() as u32;
+        let colon_items = completion::context_aware_completions(
+            colon_src,
+            &uri,
+            Position::new(colon_line, colon_col),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        assert!(
+            colon_items.iter().any(|i| i.label == "StartsWith"),
+            "expected strings::StartsWith completion, got {:?}",
+            completion_labels(&colon_items)
+        );
+
+        let ident_src = "import { StartsWith } from \"std::strings\"\nquery Main() -> Bool {\n    return Sta\n}\n";
+        let ident_line = ident_src
+            .lines()
+            .position(|l| l.contains("return Sta"))
+            .unwrap() as u32;
+        let ident_col = ident_src
+            .lines()
+            .nth(ident_line as usize)
+            .unwrap()
+            .find("Sta")
+            .unwrap() as u32
+            + 3;
+        let ident_items = completion::context_aware_completions(
+            ident_src,
+            &uri,
+            Position::new(ident_line, ident_col),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        assert!(
+            ident_items.iter().any(|i| i.label == "StartsWith"),
+            "expected named import identifier completion, got {:?}",
+            completion_labels(&ident_items)
+        );
+
+        let arg_src = "import { StartsWith } from \"std::strings\"\nquery Main() -> Bool {\n    return StartsWith(\n}\n";
+        let arg_line = arg_src
+            .lines()
+            .position(|l| l.contains("StartsWith("))
+            .unwrap() as u32;
+        let arg_col = arg_src
+            .lines()
+            .nth(arg_line as usize)
+            .unwrap()
+            .find("StartsWith(")
+            .unwrap() as u32
+            + "StartsWith(".len() as u32;
+        let arg_items = completion::context_aware_completions(
+            arg_src,
+            &uri,
+            Position::new(arg_line, arg_col),
+            &empty_docs,
+            &[],
+            None,
+            &empty_caps,
+        );
+        let arg_labels = completion_labels(&arg_items);
+        assert!(
+            arg_labels.iter().any(|l| l == "s:" || l == "s"),
+            "expected named arg s:, got {arg_labels:?}"
+        );
+        assert!(
+            arg_labels.iter().any(|l| l == "prefix:" || l == "prefix"),
+            "expected named arg prefix:, got {arg_labels:?}"
+        );
+    }
+
+    #[test]
+    fn stdlib_hover_signature_help_and_goto_definition() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let uri = Url::parse("file:///tmp/std_nav.gr").unwrap();
+        let empty_caps = grapheme_compiler::CapabilityCatalog::empty();
+        let src = r#"import { StartsWith } from "std::strings"
+import json from "std::json"
+import strings from "std::strings"
+import { JsonValue } from "std::json"
+
+query Main() -> Bool {
+    let a = StartsWith(s: "grapheme", prefix: "graph")
+    let b = strings.StartsWith(s: "grapheme", )
+    let c = strings::EndsWith(s: "grapheme", suffix: "heme")
+    return a && b && c
+}
+"#;
+        let mut docs = HashMap::new();
+        docs.insert(uri.clone(), src.to_string());
+        let roots = vec![repo_root.clone()];
+
+        let import_line = src.lines().next().unwrap();
+        let import_col = import_line.find("std::strings").unwrap() as u32 + 2;
+        let import_hover = hover_for_source(
+            src,
+            &uri,
+            Position::new(0, import_col),
+            &docs,
+            &roots,
+            &empty_caps,
+        )
+        .expect("hover std::strings path");
+        let import_md = hover_markdown(import_hover);
+        assert!(import_md.contains("std::strings"), "{import_md}");
+        assert!(
+            import_md.contains("string") || import_md.contains("StartsWith"),
+            "{import_md}"
+        );
+
+        let named_line = src
+            .lines()
+            .position(|l| l.contains("let a = StartsWith"))
+            .unwrap() as u32;
+        let named_col = src
+            .lines()
+            .nth(named_line as usize)
+            .unwrap()
+            .find("StartsWith")
+            .unwrap() as u32;
+        let named_hover = hover_for_source(
+            src,
+            &uri,
+            Position::new(named_line, named_col),
+            &docs,
+            &roots,
+            &empty_caps,
+        )
+        .expect("hover named StartsWith");
+        let named_md = hover_markdown(named_hover);
+        assert!(named_md.contains("StartsWith"), "{named_md}");
+        assert!(named_md.contains("prefix"), "{named_md}");
+
+        let ns_line = src
+            .lines()
+            .position(|l| l.contains("strings.StartsWith"))
+            .unwrap() as u32;
+        let ns_col = src
+            .lines()
+            .nth(ns_line as usize)
+            .unwrap()
+            .find("StartsWith")
+            .unwrap() as u32;
+        let ns_hover = hover_for_source(
+            src,
+            &uri,
+            Position::new(ns_line, ns_col),
+            &docs,
+            &roots,
+            &empty_caps,
+        )
+        .expect("hover strings.StartsWith");
+        assert!(hover_markdown(ns_hover).contains("StartsWith"));
+
+        let colon_line = src
+            .lines()
+            .position(|l| l.contains("strings::EndsWith"))
+            .unwrap() as u32;
+        let colon_col = src
+            .lines()
+            .nth(colon_line as usize)
+            .unwrap()
+            .find("EndsWith")
+            .unwrap() as u32;
+        let colon_hover = hover_for_source(
+            src,
+            &uri,
+            Position::new(colon_line, colon_col),
+            &docs,
+            &roots,
+            &empty_caps,
+        )
+        .expect("hover strings::EndsWith");
+        assert!(hover_markdown(colon_hover).contains("EndsWith"));
+
+        let json_line = src
+            .lines()
+            .position(|l| l.contains("import { JsonValue }"))
+            .unwrap() as u32;
+        let json_col = src
+            .lines()
+            .nth(json_line as usize)
+            .unwrap()
+            .find("JsonValue")
+            .unwrap() as u32;
+        let json_hover = hover_for_source(
+            src,
+            &uri,
+            Position::new(json_line, json_col),
+            &docs,
+            &roots,
+            &empty_caps,
+        )
+        .expect("hover JsonValue");
+        let json_md = hover_markdown(json_hover);
+        assert!(json_md.contains("JsonValue"), "{json_md}");
+        assert!(
+            json_md.contains("Null") || json_md.contains("enum"),
+            "{json_md}"
+        );
+
+        let named_sig_col = src
+            .lines()
+            .nth(named_line as usize)
+            .unwrap()
+            .find("prefix:")
+            .unwrap() as u32;
+        let named_sig = signature_help_for_source(
+            src,
+            &uri,
+            Position::new(named_line, named_sig_col),
+            &docs,
+            &roots,
+            &empty_caps,
+        )
+        .expect("signature help named StartsWith");
+        assert!(
+            named_sig.signatures[0].label.contains("prefix"),
+            "{}",
+            named_sig.signatures[0].label
+        );
+
+        let ns_sig_col = src
+            .lines()
+            .nth(ns_line as usize)
+            .unwrap()
+            .find(", )")
+            .unwrap() as u32
+            + 2;
+        let ns_sig = signature_help_for_source(
+            src,
+            &uri,
+            Position::new(ns_line, ns_sig_col),
+            &docs,
+            &roots,
+            &empty_caps,
+        )
+        .expect("signature help strings.StartsWith");
+        assert_eq!(ns_sig.active_parameter, Some(1));
+        assert!(ns_sig.signatures[0].label.contains("StartsWith"));
+
+        let goto_named =
+            goto_definition_in_docs(&uri, Position::new(named_line, named_col), &docs, &roots)
+                .expect("goto named StartsWith");
+        let GotoDefinitionResponse::Scalar(named_loc) = goto_named else {
+            panic!("expected scalar location");
+        };
+        let named_path = named_loc.uri.to_file_path().expect("workspace stdlib file");
+        assert!(
+            named_path.ends_with("stdlib/strings.gr"),
+            "expected workspace stdlib/strings.gr, got {named_path:?}"
+        );
+
+        let goto_path = goto_definition_in_docs(&uri, Position::new(0, import_col), &docs, &roots)
+            .expect("goto std::strings path");
+        let GotoDefinitionResponse::Scalar(path_loc) = goto_path else {
+            panic!("expected scalar location");
+        };
+        assert_eq!(path_loc.uri, named_loc.uri);
+
+        // Without a workspace stdlib copy, navigation materializes a cached file:// URI.
+        let goto_cached =
+            goto_definition_in_docs(&uri, Position::new(named_line, named_col), &docs, &[])
+                .expect("goto cached stdlib");
+        let GotoDefinitionResponse::Scalar(cached_loc) = goto_cached else {
+            panic!("expected scalar location");
+        };
+        assert_eq!(cached_loc.uri.scheme(), "file", "{}", cached_loc.uri);
+        let cached_path = cached_loc
+            .uri
+            .to_file_path()
+            .expect("cached stdlib file path");
+        assert!(
+            cached_path.ends_with("strings.gr"),
+            "expected cached strings.gr, got {cached_path:?}"
+        );
+        assert!(
+            cached_path.to_string_lossy().contains("grapheme-stdlib"),
+            "expected grapheme-stdlib cache path, got {cached_path:?}"
+        );
+        let cached_src = fs::read_to_string(&cached_path).expect("read cached stdlib");
+        assert!(
+            cached_src.contains("query StartsWith"),
+            "cached stdlib source should be the embedded strings module"
+        );
+    }
+
+    #[test]
+    fn stdlib_diagnostics_accept_valid_imports_and_suggest_unknown_modules() {
+        let valid = r#"
+import { StartsWith } from "std::strings"
+import json from "std::json"
+
+query Main() -> Bool {
+    return StartsWith(s: "grapheme", prefix: "graph")
+}
+"#;
+        let valid_diags =
+            diagnostics_for_source(valid, None, grapheme_compiler::CapabilityCatalog::empty());
+        assert!(
+            valid_diags.is_empty(),
+            "valid std:: imports should not produce diagnostics: {valid_diags:?}"
+        );
+
+        let invalid = r#"
+import { Parse } from "std::nope"
+
+query Main() -> Int {
+    return 1
+}
+"#;
+        let invalid_diags =
+            diagnostics_for_source(invalid, None, grapheme_compiler::CapabilityCatalog::empty());
+        assert!(
+            !invalid_diags.is_empty(),
+            "std::nope should produce a diagnostic"
+        );
+        let message = &invalid_diags[0].message;
+        assert!(
+            message.contains("std::nope") || message.contains("unknown stdlib"),
+            "{message}"
+        );
+        assert!(
+            message.contains("did you mean") || message.contains("known library modules"),
+            "expected a helpful stdlib suggestion, got {message}"
+        );
+
+        let typo = r#"
+import strings from "std::string"
+
+query Main() -> Int {
+    return 1
+}
+"#;
+        let typo_diags =
+            diagnostics_for_source(typo, None, grapheme_compiler::CapabilityCatalog::empty());
+        assert!(!typo_diags.is_empty(), "std::string should fail");
+        assert!(
+            typo_diags[0].message.contains("std::strings"),
+            "expected did-you-mean std::strings, got {}",
+            typo_diags[0].message
+        );
+    }
+
+    #[test]
+    fn stdlib_imports_are_not_shadowed_by_local_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("grapheme_lsp_std_shadow_{nanos}"));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("strings.gr"),
+            "query StartsWith(s: String, prefix: String) -> Bool { return false }\nquery LocalOnly() -> Int { return 1 }\n",
+        )
+        .unwrap();
+        let main_path = tmp.join("main.gr");
+        let main_src = "import { StartsWith } from \"std::strings\"\nquery Main() -> Bool {\n    return StartsWith(s: \"grapheme\", prefix: \"graph\")\n}\n";
+        fs::write(&main_path, main_src).unwrap();
+        let uri = Url::from_file_path(&main_path).unwrap();
+        let source = read_imported_file_text(&uri, "std::strings").expect("embedded strings");
+        assert!(source.contains("query StartsWith"));
+        assert!(
+            !source.contains("LocalOnly"),
+            "std::strings must not resolve to a local strings.gr"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

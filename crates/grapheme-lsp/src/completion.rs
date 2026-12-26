@@ -12,13 +12,15 @@ use grapheme_compiler::{CapabilityCatalog, ElementCatalog};
 use grapheme_signatures::op_specs;
 use tower_lsp::lsp_types::*;
 
+use crate::stdlib;
 use crate::{
     SymbolEntry, completion_insert_text, current_field_completion_detail,
     current_field_context_at_position, index_all_symbols, inferred_current_fields_at_line,
     is_ident, is_ident_char, line_at, mounted_op_completions, namespace_type_prefix_at_position,
-    parse_imported_file_bindings, read_imported_file_text, resolve_imported_type_names,
-    signature_arg_type_label, signature_args_label, signature_effect_label, signature_return_shape,
-    signature_summary, typed_current_fields_at_line,
+    parse_imported_file_bindings, parse_named_file_imports, read_imported_file_text,
+    resolve_imported_type_names, signature_arg_type_label, signature_args_label,
+    signature_effect_label, signature_return_shape, signature_summary,
+    typed_current_fields_at_line,
 };
 
 #[derive(Debug, Clone)]
@@ -120,19 +122,34 @@ pub(crate) fn context_aware_completions(
         return items;
     }
 
-    if let Some((namespace, type_prefix)) = namespace_type_prefix_at_position(line, col) {
-        for type_name in resolve_imported_type_names(text, uri, namespace) {
-            if !type_name.starts_with(type_prefix) {
-                continue;
+    if !is_inside_string(before)
+        && let Some((namespace, type_prefix)) = namespace_type_prefix_at_position(line, col)
+    {
+        if let Some(import_path) = imported_files.get(namespace) {
+            complete_imported_file_members(
+                uri,
+                import_path,
+                type_prefix,
+                open_docs,
+                workspace_roots,
+                true,
+                &mut items,
+            );
+        }
+        if items.is_empty() {
+            for type_name in resolve_imported_type_names(text, uri, namespace) {
+                if !type_name.starts_with(type_prefix) {
+                    continue;
+                }
+                items.push(CompletionItem {
+                    label: type_name.clone(),
+                    kind: Some(CompletionItemKind::STRUCT),
+                    detail: Some(format!("type from {namespace}")),
+                    sort_text: Some(format!("0_{type_name}")),
+                    insert_text: Some(type_name),
+                    ..CompletionItem::default()
+                });
             }
-            items.push(CompletionItem {
-                label: type_name.clone(),
-                kind: Some(CompletionItemKind::STRUCT),
-                detail: Some(format!("type from {namespace}")),
-                sort_text: Some(format!("0_{type_name}")),
-                insert_text: Some(type_name),
-                ..CompletionItem::default()
-            });
         }
         return items;
     }
@@ -141,7 +158,15 @@ pub(crate) fn context_aware_completions(
 
     match ctx {
         CursorContext::ImportPath { prefix } => {
-            complete_import_paths(&prefix, uri, workspace_roots, mounted_caps, &mut items);
+            let replace_range = import_path_replace_range(line, col, position);
+            complete_import_paths(
+                &prefix,
+                uri,
+                workspace_roots,
+                mounted_caps,
+                replace_range,
+                &mut items,
+            );
         }
         CursorContext::ImportNamed { from_path, prefix } => {
             complete_imported_file_members(
@@ -172,10 +197,13 @@ pub(crate) fn context_aware_completions(
         } => {
             complete_named_args(
                 text,
+                uri,
                 module.as_deref(),
                 &callee,
                 &used,
                 &prefix,
+                open_docs,
+                workspace_roots,
                 mounted_caps,
                 &mut items,
             );
@@ -248,12 +276,15 @@ pub(crate) fn context_aware_completions(
         CursorContext::InsideBlock(BlockKind::Executable { kind, store }) => {
             complete_executable_body(
                 text,
+                uri,
                 position.line as usize,
                 &kind,
                 store.as_deref(),
                 &symbols,
                 &imported_stdlib,
                 &imported_files,
+                open_docs,
+                workspace_roots,
                 mounted_caps,
                 &mut items,
             );
@@ -375,14 +406,24 @@ fn member_access_before(before: &str) -> Option<(String, String)> {
     while prefix_start > 0 && is_ident_char(bytes[prefix_start - 1]) {
         prefix_start -= 1;
     }
-    if prefix_start == 0 || bytes[prefix_start - 1] != b'.' {
+    if prefix_start == 0 {
         return None;
     }
-    // Reject range operator `..`
-    if prefix_start >= 2 && bytes[prefix_start - 2] == b'.' {
+    let sep_len = if bytes[prefix_start - 1] == b'.' {
+        // Reject range operator `..`
+        if prefix_start >= 2 && bytes[prefix_start - 2] == b'.' {
+            return None;
+        }
+        1
+    } else if prefix_start >= 2
+        && bytes[prefix_start - 1] == b':'
+        && bytes[prefix_start - 2] == b':'
+    {
+        2
+    } else {
         return None;
-    }
-    end = prefix_start - 1;
+    };
+    end = prefix_start - sep_len;
     let mut recv_start = end;
     while recv_start > 0 && is_ident_char(bytes[recv_start - 1]) {
         recv_start -= 1;
@@ -542,6 +583,17 @@ fn detect_named_arg_context(
         } else {
             None
         }
+    } else if start >= 3 && hbytes[start - 1] == b':' && hbytes[start - 2] == b':' {
+        end = start - 2;
+        let mut mstart = end;
+        while mstart > 0 && is_ident_char(hbytes[mstart - 1]) {
+            mstart -= 1;
+        }
+        if mstart < end {
+            Some(head[mstart..end].to_string())
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -565,6 +617,14 @@ fn enclosing_block_at(text: &str, target_line: usize, target_col: usize) -> Opti
     let mut pending_header = String::new();
 
     for (line_idx, line) in text.lines().enumerate() {
+        // Named imports use `{ ... }` on the import line; those braces are not blocks.
+        if line.trim_start().starts_with("import ") {
+            pending_header.clear();
+            if line_idx == target_line {
+                break;
+            }
+            continue;
+        }
         let limit = if line_idx == target_line {
             target_col.min(line.len())
         } else {
@@ -789,13 +849,74 @@ fn complete_top_level(out: &mut Vec<CompletionItem>) {
     }
 }
 
+fn import_path_replace_range(line: &str, col: usize, position: Position) -> Range {
+    let before = &line[..col.min(line.len())];
+    let start = before.rfind('"').map(|idx| idx + 1).unwrap_or(col);
+    Range::new(
+        Position::new(position.line, start as u32),
+        Position::new(position.line, col as u32),
+    )
+}
+
+fn import_path_completion_item(
+    specifier: String,
+    kind: CompletionItemKind,
+    detail: String,
+    documentation: Option<Documentation>,
+    sort_text: String,
+    replace_range: Range,
+) -> CompletionItem {
+    CompletionItem {
+        label: specifier.clone(),
+        kind: Some(kind),
+        detail: Some(detail),
+        documentation,
+        filter_text: Some(specifier.clone()),
+        sort_text: Some(sort_text),
+        insert_text: Some(specifier.clone()),
+        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+            range: replace_range,
+            new_text: specifier,
+        })),
+        ..CompletionItem::default()
+    }
+}
+
 fn complete_import_paths(
     prefix: &str,
     uri: &Url,
     workspace_roots: &[PathBuf],
     mounted_caps: &CapabilityCatalog,
+    replace_range: Range,
     out: &mut Vec<CompletionItem>,
 ) {
+    // RFC-0019 reserved `std::` library modules. Always offered; never shadowed
+    // by local files. Match prefixes `std`, `std:`, `std::`, and `std::st`.
+    // `text_edit` replaces the typed prefix so `:` word-splitting cannot produce
+    // `"std::std::strings"`.
+    for specifier in stdlib::import_specifiers() {
+        if specifier.starts_with(prefix)
+            || prefix.is_empty()
+            || "std::".starts_with(prefix)
+            || specifier
+                .strip_prefix("std::")
+                .is_some_and(|name| name.starts_with(prefix))
+        {
+            let name = specifier.strip_prefix("std::").unwrap_or(&specifier);
+            out.push(import_path_completion_item(
+                specifier.clone(),
+                CompletionItemKind::MODULE,
+                stdlib::module_description(name).to_string(),
+                Some(Documentation::MarkupContent(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: format!("**`{specifier}`**\n\n{}", stdlib::module_description(name)),
+                })),
+                format!("0_std_{specifier}"),
+                replace_range,
+            ));
+        }
+    }
+
     let mut modules: BTreeSet<String> = op_specs().iter().map(|s| s.module.to_string()).collect();
     for m in mounted_caps.modules() {
         modules.insert(m.module_id.clone());
@@ -803,14 +924,14 @@ fn complete_import_paths(
     for m in modules {
         let full = format!("grapheme/{m}");
         if full.starts_with(prefix) || m.starts_with(prefix) {
-            out.push(CompletionItem {
-                label: full.clone(),
-                kind: Some(CompletionItemKind::MODULE),
-                detail: Some(format!("Grapheme standard module `{m}`")),
-                sort_text: Some(format!("0_{full}")),
-                insert_text: Some(full),
-                ..CompletionItem::default()
-            });
+            out.push(import_path_completion_item(
+                full.clone(),
+                CompletionItemKind::MODULE,
+                format!("Grapheme standard module `{m}`"),
+                None,
+                format!("0_{full}"),
+                replace_range,
+            ));
         }
     }
 
@@ -822,14 +943,14 @@ fn complete_import_paths(
             for rel in rel_files {
                 let candidate = format!("./{rel}");
                 if candidate.starts_with(prefix) || rel.starts_with(prefix) {
-                    out.push(CompletionItem {
-                        label: candidate.clone(),
-                        kind: Some(CompletionItemKind::FILE),
-                        detail: Some("local Grapheme module".to_string()),
-                        sort_text: Some(format!("1_{candidate}")),
-                        insert_text: Some(candidate),
-                        ..CompletionItem::default()
-                    });
+                    out.push(import_path_completion_item(
+                        candidate.clone(),
+                        CompletionItemKind::FILE,
+                        "local Grapheme module".to_string(),
+                        None,
+                        format!("1_{candidate}"),
+                        replace_range,
+                    ));
                 }
             }
         }
@@ -841,14 +962,14 @@ fn complete_import_paths(
             for rel in root_files {
                 let candidate = format!("@/{rel}");
                 if candidate.starts_with(prefix) || rel.starts_with(prefix) {
-                    out.push(CompletionItem {
-                        label: candidate.clone(),
-                        kind: Some(CompletionItemKind::FILE),
-                        detail: Some("project-root Grapheme module".to_string()),
-                        sort_text: Some(format!("2_{candidate}")),
-                        insert_text: Some(candidate),
-                        ..CompletionItem::default()
-                    });
+                    out.push(import_path_completion_item(
+                        candidate.clone(),
+                        CompletionItemKind::FILE,
+                        "project-root Grapheme module".to_string(),
+                        None,
+                        format!("2_{candidate}"),
+                        replace_range,
+                    ));
                 }
             }
         }
@@ -910,8 +1031,15 @@ fn complete_imported_file_members(
         }
         let kind = symbol_kind_to_completion_kind(sym.kind_label);
         let is_callable = matches!(sym.kind_label, "query" | "mutation" | "task" | "iterator");
+        let header = line_at(&content, sym.line as usize)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('{')
+            .trim()
+            .to_string();
+        let params = extract_executable_params(&content, &sym.name);
         let insert_text = if with_call_parens && is_callable {
-            format!("{}($0)", sym.name)
+            named_call_snippet(&sym.name, &params)
         } else {
             sym.name.clone()
         };
@@ -920,10 +1048,19 @@ fn complete_imported_file_members(
         } else {
             None
         };
+        let detail = if header.is_empty() {
+            format!("{} from \"{import_path}\"", sym.kind_label)
+        } else {
+            header.clone()
+        };
         out.push(CompletionItem {
             label: sym.name.clone(),
             kind: Some(kind),
-            detail: Some(format!("{} from \"{import_path}\"", sym.kind_label)),
+            detail: Some(detail),
+            documentation: Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!("```grapheme\n{header}\n```\n\n*from `\"{import_path}\"`*"),
+            })),
             sort_text: Some(format!("0_{}", sym.name)),
             insert_text: Some(insert_text),
             insert_text_format: insert_format,
@@ -1079,12 +1216,16 @@ fn complete_member_access(
     ));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_named_args(
     text: &str,
+    uri: &Url,
     module: Option<&str>,
     callee: &str,
     used: &BTreeSet<String>,
     prefix: &str,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
     mounted_caps: &CapabilityCatalog,
     out: &mut Vec<CompletionItem>,
 ) {
@@ -1147,7 +1288,43 @@ fn complete_named_args(
         }
     }
 
-    // 2. User-defined executable (`Deposit(...)`, `Clamp(...)`, etc.)
+    // 2. Imported `.gr` / `std::` namespace member (`strings.StartsWith(...)`).
+    if let Some(m) = module {
+        let imported_files = parse_imported_file_bindings(text);
+        if let Some(import_path) = imported_files.get(m)
+            && let Some(content) =
+                read_imported_module_text(uri, import_path, open_docs, workspace_roots)
+        {
+            push_named_param_completions(&content, callee, used, prefix, out);
+            if !out.is_empty() {
+                return;
+            }
+        }
+    }
+
+    // 3. Named import (`StartsWith(...)` from `import { StartsWith } from "std::strings"`).
+    let named_imports = parse_named_file_imports(text);
+    if let Some((orig_name, import_path)) = named_imports.get(callee)
+        && let Some(content) =
+            read_imported_module_text(uri, import_path, open_docs, workspace_roots)
+    {
+        push_named_param_completions(&content, orig_name, used, prefix, out);
+        if !out.is_empty() {
+            return;
+        }
+    }
+
+    // 4. User-defined executable (`Deposit(...)`, `Clamp(...)`, etc.)
+    push_named_param_completions(text, callee, used, prefix, out);
+}
+
+fn push_named_param_completions(
+    text: &str,
+    callee: &str,
+    used: &BTreeSet<String>,
+    prefix: &str,
+    out: &mut Vec<CompletionItem>,
+) {
     for (idx, (pname, pty)) in extract_executable_params(text, callee)
         .into_iter()
         .enumerate()
@@ -1166,6 +1343,22 @@ fn complete_named_args(
             ..CompletionItem::default()
         });
     }
+}
+
+fn named_call_snippet(name: &str, params: &[(String, String)]) -> String {
+    if params.is_empty() {
+        return format!("{name}()");
+    }
+    let args = params
+        .iter()
+        .enumerate()
+        .map(|(idx, (pname, _))| {
+            let bare = pname.strip_prefix('$').unwrap_or(pname);
+            format!("{bare}: ${}", idx + 1)
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{name}({args})")
 }
 
 fn complete_types_and_targets(
@@ -1688,12 +1881,15 @@ fn complete_view_body(
 #[allow(clippy::too_many_arguments)]
 fn complete_executable_body(
     text: &str,
+    uri: &Url,
     line_num: usize,
     exec_kind: &str,
     store: Option<&str>,
     symbols: &[SymbolEntry],
     imported_stdlib: &BTreeSet<String>,
     imported_files: &HashMap<String, String>,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
     mounted_caps: &CapabilityCatalog,
     out: &mut Vec<CompletionItem>,
 ) {
@@ -1806,6 +2002,51 @@ fn complete_executable_body(
                 ..CompletionItem::default()
             });
         }
+    }
+
+    // 5b. Named imports from `.gr` / `std::` modules (`StartsWith`, `JsonValue`, ...).
+    for (alias, (orig_name, import_path)) in parse_named_file_imports(text) {
+        let Some(content) =
+            read_imported_module_text(uri, &import_path, open_docs, workspace_roots)
+        else {
+            continue;
+        };
+        let Some(sym) = index_all_symbols(&content)
+            .into_iter()
+            .find(|s| s.name == orig_name)
+        else {
+            continue;
+        };
+        let header = line_at(&content, sym.line as usize)
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('{')
+            .trim()
+            .to_string();
+        let is_callable = matches!(sym.kind_label, "query" | "mutation" | "task" | "iterator");
+        let params = extract_executable_params(&content, &orig_name);
+        let insert_text = if is_callable {
+            named_call_snippet(&alias, &params)
+        } else {
+            alias.clone()
+        };
+        out.push(CompletionItem {
+            label: alias.clone(),
+            kind: Some(symbol_kind_to_completion_kind(sym.kind_label)),
+            detail: Some(if header.is_empty() {
+                format!("{} from \"{import_path}\"", sym.kind_label)
+            } else {
+                header
+            }),
+            sort_text: Some(format!("1_imp_{alias}")),
+            insert_text: Some(insert_text),
+            insert_text_format: if is_callable {
+                Some(InsertTextFormat::SNIPPET)
+            } else {
+                None
+            },
+            ..CompletionItem::default()
+        });
     }
 
     // 6. Ops from ALREADY-IMPORTED stdlib modules (no flood from unimported modules!).
@@ -1994,6 +2235,9 @@ pub(crate) fn read_imported_module_text(
     open_docs: &HashMap<Url, String>,
     workspace_roots: &[PathBuf],
 ) -> Option<String> {
+    if let Some(source) = stdlib::read_import_source(import_path) {
+        return Some(source);
+    }
     if let Ok(current_path) = uri.to_file_path() {
         let target_path = if let Some(rel) = import_path.strip_prefix("@/") {
             let root = grapheme_compiler::find_project_root(&current_path)
@@ -2063,7 +2307,7 @@ pub(crate) fn extract_store_fields(text: &str, store_name: Option<&str>) -> Vec<
                 .strip_prefix("state ")
                 .or_else(|| no_priv.strip_prefix("struct "));
             if let Some(rest) = rest
-                && rest.split([' ', '{']).next() == Some(target)
+                && stdlib::bare_symbol_name(rest.split([' ', '{']).next().unwrap_or("")) == target
                 && let Some(open_idx) = line.find('{')
             {
                 let after_open = &line[open_idx + 1..];
@@ -2145,7 +2389,8 @@ pub(crate) fn extract_executable_params(text: &str, name: &str) -> Vec<(String, 
         let t = t.strip_prefix("private ").unwrap_or(t);
         for kw in ["query ", "mutation ", "task ", "iterator "] {
             if let Some(rest) = t.strip_prefix(kw) {
-                let fn_name = rest.split(['(', ' ', '{']).next().unwrap_or("");
+                let fn_name =
+                    stdlib::bare_symbol_name(rest.split(['(', ' ', '{']).next().unwrap_or(""));
                 if fn_name == name {
                     return parse_params_from_header_line(line);
                 }
@@ -2164,7 +2409,7 @@ pub(crate) fn parse_params_from_header_line(line: &str) -> Vec<(String, String)>
     };
     let inside = &line[open + 1..open + 1 + close];
     let mut params = Vec::new();
-    for part in inside.split(',') {
+    for part in split_top_level_commas(inside) {
         let part = part.trim();
         if let Some((pname, pty)) = part.split_once(':') {
             let pname = pname.trim();
@@ -2177,6 +2422,31 @@ pub(crate) fn parse_params_from_header_line(line: &str) -> Vec<(String, String)>
     params
 }
 
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle -= 1,
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            '[' => bracket += 1,
+            ']' => bracket -= 1,
+            ',' if angle == 0 && paren == 0 && bracket == 0 => {
+                parts.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
 pub(crate) fn extract_all_enums(text: &str) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     let mut cur_enum: Option<(String, Vec<String>)> = None;
@@ -2184,7 +2454,8 @@ pub(crate) fn extract_all_enums(text: &str) -> Vec<(String, Vec<String>)> {
         let t = line.trim();
         let no_priv = t.strip_prefix("private ").unwrap_or(t);
         if let Some(rest) = no_priv.strip_prefix("enum ") {
-            let name = rest.split([' ', '{']).next().unwrap_or("").to_string();
+            let name =
+                stdlib::bare_symbol_name(rest.split([' ', '{']).next().unwrap_or("")).to_string();
             if is_ident(&name) {
                 let mut variants = Vec::new();
                 if let Some(open) = rest.find('{') {
