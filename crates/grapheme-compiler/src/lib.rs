@@ -53,6 +53,7 @@ pub use modules::{
 };
 pub use native_link::{
     LoadedSource, ModuleGraph, flatten_sources_for_self_hosted, load_module_graph,
+    prepare_bootstrap_sources,
 };
 pub use parser::parse;
 pub use pipeline::{CompilationArtifact, CompileOptions, compile_program};

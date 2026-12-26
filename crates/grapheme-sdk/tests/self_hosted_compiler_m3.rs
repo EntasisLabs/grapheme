@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use grapheme_artifact::{MirInst, MirProgram, MirTerminator};
 use grapheme_compiler::mir_verify;
+use grapheme_compiler::{LoadedSource, prepare_bootstrap_sources};
 use grapheme_sdk::{GraphemeEngine, TestRunOptions};
 use serde_json::{Value as Json, json};
 
@@ -80,12 +81,17 @@ fn self_hosted_compiler_compiles_entire_compiler_frontend_to_verified_mir() {
                 "compiler/ownership.gr",
                 "compiler/mir.gr",
             ];
-            let mut sources: Vec<String> = Vec::with_capacity(compiler_files.len());
-            for rel in compiler_files {
-                let src = std::fs::read_to_string(root.join(rel))
-                    .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-                sources.push(src);
-            }
+            let compiler_modules: Vec<LoadedSource> = compiler_files
+                .iter()
+                .map(|rel| LoadedSource {
+                    canonical_id: (*rel).to_string(),
+                    source: std::fs::read_to_string(root.join(rel))
+                        .unwrap_or_else(|e| panic!("failed to read {rel}: {e}")),
+                })
+                .collect();
+            let prepared = prepare_bootstrap_sources(&compiler_modules)
+                .unwrap_or_else(|e| panic!("prepare M3 bootstrap sources: {e}"));
+            let sources: Vec<String> = prepared.iter().map(|m| m.source.clone()).collect();
 
             // Stage 1 Self-Hosted Compiler compiles ALL 9 modules of ITSELF
             // (Tokenize -> Parse -> TypeCheck -> OwnershipCheck -> CFG MIR Lower -> Artifact JSON)!

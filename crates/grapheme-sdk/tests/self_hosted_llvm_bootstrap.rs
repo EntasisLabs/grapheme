@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use grapheme_artifact::MirProgram;
 use grapheme_compiler::mir_verify;
+use grapheme_compiler::{LoadedSource, prepare_bootstrap_sources};
 use grapheme_sdk::GraphemeEngine;
 use serde_json::json;
 
@@ -26,6 +27,34 @@ fn repo_root() -> PathBuf {
         .and_then(Path::parent)
         .expect("workspace root")
         .to_path_buf()
+}
+
+fn load_compiler_modules(root: &Path, files: &[&str]) -> Vec<LoadedSource> {
+    files
+        .iter()
+        .map(|rel| LoadedSource {
+            canonical_id: (*rel).to_string(),
+            source: std::fs::read_to_string(root.join(rel))
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}")),
+        })
+        .collect()
+}
+
+fn write_prepared_modules(dir: &Path, modules: &[LoadedSource]) -> Vec<PathBuf> {
+    modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| {
+            let file_name = format!(
+                "{index:02}_{}",
+                module.canonical_id.replace(['/', '\\'], "_")
+            );
+            let path = dir.join(file_name);
+            std::fs::write(&path, &module.source)
+                .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
+            path
+        })
+        .collect()
 }
 
 fn compile_llvm_binary(root: &Path, ll_path: &Path, out_bin: &Path) {
@@ -51,9 +80,9 @@ fn compile_llvm_binary(root: &Path, ll_path: &Path, out_bin: &Path) {
 #[test]
 fn stage3_llvm_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
     // Full 3-stage unboxed LLVM 18+ self-hosting fixed-point proof:
-    //   Stage 0 (Rust)        compiles compiler/{span..mir,llvm}.gr (10 modules) -> stage1.ll -> clang -O2 -> ./stage1_llvm
-    //   Stage 1 (native LLVM) compiles compiler/{span..mir,llvm}.gr (10 modules) -> stage2.ll -> clang -O2 -> ./stage2_llvm
-    //   Stage 2 (native LLVM) compiles compiler/{span..mir,llvm}.gr (10 modules) -> stage3.ll
+    //   Stage 0 (Rust)        compiles compiler/{span..mir,llvm}.gr + imported std:: modules -> stage1.ll -> clang -O2 -> ./stage1_llvm
+    //   Stage 1 (native LLVM) compiles the same bootstrap bytes -> stage2.ll -> clang -O2 -> ./stage2_llvm
+    //   Stage 2 (native LLVM) compiles the same bootstrap bytes -> stage3.ll
     //   Fixed point:          stage1.ll == stage2.ll == stage3.ll (byte-for-byte identical!)
     //   Bonus gate 1:         ./stage2_llvm emit-mir -> MirProgram -> mir_verify::verify_function
     //   Bonus gate 2:         ./stage2_llvm emit-llvm-run:Main -> clang -O2 -> executes user program natively!
@@ -68,15 +97,10 @@ fn stage3_llvm_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
                 .compile_file_for_eval(&llvm_path)
                 .expect("compiler/llvm.gr compiles");
 
-            let mut full_paths: Vec<PathBuf> = Vec::with_capacity(LLVM_COMPILER_FILES.len());
-            let mut sources: Vec<String> = Vec::with_capacity(LLVM_COMPILER_FILES.len());
-            for rel in LLVM_COMPILER_FILES {
-                let p = root.join(rel);
-                let src = std::fs::read_to_string(&p)
-                    .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-                full_paths.push(p);
-                sources.push(src);
-            }
+            let compiler_modules = load_compiler_modules(&root, LLVM_COMPILER_FILES);
+            let prepared = prepare_bootstrap_sources(&compiler_modules)
+                .unwrap_or_else(|e| panic!("prepare LLVM bootstrap sources: {e}"));
+            let sources: Vec<String> = prepared.iter().map(|m| m.source.clone()).collect();
 
             let tmp_dir = std::env::temp_dir().join(format!(
                 "grapheme_llvm_bootstrap_{}",
@@ -84,6 +108,7 @@ fn stage3_llvm_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
             ));
             let _ = std::fs::remove_dir_all(&tmp_dir);
             std::fs::create_dir_all(&tmp_dir).expect("create bootstrap tmp dir");
+            let full_paths = write_prepared_modules(&tmp_dir, &prepared);
 
             // ── Stage 0 -> Stage 1 (emit stage1.ll) ─────────────────────────
             let t0 = Instant::now();
@@ -179,7 +204,7 @@ fn stage3_llvm_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
             );
 
             eprintln!(
-                "[RFC-0016 Bootstrap] 10 modules -> {} bytes LLVM IR | Stage0={}ms clang={}ms Stage1(native)={}ms Stage2(native)={}ms | {}",
+                "[RFC-0016 Bootstrap] compiler + std:: closure -> {} bytes LLVM IR | Stage0={}ms clang={}ms Stage1(native)={}ms Stage2(native)={}ms | {}",
                 stage1_ll_str.len(),
                 stage0_ms,
                 clang1_ms,

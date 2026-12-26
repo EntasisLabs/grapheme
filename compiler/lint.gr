@@ -15,6 +15,7 @@ import {
     TopDecl, Program, ParseError, ParseOutput
 } from "./ast.gr"
 import { Parse } from "./parser.gr"
+import { Join, StartsWith, Trim } from "std::strings"
 
 // ── Public Data Types ─────────────────────────────────────────
 
@@ -136,64 +137,15 @@ enum CommentScanState {
 }
 
 query JoinSep(items: [String], sep: String) -> String {
-    let mut out = ""
-    for item, i in items {
-        if i > 0 {
-            out = out + sep
-        }
-        out = out + item
-    }
-    return out
-}
-
-query IsWsChar(ch: Char) -> Bool {
-    match ch {
-        ' ' | '\t' | '\r' | '\n' => { return true },
-        _ => { return false }
-    }
+    return Join(items: items, sep: sep)
 }
 
 query TrimSpaces(s: String) -> String {
-    let n = s.len_bytes()
-    let mut start = 0
-    @max(n + 1)
-    while start < n {
-        let ch_opt = s.char_at_byte(start)
-        if ch_opt is None {
-            break
-        }
-        if !IsWsChar(ch: ch_opt) {
-            break
-        }
-        start = s.next_char_offset(start) ?? n
-    }
-    let mut end = n
-    let mut pos = start
-    @max(n + 1)
-    while pos < n {
-        let ch_opt = s.char_at_byte(pos)
-        if ch_opt is None {
-            break
-        }
-        let next = s.next_char_offset(pos) ?? n
-        if !IsWsChar(ch: ch_opt) {
-            end = next
-        }
-        pos = next
-    }
-    if start >= end {
-        return ""
-    }
-    return s.slice_bytes(start, end) ?? ""
+    return Trim(s: s)
 }
 
 query HasPrefix(s: String, prefix: String) -> Bool {
-    let plen = prefix.len_bytes()
-    if s.len_bytes() < plen {
-        return false
-    }
-    let head = s.slice_bytes(0, plen) ?? ""
-    return head == prefix
+    return StartsWith(s: s, prefix: prefix)
 }
 
 query StripPrefix(s: String, prefix: String) -> String? {

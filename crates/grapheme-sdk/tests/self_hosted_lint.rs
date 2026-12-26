@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use grapheme_compiler::mir_verify;
+use grapheme_compiler::{LoadedSource, prepare_bootstrap_sources};
 use grapheme_sdk::GraphemeEngine;
 use serde_json::{Value, json};
 
@@ -630,10 +631,16 @@ fn self_hosted_linter_compiles_via_llvm_and_runs_with_zero_leaks() {
                 "compiler/parser.gr",
                 "compiler/lint.gr",
             ];
-            let mut sources: Vec<String> = module_files
+            let compiler_modules: Vec<LoadedSource> = module_files
                 .iter()
-                .map(|rel| std::fs::read_to_string(root.join(rel)).expect("read module"))
+                .map(|rel| LoadedSource {
+                    canonical_id: (*rel).to_string(),
+                    source: std::fs::read_to_string(root.join(rel)).expect("read module"),
+                })
                 .collect();
+            let prepared = prepare_bootstrap_sources(&compiler_modules)
+                .unwrap_or_else(|e| panic!("prepare lint bootstrap sources: {e}"));
+            let mut sources: Vec<String> = prepared.iter().map(|m| m.source.clone()).collect();
 
             // Small native harness verifying positive detection + clean self-check with run_memcheck:Main.
             let harness = r#"
