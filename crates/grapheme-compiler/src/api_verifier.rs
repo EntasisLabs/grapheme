@@ -203,6 +203,7 @@ fn verify_route_body(
     diagnostics: &mut Vec<ExtensionVerifyDiagnostic>,
 ) {
     let mut has_access = false;
+    let mut access_public = false;
     let mut has_require = false;
     let mut bound_params: BTreeSet<String> = BTreeSet::new();
 
@@ -220,6 +221,7 @@ fn verify_route_body(
         match clause.as_str() {
             "access" => {
                 has_access = true;
+                access_public = slot_as_str(slots.get("level")) == Some("public");
             }
             "require" => {
                 has_require = true;
@@ -293,6 +295,19 @@ fn verify_route_body(
             ),
             route.span,
             Some("add `access public` for unauthenticated routes or `require Auth(\"scope\")`".to_string()),
+        ));
+    }
+
+    if access_public && has_require {
+        diagnostics.push(error_diag(
+            "API008",
+            format!(
+                "route `{} {}` cannot combine `access public` with `require Auth(...)`",
+                route.method.to_uppercase(),
+                route.full_path
+            ),
+            route.span,
+            Some("use `access authenticated` or drop the `require` guard".to_string()),
         ));
     }
 
@@ -424,6 +439,9 @@ fn validate_guard_call(
                 .args
                 .keys()
                 .find(|k| !matches!(k.as_str(), "$0" | "scope" | "scopes"));
+            let invalid_pos = call.args.contains_key("$0") && !has_pos_scope;
+            let invalid_scope = call.args.contains_key("scope") && !has_named_scope;
+            let invalid_scopes = call.args.contains_key("scopes") && !has_scopes;
             if let Some(key) = unknown_key {
                 diagnostics.push(error_diag(
                     "API007",
@@ -433,6 +451,15 @@ fn validate_guard_call(
                         "use `require Auth(\"billing:read\")` or `require Auth(scopes: [\"...\"])`"
                             .to_string(),
                     ),
+                ));
+            }
+            if invalid_pos || invalid_scope || invalid_scopes {
+                diagnostics.push(error_diag(
+                    "API007",
+                    "`Auth` guard arguments must be a non-empty scope string or `scopes: [...]` list"
+                        .to_string(),
+                    span,
+                    Some("example: `require Auth(\"billing:read\")`".to_string()),
                 ));
             } else if !has_pos_scope && !has_named_scope && !has_scopes {
                 diagnostics.push(error_diag(
@@ -479,20 +506,37 @@ fn parse_route_segments(
 ) -> (Vec<String>, String) {
     let mut params = Vec::new();
     let mut structural = Vec::new();
+    let mut seen_params = BTreeSet::new();
 
     for seg in full_path.split('/').filter(|s| !s.is_empty()) {
+        let looks_braced = seg.contains('{') || seg.contains('}');
         if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            if inner.is_empty() || !inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if !is_route_param_name(inner) {
                 diagnostics.push(error_diag(
                     "API003",
                     format!("invalid path parameter segment '{seg}' in route '{full_path}'"),
                     span,
                     Some("path parameters must be valid identifiers like `/{id}`".to_string()),
                 ));
+            } else if !seen_params.insert(inner.to_string()) {
+                diagnostics.push(error_diag(
+                    "API003",
+                    format!("duplicate path parameter '{{{inner}}}' in route '{full_path}'"),
+                    span,
+                    Some("each `{param}` name may appear only once in a route path".to_string()),
+                ));
             } else {
                 params.push(inner.to_string());
             }
             structural.push("{}".to_string());
+        } else if looks_braced {
+            diagnostics.push(error_diag(
+                "API003",
+                format!("malformed path parameter segment '{seg}' in route '{full_path}'"),
+                span,
+                Some("path parameters must use balanced braces like `/{id}`".to_string()),
+            ));
+            structural.push(seg.to_string());
         } else {
             structural.push(seg.to_string());
         }
@@ -504,6 +548,12 @@ fn parse_route_segments(
         format!("/{}", structural.join("/"))
     };
     (params, key)
+}
+
+fn is_route_param_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn to_verify_span(span: Option<MirSpan>) -> Option<ExtensionVerifySpan> {

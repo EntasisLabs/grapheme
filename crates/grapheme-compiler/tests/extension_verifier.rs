@@ -265,4 +265,77 @@ api BillingApi on Billing at "/v1" {
     assert!(target.fields.iter().any(|f| f.name == "count"));
     assert!(target.operations.iter().any(|op| op.symbol == "Failing"));
     assert!(target.errors.iter().any(|e| e.name == "UnmappedErr"));
+    let unmapped = target
+        .errors
+        .iter()
+        .find(|e| e.name == "UnmappedErr")
+        .expect("UnmappedErr reflection");
+    assert_eq!(unmapped.variants, vec!["detail".to_string()]);
+}
+
+#[test]
+fn check_api_rejects_invalid_auth_siblings_and_malformed_route_paths() {
+    let sibling = VALID_BILLING_API.replace(
+        "require Auth(\"billing:read\")",
+        "require Auth(\"billing:read\", scope: 1)",
+    );
+    let err = compile_with_api_verifier(&sibling).expect_err("invalid Auth sibling must fail");
+    assert!(err.to_string().contains("API007"), "{err}");
+
+    let dup_param = r#"
+state Billing { count: Int = 0 }
+query GetPair(id: String) on Billing -> String { return id }
+
+api BillingApi on Billing at "/v1" {
+    expose GetPair as get "/{id}/{id}" {
+        access public
+        bind id: path.id
+    }
+}
+"#;
+    let err = compile_with_api_verifier(dup_param).expect_err("duplicate path param must fail");
+    assert!(err.to_string().contains("API003"), "{err}");
+
+    let malformed = r#"
+state Billing { count: Int = 0 }
+query GetClaim(id: String) on Billing -> String { return id }
+
+api BillingApi on Billing at "/v1" {
+    expose GetClaim as get "/claims/{id" {
+        access public
+        bind id: path.id
+    }
+}
+"#;
+    let err = compile_with_api_verifier(malformed).expect_err("malformed braces must fail");
+    assert!(err.to_string().contains("API003"), "{err}");
+
+    let numeric = r#"
+state Billing { count: Int = 0 }
+query GetClaim(id: String) on Billing -> String { return id }
+
+api BillingApi on Billing at "/v1" {
+    expose GetClaim as get "/claims/{123}" {
+        access public
+        bind id: path.id
+    }
+}
+"#;
+    let err = compile_with_api_verifier(numeric).expect_err("numeric param name must fail");
+    assert!(err.to_string().contains("API003"), "{err}");
+
+    let conflict = r#"
+state Billing { count: Int = 0 }
+query Health() on Billing -> String { return "ok" }
+
+api BillingApi on Billing at "/v1" {
+    expose Health as get "/health" {
+        access public
+        require Auth("billing:read")
+    }
+}
+"#;
+    let err =
+        compile_with_api_verifier(conflict).expect_err("access public + require Auth must fail");
+    assert!(err.to_string().contains("API008"), "{err}");
 }

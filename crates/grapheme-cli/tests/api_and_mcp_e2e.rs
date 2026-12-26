@@ -14,7 +14,8 @@ use grapheme_compiler::{
 };
 use grapheme_runtime::host::{CapabilityCall, CapabilityHost, HostCallError};
 use grapheme_runtime::{
-    ApiRouter, HttpRequest, HttpServeConfig, McpCatalogProjection, PolicyGuard, StoreSession,
+    ApiRouter, BearerHeaderAuth, HttpRequest, HttpServeConfig, McpCatalogProjection, PolicyGuard,
+    StoreSession,
 };
 use serde_json::{Value as JsonValue, json};
 
@@ -293,7 +294,8 @@ fn reference_api_router_serves_live_http_over_net_http_serve_and_store_session()
 
     // 2. Verify ApiRouter direct dispatch + fail-closed PolicyGuard on net_http_serve!
     let router = ApiRouter::from_artifact(&envelope, Some("BillingApi"))
-        .expect("build ApiRouter from BillingApi");
+        .expect("build ApiRouter from BillingApi")
+        .with_auth_resolver(Arc::new(BearerHeaderAuth));
     let mut session = StoreSession::new(envelope.clone()).expect("init StoreSession");
     let mut host = NoopHost;
 
@@ -450,7 +452,9 @@ fn reference_api_router_serves_live_http_over_net_http_serve_and_store_session()
     // 3. Live TCP HTTP server test via ApiRouter::serve -> net_http_serve!
     let tmp = temp_dir("http_live");
     let guard = PolicyGuard::from_grants(&tmp, &["net.listen:127.0.0.1:*".to_string()]);
-    let live_router = ApiRouter::from_artifact(&envelope, Some("BillingApi")).unwrap();
+    let live_router = ApiRouter::from_artifact(&envelope, Some("BillingApi"))
+        .unwrap()
+        .with_auth_resolver(Arc::new(BearerHeaderAuth));
     let live_session = StoreSession::new(envelope).unwrap();
     let (tx, rx) = mpsc::channel();
     let server = thread::spawn(move || {

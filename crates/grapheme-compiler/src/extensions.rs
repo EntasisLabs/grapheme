@@ -1790,7 +1790,6 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
         // Two-char punctuation (`=>`, `->`). Compare bytes so a 3- or 4-byte
         // UTF-8 character cannot land inside a sliced `&str`.
         if i + 1 < bytes.len() && bytes[i + 1] == b'>' && matches!(bytes[i], b'=' | b'-') {
-
             let text = if bytes[i] == b'=' { "=>" } else { "->" };
             advance_char(raw, &mut i, &mut line, &mut col);
             advance_char(raw, &mut i, &mut line, &mut col);
@@ -2086,7 +2085,12 @@ pub fn build_target_reflection(
         errors.push(ExtensionTargetError {
             name: e.name.clone(),
             kind: "Error".to_string(),
-            variants: Vec::new(),
+            variants: e
+                .fields
+                .iter()
+                .filter(|f| f.name != "message")
+                .map(|f| f.name.clone())
+                .collect(),
         });
     }
     for e in &hir.enum_defs {
@@ -2191,4 +2195,3 @@ fn format_verify_diagnostic(diag: &ExtensionVerifyDiagnostic) -> String {
     }
     out
 }
-

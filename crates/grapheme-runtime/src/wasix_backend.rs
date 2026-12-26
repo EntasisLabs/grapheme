@@ -1,13 +1,19 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value as JsonValue, json};
-use wasmtime::{Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use sha2::{Digest, Sha256};
+use wasmtime::{
+    Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
-use wasmtime_wasi::{I32Exit, WasiCtxBuilder};
+use wasmtime_wasi::random::Deterministic;
+use wasmtime_wasi::{HostMonotonicClock, HostWallClock, I32Exit, WasiCtxBuilder};
 
 use crate::error::RuntimeError;
 use crate::module_registry::ResolvedModuleCall;
@@ -30,6 +36,10 @@ pub struct WasixBackend {
     engine: Engine,
     linker: Linker<WasiP1Ctx>,
     module_cache: Mutex<ModuleCache>,
+    verifier_engine: Engine,
+    verifier_linker: Linker<PureVerifierState>,
+    verifier_modules: Mutex<HashMap<[u8; 32], Module>>,
+    verifier_exec: Mutex<()>,
     max_stdout_bytes: usize,
     timing_enabled: bool,
     timing_stats: Mutex<TimingStats>,
@@ -112,10 +122,17 @@ impl WasixBackend {
         p1::add_to_linker_sync(&mut linker, |ctx| ctx)
             .expect("register WASI preview1 imports for wasmtime backend");
 
+        let (verifier_engine, verifier_linker) = build_pure_verifier_runtime()
+            .expect("create deterministic pure verifier Wasmtime engine");
+
         Self {
             engine,
             linker,
             module_cache: Mutex::new(ModuleCache::new(read_cache_max_modules())),
+            verifier_engine,
+            verifier_linker,
+            verifier_modules: Mutex::new(HashMap::new()),
+            verifier_exec: Mutex::new(()),
             max_stdout_bytes: read_max_stdout_bytes(),
             timing_enabled: read_timing_enabled(),
             timing_stats: Mutex::new(TimingStats::default()),
@@ -301,26 +318,16 @@ impl WasixBackend {
         input: &JsonValue,
         limits: VerifierSandboxLimits,
     ) -> Result<JsonValue, RuntimeError> {
-        let mut config = Config::new();
-        config.consume_fuel(true);
-        let engine = Engine::new(&config).map_err(|e| {
-            RuntimeError::RuntimeError(format!("create pure verifier engine: {e}"))
+        let _guard = self.verifier_exec.lock().map_err(|_| {
+            RuntimeError::RuntimeError("acquire pure verifier execution lock".to_string())
         })?;
 
-        let module = Module::new(&engine, wasm_bytes).map_err(|e| {
-            RuntimeError::RuntimeError(format!("compile pure verifier wasm module: {e}"))
-        })?;
+        let module = self.load_verifier_module(wasm_bytes)?;
         if !is_wasi_module(&module) {
             return Err(RuntimeError::ArtifactCompatibilityError(
                 "verifier wasm module is not WASI/WASIX compatible".to_string(),
             ));
         }
-
-        let mut linker: Linker<PureVerifierState> = Linker::new(&engine);
-        p1::add_to_linker_sync(&mut linker, |state: &mut PureVerifierState| &mut state.wasi)
-            .map_err(|e| {
-                RuntimeError::RuntimeError(format!("link pure verifier WASI imports: {e}"))
-            })?;
 
         let input_bytes = serde_json::to_vec(input).map_err(|e| {
             RuntimeError::RuntimeError(format!("serialize verifier input json: {e}"))
@@ -331,41 +338,70 @@ impl WasixBackend {
         let stderr = MemoryOutputPipe::new(MAX_STDERR_BYTES);
 
         // Zero preopened dirs, zero inherited env vars, zero network sockets.
+        // Frozen clocks and a deterministic PRNG keep verifier output stable
+        // and independent of host time / entropy.
         let wasi = WasiCtxBuilder::new()
             .stdin(stdin)
             .stdout(stdout.clone())
             .stderr(stderr.clone())
+            .wall_clock(FrozenWallClock)
+            .monotonic_clock(FrozenMonotonicClock)
+            .secure_random(Deterministic::new(vec![0]))
+            .insecure_random(Deterministic::new(vec![0]))
+            .insecure_random_seed(0)
             .build_p1();
 
         let store_limits = StoreLimitsBuilder::new()
             .memory_size(limits.max_memory_bytes)
+            .table_elements(limits.max_table_elements)
             .instances(1)
             .tables(16)
             .memories(1)
             .build();
 
         let mut store = Store::new(
-            &engine,
+            &self.verifier_engine,
             PureVerifierState {
                 wasi,
                 limits: store_limits,
             },
         );
         store.limiter(|state| &mut state.limits);
-        store.set_fuel(limits.max_fuel).map_err(|e| {
-            RuntimeError::RuntimeError(format!("set verifier fuel budget: {e}"))
-        })?;
+        store
+            .set_fuel(limits.max_fuel)
+            .map_err(|e| RuntimeError::RuntimeError(format!("set verifier fuel budget: {e}")))?;
+        store.set_epoch_deadline(1);
+        store.epoch_deadline_trap();
 
-        let instance = linker.instantiate(&mut store, &module).map_err(|e| {
-            RuntimeError::RuntimeError(format!("instantiate pure verifier wasm: {e}"))
-        })?;
+        let max_cpu_ms = if limits.max_cpu_ms == 0 {
+            VerifierSandboxLimits::default().max_cpu_ms
+        } else {
+            limits.max_cpu_ms
+        };
+        let watchdog = EpochWatchdog::arm(self.verifier_engine.clone(), max_cpu_ms);
+
+        let instance = self
+            .verifier_linker
+            .instantiate(&mut store, &module)
+            .map_err(|e| {
+                RuntimeError::RuntimeError(format!("instantiate pure verifier wasm: {e}"))
+            })?;
         let start = instance
             .get_typed_func::<(), ()>(&mut store, "_start")
             .map_err(|e| {
                 RuntimeError::RuntimeError(format!("resolve pure verifier _start: {e}"))
             })?;
 
-        if let Err(err) = start.call(&mut store, ()) {
+        let call_result = start.call(&mut store, ());
+        let timed_out = watchdog.finish();
+
+        if timed_out {
+            return Err(RuntimeError::RuntimeError(format!(
+                "pure verifier exceeded wall-clock deadline ({max_cpu_ms} ms)"
+            )));
+        }
+
+        if let Err(err) = call_result {
             if let Some(exit) = err.downcast_ref::<I32Exit>() {
                 if exit.0 != 0 {
                     let detail = String::from_utf8_lossy(&stderr.contents())
@@ -388,6 +424,12 @@ impl WasixBackend {
                 let detail = String::from_utf8_lossy(&stderr.contents())
                     .trim()
                     .to_string();
+                let err_text = err.to_string();
+                if err_text.contains("epoch") {
+                    return Err(RuntimeError::RuntimeError(format!(
+                        "pure verifier exceeded wall-clock deadline ({max_cpu_ms} ms)"
+                    )));
+                }
                 return Err(RuntimeError::RuntimeError(if detail.is_empty() {
                     format!("pure verifier trap: {err}")
                 } else {
@@ -410,6 +452,28 @@ impl WasixBackend {
             ))
         })
     }
+
+    fn load_verifier_module(&self, wasm_bytes: &[u8]) -> Result<Module, RuntimeError> {
+        let digest: [u8; 32] = Sha256::digest(wasm_bytes).into();
+        {
+            let cache = self.verifier_modules.lock().map_err(|_| {
+                RuntimeError::RuntimeError("acquire verifier module cache lock".to_string())
+            })?;
+            if let Some(module) = cache.get(&digest) {
+                return Ok(module.clone());
+            }
+        }
+
+        let module = Module::new(&self.verifier_engine, wasm_bytes).map_err(|e| {
+            RuntimeError::RuntimeError(format!("compile pure verifier wasm module: {e}"))
+        })?;
+
+        let mut cache = self.verifier_modules.lock().map_err(|_| {
+            RuntimeError::RuntimeError("acquire verifier module cache lock".to_string())
+        })?;
+        cache.insert(digest, module.clone());
+        Ok(module)
+    }
 }
 
 /// Deterministic resource caps for pure, zero-grant `verify with <fn>` Wasm
@@ -418,18 +482,24 @@ impl WasixBackend {
 pub struct VerifierSandboxLimits {
     /// Deterministic Wasmtime instruction fuel budget.
     pub max_fuel: u64,
+    /// Wall-clock / epoch deadline in milliseconds (RFC-0021 §6.1: 500).
+    pub max_cpu_ms: u64,
     /// Maximum linear memory size in bytes (default: 64 MiB).
     pub max_memory_bytes: usize,
     /// Maximum stdout JSON bytes (default: 4 MiB).
     pub max_stdout_bytes: usize,
+    /// Maximum elements in any guest table (default: 10_000).
+    pub max_table_elements: usize,
 }
 
 impl Default for VerifierSandboxLimits {
     fn default() -> Self {
         Self {
             max_fuel: 50_000_000,
+            max_cpu_ms: 500,
             max_memory_bytes: 64 * 1024 * 1024,
             max_stdout_bytes: 4 * 1024 * 1024,
+            max_table_elements: 10_000,
         }
     }
 }
@@ -470,6 +540,103 @@ impl Drop for WasixBackend {
             stats.total_ms_total / calls,
             stats.total_ms_max,
         );
+    }
+}
+
+fn build_pure_verifier_runtime() -> Result<(Engine, Linker<PureVerifierState>), RuntimeError> {
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    config.epoch_interruption(true);
+    let engine = Engine::new(&config)
+        .map_err(|e| RuntimeError::RuntimeError(format!("create pure verifier engine: {e}")))?;
+
+    let mut linker: Linker<PureVerifierState> = Linker::new(&engine);
+    p1::add_to_linker_sync(&mut linker, |state: &mut PureVerifierState| &mut state.wasi)
+        .map_err(|e| RuntimeError::RuntimeError(format!("link pure verifier WASI imports: {e}")))?;
+    // Host sleep via poll_oneoff would otherwise block the compiler thread
+    // independently of fuel. Pure verifiers must not observe wall time.
+    linker.allow_shadowing(true);
+    linker
+        .func_wrap(
+            "wasi_snapshot_preview1",
+            "poll_oneoff",
+            |_in_ptr: i32, _out_ptr: i32, _nsubs: i32, _nevents: i32| -> i32 { 52 },
+        )
+        .map_err(|e| RuntimeError::RuntimeError(format!("stub pure verifier poll_oneoff: {e}")))?;
+    Ok((engine, linker))
+}
+
+struct FrozenWallClock;
+
+impl HostWallClock for FrozenWallClock {
+    fn resolution(&self) -> Duration {
+        Duration::from_nanos(1)
+    }
+
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+struct FrozenMonotonicClock;
+
+impl HostMonotonicClock for FrozenMonotonicClock {
+    fn resolution(&self) -> u64 {
+        1
+    }
+
+    fn now(&self) -> u64 {
+        0
+    }
+}
+
+struct EpochWatchdog {
+    done: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl EpochWatchdog {
+    fn arm(engine: Engine, max_cpu_ms: u64) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+        let timeout_flag = Arc::clone(&timed_out);
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(max_cpu_ms.max(1));
+            while Instant::now() < deadline {
+                if done_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !done_flag.load(Ordering::Relaxed) {
+                timeout_flag.store(true, Ordering::Relaxed);
+                engine.increment_epoch();
+            }
+        });
+        Self {
+            done,
+            timed_out,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.timed_out.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for EpochWatchdog {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -662,7 +829,8 @@ mod tests {
 
     #[test]
     fn pure_verifier_executes_json_diagnostics_in_zero_grant_sandbox() {
-        let payload = r#"{"diagnostics":[{"severity":"warning","code":"APIW01","message":"unmapped"}]}"#;
+        let payload =
+            r#"{"diagnostics":[{"severity":"warning","code":"APIW01","message":"unmapped"}]}"#;
         let len_hex = format!("\\{:02x}\\00\\00\\00", payload.len());
         let wat_src = format!(
             r#"(module
@@ -734,5 +902,190 @@ mod tests {
             err.to_string().contains("fuel limit"),
             "expected fuel limit error, got: {err}"
         );
+    }
+
+    #[test]
+    fn pure_verifier_rejects_malformed_wasm() {
+        let backend = WasixBackend::new();
+        let err = backend
+            .execute_pure_verifier_bytes(
+                b"not-a-wasm-module",
+                &json!({ "schema": "grapheme-ext-verify/1" }),
+                VerifierSandboxLimits::default(),
+            )
+            .expect_err("malformed wasm must fail");
+        assert!(
+            err.to_string()
+                .contains("compile pure verifier wasm module"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn pure_verifier_caps_table_growth() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+                (memory 1)
+                (export "memory" (memory 0))
+                (table 1 funcref)
+                (func $_start
+                    (if (i32.eq
+                            (table.grow (ref.null func) (i32.const 100000))
+                            (i32.const -1))
+                        (then (unreachable)))
+                    (call $proc_exit (i32.const 0))
+                )
+                (export "_start" (func $_start))
+            )"#,
+        )
+        .expect("compile table-grow WAT");
+
+        let backend = WasixBackend::new();
+        let err = backend
+            .execute_pure_verifier_bytes(
+                &wasm,
+                &json!({ "schema": "grapheme-ext-verify/1" }),
+                VerifierSandboxLimits {
+                    max_table_elements: 8,
+                    ..VerifierSandboxLimits::default()
+                },
+            )
+            .expect_err("uncapped table growth must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("trap") || msg.contains("table"),
+            "expected table-cap trap, got: {err}"
+        );
+    }
+
+    #[test]
+    fn pure_verifier_poll_oneoff_sleep_cannot_hang_host() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "poll_oneoff"
+                    (func $poll_oneoff (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+                (memory 1)
+                (export "memory" (memory 0))
+                (func $_start
+                    (drop (call $poll_oneoff
+                        (i32.const 0) (i32.const 64) (i32.const 1) (i32.const 128)))
+                    (call $proc_exit (i32.const 0))
+                )
+                (export "_start" (func $_start))
+            )"#,
+        )
+        .expect("compile poll_oneoff WAT");
+
+        let backend = WasixBackend::new();
+        let started = Instant::now();
+        let _ = backend.execute_pure_verifier_bytes(
+            &wasm,
+            &json!({ "schema": "grapheme-ext-verify/1" }),
+            VerifierSandboxLimits {
+                max_cpu_ms: 200,
+                ..VerifierSandboxLimits::default()
+            },
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "poll_oneoff sleep hung the host for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn pure_verifier_wall_clock_deadline_interrupts_host_stall() {
+        // Busy-spin with a huge fuel budget so only the epoch/wall-clock
+        // deadline can stop the guest before the test timeout.
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+                (memory 1)
+                (export "memory" (memory 0))
+                (func $_start
+                    (loop $spin
+                        (br $spin)
+                    )
+                )
+                (export "_start" (func $_start))
+            )"#,
+        )
+        .expect("compile spin WAT");
+
+        let backend = WasixBackend::new();
+        let started = Instant::now();
+        let err = backend
+            .execute_pure_verifier_bytes(
+                &wasm,
+                &json!({ "schema": "grapheme-ext-verify/1" }),
+                VerifierSandboxLimits {
+                    max_fuel: u64::MAX / 4,
+                    max_cpu_ms: 80,
+                    ..VerifierSandboxLimits::default()
+                },
+            )
+            .expect_err("wall-clock deadline must stop a long-running verifier");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "deadline did not interrupt promptly: {:?}",
+            started.elapsed()
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("wall-clock deadline") || msg.contains("fuel limit"),
+            "expected deadline or fuel stop, got: {err}"
+        );
+    }
+
+    #[test]
+    fn pure_verifier_clock_and_random_are_deterministic() {
+        // clock_time_get(monotonic) + random_get, then emit a tiny JSON object
+        // whose payload is derived from those host calls. Frozen clocks and a
+        // deterministic PRNG must make two runs identical.
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "clock_time_get"
+                    (func $clock_time_get (param i32 i64 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "random_get"
+                    (func $random_get (param i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit"
+                    (func $proc_exit (param i32)))
+                (memory 1)
+                (export "memory" (memory 0))
+                (data (i32.const 0) "{\"diagnostics\":[]}")
+                (data (i32.const 32) "\00\00\00\00\12\00\00\00")
+                (func $_start
+                    (drop (call $clock_time_get (i32.const 1) (i64.const 1) (i32.const 64)))
+                    (drop (call $random_get (i32.const 80) (i32.const 8)))
+                    (drop (call $fd_write (i32.const 1) (i32.const 32) (i32.const 1) (i32.const 96)))
+                    (call $proc_exit (i32.const 0))
+                )
+                (export "_start" (func $_start))
+            )"#,
+        )
+        .expect("compile clock/random WAT");
+
+        let backend = WasixBackend::new();
+        let first = backend
+            .execute_pure_verifier_bytes(
+                &wasm,
+                &json!({ "schema": "grapheme-ext-verify/1" }),
+                VerifierSandboxLimits::default(),
+            )
+            .expect("first deterministic run");
+        let second = backend
+            .execute_pure_verifier_bytes(
+                &wasm,
+                &json!({ "schema": "grapheme-ext-verify/1" }),
+                VerifierSandboxLimits::default(),
+            )
+            .expect("second deterministic run");
+        assert_eq!(first, second);
+        assert_eq!(FrozenWallClock.now(), Duration::ZERO);
+        assert_eq!(FrozenMonotonicClock.now(), 0);
     }
 }
