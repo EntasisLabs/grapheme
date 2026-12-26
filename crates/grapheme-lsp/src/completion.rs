@@ -70,8 +70,8 @@ enum CursorContext {
 }
 
 /// Produce context-aware completions for `text` at `position`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 pub(crate) fn context_aware_completions(
     text: &str,
     uri: &Url,
@@ -108,9 +108,12 @@ pub(crate) fn context_aware_completions_with_syntax(
     mounted_syntax: &grapheme_compiler::SyntaxCatalog,
     is_syntax_schema: bool,
 ) -> Vec<CompletionItem> {
-    if let Some(ext_items) =
-        crate::syntax_ext::completions_for_extensions(text, position, mounted_syntax, is_syntax_schema)
-    {
+    if let Some(ext_items) = crate::syntax_ext::completions_for_extensions(
+        text,
+        position,
+        mounted_syntax,
+        is_syntax_schema,
+    ) {
         return ext_items;
     }
 

@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use grapheme_compiler::{
     BlockSpec, ClauseSpec, PatternItem, PrefixedEnumBranch, SlotType, SourceSpan, SymbolScope,
@@ -69,21 +70,21 @@ pub(crate) fn diagnostics_for_syntax_schema(text: &str) -> Vec<Diagnostic> {
         Ok(output) => output
             .warnings
             .into_iter()
-            .map(syntax_diagnostic_to_lsp)
+            .map(|d| syntax_diagnostic_to_lsp(text, d))
             .collect(),
         Err(failure) => failure
             .errors
             .into_iter()
             .chain(failure.warnings)
-            .map(syntax_diagnostic_to_lsp)
+            .map(|d| syntax_diagnostic_to_lsp(text, d))
             .collect(),
     }
 }
 
-fn syntax_diagnostic_to_lsp(diag: SyntaxDiagnostic) -> Diagnostic {
+fn syntax_diagnostic_to_lsp(text: &str, diag: SyntaxDiagnostic) -> Diagnostic {
     let range = diag
         .span
-        .map(source_span_to_lsp_range)
+        .map(|span| source_span_to_lsp_range_in(text, span))
         .unwrap_or_else(|| Range::new(Position::new(0, 0), Position::new(0, 1)));
     let severity = match diag.severity {
         SyntaxSeverity::Error => DiagnosticSeverity::ERROR,
@@ -103,11 +104,11 @@ fn syntax_diagnostic_to_lsp(diag: SyntaxDiagnostic) -> Diagnostic {
     }
 }
 
-fn source_span_to_lsp_range(span: SourceSpan) -> Range {
+fn source_span_to_lsp_range_in(text: &str, span: SourceSpan) -> Range {
     let start_line = span.line.saturating_sub(1);
-    let start_col = span.column.saturating_sub(1);
     let end_line = span.end_line.saturating_sub(1);
-    let mut end_col = span.end_column.saturating_sub(1);
+    let start_col = pest_char_col_to_utf16(text, start_line, span.column);
+    let mut end_col = pest_char_col_to_utf16(text, end_line, span.end_column);
     if end_line == start_line && end_col <= start_col {
         end_col = start_col + 1;
     }
@@ -117,21 +118,187 @@ fn source_span_to_lsp_range(span: SourceSpan) -> Range {
     )
 }
 
+/// Pest `line_col` is a 1-based Unicode scalar index; LSP columns are UTF-16.
+fn pest_char_col_to_utf16(text: &str, line_idx: u32, col_1based: u32) -> u32 {
+    let Some(line) = lsp_line_at(text, line_idx as usize) else {
+        return col_1based.saturating_sub(1);
+    };
+    let target = col_1based.saturating_sub(1) as usize;
+    let mut utf16 = 0u32;
+    for (chars, ch) in line.chars().enumerate() {
+        if chars >= target {
+            break;
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    utf16
+}
+
+/// Convert an LSP UTF-16 `position.character` into a UTF-8 byte offset on `line`.
+fn utf16_col_to_byte_offset(line: &str, utf16_col: usize) -> usize {
+    let mut seen = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if seen >= utf16_col {
+            return byte_idx;
+        }
+        let next = seen + ch.len_utf16();
+        if next > utf16_col {
+            // Cursor landed inside a surrogate pair; clamp to this character.
+            return byte_idx;
+        }
+        seen = next;
+    }
+    line.len()
+}
+
+fn byte_offset_to_utf16_col(line: &str, byte_offset: usize) -> u32 {
+    let mut end = byte_offset.min(line.len());
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].encode_utf16().count() as u32
+}
+
+fn next_char_len(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map(char::len_utf8).unwrap_or(1)
+}
+
+/// LSP document lines, including the empty line after a trailing newline.
+fn lsp_lines(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = text.lines().collect();
+    if text.is_empty() || text.ends_with('\n') {
+        out.push("");
+    }
+    out
+}
+
+fn lsp_line_at(text: &str, line_number: usize) -> Option<&str> {
+    lsp_lines(text).get(line_number).copied()
+}
+
+fn line_is_blank_or_comment(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.starts_with("//")
+}
+
+fn range_on_line(text: &str, line_idx: u32, start_byte: usize, end_byte: usize) -> Range {
+    let line = lsp_line_at(text, line_idx as usize).unwrap_or("");
+    Range::new(
+        Position::new(line_idx, byte_offset_to_utf16_col(line, start_byte)),
+        Position::new(line_idx, byte_offset_to_utf16_col(line, end_byte)),
+    )
+}
+
+fn last_good_catalogs() -> &'static Mutex<HashMap<PathBuf, SyntaxCatalog>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, SyntaxCatalog>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn remember_last_good(path: &Path, catalog: &SyntaxCatalog) {
+    if let Ok(mut cache) = last_good_catalogs().lock() {
+        cache.insert(cache_key(path), catalog.clone());
+    }
+}
+
+fn last_good_catalog(path: &Path) -> Option<SyntaxCatalog> {
+    last_good_catalogs()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&cache_key(path)).cloned())
+}
+
+fn open_doc_text<'a>(path: &Path, open_docs: &'a HashMap<Url, String>) -> Option<&'a str> {
+    Url::from_file_path(path)
+        .ok()
+        .and_then(|u| open_docs.get(&u).map(String::as_str))
+}
+
+fn read_preferring_open_docs(path: &Path, open_docs: &HashMap<Url, String>) -> Option<String> {
+    if let Some(text) = open_doc_text(path, open_docs) {
+        return Some(text.to_string());
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn merge_catalog_or_diagnose(
+    syntax_catalog: &mut SyntaxCatalog,
+    incoming: &SyntaxCatalog,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let Err(err) = syntax_catalog.merge(incoming) {
+        diagnostics.push(Diagnostic {
+            range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: Some(NumberOrString::String("SYN003".to_string())),
+            source: Some("grapheme-syntax".to_string()),
+            message: err.to_string(),
+            ..Diagnostic::default()
+        });
+    }
+}
+
+fn compile_syntax_source_with_last_good(path: &Path, raw: &str) -> Option<SyntaxCatalog> {
+    match SyntaxCatalog::compile_source(raw) {
+        Ok(compiled) => {
+            remember_last_good(path, &compiled.catalog);
+            Some(compiled.catalog)
+        }
+        Err(_) => last_good_catalog(path),
+    }
+}
+
+fn parse_syntax_json_with_last_good(path: &Path, raw: &str) -> Option<SyntaxCatalog> {
+    match SyntaxCatalog::parse_json(raw) {
+        Ok(parsed) => {
+            remember_last_good(path, &parsed);
+            Some(parsed)
+        }
+        Err(_) => last_good_catalog(path),
+    }
+}
+
+/// Load a catalog from a capability `syntax.gr` / `syntax.catalog.json`, preferring
+/// unsaved editor buffers and retaining the last good catalog on parse failure.
+fn load_capability_syntax_catalog(
+    loaded: &grapheme_runtime::LoadedCapabilityMount,
+    open_docs: &HashMap<Url, String>,
+) -> Option<SyntaxCatalog> {
+    if let Some(src_path) = loaded.syntax_source_path.as_ref()
+        && open_doc_text(src_path, open_docs).is_some()
+        && let Some(raw) = read_preferring_open_docs(src_path, open_docs)
+    {
+        return compile_syntax_source_with_last_good(src_path, &raw).or_else(|| {
+            fs::read_to_string(src_path)
+                .ok()
+                .and_then(|disk| compile_syntax_source_with_last_good(src_path, &disk))
+        });
+    }
+    if let Some(cat_path) = loaded.syntax_catalog_path.as_ref()
+        && let Some(raw) = read_preferring_open_docs(cat_path, open_docs)
+    {
+        return parse_syntax_json_with_last_good(cat_path, &raw);
+    }
+    if let Some(src_path) = loaded.syntax_source_path.as_ref()
+        && let Some(raw) = read_preferring_open_docs(src_path, open_docs)
+    {
+        return compile_syntax_source_with_last_good(src_path, &raw);
+    }
+    None
+}
+
 /// Load and merge `SyntaxCatalog` from a single capability mount manifest.
 pub(crate) fn merge_loaded_capability_syntax(
     loaded: &grapheme_runtime::LoadedCapabilityMount,
+    open_docs: &HashMap<Url, String>,
     syntax_catalog: &mut SyntaxCatalog,
+    diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if let Some(cat_path) = loaded.syntax_catalog_path.as_ref()
-        && let Ok(raw) = fs::read_to_string(cat_path)
-        && let Ok(parsed) = SyntaxCatalog::parse_json(&raw)
-    {
-        let _ = syntax_catalog.merge(&parsed);
-    } else if let Some(src_path) = loaded.syntax_source_path.as_ref()
-        && let Ok(raw) = fs::read_to_string(src_path)
-        && let Ok(compiled) = SyntaxCatalog::compile_source(&raw)
-    {
-        let _ = syntax_catalog.merge(&compiled.catalog);
+    if let Some(parsed) = load_capability_syntax_catalog(loaded, open_docs) {
+        merge_catalog_or_diagnose(syntax_catalog, &parsed, diagnostics);
     }
 }
 
@@ -142,6 +309,7 @@ pub(crate) fn merge_project_local_syntax(
     toml_path: Option<&Path>,
     open_docs: &HashMap<Url, String>,
     syntax_catalog: &mut SyntaxCatalog,
+    diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(cfg_path) = toml_path
@@ -169,27 +337,29 @@ pub(crate) fn merge_project_local_syntax(
     }
 
     for candidate in candidates {
-        // Prefer unsaved open buffer so editing `syntax.gr` updates live!
-        let open_text = Url::from_file_path(&candidate)
-            .ok()
-            .and_then(|u| open_docs.get(&u))
-            .cloned();
-        let text = match open_text {
-            Some(t) => Some(t),
-            None => fs::read_to_string(&candidate).ok(),
+        let open_text = open_doc_text(&candidate, open_docs).map(str::to_string);
+        let disk_text = fs::read_to_string(&candidate).ok();
+        let raw = match open_text.clone().or_else(|| disk_text.clone()) {
+            Some(t) => t,
+            None => continue,
         };
-        if let Some(raw) = text {
-            let parsed = if candidate.extension().and_then(|e| e.to_str()) == Some("json") {
-                SyntaxCatalog::parse_json(&raw).ok()
-            } else {
-                SyntaxCatalog::compile_source(&raw)
-                    .ok()
-                    .map(|out| out.catalog)
-            };
-            if let Some(cat) = parsed {
-                let _ = syntax_catalog.merge(&cat);
-                break;
-            }
+        let parsed = if candidate.extension().and_then(|e| e.to_str()) == Some("json") {
+            parse_syntax_json_with_last_good(&candidate, &raw)
+        } else {
+            compile_syntax_source_with_last_good(&candidate, &raw).or_else(|| {
+                // Mid-edit open buffer failed and nothing is cached yet: keep disk.
+                if open_text.is_some() {
+                    disk_text
+                        .as_deref()
+                        .and_then(|disk| compile_syntax_source_with_last_good(&candidate, disk))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(cat) = parsed {
+            merge_catalog_or_diagnose(syntax_catalog, &cat, diagnostics);
+            break;
         }
     }
 }
@@ -252,14 +422,15 @@ fn scan_line_tokens(line: &str) -> Vec<LineToken<'_>> {
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
+                    i += 1;
+                    i += next_char_len(line, i);
                     continue;
                 }
                 if bytes[i] == b'"' {
                     i += 1;
                     break;
                 }
-                i += 1;
+                i += next_char_len(line, i);
             }
             out.push(LineToken {
                 text: &line[start..i],
@@ -318,7 +489,7 @@ fn scan_line_tokens(line: &str) -> Vec<LineToken<'_>> {
             continue;
         }
         let start = i;
-        i += 1;
+        i += next_char_len(line, i);
         out.push(LineToken {
             text: &line[start..i],
             start,
@@ -347,7 +518,10 @@ fn line_brace_delta(line: &str) -> (usize, usize) {
             continue;
         }
         if in_str && bytes[i] == b'\\' {
-            i += 2;
+            i += 1;
+            if i < bytes.len() {
+                i += next_char_len(line, i);
+            }
             continue;
         }
         if !in_str {
@@ -357,7 +531,7 @@ fn line_brace_delta(line: &str) -> (usize, usize) {
                 closes += 1;
             }
         }
-        i += 1;
+        i += next_char_len(line, i);
     }
     (opens, closes)
 }
@@ -403,15 +577,109 @@ fn parse_ext_header_line<'a>(
     Some((spec, name, target, used_headers))
 }
 
+fn token_can_start_slot(tok: &LineToken<'_>, ty: &SlotType) -> bool {
+    match ty {
+        SlotType::String => tok.text.starts_with('"') || tok.is_ident,
+        SlotType::Int | SlotType::IntRange { .. } | SlotType::Float => {
+            tok.is_ident || tok.text.chars().next().is_some_and(|c| c.is_ascii_digit())
+        }
+        SlotType::Bool
+        | SlotType::Ident
+        | SlotType::Path
+        | SlotType::Call
+        | SlotType::ParamOf(_)
+        | SlotType::VariantOf(_)
+        | SlotType::Enum(_)
+        | SlotType::PrefixedEnum(_)
+        | SlotType::Symbol { .. } => tok.is_ident,
+        SlotType::Union(members) => members.iter().any(|m| token_can_start_slot(tok, m)),
+    }
+}
+
+/// Mirror the compiler's optional-slot skip (`optional_slot_at_boundary`).
+fn optional_slot_skipped(
+    toks: &[LineToken<'_>],
+    tidx: usize,
+    clause: &ClauseSpec,
+    item_idx: usize,
+    block: &BlockSpec,
+) -> bool {
+    let Some(tok) = toks.get(tidx) else {
+        return true;
+    };
+    if tok.text == "{" || tok.text == "}" {
+        return true;
+    }
+    if tok.is_ident {
+        if block.clauses.iter().any(|c| c.keyword == tok.text) {
+            return true;
+        }
+        if block.props.iter().any(|p| p.name == tok.text)
+            && toks.get(tidx + 1).is_some_and(|t| t.text == ":")
+        {
+            return true;
+        }
+    }
+    for later in clause.pattern.iter().skip(item_idx + 1) {
+        match later {
+            PatternItem::Glue { token, .. } if tok.text == token => return true,
+            PatternItem::Slot {
+                ty,
+                optional: false,
+                ..
+            } if token_can_start_slot(tok, ty) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn consume_slot_tokens(toks: &[LineToken<'_>], tidx: usize, ty: &SlotType, limit: usize) -> usize {
+    match ty {
+        SlotType::PrefixedEnum(_) | SlotType::Path => {
+            if toks.get(tidx + 1).is_some_and(|t| t.text == ".") {
+                (tidx + 3).min(limit.max(tidx + 1))
+            } else {
+                tidx + 1
+            }
+        }
+        SlotType::Call => {
+            let mut next = tidx + 1;
+            if toks.get(next).is_some_and(|t| t.text == "(") {
+                let mut depth = 0usize;
+                while next < limit {
+                    if toks[next].text == "(" {
+                        depth += 1;
+                    } else if toks[next].text == ")" {
+                        depth = depth.saturating_sub(1);
+                        next += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    next += 1;
+                }
+            }
+            next
+        }
+        _ => tidx + 1,
+    }
+}
+
 /// Extract slot captures bound by a clause line (e.g. `expose GetClaim ... {` binds `op -> GetClaim`).
-fn extract_clause_bindings(line: &str, clause: &ClauseSpec) -> BTreeMap<String, String> {
+fn extract_clause_bindings(
+    line: &str,
+    clause: &ClauseSpec,
+    block: &BlockSpec,
+) -> BTreeMap<String, String> {
     let toks = scan_line_tokens(line);
     let mut out = BTreeMap::new();
     if toks.first().is_none_or(|t| t.text != clause.keyword) {
         return out;
     }
     let mut tidx = 1usize;
-    for item in &clause.pattern {
+    for (item_idx, item) in clause.pattern.iter().enumerate() {
         if tidx >= toks.len() || toks[tidx].text == "{" {
             break;
         }
@@ -421,47 +689,50 @@ fn extract_clause_bindings(line: &str, clause: &ClauseSpec) -> BTreeMap<String, 
                     tidx += 1;
                 }
             }
-            PatternItem::Slot { name, ty, .. } => match ty {
-                SlotType::PrefixedEnum(_) | SlotType::Path => {
-                    let head = toks[tidx].text;
-                    tidx += 1;
-                    if toks.get(tidx).is_some_and(|t| t.text == ".")
-                        && let Some(field) = toks.get(tidx + 1)
-                    {
-                        out.insert(name.clone(), format!("{head}.{}", field.text));
-                        tidx += 2;
-                    } else {
-                        out.insert(name.clone(), head.to_string());
-                    }
+            PatternItem::Slot {
+                name, ty, optional, ..
+            } => {
+                if *optional && optional_slot_skipped(&toks, tidx, clause, item_idx, block) {
+                    continue;
                 }
-                SlotType::Call => {
-                    out.insert(name.clone(), toks[tidx].text.to_string());
-                    tidx += 1;
-                    if toks.get(tidx).is_some_and(|t| t.text == "(") {
-                        let mut depth = 0usize;
-                        while tidx < toks.len() {
-                            if toks[tidx].text == "(" {
-                                depth += 1;
-                            } else if toks[tidx].text == ")" {
-                                depth = depth.saturating_sub(1);
-                                tidx += 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                                continue;
-                            }
-                            tidx += 1;
+                match ty {
+                    SlotType::PrefixedEnum(_) | SlotType::Path => {
+                        let head = toks[tidx].text;
+                        tidx += 1;
+                        if toks.get(tidx).is_some_and(|t| t.text == ".")
+                            && let Some(field) = toks.get(tidx + 1)
+                        {
+                            out.insert(name.clone(), format!("{head}.{}", field.text));
+                            tidx += 2;
+                        } else {
+                            out.insert(name.clone(), head.to_string());
                         }
                     }
+                    SlotType::Call => {
+                        out.insert(name.clone(), toks[tidx].text.to_string());
+                        tidx = consume_slot_tokens(&toks, tidx, ty, toks.len());
+                    }
+                    _ => {
+                        out.insert(name.clone(), toks[tidx].text.to_string());
+                        tidx += 1;
+                    }
                 }
-                _ => {
-                    out.insert(name.clone(), toks[tidx].text.to_string());
-                    tidx += 1;
-                }
-            },
+            }
         }
     }
     out
+}
+
+#[derive(Clone)]
+struct PendingSyntaxOpen<'a> {
+    spec: &'a SyntaxSpec,
+    target: Option<String>,
+}
+
+#[derive(Clone)]
+struct PendingClauseOpen {
+    block_name: String,
+    bindings: BTreeMap<String, String>,
 }
 
 fn active_extension_context_at<'a>(
@@ -477,10 +748,13 @@ fn active_extension_context_at<'a>(
     let mut brace_depth = 0usize;
     let mut stack: Vec<ActiveBlockFrame<'a>> = Vec::new();
     let mut used_items_stack: Vec<BTreeSet<String>> = Vec::new();
+    let mut pending_header: Option<PendingSyntaxOpen<'a>> = None;
+    let mut pending_clause: Option<PendingClauseOpen> = None;
+    let lines = lsp_lines(text);
 
-    for (idx, line) in text.lines().enumerate() {
+    for (idx, line) in lines.iter().copied().enumerate() {
         if idx == cursor_line {
-            let col = cursor_col.min(line.len());
+            let col = utf16_col_to_byte_offset(line, cursor_col);
             let before = &line[..col];
 
             if let Some(frame) = stack.last() {
@@ -538,80 +812,168 @@ fn active_extension_context_at<'a>(
             return None;
         }
 
-        let (opens, closes) = line_brace_delta(line);
+        apply_extension_line(
+            line,
+            catalog,
+            &mut brace_depth,
+            &mut stack,
+            &mut used_items_stack,
+            &mut pending_header,
+            &mut pending_clause,
+        );
+    }
 
-        if brace_depth == 0
-            && opens > 0
-            && let Some((spec, _name, target, _)) = parse_ext_header_line(line, catalog)
-        {
-            let frame_depth = brace_depth + 1;
-            stack.push(ActiveBlockFrame {
-                syntax_kw: spec.keyword.clone(),
-                target,
-                block: &spec.body,
-                bindings: BTreeMap::new(),
-                brace_depth: frame_depth,
-            });
-            used_items_stack.push(BTreeSet::new());
-        } else if let Some(top) = stack.last().cloned() {
-            let toks = scan_line_tokens(line);
-            if let Some(first) = toks.first() {
-                if top.block.map.is_some() && first.is_ident {
-                    if let Some(used) = used_items_stack.last_mut() {
-                        used.insert(first.text.to_string());
-                    }
-                } else if let Some(clause) =
-                    top.block.clauses.iter().find(|c| c.keyword == first.text)
-                {
-                    let bindings = extract_clause_bindings(line, clause);
-                    // Track bound params (e.g. `bind id: ...`) for deduping Param(op) completions.
-                    if let Some(used) = used_items_stack.last_mut() {
-                        for (k, v) in &bindings {
-                            if clause.pattern.iter().any(|p| {
-                                matches!(
-                                    p,
-                                    PatternItem::Slot {
-                                        name,
-                                        ty: SlotType::ParamOf(_),
-                                        ..
-                                    } if name == k
-                                )
-                            }) {
-                                used.insert(v.clone());
-                            }
-                        }
-                    }
-                    if opens > 0
-                        && let Some(block_name) = &clause.block
-                        && let Some(child_block) = catalog.block(block_name)
-                    {
-                        let mut merged_bindings = top.bindings.clone();
-                        merged_bindings.extend(bindings);
-                        stack.push(ActiveBlockFrame {
-                            syntax_kw: top.syntax_kw.clone(),
-                            target: top.target.clone(),
-                            block: child_block,
-                            bindings: merged_bindings,
-                            brace_depth: brace_depth + 1,
-                        });
-                        used_items_stack.push(BTreeSet::new());
-                    }
-                }
-            }
-        }
-
-        brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
-        while let Some(top) = stack.last() {
-            if brace_depth < top.brace_depth {
-                stack.pop();
-                used_items_stack.pop();
-            } else {
-                break;
-            }
-        }
+    // Cursor sits on a synthetic empty line past `text.lines()` (or past EOF).
+    if cursor_line >= lines.len()
+        && let Some(frame) = stack.last()
+    {
+        let used = used_items_stack.last().cloned().unwrap_or_default();
+        return Some(ExtContext::InsideBlock {
+            frame: frame.clone(),
+            line_before: String::new(),
+            used_items: used,
+        });
     }
 
     None
+}
+
+fn apply_extension_line<'a>(
+    line: &'a str,
+    catalog: &'a SyntaxCatalog,
+    brace_depth: &mut usize,
+    stack: &mut Vec<ActiveBlockFrame<'a>>,
+    used_items_stack: &mut Vec<BTreeSet<String>>,
+    pending_header: &mut Option<PendingSyntaxOpen<'a>>,
+    pending_clause: &mut Option<PendingClauseOpen>,
+) {
+    let (opens, closes) = line_brace_delta(line);
+
+    if *brace_depth == 0 {
+        if let Some((spec, _name, target, _)) = parse_ext_header_line(line, catalog) {
+            if opens > 0 {
+                stack.push(ActiveBlockFrame {
+                    syntax_kw: spec.keyword.clone(),
+                    target,
+                    block: &spec.body,
+                    bindings: BTreeMap::new(),
+                    brace_depth: *brace_depth + 1,
+                });
+                used_items_stack.push(BTreeSet::new());
+                *pending_header = None;
+            } else {
+                *pending_header = Some(PendingSyntaxOpen { spec, target });
+            }
+            *pending_clause = None;
+        } else if opens > 0
+            && let Some(pending) = pending_header.take()
+        {
+            stack.push(ActiveBlockFrame {
+                syntax_kw: pending.spec.keyword.clone(),
+                target: pending.target,
+                block: &pending.spec.body,
+                bindings: BTreeMap::new(),
+                brace_depth: *brace_depth + 1,
+            });
+            used_items_stack.push(BTreeSet::new());
+        } else if !line_is_blank_or_comment(line) {
+            *pending_header = None;
+        }
+    } else if let Some(top) = stack.last().cloned() {
+        let toks = scan_line_tokens(line);
+        if let Some(first) = toks.first() {
+            if top.block.map.is_some() && first.is_ident {
+                if let Some(used) = used_items_stack.last_mut() {
+                    used.insert(first.text.to_string());
+                }
+                *pending_clause = None;
+            } else if let Some(clause) = top.block.clauses.iter().find(|c| c.keyword == first.text)
+            {
+                let bindings = extract_clause_bindings(line, clause, top.block);
+                // Track bound params (e.g. `bind id: ...`) for deduping Param(op) completions.
+                if let Some(used) = used_items_stack.last_mut() {
+                    for (k, v) in &bindings {
+                        if clause.pattern.iter().any(|p| {
+                            matches!(
+                                p,
+                                PatternItem::Slot {
+                                    name,
+                                    ty: SlotType::ParamOf(_),
+                                    ..
+                                } if name == k
+                            )
+                        }) {
+                            used.insert(v.clone());
+                        }
+                    }
+                }
+                if let Some(block_name) = &clause.block
+                    && catalog.block(block_name).is_some()
+                {
+                    let mut merged_bindings = top.bindings.clone();
+                    merged_bindings.extend(bindings);
+                    if opens > 0 {
+                        if let Some(child_block) = catalog.block(block_name) {
+                            stack.push(ActiveBlockFrame {
+                                syntax_kw: top.syntax_kw.clone(),
+                                target: top.target.clone(),
+                                block: child_block,
+                                bindings: merged_bindings,
+                                brace_depth: *brace_depth + 1,
+                            });
+                            used_items_stack.push(BTreeSet::new());
+                        }
+                        *pending_clause = None;
+                    } else {
+                        *pending_clause = Some(PendingClauseOpen {
+                            block_name: block_name.clone(),
+                            bindings: merged_bindings,
+                        });
+                    }
+                } else {
+                    *pending_clause = None;
+                }
+            } else if opens > 0
+                && let Some(pending) = pending_clause.take()
+                && let Some(child_block) = catalog.block(&pending.block_name)
+            {
+                stack.push(ActiveBlockFrame {
+                    syntax_kw: top.syntax_kw.clone(),
+                    target: top.target.clone(),
+                    block: child_block,
+                    bindings: pending.bindings,
+                    brace_depth: *brace_depth + 1,
+                });
+                used_items_stack.push(BTreeSet::new());
+            } else if !line_is_blank_or_comment(line) {
+                *pending_clause = None;
+            }
+        } else if opens > 0
+            && let Some(pending) = pending_clause.take()
+            && let Some(child_block) = catalog.block(&pending.block_name)
+        {
+            stack.push(ActiveBlockFrame {
+                syntax_kw: top.syntax_kw.clone(),
+                target: top.target.clone(),
+                block: child_block,
+                bindings: pending.bindings,
+                brace_depth: *brace_depth + 1,
+            });
+            used_items_stack.push(BTreeSet::new());
+        } else if !line_is_blank_or_comment(line) && opens == 0 {
+            *pending_clause = None;
+        }
+    }
+
+    *brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
+    while let Some(top) = stack.last() {
+        if *brace_depth < top.brace_depth {
+            stack.pop();
+            used_items_stack.pop();
+        } else {
+            break;
+        }
+    }
 }
 
 // ── Context-Aware Completions ────────────────────────────────
@@ -883,7 +1245,7 @@ fn complete_inside_extension_block(
     let mut tidx = 1usize;
     let mut active_item: Option<&PatternItem> = None;
 
-    for item in &clause.pattern {
+    for (item_idx, item) in clause.pattern.iter().enumerate() {
         if tidx >= completed_count {
             active_item = Some(item);
             break;
@@ -897,38 +1259,12 @@ fn complete_inside_extension_block(
                     break;
                 }
             }
-            PatternItem::Slot { ty, .. } => match ty {
-                SlotType::PrefixedEnum(_) | SlotType::Path => {
-                    // Consume `prefix.field` (3 tokens) or bare `variant` (1 token)
-                    if toks.get(tidx + 1).is_some_and(|t| t.text == ".") {
-                        tidx += 3;
-                    } else {
-                        tidx += 1;
-                    }
+            PatternItem::Slot { ty, optional, .. } => {
+                if *optional && optional_slot_skipped(&toks, tidx, clause, item_idx, frame.block) {
+                    continue;
                 }
-                SlotType::Call => {
-                    tidx += 1;
-                    if toks.get(tidx).is_some_and(|t| t.text == "(") {
-                        let mut depth = 0usize;
-                        while tidx < completed_count {
-                            if toks[tidx].text == "(" {
-                                depth += 1;
-                            } else if toks[tidx].text == ")" {
-                                depth = depth.saturating_sub(1);
-                                tidx += 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                                continue;
-                            }
-                            tidx += 1;
-                        }
-                    }
-                }
-                _ => {
-                    tidx += 1;
-                }
-            },
+                tidx = consume_slot_tokens(&toks, tidx, ty, completed_count);
+            }
         }
     }
 
@@ -1113,7 +1449,7 @@ fn complete_for_slot_type(
 
 fn completions_for_syntax_schema_file(text: &str, position: Position) -> Vec<CompletionItem> {
     let mut brace_depth = 0usize;
-    for (idx, line) in text.lines().enumerate() {
+    for (idx, line) in lsp_lines(text).into_iter().enumerate() {
         if idx == position.line as usize {
             break;
         }
@@ -1173,7 +1509,7 @@ impl ExtensionTokenOverrides {
 
     pub(crate) fn for_syntax_schema(text: &str) -> Self {
         let mut overrides = HashMap::new();
-        for (line_idx, line) in text.lines().enumerate() {
+        for (line_idx, line) in lsp_lines(text).into_iter().enumerate() {
             let toks = scan_line_tokens(line);
             for (idx, tok) in toks.iter().enumerate() {
                 if !tok.is_ident {
@@ -1216,59 +1552,42 @@ impl ExtensionTokenOverrides {
         let mut overrides = HashMap::new();
         let mut brace_depth = 0usize;
         let mut stack: Vec<ActiveBlockFrame<'_>> = Vec::new();
+        let mut pending_header: Option<PendingSyntaxOpen<'_>> = None;
+        let mut pending_clause: Option<PendingClauseOpen> = None;
 
-        for (line_idx, line) in text.lines().enumerate() {
+        for (line_idx, line) in lsp_lines(text).into_iter().enumerate() {
             let line_num = line_idx as u32;
             let (opens, closes) = line_brace_delta(line);
             let toks = scan_line_tokens(line);
 
-            if brace_depth == 0
-                && let Some((spec, _name, target, _)) = parse_ext_header_line(line, catalog)
-            {
-                // Highlight head keyword, extension name, `on`, target, header mods.
-                if let Some(t0) = toks.first() {
-                    overrides.insert((line_num, t0.start as u32), (EXT_TOK_KEYWORD, 0));
-                }
-                if let Some(t1) = toks.get(1)
-                    && t1.is_ident
+            if brace_depth == 0 {
+                if let Some((spec, _name, target, _)) = parse_ext_header_line(line, catalog) {
+                    highlight_extension_header(&toks, spec, line_num, &mut overrides);
+                    if opens > 0 {
+                        stack.push(ActiveBlockFrame {
+                            syntax_kw: spec.keyword.clone(),
+                            target,
+                            block: &spec.body,
+                            bindings: BTreeMap::new(),
+                            brace_depth: brace_depth + 1,
+                        });
+                        pending_header = None;
+                    } else {
+                        pending_header = Some(PendingSyntaxOpen { spec, target });
+                    }
+                    pending_clause = None;
+                } else if opens > 0
+                    && let Some(pending) = pending_header.take()
                 {
-                    overrides.insert(
-                        (line_num, t1.start as u32),
-                        (EXT_TOK_TYPE, EXT_MOD_DECLARATION),
-                    );
-                }
-                let mut i = 2usize;
-                if toks.get(i).is_some_and(|t| t.is_ident && t.text == "on") {
-                    overrides.insert((line_num, toks[i].start as u32), (EXT_TOK_KEYWORD, 0));
-                    if let Some(tgt) = toks.get(i + 1)
-                        && tgt.is_ident
-                    {
-                        overrides.insert((line_num, tgt.start as u32), (EXT_TOK_TYPE, 0));
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                while i < toks.len() {
-                    if toks[i].text == "{" {
-                        break;
-                    }
-                    if toks[i].is_ident && spec.headers.iter().any(|h| h.keyword == toks[i].text) {
-                        overrides.insert((line_num, toks[i].start as u32), (EXT_TOK_KEYWORD, 0));
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-
-                if opens > 0 {
                     stack.push(ActiveBlockFrame {
-                        syntax_kw: spec.keyword.clone(),
-                        target,
-                        block: &spec.body,
+                        syntax_kw: pending.spec.keyword.clone(),
+                        target: pending.target,
+                        block: &pending.spec.body,
                         bindings: BTreeMap::new(),
                         brace_depth: brace_depth + 1,
                     });
+                } else if !line_is_blank_or_comment(line) {
+                    pending_header = None;
                 }
             } else if let Some(top) = stack.last().cloned()
                 && let Some(first) = toks.first()
@@ -1288,6 +1607,7 @@ impl ExtensionTokenOverrides {
                             &mut overrides,
                         );
                     }
+                    pending_clause = None;
                 } else if toks.get(1).is_some_and(|t| t.text == ":")
                     && let Some(prop) = top.block.props.iter().find(|p| p.name == first.text)
                 {
@@ -1295,12 +1615,13 @@ impl ExtensionTokenOverrides {
                     if toks.len() > 2 {
                         classify_slot_tokens(&toks, 2, &prop.ty, line_num, &mut overrides);
                     }
+                    pending_clause = None;
                 } else if let Some(clause) =
                     top.block.clauses.iter().find(|c| c.keyword == first.text)
                 {
                     overrides.insert((line_num, first.start as u32), (EXT_TOK_KEYWORD, 0));
                     let mut tidx = 1usize;
-                    for item in &clause.pattern {
+                    for (item_idx, item) in clause.pattern.iter().enumerate() {
                         if tidx >= toks.len() || toks[tidx].text == "{" {
                             break;
                         }
@@ -1316,28 +1637,74 @@ impl ExtensionTokenOverrides {
                                     tidx += 1;
                                 }
                             }
-                            PatternItem::Slot { ty, .. } => {
+                            PatternItem::Slot { ty, optional, .. } => {
+                                if *optional
+                                    && optional_slot_skipped(
+                                        &toks, tidx, clause, item_idx, top.block,
+                                    )
+                                {
+                                    continue;
+                                }
                                 tidx =
                                     classify_slot_tokens(&toks, tidx, ty, line_num, &mut overrides);
                             }
                         }
                     }
 
-                    if opens > 0
-                        && let Some(block_name) = &clause.block
-                        && let Some(child_block) = catalog.block(block_name)
+                    if let Some(block_name) = &clause.block
+                        && catalog.block(block_name).is_some()
                     {
                         let mut merged = top.bindings.clone();
-                        merged.extend(extract_clause_bindings(line, clause));
-                        stack.push(ActiveBlockFrame {
-                            syntax_kw: top.syntax_kw.clone(),
-                            target: top.target.clone(),
-                            block: child_block,
-                            bindings: merged,
-                            brace_depth: brace_depth + 1,
-                        });
+                        merged.extend(extract_clause_bindings(line, clause, top.block));
+                        if opens > 0 {
+                            if let Some(child_block) = catalog.block(block_name) {
+                                stack.push(ActiveBlockFrame {
+                                    syntax_kw: top.syntax_kw.clone(),
+                                    target: top.target.clone(),
+                                    block: child_block,
+                                    bindings: merged,
+                                    brace_depth: brace_depth + 1,
+                                });
+                            }
+                            pending_clause = None;
+                        } else {
+                            pending_clause = Some(PendingClauseOpen {
+                                block_name: block_name.clone(),
+                                bindings: merged,
+                            });
+                        }
+                    } else {
+                        pending_clause = None;
                     }
+                } else if opens > 0
+                    && let Some(pending) = pending_clause.take()
+                    && let Some(child_block) = catalog.block(&pending.block_name)
+                {
+                    stack.push(ActiveBlockFrame {
+                        syntax_kw: top.syntax_kw.clone(),
+                        target: top.target.clone(),
+                        block: child_block,
+                        bindings: pending.bindings,
+                        brace_depth: brace_depth + 1,
+                    });
+                } else if !line_is_blank_or_comment(line) {
+                    pending_clause = None;
                 }
+            } else if brace_depth > 0
+                && opens > 0
+                && let Some(top) = stack.last().cloned()
+                && let Some(pending) = pending_clause.take()
+                && let Some(child_block) = catalog.block(&pending.block_name)
+            {
+                stack.push(ActiveBlockFrame {
+                    syntax_kw: top.syntax_kw.clone(),
+                    target: top.target.clone(),
+                    block: child_block,
+                    bindings: pending.bindings,
+                    brace_depth: brace_depth + 1,
+                });
+            } else if brace_depth > 0 && !line_is_blank_or_comment(line) && opens == 0 {
+                pending_clause = None;
             }
 
             brace_depth = brace_depth.saturating_add(opens).saturating_sub(closes);
@@ -1351,6 +1718,48 @@ impl ExtensionTokenOverrides {
         }
 
         Self { overrides }
+    }
+}
+
+fn highlight_extension_header(
+    toks: &[LineToken<'_>],
+    spec: &SyntaxSpec,
+    line_num: u32,
+    overrides: &mut HashMap<(u32, u32), (u32, u32)>,
+) {
+    if let Some(t0) = toks.first() {
+        overrides.insert((line_num, t0.start as u32), (EXT_TOK_KEYWORD, 0));
+    }
+    if let Some(t1) = toks.get(1)
+        && t1.is_ident
+    {
+        overrides.insert(
+            (line_num, t1.start as u32),
+            (EXT_TOK_TYPE, EXT_MOD_DECLARATION),
+        );
+    }
+    let mut i = 2usize;
+    if toks.get(i).is_some_and(|t| t.is_ident && t.text == "on") {
+        overrides.insert((line_num, toks[i].start as u32), (EXT_TOK_KEYWORD, 0));
+        if let Some(tgt) = toks.get(i + 1)
+            && tgt.is_ident
+        {
+            overrides.insert((line_num, tgt.start as u32), (EXT_TOK_TYPE, 0));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    while i < toks.len() {
+        if toks[i].text == "{" {
+            break;
+        }
+        if toks[i].is_ident && spec.headers.iter().any(|h| h.keyword == toks[i].text) {
+            overrides.insert((line_num, toks[i].start as u32), (EXT_TOK_KEYWORD, 0));
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -1447,8 +1856,8 @@ pub(crate) fn hover_for_extension(
     if catalog.is_empty() {
         return None;
     }
-    let line = line_at(text, position.line as usize)?;
-    let col = position.character as usize;
+    let line = lsp_line_at(text, position.line as usize)?;
+    let col = utf16_col_to_byte_offset(line, position.character as usize);
     let word = symbol_at_position(line, col)?;
 
     // 1. Hovering on an extension head keyword (`api`, `mcp`, ...)
@@ -1485,8 +1894,12 @@ pub(crate) fn hover_for_extension(
     }
 
     // 2. Inside an active extension block
-    let ExtContext::InsideBlock { frame, .. } =
-        active_extension_context_at(text, position.line as usize, col, catalog)?
+    let ExtContext::InsideBlock { frame, .. } = active_extension_context_at(
+        text,
+        position.line as usize,
+        position.character as usize,
+        catalog,
+    )?
     else {
         return None;
     };
@@ -1553,12 +1966,16 @@ pub(crate) fn goto_definition_for_extension(
     if catalog.is_empty() {
         return None;
     }
-    let line = line_at(text, position.line as usize)?;
-    let col = position.character as usize;
+    let line = lsp_line_at(text, position.line as usize)?;
+    let col = utf16_col_to_byte_offset(line, position.character as usize);
     let word = symbol_at_position(line, col)?;
 
-    let ExtContext::InsideBlock { frame, .. } =
-        active_extension_context_at(text, position.line as usize, col, catalog)?
+    let ExtContext::InsideBlock { frame, .. } = active_extension_context_at(
+        text,
+        position.line as usize,
+        position.character as usize,
+        catalog,
+    )?
     else {
         return None;
     };
@@ -1702,10 +2119,12 @@ fn find_operation_param_range(text: &str, op_name: &str, param_name: &str) -> Op
             if trimmed == param_name
                 && let Some(pos) = part.find(param_name)
             {
-                let start_col = (offset + pos) as u32;
-                return Some(Range::new(
-                    Position::new(sym.line, start_col),
-                    Position::new(sym.line, start_col + param_name.len() as u32),
+                let start_byte = offset + pos;
+                return Some(range_on_line(
+                    text,
+                    sym.line,
+                    start_byte,
+                    start_byte + param_name.len(),
                 ));
             }
         }
@@ -1714,42 +2133,66 @@ fn find_operation_param_range(text: &str, op_name: &str, param_name: &str) -> Op
     None
 }
 
+fn extract_error_fields(text: &str, type_name: &str) -> Vec<String> {
+    let Some(sym) = index_all_symbols(text)
+        .into_iter()
+        .find(|s| s.name == type_name && s.kind_label == "error")
+    else {
+        return Vec::new();
+    };
+    let mut fields = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut started = false;
+    for line in lsp_lines(text).into_iter().skip(sym.line as usize) {
+        let (o, c) = line_brace_delta(line);
+        if started {
+            let toks = scan_line_tokens(line);
+            for (i, tok) in toks.iter().enumerate() {
+                if tok.is_ident
+                    && tok.text != "message"
+                    && toks.get(i + 1).is_some_and(|t| t.text == ":")
+                    && !fields.iter().any(|f| f == tok.text)
+                {
+                    fields.push(tok.text.to_string());
+                }
+            }
+        }
+        brace_depth = brace_depth.saturating_add(o).saturating_sub(c);
+        if o > 0 {
+            started = true;
+        }
+        if started && brace_depth == 0 {
+            break;
+        }
+    }
+    fields
+}
+
 fn extract_type_variants(text: &str, type_name: &str) -> Vec<String> {
     for (ename, variants) in extract_all_enums(text) {
         if ename == type_name {
             return variants;
         }
     }
-    if index_all_symbols(text)
-        .iter()
-        .any(|s| s.name == type_name && s.kind_label == "error")
-    {
-        return vec![type_name.to_string()];
-    }
-    Vec::new()
+    extract_error_fields(text, type_name)
 }
 
 fn find_enum_variant_range(text: &str, type_name: &str, variant: &str) -> Option<Range> {
     let sym = index_all_symbols(text)
         .into_iter()
         .find(|s| s.name == type_name && matches!(s.kind_label, "enum" | "error"))?;
-    if sym.kind_label == "error" && variant == type_name {
-        return Some(Range::new(
-            Position::new(sym.line, sym.start_char),
-            Position::new(sym.line, sym.end_char),
-        ));
-    }
     let mut brace_depth = 0usize;
     let mut started = false;
-    for (idx, line) in text.lines().enumerate().skip(sym.line as usize) {
+    for (idx, line) in lsp_lines(text)
+        .into_iter()
+        .enumerate()
+        .skip(sym.line as usize)
+    {
         let (o, c) = line_brace_delta(line);
         if started {
             for tok in scan_line_tokens(line) {
                 if tok.is_ident && tok.text == variant {
-                    return Some(Range::new(
-                        Position::new(idx as u32, tok.start as u32),
-                        Position::new(idx as u32, tok.end as u32),
-                    ));
+                    return Some(range_on_line(text, idx as u32, tok.start, tok.end));
                 }
             }
         }
