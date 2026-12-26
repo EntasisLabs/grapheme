@@ -71,6 +71,7 @@ enum CursorContext {
 
 /// Produce context-aware completions for `text` at `position`.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(crate) fn context_aware_completions(
     text: &str,
     uri: &Url,
@@ -80,6 +81,39 @@ pub(crate) fn context_aware_completions(
     mounted_elements: Option<&ElementCatalog>,
     mounted_caps: &CapabilityCatalog,
 ) -> Vec<CompletionItem> {
+    context_aware_completions_with_syntax(
+        text,
+        uri,
+        position,
+        open_docs,
+        workspace_roots,
+        mounted_elements,
+        mounted_caps,
+        &grapheme_compiler::SyntaxCatalog::empty(),
+        false,
+    )
+}
+
+/// Produce context-aware completions for `text` at `position` with active
+/// declarative syntax extensions (`SyntaxCatalog`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn context_aware_completions_with_syntax(
+    text: &str,
+    uri: &Url,
+    position: Position,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
+    mounted_elements: Option<&ElementCatalog>,
+    mounted_caps: &CapabilityCatalog,
+    mounted_syntax: &grapheme_compiler::SyntaxCatalog,
+    is_syntax_schema: bool,
+) -> Vec<CompletionItem> {
+    if let Some(ext_items) =
+        crate::syntax_ext::completions_for_extensions(text, position, mounted_syntax, is_syntax_schema)
+    {
+        return ext_items;
+    }
+
     let Some(line) = line_at(text, position.line as usize) else {
         return Vec::new();
     };
@@ -233,6 +267,11 @@ pub(crate) fn context_aware_completions(
         }
         CursorContext::TopLevel => {
             complete_top_level(&mut items);
+            let prefix = before.trim_start();
+            items.extend(crate::syntax_ext::top_level_extension_completions(
+                mounted_syntax,
+                prefix,
+            ));
         }
         CursorContext::InsideBlock(BlockKind::Proof { target }) => {
             complete_proof_body(text, &target, &symbols, &mut items);

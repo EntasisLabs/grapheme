@@ -8,6 +8,7 @@ mod database;
 mod diagnostics;
 mod semantic_tokens;
 mod stdlib;
+mod syntax_ext;
 
 use std::collections::HashMap;
 use std::fs;
@@ -79,18 +80,49 @@ impl Backend {
     async fn validate_and_publish(&self, uri: Url, text: String) {
         let roots = self.workspace_roots.lock().await.clone();
         let open_docs = self.documents.lock().await.clone();
-        let (mounted_elements, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
         let root_paths: Vec<PathBuf> = roots
             .iter()
             .filter_map(|url| url.to_file_path().ok())
             .collect();
-        let diagnostics = diagnostics_for_source_at(
+
+        if syntax_ext::is_syntax_schema_uri(&uri) {
+            let diagnostics = syntax_ext::diagnostics_for_syntax_schema(&text);
+            self.client
+                .publish_diagnostics(uri.clone(), diagnostics, None)
+                .await;
+            // Hot-reload open `.gr` buffers that depend on `syntax.gr`.
+            for (other_uri, other_text) in &open_docs {
+                if other_uri == &uri || syntax_ext::is_syntax_schema_uri(other_uri) {
+                    continue;
+                }
+                let (mounted_elements, mounted_caps, mounted_syntax) =
+                    load_mounted_catalogs_for_uri_with_docs(other_uri, &roots, &open_docs);
+                let other_diags = diagnostics_for_source_at_with_syntax(
+                    other_text,
+                    other_uri.to_file_path().ok(),
+                    &open_docs,
+                    &root_paths,
+                    mounted_elements,
+                    mounted_caps,
+                    mounted_syntax,
+                );
+                self.client
+                    .publish_diagnostics(other_uri.clone(), other_diags, None)
+                    .await;
+            }
+            return;
+        }
+
+        let (mounted_elements, mounted_caps, mounted_syntax) =
+            load_mounted_catalogs_for_uri_with_docs(&uri, &roots, &open_docs);
+        let diagnostics = diagnostics_for_source_at_with_syntax(
             &text,
             uri.to_file_path().ok(),
             &open_docs,
             &root_paths,
             mounted_elements,
             mounted_caps,
+            mounted_syntax,
         );
 
         self.client
@@ -236,7 +268,11 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         let roots = self.workspace_roots.lock().await.clone();
-        let (_, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+        let (_, mounted_caps, mounted_syntax) =
+            load_mounted_catalogs_for_uri_with_docs(&uri, &roots, &open_docs);
+        if let Some(md) = syntax_ext::hover_for_extension(&text, position, &mounted_syntax) {
+            return Ok(Some(markdown_hover(md)));
+        }
         let root_paths: Vec<PathBuf> = roots
             .iter()
             .filter_map(|url| url.to_file_path().ok())
@@ -261,13 +297,15 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         let roots = self.workspace_roots.lock().await.clone();
-        let (mounted_elements, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+        let (mounted_elements, mounted_caps, mounted_syntax) =
+            load_mounted_catalogs_for_uri_with_docs(&uri, &roots, &open_docs);
         let root_paths: Vec<PathBuf> = roots
             .iter()
             .filter_map(|url| url.to_file_path().ok())
             .collect();
+        let is_schema = syntax_ext::is_syntax_schema_uri(&uri);
 
-        let items = completion::context_aware_completions(
+        let items = completion::context_aware_completions_with_syntax(
             &text,
             &uri,
             position,
@@ -275,6 +313,8 @@ impl LanguageServer for Backend {
             &root_paths,
             mounted_elements.as_ref(),
             &mounted_caps,
+            &mounted_syntax,
+            is_schema,
         );
 
         if items.is_empty() {
@@ -293,6 +333,15 @@ impl LanguageServer for Backend {
 
         let docs_snapshot = self.all_documents_for_index().await;
         let roots = self.workspace_roots.lock().await.clone();
+        if let Some(text) = docs_snapshot.get(&uri) {
+            let (_, _, mounted_syntax) =
+                load_mounted_catalogs_for_uri_with_docs(&uri, &roots, &docs_snapshot);
+            if let Some(loc) =
+                syntax_ext::goto_definition_for_extension(&uri, text, position, &mounted_syntax)
+            {
+                return Ok(Some(GotoDefinitionResponse::Scalar(loc)));
+            }
+        }
         let root_paths: Vec<PathBuf> = roots
             .iter()
             .filter_map(|url| url.to_file_path().ok())
@@ -459,18 +508,20 @@ impl LanguageServer for Backend {
         };
         let roots = self.workspace_roots.lock().await.clone();
         let open_docs = self.documents.lock().await.clone();
-        let (mounted_elements, mounted_caps) = load_mounted_catalogs_for_uri(&uri, &roots);
+        let (mounted_elements, mounted_caps, mounted_syntax) =
+            load_mounted_catalogs_for_uri_with_docs(&uri, &roots, &open_docs);
         let root_paths: Vec<PathBuf> = roots
             .iter()
             .filter_map(|url| url.to_file_path().ok())
             .collect();
-        let lenses = code_lens_for_source_at(
+        let lenses = code_lens_for_source_at_with_syntax(
             &text,
             uri.to_file_path().ok(),
             &open_docs,
             &root_paths,
             mounted_elements,
             mounted_caps,
+            mounted_syntax,
         );
         Ok(Some(lenses))
     }
@@ -571,15 +622,16 @@ impl LanguageServer for Backend {
         params: SemanticTokensParams,
     ) -> Result<Option<SemanticTokensResult>> {
         let uri = params.text_document.uri;
-        let text = {
-            let docs = self.documents.lock().await;
-            match docs.get(&uri) {
-                Some(content) => content.clone(),
-                None => return Ok(None),
-            }
+        let open_docs = self.documents.lock().await.clone();
+        let Some(text) = open_docs.get(&uri).cloned() else {
+            return Ok(None);
         };
+        let roots = self.workspace_roots.lock().await.clone();
+        let (_, _, mounted_syntax) =
+            load_mounted_catalogs_for_uri_with_docs(&uri, &roots, &open_docs);
+        let is_schema = syntax_ext::is_syntax_schema_uri(&uri);
 
-        let data = semantic_tokens::build_tokens(&text);
+        let data = semantic_tokens::build_tokens_with_syntax(&text, is_schema, &mounted_syntax);
         Ok(Some(SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
             data,
@@ -3182,6 +3234,20 @@ fn load_mounted_catalogs_for_uri(
     Option<grapheme_compiler::ElementCatalog>,
     grapheme_compiler::CapabilityCatalog,
 ) {
+    let (elements, caps, _) =
+        load_mounted_catalogs_for_uri_with_docs(uri, workspace_roots, &HashMap::new());
+    (elements, caps)
+}
+
+fn load_mounted_catalogs_for_uri_with_docs(
+    uri: &Url,
+    workspace_roots: &[Url],
+    open_docs: &HashMap<Url, String>,
+) -> (
+    Option<grapheme_compiler::ElementCatalog>,
+    grapheme_compiler::CapabilityCatalog,
+    grapheme_compiler::SyntaxCatalog,
+) {
     let mut cfg_path = uri
         .to_file_path()
         .ok()
@@ -3204,9 +3270,10 @@ fn load_mounted_catalogs_for_uri(
 
     let mut element_catalog: Option<grapheme_compiler::ElementCatalog> = None;
     let mut capability_catalog = grapheme_compiler::CapabilityCatalog::empty();
+    let mut syntax_catalog = grapheme_compiler::SyntaxCatalog::empty();
 
-    if let Some(toml_path) = cfg_path
-        && let Ok(raw) = fs::read_to_string(&toml_path)
+    if let Some(toml_path) = cfg_path.as_ref()
+        && let Ok(raw) = fs::read_to_string(toml_path)
         && let Ok(parsed) = toml::from_str::<toml::Value>(&raw)
         && let Some(caps_table) = parsed.get("capabilities").and_then(toml::Value::as_table)
     {
@@ -3227,6 +3294,7 @@ fn load_mounted_catalogs_for_uri(
                 &manifest_path,
                 &mut element_catalog,
                 &mut capability_catalog,
+                &mut syntax_catalog,
             );
         }
     }
@@ -3243,15 +3311,20 @@ fn load_mounted_catalogs_for_uri(
         {
             element_catalog = Some(cat);
         }
+        syntax_ext::merge_loaded_capability_syntax(&loaded, &mut syntax_catalog);
     }
 
-    (element_catalog, capability_catalog)
+    // Merge project-local `syntax.gr` (preferring unsaved in-memory buffer).
+    syntax_ext::merge_project_local_syntax(uri, cfg_path.as_deref(), open_docs, &mut syntax_catalog);
+
+    (element_catalog, capability_catalog, syntax_catalog)
 }
 
 fn merge_loaded_capability_into_lsp_catalogs(
     manifest_path: &Path,
     element_catalog: &mut Option<grapheme_compiler::ElementCatalog>,
     capability_catalog: &mut grapheme_compiler::CapabilityCatalog,
+    syntax_catalog: &mut grapheme_compiler::SyntaxCatalog,
 ) {
     let Ok(loaded) = grapheme_runtime::load_capability_manifest(manifest_path) else {
         return;
@@ -3266,6 +3339,7 @@ fn merge_loaded_capability_into_lsp_catalogs(
     {
         *element_catalog = Some(cat);
     }
+    syntax_ext::merge_loaded_capability_syntax(&loaded, syntax_catalog);
 }
 
 #[allow(dead_code)]
@@ -3284,18 +3358,20 @@ fn diagnostics_for_source(
     )
 }
 
-fn build_lsp_compile_options(
+fn build_lsp_compile_options_with_syntax(
     source_path: Option<PathBuf>,
     open_docs: &HashMap<Url, String>,
     workspace_roots: &[PathBuf],
     mounted_elements: Option<grapheme_compiler::ElementCatalog>,
     mounted_caps: grapheme_compiler::CapabilityCatalog,
+    mounted_syntax: grapheme_compiler::SyntaxCatalog,
 ) -> grapheme_compiler::CompileOptions {
     let mut compile_options = grapheme_compiler::CompileOptions::default();
     if let Some(elements) = mounted_elements {
         compile_options.element_catalog = elements;
     }
     compile_options.capability_catalog = mounted_caps;
+    compile_options.syntax_catalog = mounted_syntax;
     if let Some(ref file_path) = source_path {
         compile_options.source_path = Some(file_path.clone());
         let project_root = grapheme_compiler::find_project_root(file_path)
@@ -3352,6 +3428,7 @@ fn span_to_line_range(text: &str, span: Option<grapheme_compiler::SourceSpan>) -
     }
 }
 
+#[allow(dead_code)]
 fn diagnostics_for_source_at(
     text: &str,
     source_path: Option<PathBuf>,
@@ -3360,12 +3437,33 @@ fn diagnostics_for_source_at(
     mounted_elements: Option<grapheme_compiler::ElementCatalog>,
     mounted_caps: grapheme_compiler::CapabilityCatalog,
 ) -> Vec<Diagnostic> {
-    let compile_options = build_lsp_compile_options(
+    diagnostics_for_source_at_with_syntax(
+        text,
         source_path,
         open_docs,
         workspace_roots,
         mounted_elements,
         mounted_caps,
+        grapheme_compiler::SyntaxCatalog::empty(),
+    )
+}
+
+fn diagnostics_for_source_at_with_syntax(
+    text: &str,
+    source_path: Option<PathBuf>,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
+    mounted_elements: Option<grapheme_compiler::ElementCatalog>,
+    mounted_caps: grapheme_compiler::CapabilityCatalog,
+    mounted_syntax: grapheme_compiler::SyntaxCatalog,
+) -> Vec<Diagnostic> {
+    let compile_options = build_lsp_compile_options_with_syntax(
+        source_path,
+        open_docs,
+        workspace_roots,
+        mounted_elements,
+        mounted_caps,
+        mounted_syntax,
     );
 
     match compile_for_lsp(text, compile_options) {
@@ -3446,6 +3544,7 @@ fn diagnostics_for_source_at(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn code_lens_for_source_at(
     text: &str,
     source_path: Option<PathBuf>,
@@ -3454,12 +3553,33 @@ fn code_lens_for_source_at(
     mounted_elements: Option<grapheme_compiler::ElementCatalog>,
     mounted_caps: grapheme_compiler::CapabilityCatalog,
 ) -> Vec<CodeLens> {
-    let compile_options = build_lsp_compile_options(
+    code_lens_for_source_at_with_syntax(
+        text,
         source_path,
         open_docs,
         workspace_roots,
         mounted_elements,
         mounted_caps,
+        grapheme_compiler::SyntaxCatalog::default(),
+    )
+}
+
+fn code_lens_for_source_at_with_syntax(
+    text: &str,
+    source_path: Option<PathBuf>,
+    open_docs: &HashMap<Url, String>,
+    workspace_roots: &[PathBuf],
+    mounted_elements: Option<grapheme_compiler::ElementCatalog>,
+    mounted_caps: grapheme_compiler::CapabilityCatalog,
+    mounted_syntax: grapheme_compiler::SyntaxCatalog,
+) -> Vec<CodeLens> {
+    let compile_options = build_lsp_compile_options_with_syntax(
+        source_path,
+        open_docs,
+        workspace_roots,
+        mounted_elements,
+        mounted_caps,
+        mounted_syntax,
     );
     let Ok(compilation) = compile_for_lsp(text, compile_options) else {
         return Vec::new();
@@ -5175,6 +5295,639 @@ query Main() -> Int {
             !source.contains("LocalOnly"),
             "std::strings must not resolve to a local strings.gr"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    const RFC0021_SYNTAX_GR: &str = r#"
+syntax api on Store {
+    header at <base_path: String>?
+
+    clause use <middleware: Call>
+    clause expose <op: Query | Mutation> as <method: get | post | put | patch | delete> <path: String> block Route
+    clause group <prefix: String> block Group
+    clause errors <err: Error | Enum> block ErrorMap
+
+    verify with check_api
+}
+
+block Group {
+    clause use <middleware: Call>
+    clause expose <op: Query | Mutation> as <method: get | post | put | patch | delete> <path: String> block Route
+    clause group <prefix: String> block Group
+}
+
+block Route {
+    clause access <level: public | authenticated | internal>
+    clause require <guard: Call>
+    clause bind <param: Param(op)> : <source: path.<Ident> | query.<Ident> | header.<Ident> | cookie.<Ident> | body>
+    clause respond <status: Int(100..=599)>
+    at_most_one access
+    at_most_one respond
+}
+
+block ErrorMap {
+    map <variant: Variant(err)> => <status: Int(400..=599)>
+    exhaustive
+}
+
+syntax mcp on Store | Database {
+    prop description: String?
+    prop version: String?
+    clause expose <op: Query | Mutation> as <role: tool | resource | prompt> <name: String>
+    unique (role, name)
+}
+"#;
+
+    const RFC0021_BILLING_SOURCE: &str = r#"enum ClaimError {
+    NotFound,
+    Validation,
+}
+
+struct ClaimInput {
+    amount: Int
+}
+
+state Billing {
+    count: Int = 0
+}
+
+query Health() on Billing -> String {
+    return "ok"
+}
+
+query GetClaim(id: String, region: String) on Billing -> String {
+    return id
+}
+
+mutation CreateClaim(input: ClaimInput) on Billing -> Int {
+    return input.amount
+}
+
+api BillingApi on Billing at "/v1" {
+    use RequestId
+    use Cors(origins: ["https://app.example.com"])
+
+    expose Health as get "/health" {
+        access public
+    }
+
+    group "/claims" {
+        expose GetClaim as get "/{id}" {
+            require Auth("billing:read")
+            bind id: path.id
+            bind region: query.region
+        }
+
+        expose CreateClaim as post "/" {
+            require Auth("billing:write")
+            bind input: body
+            respond 201
+        }
+    }
+
+    errors ClaimError {
+        NotFound => 404
+        Validation => 422
+    }
+}
+"#;
+
+    fn decode_semantic_tokens(
+        text: &str,
+        tokens: &[SemanticToken],
+    ) -> Vec<(u32, u32, String, u32, u32)> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut line = 0u32;
+        let mut col = 0u32;
+        let mut out = Vec::new();
+        for tok in tokens {
+            if tok.delta_line > 0 {
+                line += tok.delta_line;
+                col = tok.delta_start;
+            } else {
+                col += tok.delta_start;
+            }
+            let slice = lines
+                .get(line as usize)
+                .and_then(|l| l.get(col as usize..(col + tok.length) as usize))
+                .unwrap_or("")
+                .to_string();
+            out.push((line, col, slice, tok.token_type, tok.token_modifiers_bitset));
+        }
+        out
+    }
+
+    #[test]
+    fn syntax_schema_live_precheck_diagnostics_report_errors_and_warnings() {
+        let ok_diags = syntax_ext::diagnostics_for_syntax_schema(RFC0021_SYNTAX_GR);
+        let ok_errors: Vec<_> = ok_diags
+            .iter()
+            .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+            .collect();
+        assert!(
+            ok_errors.is_empty(),
+            "valid syntax.gr should have no errors: {ok_diags:?}"
+        );
+
+        let bad_schema = r#"
+syntax query on Store {
+    clause expose <op: Query>
+}
+
+syntax wide on Store {
+    clause run <op: any Query>
+}
+"#;
+        let diags = syntax_ext::diagnostics_for_syntax_schema(bad_schema);
+        let syn001 = diags
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("SYN001".to_string())))
+            .expect("expected SYN001 diagnostic for colliding head keyword `query`");
+        assert_eq!(syn001.severity, Some(DiagnosticSeverity::ERROR));
+        assert_eq!(syn001.range.start.line, 1);
+
+        let synw01 = diags
+            .iter()
+            .find(|d| d.code == Some(NumberOrString::String("SYNW01".to_string())))
+            .expect("expected SYNW01 warning for broad target/any scope");
+        assert_eq!(synw01.severity, Some(DiagnosticSeverity::WARNING));
+    }
+
+    #[test]
+    fn syntax_extension_diagnostics_validate_valid_and_invalid_usage() {
+        let catalog = grapheme_compiler::SyntaxCatalog::compile_source(RFC0021_SYNTAX_GR)
+            .expect("compile syntax.gr")
+            .catalog;
+
+        let valid_diags = diagnostics_for_source_at_with_syntax(
+            RFC0021_BILLING_SOURCE,
+            None,
+            &HashMap::new(),
+            &[],
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+            catalog.clone(),
+        );
+        let valid_errors: Vec<_> = valid_diags
+            .iter()
+            .filter(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+            .collect();
+        assert!(
+            valid_errors.is_empty(),
+            "valid api BillingApi should produce zero errors: {valid_errors:?}"
+        );
+
+        // 1. Typo in prefixed enum (`pth.id` instead of `path.id`)
+        let bad_prefix = RFC0021_BILLING_SOURCE.replace("bind id: path.id", "bind id: pth.id");
+        let diags = diagnostics_for_source_at_with_syntax(
+            &bad_prefix,
+            None,
+            &HashMap::new(),
+            &[],
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+            catalog.clone(),
+        );
+        assert!(
+            diags.iter().any(|d| d.severity == Some(DiagnosticSeverity::ERROR)),
+            "expected error for invalid prefix `pth.id`: {diags:?}"
+        );
+
+        // 2. Unknown parameter in `bind nope: path.id`
+        let bad_param = RFC0021_BILLING_SOURCE.replace("bind id: path.id", "bind nope: path.id");
+        let diags = diagnostics_for_source_at_with_syntax(
+            &bad_param,
+            None,
+            &HashMap::new(),
+            &[],
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+            catalog.clone(),
+        );
+        assert!(
+            diags.iter().any(|d| d.message.contains("nope")),
+            "expected unknown parameter error for `nope`: {diags:?}"
+        );
+
+        // 3. Out-of-range integer `respond 999`
+        let bad_status = RFC0021_BILLING_SOURCE.replace("respond 201", "respond 999");
+        let diags = diagnostics_for_source_at_with_syntax(
+            &bad_status,
+            None,
+            &HashMap::new(),
+            &[],
+            None,
+            grapheme_compiler::CapabilityCatalog::empty(),
+            catalog,
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.contains("999") || d.message.contains("100..=599")),
+            "expected range error for `respond 999`: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn syntax_extension_semantic_tokens_for_schema_and_user_source() {
+        let catalog = grapheme_compiler::SyntaxCatalog::compile_source(RFC0021_SYNTAX_GR)
+            .expect("compile syntax.gr")
+            .catalog;
+
+        // 1. syntax.gr schema tokens
+        let schema_tokens =
+            semantic_tokens::build_tokens_with_syntax(RFC0021_SYNTAX_GR, true, &catalog);
+        let decoded_schema = decode_semantic_tokens(RFC0021_SYNTAX_GR, &schema_tokens);
+        assert!(
+            decoded_schema
+                .iter()
+                .any(|(_, _, t, ty, _)| t == "syntax" && *ty == semantic_tokens::TOK_KEYWORD),
+            "expected `syntax` as KEYWORD"
+        );
+        assert!(
+            decoded_schema.iter().any(|(_, _, t, ty, mods)| t == "api"
+                && *ty == semantic_tokens::TOK_TYPE
+                && (*mods & semantic_tokens::MOD_DECLARATION) != 0),
+            "expected `api` declaration in syntax.gr as TYPE+DECLARATION"
+        );
+        assert!(
+            decoded_schema
+                .iter()
+                .any(|(_, _, t, ty, _)| t == "clause" && *ty == semantic_tokens::TOK_KEYWORD),
+            "expected `clause` as KEYWORD"
+        );
+        assert!(
+            decoded_schema
+                .iter()
+                .any(|(_, _, t, ty, _)| t == "Store" && *ty == semantic_tokens::TOK_TYPE),
+            "expected `Store` as TYPE"
+        );
+
+        // 2. User .gr file with `api BillingApi on Billing at "/v1"`
+        let src_tokens =
+            semantic_tokens::build_tokens_with_syntax(RFC0021_BILLING_SOURCE, false, &catalog);
+        let decoded = decode_semantic_tokens(RFC0021_BILLING_SOURCE, &src_tokens);
+
+        let find_tok = |line_substr: &str, text: &str| {
+            let line_idx = RFC0021_BILLING_SOURCE
+                .lines()
+                .position(|l| l.contains(line_substr))
+                .unwrap_or_else(|| panic!("line containing {line_substr:?} not found"))
+                as u32;
+            decoded
+                .iter()
+                .filter(|(l, _, s, _, _)| *l == line_idx && s == text)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        assert!(
+            find_tok("api BillingApi", "api")
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_KEYWORD),
+            "expected `api` head keyword"
+        );
+        assert!(
+            find_tok("api BillingApi", "BillingApi")
+                .iter()
+                .any(|(_, _, _, ty, mods)| *ty == semantic_tokens::TOK_TYPE
+                    && (*mods & semantic_tokens::MOD_DECLARATION) != 0),
+            "expected `BillingApi` as TYPE+DECLARATION"
+        );
+        assert!(
+            find_tok("api BillingApi", "Billing")
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_TYPE),
+            "expected `Billing` target as TYPE"
+        );
+        assert!(
+            find_tok("api BillingApi", "at")
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_KEYWORD),
+            "expected header modifier `at` as KEYWORD"
+        );
+        assert!(
+            find_tok("use Cors(", "Cors")
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_FUNCTION),
+            "expected Call `Cors` as FUNCTION"
+        );
+        assert!(
+            find_tok("expose GetClaim as get", "expose")
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_KEYWORD),
+            "expected `expose` clause keyword as KEYWORD"
+        );
+        assert!(
+            find_tok("expose GetClaim as get", "GetClaim")
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_FUNCTION),
+            "expected `GetClaim` op ref as FUNCTION"
+        );
+        assert!(
+            find_tok("expose GetClaim as get", "get")
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_KEYWORD),
+            "expected enum value `get` as KEYWORD"
+        );
+        let bind_id_toks = find_tok("bind id: path.id", "id");
+        assert!(
+            bind_id_toks
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_PARAMETER),
+            "expected first `id` in `bind id: path.id` as PARAMETER, got {bind_id_toks:?}"
+        );
+        assert!(
+            bind_id_toks
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_PROPERTY),
+            "expected second `id` in `bind id: path.id` as PROPERTY, got {bind_id_toks:?}"
+        );
+        assert!(
+            find_tok("bind id: path.id", "path")
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_KEYWORD),
+            "expected `path` prefix as KEYWORD"
+        );
+        assert!(
+            find_tok("NotFound => 404", "NotFound")
+                .iter()
+                .any(|(_, _, _, ty, _)| *ty == semantic_tokens::TOK_ENUM_MEMBER),
+            "expected `NotFound` variant as ENUM_MEMBER"
+        );
+    }
+
+    #[test]
+    fn syntax_extension_completions_cover_all_contexts() {
+        let catalog = grapheme_compiler::SyntaxCatalog::compile_source(RFC0021_SYNTAX_GR)
+            .expect("compile syntax.gr")
+            .catalog;
+        let uri = Url::parse("file:///tmp/billing.gr").unwrap();
+        let empty_docs = HashMap::new();
+        let caps = grapheme_compiler::CapabilityCatalog::empty();
+
+        let labels_at = |src: &str, line: u32, col: u32| -> Vec<String> {
+            completion::context_aware_completions_with_syntax(
+                src,
+                &uri,
+                Position::new(line, col),
+                &empty_docs,
+                &[],
+                None,
+                &caps,
+                &catalog,
+                false,
+            )
+            .into_iter()
+            .map(|c| c.label)
+            .collect()
+        };
+
+        // 1. Top-level suggests `api` and `mcp`
+        let top_src = "state Billing {\n    count: Int = 0\n}\n\n";
+        let top = labels_at(top_src, 3, 0);
+        assert!(top.iter().any(|l| l == "api"), "expected `api` in {top:?}");
+        assert!(top.iter().any(|l| l == "mcp"), "expected `mcp` in {top:?}");
+
+        // 2. After `api BillingApi on ` suggests `Billing`
+        let on_src = "state Billing { count: Int = 0 }\napi BillingApi on ";
+        let on_items = labels_at(on_src, 1, on_src.lines().nth(1).unwrap().len() as u32);
+        assert!(
+            on_items.iter().any(|l| l == "Billing"),
+            "expected `Billing` target after `on `, got {on_items:?}"
+        );
+
+        // 3. Header modifier after `api BillingApi on Billing `
+        let mod_src = "state Billing { count: Int = 0 }\napi BillingApi on Billing ";
+        let mod_items = labels_at(mod_src, 1, mod_src.lines().nth(1).unwrap().len() as u32);
+        assert!(
+            mod_items.iter().any(|l| l == "at"),
+            "expected `at` header modifier, got {mod_items:?}"
+        );
+
+        // 4. Inside `api BillingApi {` suggests `use`, `expose`, `group`, `errors`
+        let block_src = "state Billing { count: Int = 0 }\napi BillingApi on Billing {\n    ";
+        let block_items = labels_at(block_src, 2, 4);
+        for kw in ["use", "expose", "group", "errors"] {
+            assert!(
+                block_items.iter().any(|l| l == kw),
+                "expected `{kw}` inside api block, got {block_items:?}"
+            );
+        }
+
+        // 5. After `expose GetClaim as ` suggests HTTP methods
+        let method_src = "state Billing { count: Int = 0 }\nquery GetClaim(id: String) on Billing -> String { return id }\napi BillingApi on Billing {\n    expose GetClaim as ";
+        let method_line = method_src.lines().nth(3).unwrap();
+        let method_items = labels_at(method_src, 3, method_line.len() as u32);
+        assert!(
+            method_items.iter().any(|l| l == "get") && method_items.iter().any(|l| l == "post"),
+            "expected HTTP methods after `as `, got {method_items:?}"
+        );
+
+        // 6. Inside `expose GetClaim as get "/{id}" {` suggests `access`, `require`, `bind`, `respond`
+        let exp_src = "state Billing { count: Int = 0 }\nquery GetClaim(id: String, region: String) on Billing -> String { return id }\napi BillingApi on Billing {\n    expose GetClaim as get \"/{id}\" {\n        ";
+        let exp_items = labels_at(exp_src, 4, 8);
+        for kw in ["access", "require", "bind", "respond"] {
+            assert!(
+                exp_items.iter().any(|l| l == kw),
+                "expected `{kw}` inside expose block, got {exp_items:?}"
+            );
+        }
+
+        // 7. After `bind ` suggests unbound params (`region` left after `id` is already bound)
+        let bind_param_src = "state Billing { count: Int = 0 }\nquery GetClaim(id: String, region: String) on Billing -> String { return id }\napi BillingApi on Billing {\n    expose GetClaim as get \"/{id}\" {\n        bind id: path.id\n        bind ";
+        let bind_line = bind_param_src.lines().nth(5).unwrap();
+        let bind_params = labels_at(bind_param_src, 5, bind_line.len() as u32);
+        assert!(
+            bind_params.iter().any(|l| l == "region"),
+            "expected unbound param `region`, got {bind_params:?}"
+        );
+        assert!(
+            !bind_params.iter().any(|l| l == "id"),
+            "already-bound param `id` should be filtered out, got {bind_params:?}"
+        );
+
+        // 8. After `bind region: ` suggests prefix-typed enum union branches
+        let bind_src_text = "state Billing { count: Int = 0 }\nquery GetClaim(id: String, region: String) on Billing -> String { return id }\napi BillingApi on Billing {\n    expose GetClaim as get \"/{id}\" {\n        bind region: ";
+        let bind_src_line = bind_src_text.lines().nth(4).unwrap();
+        let bind_sources = labels_at(bind_src_text, 4, bind_src_line.len() as u32);
+        for branch in ["path.", "query.", "header.", "cookie.", "body"] {
+            assert!(
+                bind_sources.iter().any(|l| l == branch),
+                "expected `{branch}` after `bind region: `, got {bind_sources:?}"
+            );
+        }
+
+        // 9. Inside `errors ClaimError {` suggests unmapped variant `Validation` (not `NotFound`)
+        let err_src = "enum ClaimError {\n    NotFound,\n    Validation,\n}\nstate Billing { count: Int = 0 }\napi BillingApi on Billing {\n    errors ClaimError {\n        NotFound => 404\n        ";
+        let err_items = labels_at(err_src, 8, 8);
+        assert!(
+            err_items.iter().any(|l| l == "Validation"),
+            "expected unmapped variant `Validation`, got {err_items:?}"
+        );
+        assert!(
+            !err_items.iter().any(|l| l == "NotFound"),
+            "already-mapped variant `NotFound` should be filtered out, got {err_items:?}"
+        );
+
+        // 10. Inside `syntax.gr` suggests schema keywords
+        let schema_uri = Url::parse("file:///tmp/syntax.gr").unwrap();
+        let schema_src = "syntax api on Store {\n    ";
+        let schema_items: Vec<String> = completion::context_aware_completions_with_syntax(
+            schema_src,
+            &schema_uri,
+            Position::new(1, 4),
+            &empty_docs,
+            &[],
+            None,
+            &caps,
+            &catalog,
+            true,
+        )
+        .into_iter()
+        .map(|c| c.label)
+        .collect();
+        for kw in ["header", "clause", "prop", "verify with"] {
+            assert!(
+                schema_items.iter().any(|l| l == kw),
+                "expected `{kw}` inside syntax.gr block, got {schema_items:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_extension_hover_goto_definition_and_rename() {
+        let catalog = grapheme_compiler::SyntaxCatalog::compile_source(RFC0021_SYNTAX_GR)
+            .expect("compile syntax.gr")
+            .catalog;
+        let uri = Url::parse("file:///tmp/billing.gr").unwrap();
+
+        let pos_of = |line_substr: &str, token: &str| -> Position {
+            let line_idx = RFC0021_BILLING_SOURCE
+                .lines()
+                .position(|l| l.contains(line_substr))
+                .expect("line found");
+            let line = RFC0021_BILLING_SOURCE.lines().nth(line_idx).unwrap();
+            let col = line.find(token).expect("token found");
+            Position::new(line_idx as u32, (col + 1) as u32)
+        };
+
+        // 1. Hover on `api`, `expose`, `id` (Param(op)), and `NotFound` (Variant(err))
+        let api_hover = syntax_ext::hover_for_extension(
+            RFC0021_BILLING_SOURCE,
+            pos_of("api BillingApi", "api"),
+            &catalog,
+        )
+        .expect("hover on `api`");
+        assert!(api_hover.contains("syntax api on Store"), "got {api_hover}");
+
+        let expose_hover = syntax_ext::hover_for_extension(
+            RFC0021_BILLING_SOURCE,
+            pos_of("expose GetClaim as get", "expose"),
+            &catalog,
+        )
+        .expect("hover on `expose`");
+        assert!(expose_hover.contains("expose"), "got {expose_hover}");
+
+        let param_pos = pos_of("bind id: path.id", "id");
+        let param_hover =
+            syntax_ext::hover_for_extension(RFC0021_BILLING_SOURCE, param_pos, &catalog)
+                .expect("hover on `id` in `bind id: path.id`");
+        assert!(
+            param_hover.contains("GetClaim") && param_hover.contains("String"),
+            "expected op + param type in hover, got {param_hover}"
+        );
+
+        let variant_pos = pos_of("NotFound => 404", "NotFound");
+        let variant_hover =
+            syntax_ext::hover_for_extension(RFC0021_BILLING_SOURCE, variant_pos, &catalog)
+                .expect("hover on `NotFound`");
+        assert!(variant_hover.contains("ClaimError"), "got {variant_hover}");
+
+        // 2. Go-to-definition on `id` (`Param(op)`) jumps to `query GetClaim(id: String, ...)`
+        let get_claim_line = RFC0021_BILLING_SOURCE
+            .lines()
+            .position(|l| l.contains("query GetClaim("))
+            .unwrap() as u32;
+        let loc = syntax_ext::goto_definition_for_extension(
+            &uri,
+            RFC0021_BILLING_SOURCE,
+            param_pos,
+            &catalog,
+        )
+        .expect("goto-def on Param(op)");
+        assert_eq!(loc.range.start.line, get_claim_line);
+
+        // 3. Go-to-definition on `NotFound` (`Variant(err)`) jumps to `NotFound,` in `enum ClaimError`
+        let not_found_decl_line = RFC0021_BILLING_SOURCE
+            .lines()
+            .position(|l| l.trim() == "NotFound,")
+            .unwrap() as u32;
+        let loc = syntax_ext::goto_definition_for_extension(
+            &uri,
+            RFC0021_BILLING_SOURCE,
+            variant_pos,
+            &catalog,
+        )
+        .expect("goto-def on Variant(err)");
+        assert_eq!(loc.range.start.line, not_found_decl_line);
+
+        // 4. Rename symbol occurrences find `GetClaim` both in `query GetClaim` and `api BillingApi`
+        let get_claim_refs = symbol_occurrences(RFC0021_BILLING_SOURCE, "GetClaim");
+        assert_eq!(
+            get_claim_refs.len(),
+            2,
+            "expected GetClaim in both query and api extension: {get_claim_refs:?}"
+        );
+    }
+
+    #[test]
+    fn syntax_extension_hot_reload_uses_unsaved_syntax_gr_buffer() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("grapheme_lsp_syntax_hot_{nanos}"));
+        fs::create_dir_all(&tmp).unwrap();
+        let syntax_path = tmp.join("syntax.gr");
+        let app_path = tmp.join("app.gr");
+
+        // Disk only has `syntax api`
+        fs::write(
+            &syntax_path,
+            "syntax api on Store {\n    clause expose <op: Query | Mutation>\n}\n",
+        )
+        .unwrap();
+        fs::write(&app_path, "state Billing { count: Int = 0 }\n").unwrap();
+
+        let root_uri = Url::from_file_path(&tmp).unwrap();
+        let syntax_uri = Url::from_file_path(&syntax_path).unwrap();
+        let app_uri = Url::from_file_path(&app_path).unwrap();
+
+        // Without unsaved buffer, only `api` is loaded from disk
+        let (_, _, disk_catalog) = load_mounted_catalogs_for_uri_with_docs(
+            &app_uri,
+            std::slice::from_ref(&root_uri),
+            &HashMap::new(),
+        );
+        assert!(disk_catalog.syntax("api").is_some());
+        assert!(disk_catalog.syntax("mcp").is_none());
+
+        // With unsaved edit in `open_docs` adding `mcp`, `mcp` appears immediately
+        let mut open_docs = HashMap::new();
+        open_docs.insert(
+            syntax_uri,
+            "syntax api on Store {\n    clause expose <op: Query | Mutation>\n}\n\nsyntax mcp on Store {\n    clause expose <op: Query | Mutation> as <role: tool | resource> <name: String>\n}\n"
+                .to_string(),
+        );
+        let (_, _, live_catalog) =
+            load_mounted_catalogs_for_uri_with_docs(&app_uri, &[root_uri], &open_docs);
+        assert!(live_catalog.syntax("api").is_some());
+        assert!(
+            live_catalog.syntax("mcp").is_some(),
+            "unsaved syntax.gr edit should hot-reload into SyntaxCatalog"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
