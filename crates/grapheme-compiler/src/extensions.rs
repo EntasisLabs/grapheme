@@ -1787,10 +1787,8 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
 
         // Two-char punctuation (`=>`, `->`). Compare bytes so a 3- or 4-byte
         // UTF-8 character cannot land inside a sliced `&str`.
-        if i + 1 < bytes.len()
-            && ((bytes[i] == b'=' && bytes[i + 1] == b'>')
-                || (bytes[i] == b'-' && bytes[i + 1] == b'>'))
-        {
+        if i + 1 < bytes.len() && bytes[i + 1] == b'>' && matches!(bytes[i], b'=' | b'-') {
+
             let text = if bytes[i] == b'=' { "=>" } else { "->" };
             advance_char(raw, &mut i, &mut line, &mut col);
             advance_char(raw, &mut i, &mut line, &mut col);
