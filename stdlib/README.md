@@ -103,6 +103,11 @@ Library sources ship with the compiler and are embedded in the CLI and Wasm
 binaries, so a released toolchain can resolve `"std::strings"` without a git
 checkout on disk. There is no separate library version in v1.
 
+Repo-root `stdlib/` stays the canonical source of truth. `crates/grapheme-compiler/stdlib/`
+holds a byte-identical packaging copy so the published `grapheme-compiler`
+crate can embed the modules without reading files outside the crate
+directory.
+
 Interpreter, SDK, `grapheme-wasm`, and native LLVM emit (`compile --emit=llvm`,
 `build --emit=llvm|native`) all load these modules from the embedded sources.
 Native emit flattens imported modules into one namespace and mangles imported

@@ -1,0 +1,124 @@
+// RFC-0019 Stage 4 typed HTTP wrappers.
+//
+// These queries are interpreter / CLI / host-Wasm facades. Each one calls the
+// existing `grapheme/http` capability (`get`, `post`, `put`, `patch`,
+// `delete`, `head`, `request`) so PolicyGuard, capability gating, and audit
+// policy apply exactly as they do for a direct host call.
+//
+// Native LLVM/C99 does not execute HTTP. Pure `std::` modules remain the
+// native-portable subset.
+
+import http from "grapheme/http"
+
+struct HttpResponse {
+    ok: Bool
+    status: Int
+    status_line: String
+    method: String
+    url: String
+    headers: Map<String, String>
+    body: String
+    json: Any
+    error: String
+}
+
+query EmptyHeaders() -> Map<String, String> {
+    let headers: Map<String, String> = Map {}
+    return headers
+}
+
+query HttpFail(method: String, url: String, error: String) -> HttpResponse {
+    return HttpResponse {
+        ok: false,
+        status: 0,
+        status_line: "",
+        method: method,
+        url: url,
+        headers: EmptyHeaders(),
+        body: "",
+        json: None,
+        error: error
+    }
+}
+
+query AsBool(value: Any, fallback: Bool) -> Bool {
+    if value is None {
+        return fallback
+    }
+    return value as Bool
+}
+
+query AsInt(value: Any, fallback: Int) -> Int {
+    if value is None {
+        return fallback
+    }
+    return value as Int
+}
+
+query AsString(value: Any, fallback: String) -> String {
+    if value is None {
+        return fallback
+    }
+    return value as String
+}
+
+query AsHeaders(value: Any) -> Map<String, String> {
+    if value is None {
+        return EmptyHeaders()
+    }
+    let headers: Map<String, String> = value
+    return headers
+}
+
+query DecodeHttp(raw: Any, method: String, url: String) -> HttpResponse {
+    let error = AsString(value: raw.error, fallback: "")
+    if error != "" {
+        return HttpFail(method: AsString(value: raw.method, fallback: method), url: AsString(value: raw.url, fallback: url), error: error)
+    }
+    return HttpResponse {
+        ok: AsBool(value: raw.ok, fallback: false),
+        status: AsInt(value: raw.status, fallback: 0),
+        status_line: AsString(value: raw.status_line, fallback: ""),
+        method: AsString(value: raw.method, fallback: method),
+        url: AsString(value: raw.url, fallback: url),
+        headers: AsHeaders(value: raw.headers),
+        body: AsString(value: raw.body, fallback: ""),
+        json: raw.json,
+        error: ""
+    }
+}
+
+query Get(url: String, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) throws CapabilityError -> HttpResponse {
+    let raw = http.get(url: url, headers: headers, timeout_ms: timeout_ms)?
+    return DecodeHttp(raw: raw, method: "GET", url: url)
+}
+
+query Head(url: String, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) throws CapabilityError -> HttpResponse {
+    let raw = http.head(url: url, headers: headers, timeout_ms: timeout_ms)?
+    return DecodeHttp(raw: raw, method: "HEAD", url: url)
+}
+
+query Post(url: String, body: Any, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) throws CapabilityError -> HttpResponse {
+    let raw = http.post(url: url, body: body, headers: headers, timeout_ms: timeout_ms)?
+    return DecodeHttp(raw: raw, method: "POST", url: url)
+}
+
+query Put(url: String, body: Any, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) throws CapabilityError -> HttpResponse {
+    let raw = http.put(url: url, body: body, headers: headers, timeout_ms: timeout_ms)?
+    return DecodeHttp(raw: raw, method: "PUT", url: url)
+}
+
+query Patch(url: String, body: Any, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) throws CapabilityError -> HttpResponse {
+    let raw = http.patch(url: url, body: body, headers: headers, timeout_ms: timeout_ms)?
+    return DecodeHttp(raw: raw, method: "PATCH", url: url)
+}
+
+query Delete(url: String, body: Any = None, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) throws CapabilityError -> HttpResponse {
+    let raw = http.delete(url: url, body: body, headers: headers, timeout_ms: timeout_ms)?
+    return DecodeHttp(raw: raw, method: "DELETE", url: url)
+}
+
+query Request(method: String, url: String, body: Any = None, headers: Map<String, String> = Map {}, timeout_ms: Int = 15000) throws CapabilityError -> HttpResponse {
+    let raw = http.request(method: method, url: url, body: body, headers: headers, timeout_ms: timeout_ms)?
+    return DecodeHttp(raw: raw, method: method, url: url)
+}

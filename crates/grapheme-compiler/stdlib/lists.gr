@@ -1,0 +1,173 @@
+// RFC-0019 v1 list helpers.
+//
+// Pure typed helpers over `[T]`. `Contains` and `Unique` require `T: Eq`.
+// Named generic imports (`import { First } from "std::lists"`) and namespace
+// inferred or `::` calls (`lists.First(...)`, `lists::First(...)`) work.
+// `ns.Name<T>(...)` does not parse yet.
+//
+// `Slice` / `Take` / `Skip` clamp out-of-range indexes. Negative counts are
+// treated as zero.
+
+query IsEmpty<T>(items: [T]) -> Bool {
+    return items.len() == 0
+}
+
+query Len<T>(items: [T]) -> Int {
+    return items.len()
+}
+
+query First<T>(items: [T]) -> T? {
+    if items.len() == 0 {
+        return None
+    }
+    return items.get(0)
+}
+
+query Last<T>(items: [T]) -> T? {
+    let n = items.len()
+    if n == 0 {
+        return None
+    }
+    return items.get(n - 1)
+}
+
+query ClampIndex(i: Int, n: Int) -> Int {
+    if i < 0 {
+        return 0
+    }
+    if i > n {
+        return n
+    }
+    return i
+}
+
+query Take<T>(items: [T], n: Int) -> [T] {
+    let mut out: [T] = []
+    let mut limit = n
+    if limit < 0 {
+        limit = 0
+    }
+    let len = items.len()
+    if limit > len {
+        limit = len
+    }
+    let mut i = 0
+    while i < limit {
+        let item = items.get(i)
+        if item is None {
+            break
+        }
+        out = out.push(item)
+        i = i + 1
+    }
+    return out
+}
+
+query Skip<T>(items: [T], n: Int) -> [T] {
+    let mut out: [T] = []
+    let mut start = n
+    if start < 0 {
+        start = 0
+    }
+    let len = items.len()
+    if start > len {
+        start = len
+    }
+    let mut i = start
+    while i < len {
+        let item = items.get(i)
+        if item is None {
+            break
+        }
+        out = out.push(item)
+        i = i + 1
+    }
+    return out
+}
+
+query Reverse<T>(items: [T]) -> [T] {
+    let mut out: [T] = []
+    let mut i = items.len()
+    while i > 0 {
+        i = i - 1
+        let item = items.get(i)
+        if item is None {
+            break
+        }
+        out = out.push(item)
+    }
+    return out
+}
+
+query Concat<T>(left: [T], right: [T]) -> [T] {
+    let mut out: [T] = []
+    for item in left {
+        out = out.push(item)
+    }
+    for item in right {
+        out = out.push(item)
+    }
+    return out
+}
+
+query Slice<T>(items: [T], start: Int, end: Int) -> [T] {
+    let n = items.len()
+    let from = ClampIndex(i: start, n: n)
+    let to = ClampIndex(i: end, n: n)
+    let mut out: [T] = []
+    if from >= to {
+        return out
+    }
+    let mut i = from
+    while i < to {
+        let item = items.get(i)
+        if item is None {
+            break
+        }
+        out = out.push(item)
+        i = i + 1
+    }
+    return out
+}
+
+query Contains<T: Eq>(items: [T], target: T) -> Bool {
+    let n = items.len()
+    let mut i = 0
+    while i < n {
+        let item = items.get(i)
+        if item is None {
+            break
+        }
+        if item == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+query IndexOf<T: Eq>(items: [T], target: T) -> Int? {
+    let n = items.len()
+    let mut i = 0
+    while i < n {
+        let item = items.get(i)
+        if item is None {
+            break
+        }
+        if item == target {
+            return i
+        }
+        i = i + 1
+    }
+    return None
+}
+
+query Unique<T: Eq>(items: [T]) -> [T] {
+    let mut out: [T] = []
+    for item in items {
+        if !Contains(items: out, target: item) {
+            out = out.push(item)
+        }
+    }
+    return out
+}

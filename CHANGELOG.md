@@ -40,6 +40,7 @@ This is a major feature release covering core data types (RFC-0008), ownership a
 - **`run:` entry-name length guards.** Keep `StartsWith` length checks on native `run:` entry names.
 - **LSP `std::` imports (#133).** Replace `std::` import prefixes in completions and cache stdlib goto files.
 - **RFC-0021 review hardening (#136, #137, #139, #140).** Syntax catalog and Extension IR review bugs, lexer `=>` / `->` punctuation, LSP syntax-extension editor support, and Phase 4 verifier sandbox, API router, and mount checks.
+- **`grapheme-compiler` crate packaging.** Vendor the RFC-0019 `.gr` library into `crates/grapheme-compiler/stdlib/` so `cargo package` / `cargo publish` verification can embed `std::` modules without reading repo-root files outside the crate.
 
 ### Crate versions
 

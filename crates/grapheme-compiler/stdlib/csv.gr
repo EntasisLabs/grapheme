@@ -1,0 +1,419 @@
+// RFC-0019 Stage 6 CSV helpers.
+//
+// RFC 4180 parse and stringify. Scanning uses `len_bytes` / `byte_at` /
+// `slice_bytes` / `next_char_offset`. UTF-8 field text is copied from the
+// source. `ToList` matches `csv.to_list` in `crates/grapheme-stdlib`:
+// comma delimiter, first record is headers, every cell is a string, and
+// records whose field count differs from the header fail closed.
+//
+// Native LLVM does not yet lower `throws` / `?`, so errors use result structs.
+
+struct CsvTextResult {
+    ok: Bool
+    text: String
+    error: String
+}
+
+struct CsvFieldResult {
+    ok: Bool
+    text: String
+    pos: Int
+    quoted: Bool
+    error: String
+}
+
+struct CsvRecord {
+    ok: Bool
+    fields: [String]
+    pos: Int
+    done: Bool
+    error: String
+}
+
+struct CsvParseResult {
+    ok: Bool
+    headers: [String]
+    records: [[String]]
+    error: String
+}
+
+struct CsvListResult {
+    ok: Bool
+    rows: [Map<String, String>]
+    error: String
+}
+
+struct CsvStringifyResult {
+    ok: Bool
+    text: String
+    columns: [String]
+    rows: Int
+    error: String
+}
+
+query CsvTextOk(text: String) -> CsvTextResult {
+    return CsvTextResult { ok: true, text: text, error: "" }
+}
+
+query CsvTextErr(error: String) -> CsvTextResult {
+    return CsvTextResult { ok: false, text: "", error: error }
+}
+
+query EmptyFields() -> [String] {
+    let empty: [String] = []
+    return empty
+}
+
+query EmptyRecords() -> [[String]] {
+    let empty: [[String]] = []
+    return empty
+}
+
+query EmptyRows() -> [Map<String, String>] {
+    let empty: [Map<String, String>] = []
+    return empty
+}
+
+query CsvParseErr(error: String) -> CsvParseResult {
+    return CsvParseResult { ok: false, headers: EmptyFields(), records: EmptyRecords(), error: error }
+}
+
+query CsvListErr(error: String) -> CsvListResult {
+    return CsvListResult { ok: false, rows: EmptyRows(), error: error }
+}
+
+query CsvStringifyErr(error: String) -> CsvStringifyResult {
+    return CsvStringifyResult { ok: false, text: "", columns: EmptyFields(), rows: 0, error: error }
+}
+
+query CopyChar(s: String, i: Int) -> String {
+    let next = s.next_char_offset(i) ?? s.len_bytes()
+    return s.slice_bytes(i, next) ?? ""
+}
+
+query DelimiterByte(delimiter: String) -> Int {
+    if delimiter.len_bytes() != 1 {
+        return -1
+    }
+    let b = delimiter.byte_at(0) ?? -1
+    if b < 0 || b > 127 {
+        return -1
+    }
+    if b == 10 || b == 13 || b == 34 {
+        return -1
+    }
+    return b
+}
+
+query IsNewlineByte(b: Int) -> Bool {
+    return b == 10 || b == 13
+}
+
+query SkipNewline(s: String, pos: Int) -> Int {
+    let n = s.len_bytes()
+    if pos >= n {
+        return pos
+    }
+    let b = s.byte_at(pos) ?? -1
+    if b == 13 {
+        if pos + 1 < n && (s.byte_at(pos + 1) ?? -1) == 10 {
+            return pos + 2
+        }
+        return pos + 1
+    }
+    if b == 10 {
+        return pos + 1
+    }
+    return pos
+}
+
+query CsvFieldErr(error: String, pos: Int) -> CsvFieldResult {
+    return CsvFieldResult { ok: false, text: "", pos: pos, quoted: false, error: error }
+}
+
+query ParseQuotedField(s: String, pos: Int) -> CsvFieldResult {
+    let n = s.len_bytes()
+    let mut i = pos + 1
+    let mut text = ""
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == 34 {
+            if i + 1 < n && (s.byte_at(i + 1) ?? -1) == 34 {
+                text = text + "\""
+                i = i + 2
+            } else {
+                return CsvFieldResult { ok: true, text: text, pos: i + 1, quoted: true, error: "" }
+            }
+        } else if b < 128 {
+            text = text + (s.slice_bytes(i, i + 1) ?? "")
+            i = i + 1
+        } else {
+            text = text + CopyChar(s: s, i: i)
+            i = s.next_char_offset(i) ?? n
+        }
+    }
+    return CsvFieldErr(error: "unterminated CSV quoted field", pos: i)
+}
+
+query ParseUnquotedField(s: String, pos: Int, delim: Int) -> CsvFieldResult {
+    let n = s.len_bytes()
+    let mut i = pos
+    let mut text = ""
+    while i < n {
+        let b = s.byte_at(i) ?? -1
+        if b == delim || IsNewlineByte(b: b) {
+            break
+        }
+        if b == 34 {
+            return CsvFieldErr(error: "unexpected quote in unquoted CSV field", pos: i)
+        }
+        if b < 128 {
+            text = text + (s.slice_bytes(i, i + 1) ?? "")
+            i = i + 1
+        } else {
+            text = text + CopyChar(s: s, i: i)
+            i = s.next_char_offset(i) ?? n
+        }
+    }
+    return CsvFieldResult { ok: true, text: text, pos: i, quoted: false, error: "" }
+}
+
+query ParseField(s: String, pos: Int, delim: Int) -> CsvFieldResult {
+    let n = s.len_bytes()
+    if pos >= n {
+        return CsvFieldResult { ok: true, text: "", pos: pos, quoted: false, error: "" }
+    }
+    let b = s.byte_at(pos) ?? -1
+    if b == 34 {
+        return ParseQuotedField(s: s, pos: pos)
+    }
+    return ParseUnquotedField(s: s, pos: pos, delim: delim)
+}
+
+query ParseRecord(s: String, pos: Int, delim: Int) -> CsvRecord {
+    let n = s.len_bytes()
+    if pos >= n {
+        return CsvRecord { ok: true, fields: EmptyFields(), pos: pos, done: true, error: "" }
+    }
+    let mut i = pos
+    let mut fields: [String] = []
+    let mut going = true
+    while going {
+        let field = ParseField(s: s, pos: i, delim: delim)
+        if !field.ok {
+            return CsvRecord { ok: false, fields: EmptyFields(), pos: field.pos, done: false, error: field.error }
+        }
+        fields = fields.push(field.text)
+        i = field.pos
+        if i >= n {
+            return CsvRecord { ok: true, fields: fields, pos: i, done: false, error: "" }
+        }
+        let b = s.byte_at(i) ?? -1
+        if b == delim {
+            i = i + 1
+            if i >= n {
+                fields = fields.push("")
+                return CsvRecord { ok: true, fields: fields, pos: i, done: false, error: "" }
+            }
+        } else if IsNewlineByte(b: b) {
+            i = SkipNewline(s: s, pos: i)
+            return CsvRecord { ok: true, fields: fields, pos: i, done: false, error: "" }
+        } else {
+            return CsvRecord { ok: false, fields: EmptyFields(), pos: i, done: false, error: "unexpected character after CSV field" }
+        }
+    }
+    return CsvRecord { ok: false, fields: EmptyFields(), pos: i, done: false, error: "unterminated CSV record" }
+}
+
+query IsBlankRecord(fields: [String]) -> Bool {
+    return fields.len() == 1 && (fields.get(0) ?? "x") == ""
+}
+
+query ParseWith(text: String, delimiter: String) -> CsvParseResult {
+    let delim = DelimiterByte(delimiter: delimiter)
+    if delim < 0 {
+        return CsvParseErr(error: "CSV delimiter must be a single ASCII byte other than quote or newline")
+    }
+    let n = text.len_bytes()
+    if n == 0 {
+        return CsvParseResult { ok: true, headers: EmptyFields(), records: EmptyRecords(), error: "" }
+    }
+    let mut pos = 0
+    let first = ParseRecord(s: text, pos: pos, delim: delim)
+    if !first.ok {
+        return CsvParseErr(error: first.error)
+    }
+    if first.done || IsBlankRecord(fields: first.fields) {
+        return CsvParseResult { ok: true, headers: EmptyFields(), records: EmptyRecords(), error: "" }
+    }
+    let headers = first.fields
+    pos = first.pos
+    let mut records: [[String]] = []
+    while pos < n {
+        let rec = ParseRecord(s: text, pos: pos, delim: delim)
+        if !rec.ok {
+            return CsvParseErr(error: rec.error)
+        }
+        if rec.done {
+            break
+        }
+        pos = rec.pos
+        if IsBlankRecord(fields: rec.fields) {
+            continue
+        }
+        if rec.fields.len() != headers.len() {
+            return CsvParseErr(error: "CSV record field count does not match headers")
+        }
+        records = records.push(rec.fields)
+        if records.len() > 100000 {
+            return CsvParseErr(error: "CSV record count exceeds 100000")
+        }
+    }
+    return CsvParseResult { ok: true, headers: headers, records: records, error: "" }
+}
+
+query Parse(text: String) -> CsvParseResult {
+    return ParseWith(text: text, delimiter: ",")
+}
+
+query ToList(text: String) -> CsvListResult {
+    let parsed = Parse(text: text)
+    if !parsed.ok {
+        return CsvListErr(error: parsed.error)
+    }
+    let mut rows: [Map<String, String>] = []
+    for rec in parsed.records {
+        let mut obj: Map<String, String> = Map {}
+        let mut i = 0
+        while i < rec.len() {
+            let key = parsed.headers.get(i) ?? ("col_" + i.to_string())
+            obj = obj.set(key, rec.get(i) ?? "")
+            i = i + 1
+        }
+        rows = rows.push(obj)
+    }
+    return CsvListResult { ok: true, rows: rows, error: "" }
+}
+
+query FieldNeedsQuotes(field: String, delim: Int) -> Bool {
+    let n = field.len_bytes()
+    let mut i = 0
+    while i < n {
+        let b = field.byte_at(i) ?? -1
+        if b == delim || b == 34 || b == 10 || b == 13 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+query EscapeField(field: String, delim: Int) -> String {
+    if !FieldNeedsQuotes(field: field, delim: delim) {
+        return field
+    }
+    let n = field.len_bytes()
+    let mut out = "\""
+    let mut i = 0
+    while i < n {
+        let b = field.byte_at(i) ?? -1
+        if b == 34 {
+            out = out + "\"\""
+            i = i + 1
+        } else if b < 128 {
+            out = out + (field.slice_bytes(i, i + 1) ?? "")
+            i = i + 1
+        } else {
+            out = out + CopyChar(s: field, i: i)
+            i = field.next_char_offset(i) ?? n
+        }
+    }
+    return out + "\""
+}
+
+query JoinRecord(fields: [String], delim: Int, delimiter: String) -> String {
+    let mut out = ""
+    for field, i in fields {
+        if i > 0 {
+            out = out + delimiter
+        }
+        out = out + EscapeField(field: field, delim: delim)
+    }
+    return out
+}
+
+query StringifyRecords(records: [[String]], delimiter: String) -> CsvTextResult {
+    let delim = DelimiterByte(delimiter: delimiter)
+    if delim < 0 {
+        return CsvTextErr(error: "CSV delimiter must be a single ASCII byte other than quote or newline")
+    }
+    let mut out = ""
+    for rec in records {
+        out = out + JoinRecord(fields: rec, delim: delim, delimiter: delimiter) + "\n"
+    }
+    return CsvTextOk(text: out)
+}
+
+query CollectMapHeaders(rows: [Map<String, String>]) -> [String] {
+    let mut cols: [String] = []
+    for row in rows {
+        for key in row.keys() {
+            let mut found = false
+            for existing in cols {
+                if existing == key {
+                    found = true
+                }
+            }
+            if !found {
+                cols = cols.push(key)
+            }
+        }
+    }
+    return cols
+}
+
+query StringifyMaps(rows: [Map<String, String>], headers: [String], delimiter: String, include_headers: Bool) -> CsvStringifyResult {
+    let delim = DelimiterByte(delimiter: delimiter)
+    if delim < 0 {
+        return CsvStringifyErr(error: "csv.stringify delimiter must be a single ASCII byte, got '" + delimiter + "'")
+    }
+    let mut columns = headers
+    if columns.len() == 0 {
+        columns = CollectMapHeaders(rows: rows)
+    }
+    let mut records: [[String]] = []
+    if include_headers && columns.len() > 0 {
+        records = records.push(columns)
+    }
+    for row in rows {
+        let mut rec: [String] = []
+        for col in columns {
+            rec = rec.push(row.get(col) ?? "")
+        }
+        records = records.push(rec)
+    }
+    let text = StringifyRecords(records: records, delimiter: delimiter)
+    if !text.ok {
+        return CsvStringifyErr(error: text.error)
+    }
+    return CsvStringifyResult { ok: true, text: text.text, columns: columns, rows: rows.len(), error: "" }
+}
+
+query StringifyRows(records: [[String]], headers: [String], delimiter: String, include_headers: Bool) -> CsvStringifyResult {
+    let delim = DelimiterByte(delimiter: delimiter)
+    if delim < 0 {
+        return CsvStringifyErr(error: "csv.stringify delimiter must be a single ASCII byte, got '" + delimiter + "'")
+    }
+    let mut out_records: [[String]] = []
+    if include_headers && headers.len() > 0 {
+        out_records = out_records.push(headers)
+    }
+    for rec in records {
+        out_records = out_records.push(rec)
+    }
+    let text = StringifyRecords(records: out_records, delimiter: delimiter)
+    if !text.ok {
+        return CsvStringifyErr(error: text.error)
+    }
+    return CsvStringifyResult { ok: true, text: text.text, columns: headers, rows: records.len(), error: "" }
+}
