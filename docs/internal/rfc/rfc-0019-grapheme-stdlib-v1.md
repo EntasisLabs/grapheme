@@ -71,7 +71,7 @@ These are part of the language. A Grapheme stdlib should **call** them, not re-s
 
 ### 3.2 Rust crate `grapheme-stdlib`
 
-Package `grapheme-stdlib` 0.15.0 (`crates/grapheme-stdlib`). Dispatch is `module` + `op` with JSON args (`src/registry.rs`). Signatures live in `grapheme-signatures`. Runtime manifests live in `grapheme-runtime` (`module_manifest.rs`).
+Package `grapheme-stdlib` 0.16.0 (`crates/grapheme-stdlib`). Dispatch is `module` + `op` with JSON args (`src/registry.rs`). Signatures live in `grapheme-signatures`. Runtime manifests live in `grapheme-runtime` (`module_manifest.rs`).
 
 **Always-on (including Wasm-safe profiles):**
 
@@ -310,7 +310,7 @@ The self-hosted compiler does not read files. Tests and the CLI supply source st
 2. If the compiler later imports the library, **every imported stdlib file becomes a bootstrap input**. Stage 0, Stage 1, and Stage 2 must compile the same bytes. Native drivers must load those files without consulting a user project tree.
 3. **C runtime files stay bootstrap inputs.** A Grapheme stdlib does not replace `grapheme_rt.c` or `grapheme_llvm_rt.c`. Allocator, ARC, and panic stay in C unless a separate RFC changes that.
 4. Changing a stdlib file that the compiler imports is a **bootstrap-affecting change**, same class as editing `compiler/parser.gr`. Changing a stdlib file the compiler does not import is not.
-5. Versioning is decided: no separate version in v1. The library sources ship with the compiler and are embedded in the CLI binary. The Rust crate (`0.15.0` train today) stays on its own crate version.
+5. Versioning is decided: no separate version in v1. The library sources ship with the compiler and are embedded in the CLI binary. The Rust crate (`0.16.0` train today) stays on its own crate version.
 6. Embedding the stdlib sources in the CLI binary is the decided shipping choice. Released CLIs currently find `compiler/llvm.gr` only on disk, so embedding is the self-contained choice. A library that only exists in a git checkout is not available on the release path.
 
 ### 8.3 Compatibility

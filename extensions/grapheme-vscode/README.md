@@ -1,6 +1,6 @@
 # Grapheme VS Code Extension
 
-VS Code language support for Grapheme Lang (`.gr`) powered by `grapheme-lsp` **0.15.0**.
+VS Code language support for Grapheme Lang (`.gr`) powered by `grapheme-lsp` **0.16.0**.
 
 ## Runtime Model
 
@@ -12,7 +12,7 @@ Binary resolution order:
 2. bundled binary at `server/grapheme-lsp` (or `.exe` on Windows)
 3. auto-download from GitHub Releases into VS Code global storage
 
-Set `grapheme.lsp.releaseTag` to `v0.15.0` (or `latest`) when using auto-download.
+Set `grapheme.lsp.releaseTag` to `v0.16.0` (or `latest`) when using auto-download.
 
 ## Supported Features
 
@@ -30,7 +30,7 @@ Set `grapheme.lsp.releaseTag` to `v0.15.0` (or `latest`) when using auto-downloa
 - `grapheme.cli.binaryPath` — path to the `grapheme` CLI binary used by CodeLens and runner commands (default: `grapheme`)
 - `grapheme.lsp.binaryPath` — explicit path to a local `grapheme-lsp` binary
 - `grapheme.lsp.releaseRepo` — GitHub `owner/repo` hosting release assets (default: `entasislabs/grapheme`)
-- `grapheme.lsp.releaseTag` — use `v0.15.0` or `latest`
+- `grapheme.lsp.releaseTag` — use `v0.16.0` or `latest`
 - `grapheme.lsp.autoDownload` — automatically download `grapheme-lsp` when missing
 
 ## Expected Release Asset Names
