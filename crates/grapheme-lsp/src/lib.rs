@@ -3404,6 +3404,8 @@ fn build_lsp_compile_options_with_syntax(
     }
     compile_options.capability_catalog = mounted_caps;
     compile_options.syntax_catalog = mounted_syntax;
+    compile_options.extension_verifier =
+        Some(std::sync::Arc::new(grapheme_compiler::BuiltinApiVerifier));
     if let Some(ref file_path) = source_path {
         compile_options.source_path = Some(file_path.clone());
         let project_root = grapheme_compiler::find_project_root(file_path)

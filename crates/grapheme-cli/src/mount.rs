@@ -17,16 +17,18 @@ use std::time::UNIX_EPOCH;
 
 use grapheme_artifact::build_artifact_from_mir;
 use grapheme_compiler::{
-    CapabilityCatalog, CompileOptions, CompiledScript, Compiler, CompilerError, CompilerOptions,
-    ElementCatalog, FsModuleResolver, SyntaxCatalog,
+    BuiltinApiVerifier, CapabilityCatalog, CompileOptions, CompiledScript, Compiler, CompilerError,
+    CompilerOptions, ElementCatalog, ExtensionVerifier, ExtensionVerifyInput,
+    ExtensionVerifyOutput, FsModuleResolver, SyntaxCatalog,
 };
 use grapheme_runtime::{
     CapabilityCall, CapabilityRuntimeKind, HostCallError, HttpRequest, HttpResponse,
     HttpServeConfig, LoadedCapabilityMount, ModuleAbi, PolicyGuard, ResolvedModuleCall,
-    WasixBackend, base64_encode, check_required_grants, discover_installed_capabilities,
-    fs_list_dir, fs_read_base64, fs_read_file, fs_stat, fs_write_base64, fs_write_file,
-    host_primitive_capability_catalog_json, host_primitive_module_manifests,
-    load_capability_manifest, net_http_serve, resolve_capability_manifest_path_versioned,
+    VerifierSandboxLimits, WasixBackend, base64_encode, check_required_grants,
+    discover_installed_capabilities, fs_list_dir, fs_read_base64, fs_read_file, fs_stat,
+    fs_write_base64, fs_write_file, host_primitive_capability_catalog_json,
+    host_primitive_module_manifests, load_capability_manifest, net_http_serve,
+    resolve_capability_manifest_path_versioned,
 };
 use grapheme_sdk::GraphemeEngine;
 use serde::{Deserialize, Serialize};
@@ -107,14 +109,74 @@ pub(crate) fn capability_search_dirs_for_project(project_root: Option<&Path>) ->
 /// Load merged `ElementCatalog` (if any mounted capability provides one),
 /// `CapabilityCatalog`, and `SyntaxCatalog` across all capabilities configured
 /// in `grapheme.toml`.
+/// Dispatches `verify with <fn>` hooks to a mounted capability's zero-grant
+/// WASI `verifier_wasm` module (when declared) or falls back to built-in
+/// reference verifiers (`check_api`).
+pub(crate) struct MountedExtensionVerifier {
+    wasm_by_verifier: BTreeMap<(String, String), PathBuf>,
+    wasm_by_keyword: BTreeMap<String, PathBuf>,
+    wasix: WasixBackend,
+}
+
+impl std::fmt::Debug for MountedExtensionVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MountedExtensionVerifier")
+            .field("wasm_by_verifier", &self.wasm_by_verifier)
+            .field("wasm_by_keyword", &self.wasm_by_keyword)
+            .finish()
+    }
+}
+
+impl MountedExtensionVerifier {
+    pub(crate) fn builtin_only() -> Self {
+        Self {
+            wasm_by_verifier: BTreeMap::new(),
+            wasm_by_keyword: BTreeMap::new(),
+            wasix: WasixBackend::new(),
+        }
+    }
+}
+
+impl ExtensionVerifier for MountedExtensionVerifier {
+    fn verify(
+        &self,
+        fn_name: &str,
+        input: &ExtensionVerifyInput,
+    ) -> Result<ExtensionVerifyOutput, String> {
+        let wasm_path = self
+            .wasm_by_verifier
+            .get(&(input.extension.keyword.clone(), fn_name.to_string()))
+            .or_else(|| self.wasm_by_keyword.get(&input.extension.keyword));
+        if let Some(path) = wasm_path {
+            let input_json = serde_json::to_value(input)
+                .map_err(|e| format!("serialize grapheme-ext-verify/1 input: {e}"))?;
+            let raw_out = self
+                .wasix
+                .execute_pure_verifier(path, &input_json, VerifierSandboxLimits::default())
+                .map_err(|e| e.to_string())?;
+            return serde_json::from_value::<ExtensionVerifyOutput>(raw_out)
+                .map_err(|e| format!("decode grapheme-ext-verify/1 diagnostics: {e}"));
+        }
+        BuiltinApiVerifier.verify(fn_name, input)
+    }
+}
+
+pub(crate) type MountedCatalogs = (
+    Option<ElementCatalog>,
+    CapabilityCatalog,
+    SyntaxCatalog,
+    Arc<dyn ExtensionVerifier>,
+);
+
 pub(crate) fn load_project_mounted_catalogs(
     project_root: &Path,
     capabilities: &BTreeMap<String, CapabilityMountConfig>,
-) -> Result<(Option<ElementCatalog>, CapabilityCatalog, SyntaxCatalog), CompilerError> {
+) -> Result<MountedCatalogs, CompilerError> {
     let search_dirs = capability_search_dirs_for_project(Some(project_root));
     let mut element_catalog: Option<ElementCatalog> = None;
     let mut capability_catalog = CapabilityCatalog::empty();
     let mut syntax_catalog = SyntaxCatalog::empty();
+    let mut verifier = MountedExtensionVerifier::builtin_only();
 
     for (name, cfg) in capabilities {
         let Some(manifest_path) = resolve_capability_manifest_path_versioned(
@@ -145,7 +207,7 @@ pub(crate) fn load_project_mounted_catalogs(
             element_catalog = Some(ElementCatalog::parse(&raw)?);
         }
 
-        match (
+        let cap_syntax: Option<SyntaxCatalog> = match (
             loaded.syntax_catalog_path.as_ref(),
             loaded.syntax_source_path.as_ref(),
         ) {
@@ -172,6 +234,7 @@ pub(crate) fn load_project_mounted_catalogs(
                     )));
                 }
                 syntax_catalog.merge(&parsed_syn)?;
+                Some(parsed_syn)
             }
             (Some(syn_path), None) => {
                 let raw = fs::read_to_string(syn_path).map_err(|e| {
@@ -182,6 +245,7 @@ pub(crate) fn load_project_mounted_catalogs(
                 })?;
                 let parsed_syn = SyntaxCatalog::parse_json(&raw)?;
                 syntax_catalog.merge(&parsed_syn)?;
+                Some(parsed_syn)
             }
             (None, Some(syn_src_path)) => {
                 let raw = fs::read_to_string(syn_src_path).map_err(|e| {
@@ -192,12 +256,59 @@ pub(crate) fn load_project_mounted_catalogs(
                 })?;
                 let compiled_syn = SyntaxCatalog::compile_source(&raw)?;
                 syntax_catalog.merge(&compiled_syn.catalog)?;
+                Some(compiled_syn.catalog)
             }
-            (None, None) => {}
+            (None, None) => None,
+        };
+
+        if let Some(wasm_path) = loaded.verifier_wasm_path.as_ref()
+            && let Some(cap_syn) = cap_syntax
+        {
+            for (kw, spec) in cap_syn.syntaxes() {
+                insert_wasm_mapping(
+                    &mut verifier.wasm_by_keyword,
+                    kw.clone(),
+                    wasm_path,
+                    &format!("syntax keyword '{kw}'"),
+                )?;
+                if let Some(fn_name) = spec.verify.as_ref() {
+                    insert_wasm_mapping(
+                        &mut verifier.wasm_by_verifier,
+                        (kw.clone(), fn_name.clone()),
+                        wasm_path,
+                        &format!("verifier '{fn_name}' for syntax '{kw}'"),
+                    )?;
+                }
+            }
         }
     }
 
-    Ok((element_catalog, capability_catalog, syntax_catalog))
+    Ok((
+        element_catalog,
+        capability_catalog,
+        syntax_catalog,
+        Arc::new(verifier),
+    ))
+}
+
+fn insert_wasm_mapping<K: Ord + Clone>(
+    map: &mut BTreeMap<K, PathBuf>,
+    key: K,
+    wasm_path: &Path,
+    label: &str,
+) -> Result<(), CompilerError> {
+    if let Some(existing) = map.get(&key) {
+        if existing != wasm_path {
+            return Err(CompilerError::RuntimeError(format!(
+                "conflicting verifier wasm modules for {label}: '{}' vs '{}'",
+                existing.display(),
+                wasm_path.display()
+            )));
+        }
+        return Ok(());
+    }
+    map.insert(key, wasm_path.to_path_buf());
+    Ok(())
 }
 
 /// Resolve an unknown CLI subcommand `command` to a mounted capability.
@@ -2027,6 +2138,86 @@ query Run($context: Any) {
             "hello from gr"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_syntax_capability(dir: &Path, id: &str, keyword: &str, wasm_name: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("syntax.gr"),
+            format!(
+                "syntax {keyword} on Store {{\n    clause track <op: Query | Mutation>\n    verify with check_shared\n}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("entry.gr"),
+            "query Stub() -> Bool { return true }\n",
+        )
+        .unwrap();
+        fs::write(dir.join(wasm_name), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            dir.join("capability.json"),
+            format!(
+                r#"{{
+                  "$schema": "grapheme.capability/v1",
+                  "id": "{id}",
+                  "version": "0.1.0",
+                  "runtime": {{ "kind": "gr", "entry_gr": "entry.gr" }},
+                  "compiler": {{
+                    "syntax_source": "syntax.gr",
+                    "verifier_wasm": "{wasm_name}"
+                  }}
+                }}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn shared_verifier_fn_across_keywords_does_not_overwrite_and_conflicts_fail() {
+        let dir = temp_dir("grapheme_mount_verifier_conflict");
+        write_syntax_capability(&dir.join("audit-a"), "audit-a", "audit", "a.wasm");
+        write_syntax_capability(&dir.join("probe-b"), "probe-b", "probe", "b.wasm");
+
+        let mut capabilities = BTreeMap::new();
+        capabilities.insert(
+            "audit-a".to_string(),
+            CapabilityMountConfig {
+                source: Some(dir.join("audit-a").display().to_string()),
+                ..CapabilityMountConfig::default()
+            },
+        );
+        capabilities.insert(
+            "probe-b".to_string(),
+            CapabilityMountConfig {
+                source: Some(dir.join("probe-b").display().to_string()),
+                ..CapabilityMountConfig::default()
+            },
+        );
+        let (_el, _caps, syntax, verifier) = load_project_mounted_catalogs(&dir, &capabilities)
+            .expect("distinct keywords may share a verifier fn name");
+        assert!(syntax.syntax("audit").is_some());
+        assert!(syntax.syntax("probe").is_some());
+        let debug = format!("{verifier:?}");
+        assert!(debug.contains("audit"), "{debug}");
+        assert!(debug.contains("probe"), "{debug}");
+
+        write_syntax_capability(&dir.join("audit-b"), "audit-b", "audit", "c.wasm");
+        capabilities.insert(
+            "audit-b".to_string(),
+            CapabilityMountConfig {
+                source: Some(dir.join("audit-b").display().to_string()),
+                ..CapabilityMountConfig::default()
+            },
+        );
+        let err = load_project_mounted_catalogs(&dir, &capabilities)
+            .expect_err("same keyword with different wasm must fail")
+            .to_string();
+        assert!(
+            err.contains("conflicting") || err.contains("SYN003"),
+            "{err}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

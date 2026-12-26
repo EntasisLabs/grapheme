@@ -1,0 +1,14 @@
+// Reference `mcp` capability syntax schema (RFC-0021).
+//
+// Declares `mcp <Name> on <Store | Database> { ... }` to project
+// compiler-verified Grapheme queries and mutations as MCP tools, resources,
+// and prompts.
+
+syntax mcp on Store | Database {
+    prop description: String?
+    prop version: String?
+
+    clause expose <op: Query | Mutation> as <role: tool | resource | prompt> <name: String>
+
+    unique (role, name)
+}

@@ -8,6 +8,7 @@ use grapheme_artifact::{
     MirExtensionSlotValue, MirExtensionTarget, MirResolvedOperation, MirResolvedParam,
     MirResolvedSymbol, MirSpan,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::ast::{Definition, ExtensionDef, Program, SourcePos, Value};
@@ -18,6 +19,7 @@ use crate::syntax_catalog::{
     SymbolScope, SyntaxCatalog, SyntaxSpec, SyntaxSymbolKind, SyntaxTargetKind,
 };
 use crate::types::type_ref_label;
+use crate::verifier::LintWarning;
 
 /// Lower and statically verify every [`ExtensionDef`] in `ast` against the
 /// compiled `hir` symbol table and the active [`SyntaxCatalog`].
@@ -1788,7 +1790,6 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
         // Two-char punctuation (`=>`, `->`). Compare bytes so a 3- or 4-byte
         // UTF-8 character cannot land inside a sliced `&str`.
         if i + 1 < bytes.len() && bytes[i + 1] == b'>' && matches!(bytes[i], b'=' | b'-') {
-
             let text = if bytes[i] == b'=' { "=>" } else { "->" };
             advance_char(raw, &mut i, &mut line, &mut col);
             advance_char(raw, &mut i, &mut line, &mut col);
@@ -1914,4 +1915,283 @@ fn err_at(message: impl Into<String>, span: Option<SourceSpan>) -> GraphemeError
         Some(sp) => GraphemeError::type_error_at(message, sp),
         None => GraphemeError::type_error(message),
     }
+}
+
+// ── Sandboxed `verify with <fn>` Hook (`grapheme-ext-verify/1`) ──────────
+
+/// Wire schema version for compile-time syntax extension verifiers (RFC-0021).
+pub const EXT_VERIFY_VERSION: &str = "grapheme-ext-verify/1";
+
+/// Severity of a diagnostic returned by a syntax extension verifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExtensionVerifySeverity {
+    Error,
+    Warning,
+}
+
+/// Optional 1-based source span attached to a verifier diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionVerifySpan {
+    pub line: u32,
+    pub column: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_column: Option<u32>,
+}
+
+impl ExtensionVerifySpan {
+    pub fn to_source_span(self) -> SourceSpan {
+        SourceSpan {
+            line: self.line,
+            column: self.column,
+            end_line: self.end_line.unwrap_or(self.line),
+            end_column: self.end_column.unwrap_or(self.column),
+        }
+    }
+}
+
+/// One diagnostic emitted by a `verify with <fn>` hook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionVerifyDiagnostic {
+    pub severity: ExtensionVerifySeverity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<ExtensionVerifySpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Output JSON envelope returned by a `verify with <fn>` hook.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionVerifyOutput {
+    #[serde(default)]
+    pub diagnostics: Vec<ExtensionVerifyDiagnostic>,
+}
+
+/// Reflected field of an extension target (`Store`, `Struct`, `Database`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionTargetField {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(default)]
+    pub optional: bool,
+}
+
+/// Reflected error or enum declaration visible to an extension verifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionTargetError {
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+}
+
+/// Compiler reflection snapshot of an extension's `on <Target>` symbol.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionTargetReflection {
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<ExtensionTargetField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<MirResolvedOperation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ExtensionTargetError>,
+}
+
+/// Input JSON envelope passed to a `verify with <fn>` hook (`grapheme-ext-verify/1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtensionVerifyInput {
+    pub schema: String,
+    pub verifier: String,
+    pub extension: MirExtension,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ExtensionTargetReflection>,
+}
+
+/// Pluggable compile-time verifier for `syntax ... { verify with <fn> }`.
+///
+/// Implemented by the pure zero-grant Wasm sandbox runner in `grapheme-runtime`
+/// / `grapheme-cli`, by [`crate::BuiltinApiVerifier`], and by test doubles.
+pub trait ExtensionVerifier: Send + Sync + std::fmt::Debug {
+    fn verify(
+        &self,
+        fn_name: &str,
+        input: &ExtensionVerifyInput,
+    ) -> Result<ExtensionVerifyOutput, String>;
+}
+
+/// Reflect the target symbol of `ext` from `hir` for `grapheme-ext-verify/1`.
+pub fn build_target_reflection(
+    ext: &MirExtension,
+    hir: &HirProgram,
+) -> Option<ExtensionTargetReflection> {
+    let target = ext.target.as_ref()?;
+    let index = HirSymbolIndex::build(hir);
+
+    let mut fields = Vec::new();
+    match target.kind.as_str() {
+        "Store" => {
+            if let Some(store) = hir.stores.iter().find(|s| s.name == target.name) {
+                for f in &store.fields {
+                    fields.push(ExtensionTargetField {
+                        name: f.name.clone(),
+                        ty: type_ref_label(&f.type_ref),
+                        optional: false,
+                    });
+                }
+            }
+        }
+        "Struct" => {
+            if let Some(st) = hir.struct_defs.iter().find(|s| s.name == target.name) {
+                for f in &st.fields {
+                    fields.push(ExtensionTargetField {
+                        name: f.name.clone(),
+                        ty: type_ref_label(&f.type_ref),
+                        optional: f.optional,
+                    });
+                }
+            }
+        }
+        "Database" => {
+            if let Some(db) = hir.databases.iter().find(|d| d.name == target.name) {
+                for table in &db.tables {
+                    fields.push(ExtensionTargetField {
+                        name: table.name.clone(),
+                        ty: format!("Table<{}>", table.name),
+                        optional: false,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut operations: Vec<MirResolvedOperation> = index
+        .operations
+        .values()
+        .filter(|op| op.target.as_deref() == Some(target.name.as_str()))
+        .cloned()
+        .collect();
+    operations.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+
+    let mut errors: Vec<ExtensionTargetError> = Vec::new();
+    for e in &hir.error_defs {
+        errors.push(ExtensionTargetError {
+            name: e.name.clone(),
+            kind: "Error".to_string(),
+            variants: e
+                .fields
+                .iter()
+                .filter(|f| f.name != "message")
+                .map(|f| f.name.clone())
+                .collect(),
+        });
+    }
+    for e in &hir.enum_defs {
+        let variants = if !e.variants.is_empty() {
+            e.variants.iter().map(|v| v.name.clone()).collect()
+        } else {
+            e.members.clone()
+        };
+        errors.push(ExtensionTargetError {
+            name: e.name.clone(),
+            kind: "Enum".to_string(),
+            variants,
+        });
+    }
+    errors.sort_by(|a, b| a.name.cmp(&b.name));
+
+    Some(ExtensionTargetReflection {
+        name: target.name.clone(),
+        kind: target.kind.clone(),
+        fields,
+        operations,
+        errors,
+    })
+}
+
+/// Run registered `verify with <fn>` hooks on every lowered [`MirExtension`].
+///
+/// Any `"error"` diagnostic fails compilation with an exact [`SourceSpan`];
+/// `"warning"` diagnostics are returned as [`LintWarning`]s.
+pub fn run_extension_verifiers(
+    extensions: &[MirExtension],
+    hir: &HirProgram,
+    catalog: &SyntaxCatalog,
+    verifier: Option<&dyn ExtensionVerifier>,
+) -> Result<Vec<LintWarning>, GraphemeError> {
+    let Some(verifier) = verifier else {
+        return Ok(Vec::new());
+    };
+
+    let mut warnings = Vec::new();
+    for ext in extensions {
+        let Some(spec) = catalog.syntax(&ext.keyword) else {
+            continue;
+        };
+        let Some(fn_name) = spec.verify.as_deref() else {
+            continue;
+        };
+
+        let input = ExtensionVerifyInput {
+            schema: EXT_VERIFY_VERSION.to_string(),
+            verifier: fn_name.to_string(),
+            extension: ext.clone(),
+            target: build_target_reflection(ext, hir),
+        };
+
+        let ext_fallback_span = ext.span.map(|s| SourceSpan::point(s.line, s.column));
+        let output = verifier.verify(fn_name, &input).map_err(|msg| {
+            err_at(
+                format!(
+                    "extension verifier '{}' failed for {} '{}': {msg}",
+                    fn_name, ext.keyword, ext.name
+                ),
+                ext_fallback_span,
+            )
+        })?;
+
+        for diag in output.diagnostics {
+            let formatted = format_verify_diagnostic(&diag);
+            match diag.severity {
+                ExtensionVerifySeverity::Error => {
+                    let span = diag
+                        .span
+                        .map(ExtensionVerifySpan::to_source_span)
+                        .or(ext_fallback_span);
+                    return Err(err_at(formatted, span));
+                }
+                ExtensionVerifySeverity::Warning => {
+                    warnings.push(LintWarning {
+                        code: diag.code.unwrap_or_else(|| "EXTW01".to_string()),
+                        message: formatted,
+                        definition: format!("{} {}", ext.keyword, ext.name),
+                        pipeline: 0,
+                        step: diag.span.map(|s| s.line as usize).unwrap_or(0),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(warnings)
+}
+
+fn format_verify_diagnostic(diag: &ExtensionVerifyDiagnostic) -> String {
+    let mut out = match diag.code.as_deref() {
+        Some(code) if !code.is_empty() => format!("[{code}] {}", diag.message),
+        _ => diag.message.clone(),
+    };
+    if let Some(hint) = diag.hint.as_deref()
+        && !hint.trim().is_empty()
+    {
+        out.push_str(&format!("\n  hint: {hint}"));
+    }
+    out
 }

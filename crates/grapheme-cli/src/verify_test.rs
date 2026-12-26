@@ -359,7 +359,7 @@ fn build_engine_for_file(
     explicit_catalog: Option<&ElementCatalog>,
 ) -> Result<GraphemeEngine, CompilerError> {
     let file_str = file.to_string_lossy();
-    let (mounted_elements, mounted_capabilities, mounted_syntax) =
+    let (mounted_elements, mounted_capabilities, mounted_syntax, mounted_verifier) =
         discover_mounted_catalogs_for_file(&file_str)?;
     let element_catalog = explicit_catalog
         .cloned()
@@ -370,6 +370,7 @@ fn build_engine_for_file(
             element_catalog,
             capability_catalog: mounted_capabilities,
             syntax_catalog: mounted_syntax,
+            extension_verifier: Some(mounted_verifier),
             source_path: Some(file.to_path_buf()),
             ..CompileOptions::default()
         },

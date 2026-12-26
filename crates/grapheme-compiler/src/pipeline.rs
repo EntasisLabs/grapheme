@@ -34,6 +34,9 @@ pub struct CompileOptions {
     /// Optional pluggable resolver for `.gr` file imports (overrides disk lookup
     /// for WASM/virtual workspaces, LSP unsaved overlays, and tests).
     pub module_resolver: Option<Arc<dyn ModuleResolver>>,
+    /// Optional pure compile-time verifier for `syntax ... { verify with <fn> }`
+    /// declarations (`grapheme-ext-verify/1`, RFC-0021 Phase 4).
+    pub extension_verifier: Option<Arc<dyn crate::ExtensionVerifier>>,
 }
 
 impl Default for CompileOptions {
@@ -46,6 +49,7 @@ impl Default for CompileOptions {
             syntax_catalog: crate::SyntaxCatalog::empty(),
             source_path: None,
             module_resolver: None,
+            extension_verifier: None,
         }
     }
 }
@@ -67,6 +71,12 @@ pub fn compile_program(
     let mut contracts = crate::contracts::lower_and_validate(&mut ast, &mut hir)?;
     let had_generics = crate::generics::check_and_monomorphize(&mut ast, &mut hir, &mut contracts)?;
     hir.extensions = crate::extensions::lower_and_verify(&ast, &hir, &options.syntax_catalog)?;
+    let ext_warnings = crate::extensions::run_extension_verifiers(
+        &hir.extensions,
+        &hir,
+        &options.syntax_catalog,
+        options.extension_verifier.as_deref(),
+    )?;
     if (had_generics || contracts.active) && hir.executable_defs.is_empty() {
         let extensions = hir.extensions.clone();
         return Ok(CompilationArtifact {
@@ -85,15 +95,16 @@ pub fn compile_program(
                 databases: Vec::new(),
                 extensions,
             },
-            lint_warnings: Vec::new(),
+            lint_warnings: ext_warnings,
         });
     }
-    let lint_warnings = verifier::verify_hir_with_lints_mode_catalogs(
+    let mut lint_warnings = verifier::verify_hir_with_lints_mode_catalogs(
         &hir,
         options.executable_kind_policy_mode,
         &options.element_catalog,
         &options.capability_catalog,
     )?;
+    lint_warnings.extend(ext_warnings);
 
     let mir = mir_lower::lower_from_hir(&hir);
     verifier::verify_mir(&mir, &options.capability_policy)?;

@@ -1,0 +1,37 @@
+// Reference `api` web framework syntax schema (RFC-0021 Section 9).
+//
+// Declares `api <Name> on <Store> [at "<base_path>"] { ... }` with nested
+// `group` prefixes, `expose` routes, fail-closed `access` / `require` auth,
+// prefix-typed `bind` sources, `respond` status codes, and exhaustive
+// `errors` mappings verified by `check_api`.
+
+syntax api on Store {
+    header at <base_path: String>?
+
+    clause use <middleware: Call>
+    clause expose <op: Query | Mutation> as <method: get | post | put | patch | delete> <path: String> block Route
+    clause group <prefix: String> block Group
+    clause errors <err: Error | Enum> block ErrorMap
+
+    verify with check_api
+}
+
+block Group {
+    clause use <middleware: Call>
+    clause expose <op: Query | Mutation> as <method: get | post | put | patch | delete> <path: String> block Route
+    clause group <prefix: String> block Group
+}
+
+block Route {
+    clause access <level: public | authenticated | internal>
+    clause require <guard: Call>
+    clause bind <param: Param(op)> : <source: path.<Ident> | query.<Ident> | header.<Ident> | cookie.<Ident> | body>
+    clause respond <status: Int(100..=599)>
+    at_most_one access
+    at_most_one respond
+}
+
+block ErrorMap {
+    map <variant: Variant(err)> => <status: Int(400..=599)>
+    exhaustive
+}

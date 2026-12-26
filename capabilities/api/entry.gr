@@ -1,0 +1,7 @@
+// Reference `api` capability entry stub.
+// Routes compiled from `syntax api` (`grapheme-ext/1`) are served by
+// `grapheme_runtime::ApiRouter` over `net.http.serve`.
+
+query ApiCapabilityVersion() -> String {
+    return "0.1.0"
+}

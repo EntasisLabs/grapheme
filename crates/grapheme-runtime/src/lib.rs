@@ -3,6 +3,8 @@
 //! This crate executes verified artifact/AOT envelopes against a capability host,
 //! enforces runtime policy, and tracks module lifecycle events.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod api_router;
 pub mod capability_mount;
 pub mod cow;
 pub mod data;
@@ -88,5 +90,10 @@ pub use store_session::{
     ReloadOutcome, RevisionCause, StoreCheckpoint, StoreCommit, StoreRevision, StoreSession,
     ViewAction, ViewSnapshot, task_failure_effects,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use api_router::{
+    ApiAccessLevel, ApiAuthResolver, ApiBindSource, ApiCorsConfig, ApiPathSegment, ApiPrincipal,
+    ApiRoute, ApiRouter, BearerHeaderAuth, McpCatalogProjection, McpEntry,
+};
 #[cfg(feature = "wasix-runtime")]
-pub use wasix_backend::WasixBackend;
+pub use wasix_backend::{VerifierSandboxLimits, WasixBackend};

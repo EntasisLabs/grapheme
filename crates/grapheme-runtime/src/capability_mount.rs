@@ -764,11 +764,25 @@ fn resolve_optional_asset(
         return Ok(None);
     };
     let path = Path::new(raw);
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root_dir.join(path)
-    };
+    if path.is_absolute() {
+        return Err(CapabilityMountError::InvalidManifest {
+            path: manifest_path.display().to_string(),
+            reason: format!(
+                "capability '{id}' asset path '{raw}' must be relative to the capability root"
+            ),
+        });
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CapabilityMountError::InvalidManifest {
+            path: manifest_path.display().to_string(),
+            reason: format!("capability '{id}' asset path '{raw}' must not contain '..' segments"),
+        });
+    }
+
+    let resolved = root_dir.join(path);
     if !resolved.exists() {
         return Err(CapabilityMountError::MissingAsset {
             id: id.to_string(),
@@ -776,7 +790,27 @@ fn resolve_optional_asset(
             manifest: manifest_path.display().to_string(),
         });
     }
-    Ok(Some(resolved))
+
+    let canonical_root =
+        fs::canonicalize(root_dir).map_err(|source| CapabilityMountError::ReadFailed {
+            path: root_dir.display().to_string(),
+            source,
+        })?;
+    let canonical =
+        fs::canonicalize(&resolved).map_err(|source| CapabilityMountError::ReadFailed {
+            path: resolved.display().to_string(),
+            source,
+        })?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(CapabilityMountError::InvalidManifest {
+            path: manifest_path.display().to_string(),
+            reason: format!(
+                "capability '{id}' asset path '{raw}' escapes capability root '{}'",
+                canonical_root.display()
+            ),
+        });
+    }
+    Ok(Some(canonical))
 }
 
 fn parse_effect_kind(raw: &str) -> EffectKind {
@@ -982,6 +1016,123 @@ mod tests {
                 .is_none(),
             "mismatched version pin must not match 0.6.0"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_min_capability(dir: &Path, extra_compiler: &str) {
+        fs::write(
+            dir.join("cap.gr"),
+            "query Run { core.echo(message: \"ok\") }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("syntax.gr"),
+            "syntax audit on Store { verify with check_audit }\n",
+        )
+        .unwrap();
+        fs::write(dir.join("syntax.catalog.json"), "{}\n").unwrap();
+        fs::write(dir.join("verifier.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(
+            dir.join("capability.json"),
+            format!(
+                r#"{{
+                  "$schema": "grapheme.capability/v1",
+                  "id": "audit",
+                  "version": "0.1.0",
+                  "runtime": {{ "kind": "gr", "entry_gr": "cap.gr" }},
+                  "compiler": {{
+                    {extra_compiler}
+                  }}
+                }}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_absolute_and_parent_verifier_wasm_paths() {
+        let dir = unique_temp_dir("grapheme_cap_verifier_abs");
+        write_min_capability(
+            &dir,
+            r#""syntax_source": "syntax.gr", "verifier_wasm": "/etc/passwd""#,
+        );
+        let err = load_capability_manifest(&dir.join("capability.json"))
+            .expect_err("absolute verifier_wasm must fail")
+            .to_string();
+        assert!(err.contains("relative"), "{err}");
+
+        write_min_capability(
+            &dir,
+            r#""syntax_source": "syntax.gr", "verifier_wasm": "../outside.wasm""#,
+        );
+        let err = load_capability_manifest(&dir.join("capability.json"))
+            .expect_err("parent verifier_wasm must fail")
+            .to_string();
+        assert!(err.contains(".."), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_symlink_escape_for_syntax_and_verifier_assets() {
+        let dir = unique_temp_dir("grapheme_cap_verifier_symlink");
+        let outside = unique_temp_dir("grapheme_cap_verifier_outside");
+        fs::write(outside.join("escaped.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(outside.join("escaped.gr"), "syntax audit on Store {}\n").unwrap();
+        fs::write(outside.join("escaped.json"), "{}\n").unwrap();
+
+        write_min_capability(
+            &dir,
+            r#""syntax_catalog": "syntax.catalog.json", "syntax_source": "syntax.gr", "verifier_wasm": "verifier.wasm""#,
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("escaped.wasm"), dir.join("link.wasm"))
+                .unwrap();
+            std::os::unix::fs::symlink(outside.join("escaped.gr"), dir.join("link.gr")).unwrap();
+            std::os::unix::fs::symlink(outside.join("escaped.json"), dir.join("link.json"))
+                .unwrap();
+
+            write_min_capability(
+                &dir,
+                r#""syntax_source": "syntax.gr", "verifier_wasm": "link.wasm""#,
+            );
+            let err = load_capability_manifest(&dir.join("capability.json"))
+                .expect_err("symlink verifier_wasm escape must fail")
+                .to_string();
+            assert!(err.contains("escapes"), "{err}");
+
+            write_min_capability(&dir, r#""syntax_source": "link.gr""#);
+            let err = load_capability_manifest(&dir.join("capability.json"))
+                .expect_err("symlink syntax_source escape must fail")
+                .to_string();
+            assert!(err.contains("escapes"), "{err}");
+
+            write_min_capability(&dir, r#""syntax_catalog": "link.json""#);
+            let err = load_capability_manifest(&dir.join("capability.json"))
+                .expect_err("symlink syntax_catalog escape must fail")
+                .to_string();
+            assert!(err.contains("escapes"), "{err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn accepts_contained_relative_syntax_and_verifier_assets() {
+        let dir = unique_temp_dir("grapheme_cap_verifier_ok");
+        write_min_capability(
+            &dir,
+            r#""syntax_catalog": "syntax.catalog.json", "syntax_source": "syntax.gr", "verifier_wasm": "verifier.wasm""#,
+        );
+        let loaded =
+            load_capability_manifest(&dir.join("capability.json")).expect("contained assets");
+        assert!(loaded.verifier_wasm_path.is_some());
+        assert!(loaded.syntax_catalog_path.is_some());
+        assert!(loaded.syntax_source_path.is_some());
+        let root = fs::canonicalize(&dir).unwrap();
+        assert!(loaded.verifier_wasm_path.unwrap().starts_with(&root));
         let _ = fs::remove_dir_all(&dir);
     }
 }

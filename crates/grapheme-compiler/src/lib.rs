@@ -3,6 +3,7 @@
 //! This crate parses Grapheme source and lowers it through AST/HIR/MIR,
 //! then emits verified artifact and AOT envelopes.
 
+pub mod api_verifier;
 pub mod ast;
 mod capability_catalog;
 mod catalog;
@@ -40,6 +41,7 @@ use grapheme_artifact::{
     AotEnvelope, ArtifactEnvelope, build_aot_from_artifact, build_artifact_from_mir,
 };
 
+pub use api_verifier::{BuiltinApiVerifier, check_api_extension, join_http_paths};
 pub use capability_catalog::{
     CAPABILITY_MANIFEST_SCHEMA, CapabilityArgSpec, CapabilityCatalog, CapabilityModuleSpec,
     CapabilityOpSpec,
@@ -47,6 +49,11 @@ pub use capability_catalog::{
 pub use catalog::ElementCatalog;
 pub use compiler_api::{CompiledAotScript, CompiledScript, Compiler, CompilerOptions};
 pub use error::{CompilerError, Diagnostic, SourceSpan};
+pub use extensions::{
+    EXT_VERIFY_VERSION, ExtensionTargetError, ExtensionTargetField, ExtensionTargetReflection,
+    ExtensionVerifier, ExtensionVerifyDiagnostic, ExtensionVerifyInput, ExtensionVerifyOutput,
+    ExtensionVerifySeverity, ExtensionVerifySpan,
+};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use modules::{FsModuleResolver, find_project_root};
 pub use modules::{

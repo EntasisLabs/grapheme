@@ -2093,7 +2093,7 @@ struct CliRunOutput {
 
 fn run_program(file_path: &str, run_options: RunOptions) -> Result<(), CompilerError> {
     let source = read_source(file_path)?;
-    let (mounted_elements, mounted_capabilities, mounted_syntax) =
+    let (mounted_elements, mounted_capabilities, mounted_syntax, mounted_verifier) =
         discover_mounted_catalogs_for_file(file_path)?;
     let mut compiler_options = CompilerOptions::default();
     compiler_options.compile_options.executable_kind_policy_mode =
@@ -2104,6 +2104,7 @@ fn run_program(file_path: &str, run_options: RunOptions) -> Result<(), CompilerE
     }
     compiler_options.compile_options.capability_catalog = mounted_capabilities;
     compiler_options.compile_options.syntax_catalog = mounted_syntax;
+    compiler_options.compile_options.extension_verifier = Some(mounted_verifier);
     let compiled = Compiler::compile_source(&source, compiler_options.clone())?;
     if ui_glyph_without_workflow(&compiled.artifact) {
         let glyph = resolve_run_glyph(&compiled.artifact, run_options.glyph.as_deref())?;
@@ -2622,7 +2623,7 @@ fn load_syntax_file(path: &Path) -> Result<SyntaxCatalog, CompilerError> {
 
 fn discover_mounted_catalogs_for_file(
     file_path: &str,
-) -> Result<(Option<ElementCatalog>, CapabilityCatalog, SyntaxCatalog), CompilerError> {
+) -> Result<mount::MountedCatalogs, CompilerError> {
     let path = Path::new(file_path);
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -2642,12 +2643,23 @@ fn discover_mounted_catalogs_for_file(
         if local_syntax.is_file() && local_syntax != abs {
             syntax_catalog.merge(&load_syntax_file(&local_syntax)?)?;
         }
-        return Ok((None, CapabilityCatalog::empty(), syntax_catalog));
+        return Ok((
+            None,
+            CapabilityCatalog::empty(),
+            syntax_catalog,
+            std::sync::Arc::new(mount::MountedExtensionVerifier::builtin_only()),
+        ));
     };
 
     let project_root = cfg_path.parent().unwrap_or(start_dir);
-    let (elements, capabilities, mut syntax_catalog) = if cfg.capabilities.is_empty() {
-        (None, CapabilityCatalog::empty(), SyntaxCatalog::empty())
+    let (elements, capabilities, mut syntax_catalog, verifier) = if cfg.capabilities.is_empty() {
+        (
+            None,
+            CapabilityCatalog::empty(),
+            SyntaxCatalog::empty(),
+            std::sync::Arc::new(mount::MountedExtensionVerifier::builtin_only())
+                as std::sync::Arc<dyn grapheme_compiler::ExtensionVerifier>,
+        )
     } else {
         mount::load_project_mounted_catalogs(project_root, &cfg.capabilities)?
     };
@@ -2662,7 +2674,7 @@ fn discover_mounted_catalogs_for_file(
         }
     }
 
-    Ok((elements, capabilities, syntax_catalog))
+    Ok((elements, capabilities, syntax_catalog, verifier))
 }
 
 fn is_echo_step(op: &str) -> bool {
@@ -3205,13 +3217,14 @@ fn emit_session_cmd(args: &[String]) -> Result<(), CompilerError> {
     }
 
     let source = read_source(&file_path)?;
-    let (mounted_elements, mounted_capabilities, mounted_syntax) =
+    let (mounted_elements, mounted_capabilities, mounted_syntax, mounted_verifier) =
         discover_mounted_catalogs_for_file(&file_path)?;
     let mut engine_builder = GraphemeEngine::builder();
     let mut compile_opts = grapheme_compiler::CompileOptions {
         source_path: Some(PathBuf::from(&file_path)),
         capability_catalog: mounted_capabilities,
         syntax_catalog: mounted_syntax,
+        extension_verifier: Some(mounted_verifier),
         ..grapheme_compiler::CompileOptions::default()
     };
     if let Some(catalog) = element_catalog.or(mounted_elements) {
@@ -3412,7 +3425,7 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
         return Ok(());
     }
 
-    let (mounted_elements, mounted_capabilities, mut mounted_syntax) =
+    let (mounted_elements, mounted_capabilities, mut mounted_syntax, mounted_verifier) =
         discover_mounted_catalogs_for_file(&file_path)?;
     for syn_path in &explicit_syntax_paths {
         mounted_syntax.merge(&load_syntax_file(Path::new(syn_path))?)?;
@@ -3425,6 +3438,7 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
                 .unwrap_or_else(ElementCatalog::builtin),
             capability_catalog: mounted_capabilities,
             syntax_catalog: mounted_syntax,
+            extension_verifier: Some(mounted_verifier),
             source_path: Some(PathBuf::from(&file_path)),
             ..grapheme_compiler::CompileOptions::default()
         },
@@ -3794,7 +3808,7 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
         )));
     }
 
-    let (mounted_elements, mounted_capabilities, mut mounted_syntax) =
+    let (mounted_elements, mounted_capabilities, mut mounted_syntax, mounted_verifier) =
         discover_mounted_catalogs_for_file(&file_path)?;
     for syn_path in &explicit_syntax_paths {
         mounted_syntax.merge(&load_syntax_file(Path::new(syn_path))?)?;
@@ -3806,6 +3820,7 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
                 .unwrap_or_else(ElementCatalog::builtin),
             capability_catalog: mounted_capabilities,
             syntax_catalog: mounted_syntax,
+            extension_verifier: Some(mounted_verifier),
             source_path: Some(PathBuf::from(&file_path)),
             ..grapheme_compiler::CompileOptions::default()
         },
