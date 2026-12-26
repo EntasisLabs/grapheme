@@ -27,6 +27,7 @@ mod statements;
 pub mod stdlib;
 mod stores;
 mod style;
+pub mod syntax_catalog;
 pub mod types;
 pub mod verifier;
 mod views;
@@ -59,6 +60,15 @@ pub use parser::parse;
 pub use pipeline::{CompilationArtifact, CompileOptions, compile_program};
 pub use proofs::{ClauseReport, ClauseStatus, ProofReport, VerificationReport, verify_program};
 pub use stdlib::{embedded_stdlib_modules, is_stdlib_import_path, resolve_stdlib_module};
+pub use syntax_catalog::{
+    BlockSpec, CORE_KEYWORDS, ClauseSpec, ConstraintSpec, FORBIDDEN_GLUE_TOKENS,
+    FUTURE_RESERVED_KEYWORDS, HeaderSpec, MapEntrySpec, PatternItem, PrefixedEnumBranch, PropSpec,
+    SOFT_CONTEXTUAL_KEYWORDS, SYNTAX_CATALOG_SCHEMA, SlotType, SymbolScope, SyntaxCatalog,
+    SyntaxCompileFailure, SyntaxCompileOutput, SyntaxConstValue, SyntaxDiagnostic,
+    SyntaxPrecheckReport, SyntaxSeverity, SyntaxSpec, SyntaxSymbolKind, SyntaxTargetKind,
+    SyntaxTargetSpec, is_core_keyword, is_forbidden_glue_token, is_future_reserved_keyword,
+    is_soft_contextual_keyword,
+};
 
 /// Parse and compile Grapheme source into a verified compilation artifact.
 pub fn compile(source: &str) -> Result<CompilationArtifact, CompilerError> {
