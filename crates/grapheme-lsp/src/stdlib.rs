@@ -3,7 +3,9 @@
 //! Resolves reserved `"std::<module>"` imports against the compiler's embedded
 //! library sources. User files never shadow this prefix. Go-to-definition
 //! prefers a workspace `stdlib/<module>.gr` when that file exists, and otherwise
-//! returns a virtual `grapheme-stdlib:` URI so editors can still navigate.
+//! materializes the embedded source into a cached temp file so editors can open
+//! it as a normal `file://` document. A virtual `grapheme-stdlib:` URI is kept
+//! only as a fallback if that write fails.
 
 use std::path::PathBuf;
 
@@ -129,7 +131,8 @@ pub(crate) fn workspace_stdlib_file(
     None
 }
 
-/// Definition URI for a `std::` module: workspace file when present, else virtual.
+/// Definition URI for a `std::` module: workspace file when present, else a
+/// cached read-only copy of the embedded source, else a virtual URI.
 pub(crate) fn definition_uri(
     specifier: &str,
     current_uri: &Url,
@@ -140,7 +143,55 @@ pub(crate) fn definition_uri(
         let canonical = std::fs::canonicalize(&path).unwrap_or(path);
         return Url::from_file_path(canonical).ok();
     }
+    if let Some(source) = embedded_source(specifier)
+        && let Some(path) = materialize_cached_stdlib(&name, &source)
+        && let Ok(uri) = Url::from_file_path(&path)
+    {
+        return Some(uri);
+    }
     Url::parse(&format!("{VIRTUAL_SCHEME}:/{name}.gr")).ok()
+}
+
+/// Write the embedded module to a versioned temp cache and return its path.
+pub(crate) fn materialize_cached_stdlib(name: &str, source: &str) -> Option<PathBuf> {
+    let dir = std::env::temp_dir()
+        .join("grapheme-stdlib")
+        .join(env!("CARGO_PKG_VERSION"));
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{name}.gr"));
+    let needs_write = match std::fs::read_to_string(&path) {
+        Ok(existing) => existing != source,
+        Err(_) => true,
+    };
+    if needs_write {
+        if path.exists() {
+            make_cached_stdlib_writable(&path)?;
+        }
+        std::fs::write(&path, source).ok()?;
+    }
+    if let Ok(metadata) = std::fs::metadata(&path) {
+        let mut perms = metadata.permissions();
+        if !perms.readonly() {
+            perms.set_readonly(true);
+            let _ = std::fs::set_permissions(&path, perms);
+        }
+    }
+    Some(path)
+}
+
+fn make_cached_stdlib_writable(path: &std::path::Path) -> Option<()> {
+    let mut perms = std::fs::metadata(path).ok()?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+    }
+    std::fs::set_permissions(path, perms).ok()
 }
 
 /// Read import source, always serving `std::` from the embedded library.

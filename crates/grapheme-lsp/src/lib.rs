@@ -4695,6 +4695,44 @@ query Names() on Billing -> [String] {
     }
 
     #[test]
+    fn stdlib_import_path_completion_replaces_typed_prefix() {
+        let uri = Url::parse("file:///tmp/std_complete_edit.gr").unwrap();
+        let empty_caps = grapheme_compiler::CapabilityCatalog::empty();
+        let empty_docs = HashMap::new();
+
+        for (src, needle) in [
+            ("import strings from \"std::\"\n", "std::"),
+            ("import strings from \"std::st\"\n", "std::st"),
+        ] {
+            let quote = src.find('"').expect("opening quote") as u32;
+            let col = src.find(needle).unwrap() as u32 + needle.len() as u32;
+            let items = completion::context_aware_completions(
+                src,
+                &uri,
+                Position::new(0, col),
+                &empty_docs,
+                &[],
+                None,
+                &empty_caps,
+            );
+            let item = items
+                .iter()
+                .find(|i| i.label == "std::strings")
+                .unwrap_or_else(|| panic!("missing std::strings for {needle:?}: {items:?}"));
+            assert_eq!(item.filter_text.as_deref(), Some("std::strings"));
+            let Some(CompletionTextEdit::Edit(edit)) = item.text_edit.as_ref() else {
+                panic!(
+                    "expected text_edit for {needle:?}, got {:?}",
+                    item.text_edit
+                );
+            };
+            assert_eq!(edit.new_text, "std::strings");
+            assert_eq!(edit.range.start, Position::new(0, quote + 1));
+            assert_eq!(edit.range.end, Position::new(0, col));
+        }
+    }
+
+    #[test]
     fn stdlib_named_and_namespace_member_completions_include_signatures() {
         let uri = Url::parse("file:///tmp/std_members.gr").unwrap();
         let empty_caps = grapheme_compiler::CapabilityCatalog::empty();
@@ -5030,22 +5068,30 @@ query Main() -> Bool {
         };
         assert_eq!(path_loc.uri, named_loc.uri);
 
-        // Without a workspace stdlib copy, navigation still returns a virtual URI.
-        let goto_virtual =
+        // Without a workspace stdlib copy, navigation materializes a cached file:// URI.
+        let goto_cached =
             goto_definition_in_docs(&uri, Position::new(named_line, named_col), &docs, &[])
-                .expect("goto virtual stdlib");
-        let GotoDefinitionResponse::Scalar(virtual_loc) = goto_virtual else {
+                .expect("goto cached stdlib");
+        let GotoDefinitionResponse::Scalar(cached_loc) = goto_cached else {
             panic!("expected scalar location");
         };
+        assert_eq!(cached_loc.uri.scheme(), "file", "{}", cached_loc.uri);
+        let cached_path = cached_loc
+            .uri
+            .to_file_path()
+            .expect("cached stdlib file path");
         assert!(
-            virtual_loc.uri.scheme() == "grapheme-stdlib"
-                || virtual_loc
-                    .uri
-                    .to_file_path()
-                    .ok()
-                    .is_some_and(|p| p.ends_with("stdlib/strings.gr")),
-            "unexpected goto uri {}",
-            virtual_loc.uri
+            cached_path.ends_with("strings.gr"),
+            "expected cached strings.gr, got {cached_path:?}"
+        );
+        assert!(
+            cached_path.to_string_lossy().contains("grapheme-stdlib"),
+            "expected grapheme-stdlib cache path, got {cached_path:?}"
+        );
+        let cached_src = fs::read_to_string(&cached_path).expect("read cached stdlib");
+        assert!(
+            cached_src.contains("query StartsWith"),
+            "cached stdlib source should be the embedded strings module"
         );
     }
 

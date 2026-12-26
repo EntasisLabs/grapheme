@@ -158,7 +158,15 @@ pub(crate) fn context_aware_completions(
 
     match ctx {
         CursorContext::ImportPath { prefix } => {
-            complete_import_paths(&prefix, uri, workspace_roots, mounted_caps, &mut items);
+            let replace_range = import_path_replace_range(line, col, position);
+            complete_import_paths(
+                &prefix,
+                uri,
+                workspace_roots,
+                mounted_caps,
+                replace_range,
+                &mut items,
+            );
         }
         CursorContext::ImportNamed { from_path, prefix } => {
             complete_imported_file_members(
@@ -841,15 +849,51 @@ fn complete_top_level(out: &mut Vec<CompletionItem>) {
     }
 }
 
+fn import_path_replace_range(line: &str, col: usize, position: Position) -> Range {
+    let before = &line[..col.min(line.len())];
+    let start = before.rfind('"').map(|idx| idx + 1).unwrap_or(col);
+    Range::new(
+        Position::new(position.line, start as u32),
+        Position::new(position.line, col as u32),
+    )
+}
+
+fn import_path_completion_item(
+    specifier: String,
+    kind: CompletionItemKind,
+    detail: String,
+    documentation: Option<Documentation>,
+    sort_text: String,
+    replace_range: Range,
+) -> CompletionItem {
+    CompletionItem {
+        label: specifier.clone(),
+        kind: Some(kind),
+        detail: Some(detail),
+        documentation,
+        filter_text: Some(specifier.clone()),
+        sort_text: Some(sort_text),
+        insert_text: Some(specifier.clone()),
+        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+            range: replace_range,
+            new_text: specifier,
+        })),
+        ..CompletionItem::default()
+    }
+}
+
 fn complete_import_paths(
     prefix: &str,
     uri: &Url,
     workspace_roots: &[PathBuf],
     mounted_caps: &CapabilityCatalog,
+    replace_range: Range,
     out: &mut Vec<CompletionItem>,
 ) {
     // RFC-0019 reserved `std::` library modules. Always offered; never shadowed
     // by local files. Match prefixes `std`, `std:`, `std::`, and `std::st`.
+    // `text_edit` replaces the typed prefix so `:` word-splitting cannot produce
+    // `"std::std::strings"`.
     for specifier in stdlib::import_specifiers() {
         if specifier.starts_with(prefix)
             || prefix.is_empty()
@@ -859,18 +903,17 @@ fn complete_import_paths(
                 .is_some_and(|name| name.starts_with(prefix))
         {
             let name = specifier.strip_prefix("std::").unwrap_or(&specifier);
-            out.push(CompletionItem {
-                label: specifier.clone(),
-                kind: Some(CompletionItemKind::MODULE),
-                detail: Some(stdlib::module_description(name).to_string()),
-                documentation: Some(Documentation::MarkupContent(MarkupContent {
+            out.push(import_path_completion_item(
+                specifier.clone(),
+                CompletionItemKind::MODULE,
+                stdlib::module_description(name).to_string(),
+                Some(Documentation::MarkupContent(MarkupContent {
                     kind: MarkupKind::Markdown,
                     value: format!("**`{specifier}`**\n\n{}", stdlib::module_description(name)),
                 })),
-                sort_text: Some(format!("0_std_{specifier}")),
-                insert_text: Some(specifier),
-                ..CompletionItem::default()
-            });
+                format!("0_std_{specifier}"),
+                replace_range,
+            ));
         }
     }
 
@@ -881,14 +924,14 @@ fn complete_import_paths(
     for m in modules {
         let full = format!("grapheme/{m}");
         if full.starts_with(prefix) || m.starts_with(prefix) {
-            out.push(CompletionItem {
-                label: full.clone(),
-                kind: Some(CompletionItemKind::MODULE),
-                detail: Some(format!("Grapheme standard module `{m}`")),
-                sort_text: Some(format!("0_{full}")),
-                insert_text: Some(full),
-                ..CompletionItem::default()
-            });
+            out.push(import_path_completion_item(
+                full.clone(),
+                CompletionItemKind::MODULE,
+                format!("Grapheme standard module `{m}`"),
+                None,
+                format!("0_{full}"),
+                replace_range,
+            ));
         }
     }
 
@@ -900,14 +943,14 @@ fn complete_import_paths(
             for rel in rel_files {
                 let candidate = format!("./{rel}");
                 if candidate.starts_with(prefix) || rel.starts_with(prefix) {
-                    out.push(CompletionItem {
-                        label: candidate.clone(),
-                        kind: Some(CompletionItemKind::FILE),
-                        detail: Some("local Grapheme module".to_string()),
-                        sort_text: Some(format!("1_{candidate}")),
-                        insert_text: Some(candidate),
-                        ..CompletionItem::default()
-                    });
+                    out.push(import_path_completion_item(
+                        candidate.clone(),
+                        CompletionItemKind::FILE,
+                        "local Grapheme module".to_string(),
+                        None,
+                        format!("1_{candidate}"),
+                        replace_range,
+                    ));
                 }
             }
         }
@@ -919,14 +962,14 @@ fn complete_import_paths(
             for rel in root_files {
                 let candidate = format!("@/{rel}");
                 if candidate.starts_with(prefix) || rel.starts_with(prefix) {
-                    out.push(CompletionItem {
-                        label: candidate.clone(),
-                        kind: Some(CompletionItemKind::FILE),
-                        detail: Some("project-root Grapheme module".to_string()),
-                        sort_text: Some(format!("2_{candidate}")),
-                        insert_text: Some(candidate),
-                        ..CompletionItem::default()
-                    });
+                    out.push(import_path_completion_item(
+                        candidate.clone(),
+                        CompletionItemKind::FILE,
+                        "project-root Grapheme module".to_string(),
+                        None,
+                        format!("2_{candidate}"),
+                        replace_range,
+                    ));
                 }
             }
         }
