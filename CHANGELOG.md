@@ -7,10 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-26
+
+Every publishable workspace crate is **0.16.0**. Intra-workspace dependency requirements match. The VS Code extension is **0.16.0** (not published to a marketplace).
+
+This is a major feature release covering core data types (RFC-0008), ownership and native layout (RFC-0009), generics, contracts, and loops (RFC-0010–0012), the self-hosted compiler and C99/LLVM native backends (RFC-0013–0016), the self-hosted linter (RFC-0017), first-class relational data (RFC-0018 Phases 1–3), the Grapheme-authored `std::` library with LSP support and compiler dogfooding (RFC-0019), and declarative syntax extensions (RFC-0021 Phases 1–4: `syntax.gr`, Extension IR v1 / `--emit ext-ir`, LSP, sandboxed WASI verify hook, and the reference `api` capability plus `mcp` projection). Publish all ten crates in one pass via `./scripts/publish-crates.sh`, then tag `v0.16.0` to publish prebuilt CLI binaries (6 platforms), `grapheme-lsp` binaries (6 platforms), the VS Code VSIX, and `SHA256SUMS`.
+
 ### Added
 
-- **RFC-0018 Phase 3 — sqlx adapter, capability hook, policy, and LSP.** `RuntimeEngine` executes relational plans through a pluggable `DataDriver`. `grapheme-stdlib` compiles `MirQueryPlan` / `MirMutationPlan` (including inner and left join) to parameterized Postgres (`$1`) and SQLite (`?1`) SQL. External `grapheme.capability/v1` adapters can receive `grapheme-data/1` plans plus bound parameters. `PolicyGuard` enforces `db.read` / `db.write` fail-closed. `grapheme-lsp` adds semantic tokens, hover, and completions for database tables and columns.
-- **RFC-0018 Phase 2 — in-memory DataDriver.** Relational `query`/`mutation on Database` plans now execute through a `DataDriver` and a deterministic in-memory driver in `grapheme-runtime`, `StoreSession`, and the Stage B AOT walker. `test` blocks can seed tables with `given`. Each relational query/mutation records `db.read:<DB>.<table>` / `db.write:<DB>.<table>` in `MirProgram.capabilities`. PolicyGuard allowlist enforcement, the `sqlx` adapter, and LSP support remain Phase 3.
+- **Typed op returns, `core.flat_map`, and `core.map` upgrades (#97).** Pipeline ops now carry typed return shapes through the compiler and LSP. `core.flat_map` is added, and `core.map` accepts richer mapping forms.
+- **RFC-0008 core data types (#98, #100, #101).** Slice 1 adds `None`, `T?`, `??` coalesce, and `is None` / `match` narrowing, and removes silent `null`. Slice 2 adds typed `Map<K, V>` and `Set<T>` with deterministic ordering. Slice 3 adds `Char`, `Bytes`, and O(1) UTF-8 string scanning. Slice 4 adds payload enums, recursive types, tuples, and exhaustive `match`.
+- **RFC-0009 ownership, borrowing, and native layout (#102, #103).** First-class ownership MIR, `ref` structs, borrow checking, physical COW, CFG MIR, an independent MIR verifier, and native layout rules for later C99/LLVM backends.
+- **RFC-0010 parametric generics v1 (#104).** Structural bounds, inference, and monomorphization for generic functions and types.
+- **RFC-0011 contracts, signs, and contract proofs (#105).** `sign` / `on` blocks, `@sign` derives, and proof integration for contract obligations.
+- **RFC-0012 loops and match ergonomics (#106).** `while` / `loop` / `for`, `@max(n)` bounds, `break` / `continue`, and richer `match` forms.
+- **RFC-0013 self-hosted compiler (#107, #108, #109, #110).** Grapheme-authored lexer, recursive-descent Pratt parser, type checker, ownership checker, CFG MIR lowering, C99 native codegen with a COW runtime, and a fixed-point self-hosting bootstrap.
+- **RFC-0014 sized primitives, bitwise operators, and `as` casts (#111).** Controllable integer/float widths, wrapping/saturating/checked arithmetic, bitwise ops, and explicit `as` casts on Stage 0 (Rust) and Stage 1 (self-hosted) paths.
+- **RFC-0015 unboxed LLVM backend (#112, #113, #114).** Self-hosted LLVM 18 IR (`compiler/llvm.gr`) with unboxed scalars/structs/optionals, tagged enums and recursive ADTs, COW collections, monomorphized generics, a 3-stage byte-for-byte fixed-point bootstrap, and CLI `--emit=llvm` / `--emit=native`.
+- **RFC-0016 deterministic ARC (#116).** Scope-exit drop lowering and a bounded-memory native runtime for the LLVM path.
+- **RFC-0017 self-hosted linter (#117, #118).** `compiler/lint.gr` and `grapheme lint`, plus a permanent zero-findings gate across `compiler/*.gr`.
+- **RFC-0018 first-class data (#119, #120, #124, #125).** Phase 1 adds `database` / `Id<T>` / relational `query` and `mutation` bodies and portable `grapheme-data/1` IR (`--emit data-ir`). Phase 2 executes plans through a `DataDriver` and a deterministic in-memory driver; `test` blocks can seed tables with `given`; each relational op records `db.read:<DB>.<table>` / `db.write:<DB>.<table>`. Phase 3 adds a pluggable sqlx adapter (parameterized Postgres `$1` and SQLite `?1`, including inner and left join), an external `grapheme.capability/v1` data hook, fail-closed `PolicyGuard` `db.read` / `db.write`, and LSP tokens/hover/completions for tables and columns.
+- **RFC-0019 Grapheme stdlib written in Grapheme (#122, #126, #127, #128, #129, #131, #133, #134).** Design RFC plus Stages 1–6: `std::` load path and multi-file drivers; pure strings/lists/maps; `std::encode`, `std::url`, and `std::json`; typed HTTP, IO, and SQL wrappers; `std::csv`, `std::yaml`, and `std::html`; LSP import/completion/goto for `std::`; and compiler dogfooding so `compiler/*.gr` imports `std::`.
+- **RFC-0021 declarative syntax extensions (#135, #136, #137, #139, #140).** Design RFC plus Phases 1–4: `syntax.gr` parser, `SyntaxCatalog` (`grapheme-syntax/1`), and fail-closed precheck (`SYN001`–`SYN008`); `ext_def` lowering, Extension IR v1 (`grapheme-ext/1`), and `grapheme compile --emit ext-ir`; LSP highlighting, completions, hover, and diagnostics from the catalog with zero user-code execution; sandboxed WASI `verify with` hook; reference `api` capability (`capabilities/api`) and `mcp` projection (`capabilities/mcp`).
+- **Native `throws` / `?` and structural list equality (#130).** C99 and LLVM backends lower error propagation and structural list equality.
+
+### Fixed
+
+- **Imported relational bodies and Data IR review bugs (#120 follow-ups).** Preserve signed sized-int literals, keep declared types for defaulted query parameters, require foreign-key targets to be table primary keys, exclude relational bodies from workflow entrypoint ambiguity, rewrite imported type/enum references, record `DataMutation` writes as effectful in purity proofs, and stop rewriting bare relational symbols as imported constants.
+- **sqlx mutation rollback and quieter test asserts (#125).** Roll back sqlx mutations when `returning one` traps, and stop printing SQL and driver errors in test asserts.
+- **JSON exponent parsing and UTF-8 decode (#128).** Keep exponent digits out of the JSON mantissa and restore full UTF-8 decode in Stage 3 helpers.
+- **LLVM payload-enum equality and error ARC (#132).** Outline recursive payload-enum equality into LLVM helpers, clean up error ARC, and use a thread-local error channel.
+- **`run:` entry-name length guards.** Keep `StartsWith` length checks on native `run:` entry names.
+- **LSP `std::` imports (#133).** Replace `std::` import prefixes in completions and cache stdlib goto files.
+- **RFC-0021 review hardening (#136, #137, #139, #140).** Syntax catalog and Extension IR review bugs, lexer `=>` / `->` punctuation, LSP syntax-extension editor support, and Phase 4 verifier sandbox, API router, and mount checks.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.16.0 |
+| `grapheme-stdlib` | 0.16.0 |
+| `grapheme-aot-container` | 0.16.0 |
+| `grapheme-runtime` | 0.16.0 |
+| `grapheme-compiler` | 0.16.0 |
+| `grapheme-sdk` | 0.16.0 |
+| `grapheme-wasm` | 0.16.0 |
+| `grapheme-lsp` | 0.16.0 |
+| `grapheme-cli` | 0.16.0 |
+| `grapheme-artifact` | 0.16.0 |
 
 ## [0.15.0] - 2026-12-22
 
