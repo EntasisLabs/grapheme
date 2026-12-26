@@ -340,7 +340,7 @@ view V on S {
 
 #[test]
 fn empty_list_renders_no_rows_and_non_list_source_fails() {
-    let src = r#"
+    let empty = r#"
 state S { items: [Int] = [], n: Int = 1 }
 mutation Nop on S { apply { n: $n } }
 view V on S {
@@ -348,15 +348,10 @@ view V on S {
     for $item in $items key $item { Text("{$item}") }
   }
 }
-view Bad on S {
-  Column {
-    for $item in $n key $item { Text("x") }
-  }
-}
 "#;
     let mut session = GraphemeEngine::builder()
         .build()
-        .store_session(src)
+        .store_session(empty)
         .unwrap();
     let snap = session.render("V").unwrap();
     let children = snap.ir["root"]["children"]
@@ -364,7 +359,22 @@ view Bad on S {
         .map(|c| c.len())
         .unwrap_or(0);
     assert_eq!(children, 0, "{:?}", snap.ir);
-    let err = session.render("Bad").unwrap_err().to_string();
+
+    // Typed non-list `for` sources are rejected when the view is compiled.
+    // The runtime still rejects a non-list value if the source type is unchecked.
+    let typed_bad = r#"
+state S { items: [Int] = [], n: Int = 1 }
+mutation Nop on S { apply { n: $n } }
+view Bad on S {
+  Column {
+    for $item in $n key $item { Text("x") }
+  }
+}
+"#;
+    let err = match GraphemeEngine::builder().build().store_session(typed_bad) {
+        Ok(_) => panic!("typed non-list for source should fail to compile"),
+        Err(err) => err.to_string(),
+    };
     assert!(err.contains("for source must be a list"), "{err}");
 }
 

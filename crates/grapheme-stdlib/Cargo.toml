@@ -6,7 +6,6 @@ rust-version = "1.95"
 description = "Standard library operation implementations for Grapheme"
 license = "Apache-2.0"
 repository = "https://github.com/entasislabs/grapheme"
-homepage = "https://github.com/entasislabs/grapheme"
 
 [features]
 # Host stack on by default so CLI/SDK keep http/sql/email without new opt-in.
@@ -17,7 +16,7 @@ wasm = ["transforms"]
 transforms = ["dep:csv", "dep:serde_yaml", "dep:html-to-markdown-rs", "dep:scraper"]
 host = ["transforms", "http", "web", "net", "email", "sql", "surreal"]
 http = ["dep:ehttp", "dep:webpki-roots", "dep:rustls-webpki", "dep:rustls"]
-web = ["dep:reqwest", "dep:scraper", "dep:url", "http", "dep:tokio", "dep:webpki-root-certs", "transforms"]
+web = ["dep:reqwest", "dep:scraper", "dep:url", "http", "dep:tokio", "transforms"]
 net = []
 email = ["dep:lettre", "dep:webpki-roots", "dep:rustls-webpki", "dep:rustls"]
 sql = ["dep:sqlx", "dep:tokio", "dep:webpki-roots", "dep:rustls-webpki", "dep:rustls", "dep:grapheme-artifact"]
@@ -57,10 +56,6 @@ rustls-webpki = { version = "0.103.16", default-features = false, optional = tru
 # advisory on this line. default-features stays off so this floor does not
 # force the aws-lc-rs provider over ring.
 rustls = { version = "0.23.46", default-features = false, optional = true }
-# RUSTSEC-2026-0383. rustls-platform-verifier 0.7 (reqwest's rustls feature)
-# still allows webpki-root-certs 1.0.7, which wasm uses as the root store.
-# Distinct from the webpki-roots crate above.
-webpki-root-certs = { version = "1.0.11", optional = true }
 lettre = { version = "0.11", optional = true, default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
 # sqlx 0.9.0's sqlx-sqlite capped libsqlite3-sys at <0.38 (RUSTSEC-2026-0459).
 # 0.9.1 widens that to <0.41, so the lockfile can use 0.40.0, which is patched

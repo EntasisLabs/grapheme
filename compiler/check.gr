@@ -1489,16 +1489,12 @@ on TypeChecker {
                             for a in args {
                                 arg_tys = arg_tys.push(self.CheckExpr(expr: a.value, span: span))
                             }
-                            if method == "from_int" {
-                                return Ty::Optional(Ty::Char)
+                            match method {
+                                "from_int" => { return Ty::Optional(Ty::Char) },
+                                "to_int" => { return Ty::Int },
+                                "to_string" => { return Ty::String },
+                                _ => { return Ty::Bool }
                             }
-                            if method == "to_int" {
-                                return Ty::Int
-                            }
-                            if method == "to_string" {
-                                return Ty::String
-                            }
-                            return Ty::Bool
                         }
                     },
                     _ => {}

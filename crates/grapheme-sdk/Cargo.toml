@@ -6,7 +6,6 @@ rust-version = "1.95"
 description = "Embedded SDK for compiling and executing Grapheme workflows"
 license = "Apache-2.0"
 repository = "https://github.com/entasislabs/grapheme"
-homepage = "https://github.com/entasislabs/grapheme"
 
 [features]
 default = ["host", "stage-b"]

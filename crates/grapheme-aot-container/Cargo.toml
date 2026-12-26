@@ -6,7 +6,6 @@ rust-version = "1.95"
 description = "Stage B AOT workflow container: slim MIR walker for wasm32-wasip1"
 license = "Apache-2.0"
 repository = "https://github.com/entasislabs/grapheme"
-homepage = "https://github.com/entasislabs/grapheme"
 
 [[bin]]
 name = "grapheme-aot-container"
