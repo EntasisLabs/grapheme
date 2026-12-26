@@ -204,7 +204,7 @@ fn stage3_llvm_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
             );
 
             eprintln!(
-                "[RFC-0016 Bootstrap] 10 modules -> {} bytes LLVM IR | Stage0={}ms clang={}ms Stage1(native)={}ms Stage2(native)={}ms | {}",
+                "[RFC-0016 Bootstrap] compiler + std:: closure -> {} bytes LLVM IR | Stage0={}ms clang={}ms Stage1(native)={}ms Stage2(native)={}ms | {}",
                 stage1_ll_str.len(),
                 stage0_ms,
                 clang1_ms,
