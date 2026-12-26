@@ -226,6 +226,37 @@ fn replace_whole_word(input: &str, needle: &str, replacement: &str) -> String {
 fn enrich_type_error(text: &str, raw: &str) -> (String, &'static str) {
     let msg = raw.trim();
 
+    // 0. Unknown / invalid RFC-0019 `std::` library imports.
+    if let Some(specifier) = extract_quoted_after_any(
+        msg,
+        &[
+            "unknown stdlib module '",
+            "invalid stdlib import '",
+            "cannot resolve import '",
+        ],
+    ) && specifier.starts_with("std::")
+    {
+        if specifier == "std::" || specifier == "std" {
+            return (
+                format!(
+                    "{msg}\nhelp: import a library module such as `std::strings`, `std::lists`, or `std::json`."
+                ),
+                "grapheme/unknown-stdlib-module",
+            );
+        }
+        if let Some(best) = crate::stdlib::did_you_mean_module(specifier) {
+            return (
+                format!("{msg}\nhelp: did you mean `{best}`?"),
+                "grapheme/unknown-stdlib-module",
+            );
+        }
+        let known = crate::stdlib::import_specifiers().join("`, `");
+        return (
+            format!("{msg}\nhelp: known library modules are `{known}`."),
+            "grapheme/unknown-stdlib-module",
+        );
+    }
+
     // 1. Dollar vs bare parameter guidance.
     if msg.contains("dollar_param") {
         return (
