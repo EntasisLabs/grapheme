@@ -2117,7 +2117,7 @@ on Codegen {
             },
             _ => {
                 // `run:<FnName>` standalone executable harness
-                if StartsWith(s: main_mode, prefix: "run:") {
+                if main_mode.len() > 4 && StartsWith(s: main_mode, prefix: "run:") {
                     let entry = StrAfterPrefix(s: main_mode, prefix_len: 4)
                     self.EmitLine(s: "int main(void) {")
                     self.EmitLine(s: "    GrVal res = gr_fn_" + entry + "();")

@@ -5862,10 +5862,10 @@ on LlvmCodegen {
         }
         let mut memcheck = false
         let mut entry = ""
-        if StartsWith(s: main_mode, prefix: "run_memcheck:") {
+        if main_mode.len() > 13 && StartsWith(s: main_mode, prefix: "run_memcheck:") {
             memcheck = true
             entry = StrAfterPrefix(s: main_mode, prefix_len: 13)
-        } else if StartsWith(s: main_mode, prefix: "run:") {
+        } else if main_mode.len() > 4 && StartsWith(s: main_mode, prefix: "run:") {
             memcheck = false
             entry = StrAfterPrefix(s: main_mode, prefix_len: 4)
         } else {
