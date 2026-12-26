@@ -14,22 +14,22 @@ use crate::completion::extract_all_enums;
 use crate::database::index_databases;
 use crate::{index_all_symbols, is_builtin_type, is_ident_char, is_keyword};
 
-const TOK_KEYWORD: u32 = 0;
-const TOK_FUNCTION: u32 = 1;
-const TOK_TYPE: u32 = 2;
+pub(crate) const TOK_KEYWORD: u32 = 0;
+pub(crate) const TOK_FUNCTION: u32 = 1;
+pub(crate) const TOK_TYPE: u32 = 2;
 const TOK_ENUM: u32 = 3;
-const TOK_ENUM_MEMBER: u32 = 4;
+pub(crate) const TOK_ENUM_MEMBER: u32 = 4;
 const TOK_NAMESPACE: u32 = 5;
 const TOK_VARIABLE: u32 = 6;
-const TOK_PARAMETER: u32 = 7;
-const TOK_PROPERTY: u32 = 8;
+pub(crate) const TOK_PARAMETER: u32 = 7;
+pub(crate) const TOK_PROPERTY: u32 = 8;
 const TOK_STRING: u32 = 9;
 const TOK_NUMBER: u32 = 10;
 const TOK_OPERATOR: u32 = 11;
 const TOK_DECORATOR: u32 = 12;
 const TOK_COMMENT: u32 = 13;
 
-const MOD_DECLARATION: u32 = 1 << 0;
+pub(crate) const MOD_DECLARATION: u32 = 1 << 0;
 const MOD_READONLY: u32 = 1 << 1;
 
 pub(crate) fn legend() -> SemanticTokensLegend {
@@ -208,8 +208,22 @@ impl TokenBuilder {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_tokens(text: &str) -> Vec<SemanticToken> {
+    build_tokens_with_syntax(text, false, &grapheme_compiler::SyntaxCatalog::empty())
+}
+
+pub(crate) fn build_tokens_with_syntax(
+    text: &str,
+    is_syntax_schema: bool,
+    syntax_catalog: &grapheme_compiler::SyntaxCatalog,
+) -> Vec<SemanticToken> {
     let kb = DocKnowledge::from_source(text);
+    let ext_overrides = if is_syntax_schema {
+        crate::syntax_ext::ExtensionTokenOverrides::for_syntax_schema(text)
+    } else {
+        crate::syntax_ext::ExtensionTokenOverrides::for_source(text, syntax_catalog)
+    };
     let mut out = TokenBuilder::new();
     let mut in_multiline_string = false;
 
@@ -218,6 +232,7 @@ pub(crate) fn build_tokens(text: &str) -> Vec<SemanticToken> {
             line,
             line_idx as u32,
             &kb,
+            &ext_overrides,
             &mut in_multiline_string,
             &mut out,
         );
@@ -229,6 +244,7 @@ fn tokenize_line(
     line: &str,
     line_num: u32,
     kb: &DocKnowledge,
+    ext_overrides: &crate::syntax_ext::ExtensionTokenOverrides,
     in_string: &mut bool,
     out: &mut TokenBuilder,
 ) {
@@ -397,7 +413,9 @@ fn tokenize_line(
                 .copied()
                 .find(|b| !b.is_ascii_whitespace());
 
-            let (tok_type, mods) = classify_ident(ident, prev_word, prev_non_ws, next_non_ws, kb);
+            let (tok_type, mods) = ext_overrides
+                .get(line_num, start as u32)
+                .unwrap_or_else(|| classify_ident(ident, prev_word, prev_non_ws, next_non_ws, kb));
             out.push(line_num, start as u32, (i - start) as u32, tok_type, mods);
             prev_word = Some(ident);
             continue;
