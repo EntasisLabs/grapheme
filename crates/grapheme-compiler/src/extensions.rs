@@ -107,7 +107,16 @@ impl HirSymbolIndex {
         let errors: HashMap<String, Vec<String>> = hir
             .error_defs
             .iter()
-            .map(|e| (e.name.clone(), vec![e.name.clone()]))
+            .map(|e| {
+                (
+                    e.name.clone(),
+                    e.fields
+                        .iter()
+                        .filter(|f| f.name != "message")
+                        .map(|f| f.name.clone())
+                        .collect(),
+                )
+            })
             .collect();
         let state_machines: HashSet<String> =
             hir.state_machines.iter().map(|s| s.name.clone()).collect();
@@ -126,11 +135,7 @@ impl HirSymbolIndex {
                 HirExecutableKind::Task => "Task",
                 HirExecutableKind::Subscription | HirExecutableKind::Fragment => continue,
             };
-            let target = exec
-                .store
-                .clone()
-                .or_else(|| exec.database.clone())
-                .or_else(|| exec.input_type.as_ref().map(type_ref_label));
+            let target = exec.store.clone().or_else(|| exec.database.clone());
             let params: Vec<MirResolvedParam> = exec
                 .params
                 .iter()
@@ -226,24 +231,17 @@ impl HirSymbolIndex {
                     span,
                 ));
             }
-            if scope == SymbolScope::Target {
-                let expected_target = ext_target.ok_or_else(|| {
-                    err_at(
-                        format!(
-                            "target-scoped symbol '{raw_name}' requires an enclosing `on <Target>`"
-                        ),
-                        span,
-                    )
-                })?;
-                if op.target.as_deref() != Some(expected_target) {
-                    let actual = op.target.as_deref().unwrap_or("none");
-                    return Err(err_at(
-                        format!(
-                            "operation '{raw_name}' is bound to '{actual}', not enclosing target '{expected_target}'"
-                        ),
-                        span,
-                    ));
-                }
+            if scope == SymbolScope::Target
+                && let Some(expected_target) = ext_target
+                && op.target.as_deref() != Some(expected_target)
+            {
+                let actual = op.target.as_deref().unwrap_or("none");
+                return Err(err_at(
+                    format!(
+                        "operation '{raw_name}' is bound to '{actual}', not enclosing target '{expected_target}'"
+                    ),
+                    span,
+                ));
             }
             return Ok(MirExtensionSlotValue::Operation(op.clone()));
         }
@@ -543,7 +541,8 @@ fn check_ast_header_value(
         }
         Value::Bool(b) => check_scalar_json(JsonValue::Bool(*b), ty, span),
         Value::Symbol(sym) => {
-            if let Some((_, cval)) = index.consts.get(sym) {
+            let resolved = symbol_map.get(sym).map(String::as_str).unwrap_or(sym);
+            if let Some((_, cval)) = index.consts.get(resolved).or_else(|| index.consts.get(sym)) {
                 return check_scalar_json(cval.clone(), ty, span);
             }
             match ty {
@@ -691,7 +690,8 @@ fn parse_block(
         // Otherwise dispatch LL(1) clause by leading keyword.
         if let Some(clause_spec) = block.clauses.iter().find(|c| c.keyword == head_word) {
             cursor.bump(); // clause keyword
-            let item = parse_clause_instance(cursor, clause_spec, head_span, enclosing_env, ctx)?;
+            let item =
+                parse_clause_instance(cursor, clause_spec, head_span, enclosing_env, ctx, block)?;
             *member_counts.entry(head_word).or_insert(0) += 1;
             items.push(item);
             continue;
@@ -806,17 +806,94 @@ fn parse_map_block(
     Ok(entries)
 }
 
+fn optional_slot_at_boundary(
+    cursor: &TokenCursor<'_>,
+    clause: &ClauseSpec,
+    item_idx: usize,
+    block: &BlockSpec,
+) -> bool {
+    let Some(tok) = cursor.peek() else {
+        return true;
+    };
+    if tok.is_punct("}") {
+        return true;
+    }
+    if tok.kind == TokenKind::Ident {
+        if block.clauses.iter().any(|c| c.keyword == tok.text) {
+            return true;
+        }
+        if block.props.iter().any(|p| p.name == tok.text)
+            && cursor.peek_n(1).is_some_and(|t| t.is_punct(":"))
+        {
+            return true;
+        }
+    }
+    for later in clause.pattern.iter().skip(item_idx + 1) {
+        match later {
+            PatternItem::Glue { token, .. } if tok.text == *token => return true,
+            PatternItem::Slot {
+                ty,
+                optional: false,
+                ..
+            } if token_can_start_slot(Some(tok), ty) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn token_can_start_slot(tok: Option<&Token>, ty: &SlotType) -> bool {
+    let Some(tok) = tok else {
+        return false;
+    };
+    match ty {
+        SlotType::String => tok.kind == TokenKind::String || tok.kind == TokenKind::Ident,
+        SlotType::Int | SlotType::IntRange { .. } => {
+            tok.kind == TokenKind::Int || tok.kind == TokenKind::Ident
+        }
+        SlotType::Float => {
+            matches!(
+                tok.kind,
+                TokenKind::Float | TokenKind::Int | TokenKind::Ident
+            )
+        }
+        SlotType::Bool => tok.kind == TokenKind::Ident,
+        SlotType::Ident
+        | SlotType::Path
+        | SlotType::Call
+        | SlotType::ParamOf(_)
+        | SlotType::VariantOf(_) => {
+            matches!(tok.kind, TokenKind::Ident | TokenKind::QualifiedIdent)
+        }
+        SlotType::Enum(_) | SlotType::PrefixedEnum(_) => tok.kind == TokenKind::Ident,
+        SlotType::Symbol { .. } => {
+            matches!(tok.kind, TokenKind::Ident | TokenKind::QualifiedIdent)
+        }
+        SlotType::Union(members) => members.iter().any(|m| token_can_start_slot(Some(tok), m)),
+    }
+}
+
+fn lookup_const<'a>(ctx: &'a ParseContext<'_>, name: &str) -> Option<&'a JsonValue> {
+    if let Some(mapped) = ctx.symbol_map.get(name)
+        && let Some((_, val)) = ctx.index.consts.get(mapped)
+    {
+        return Some(val);
+    }
+    ctx.index.consts.get(name).map(|(_, val)| val)
+}
+
 fn parse_clause_instance(
     cursor: &mut TokenCursor<'_>,
     clause: &ClauseSpec,
     clause_span: SourceSpan,
     enclosing_env: &BTreeMap<String, MirExtensionSlotValue>,
     ctx: &ParseContext<'_>,
+    block: &BlockSpec,
 ) -> Result<MirExtensionItem, GraphemeError> {
     let mut slots = BTreeMap::new();
     let mut clause_env = enclosing_env.clone();
 
-    for item in &clause.pattern {
+    for (item_idx, item) in clause.pattern.iter().enumerate() {
         match item {
             PatternItem::Glue { token, .. } => {
                 let next = cursor.peek().ok_or_else(|| {
@@ -844,16 +921,17 @@ fn parse_clause_instance(
                 name, ty, optional, ..
             } => {
                 if *optional {
-                    let saved = cursor.pos;
-                    match parse_slot_value(cursor, ty, &clause_env, ctx) {
-                        Ok(val) => {
-                            clause_env.insert(name.clone(), val.clone());
-                            slots.insert(name.clone(), val);
-                        }
-                        Err(_) => {
-                            cursor.pos = saved;
-                        }
+                    if optional_slot_at_boundary(cursor, clause, item_idx, block) {
+                        continue;
                     }
+                    if !token_can_start_slot(cursor.peek(), ty) {
+                        continue;
+                    }
+                    // The optional slot has clearly begun: surface parse errors
+                    // instead of swallowing them and retrying as a later clause.
+                    let val = parse_slot_value(cursor, ty, &clause_env, ctx)?;
+                    clause_env.insert(name.clone(), val.clone());
+                    slots.insert(name.clone(), val);
                 } else {
                     let val = parse_slot_value(cursor, ty, &clause_env, ctx)?;
                     clause_env.insert(name.clone(), val.clone());
@@ -997,7 +1075,7 @@ fn parse_slot_value(
             }
             TokenKind::Ident => {
                 let name = tok.text.clone();
-                if let Some((_, val)) = ctx.index.consts.get(&name)
+                if let Some(val) = lookup_const(ctx, &name)
                     && val.is_string()
                 {
                     cursor.bump();
@@ -1036,7 +1114,7 @@ fn parse_slot_value(
             }
             TokenKind::Ident => {
                 let name = tok.text.clone();
-                if let Some((_, val)) = ctx.index.consts.get(&name)
+                if let Some(val) = lookup_const(ctx, &name)
                     && val.is_number()
                 {
                     cursor.bump();
@@ -1059,7 +1137,7 @@ fn parse_slot_value(
             }
             TokenKind::Ident => {
                 let name = tok.text.clone();
-                if let Some((_, val)) = ctx.index.consts.get(&name)
+                if let Some(val) = lookup_const(ctx, &name)
                     && val.is_boolean()
                 {
                     cursor.bump();
@@ -1271,7 +1349,7 @@ fn parse_int_slot(
         }
         TokenKind::Ident => {
             let name = tok.text.clone();
-            if let Some((_, val)) = ctx.index.consts.get(&name)
+            if let Some(val) = lookup_const(ctx, &name)
                 && let Some(i) = val.as_i64()
             {
                 cursor.bump();
@@ -1395,13 +1473,38 @@ fn parse_call_slot(
             let is_named = cursor.peek().is_some_and(|t| t.kind == TokenKind::Ident)
                 && cursor.peek_n(1).is_some_and(|t| t.is_punct(":"));
             if is_named {
-                let key = cursor.bump().unwrap().text.clone();
+                let key_tok = cursor.bump().unwrap();
+                let key = key_tok.text.clone();
                 cursor.bump(); // ':'
+                if key.starts_with('$')
+                    && key[1..].chars().all(|c| c.is_ascii_digit())
+                    && !key[1..].is_empty()
+                {
+                    return Err(err_at(
+                        format!(
+                            "named call argument '{key}' collides with positional argument encoding"
+                        ),
+                        Some(key_tok.span),
+                    ));
+                }
+                if args.contains_key(&key) {
+                    return Err(err_at(
+                        format!("duplicate named call argument '{key}'"),
+                        Some(key_tok.span),
+                    ));
+                }
                 let val = parse_json_literal_value(cursor, ctx)?;
                 args.insert(key, val);
             } else {
+                let pos_key = format!("${positional_idx}");
+                if args.contains_key(&pos_key) {
+                    return Err(err_at(
+                        format!("duplicate positional call argument {positional_idx}"),
+                        cursor.peek().map(|t| t.span),
+                    ));
+                }
                 let val = parse_json_literal_value(cursor, ctx)?;
-                args.insert(format!("${positional_idx}"), val);
+                args.insert(pos_key, val);
                 positional_idx += 1;
             }
             if !cursor.eat_punct(",") {
@@ -1452,10 +1555,15 @@ fn parse_json_literal_value(
                 "false" => Ok(JsonValue::Bool(false)),
                 "None" => Ok(JsonValue::Null),
                 _ => {
-                    if let Some((_, cval)) = ctx.index.consts.get(&word) {
+                    if let Some(cval) = lookup_const(ctx, &word) {
                         Ok(cval.clone())
                     } else {
-                        Ok(JsonValue::String(word))
+                        Err(err_at(
+                            format!(
+                                "unknown identifier '{word}' in call argument; use a literal, const, list, or object"
+                            ),
+                            Some(span),
+                        ))
                     }
                 }
             }
@@ -1587,6 +1695,18 @@ impl<'a> TokenCursor<'a> {
     }
 }
 
+fn advance_char(raw: &str, i: &mut usize, line: &mut u32, col: &mut u32) -> Option<char> {
+    let ch = raw.get(*i..)?.chars().next()?;
+    *i += ch.len_utf8();
+    if ch == '\n' {
+        *line += 1;
+        *col = 1;
+    } else {
+        *col += 1;
+    }
+    Some(ch)
+}
+
 fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError> {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -1594,27 +1714,23 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
     let mut col = start.column;
     let mut tokens = Vec::new();
 
-    while i < bytes.len() {
+    while i < raw.len() {
         let b = bytes[i];
         // Whitespace
         if b == b' ' || b == b'\t' || b == b'\r' {
-            i += 1;
-            col += 1;
+            advance_char(raw, &mut i, &mut line, &mut col);
             continue;
         }
         if b == b'\n' {
-            i += 1;
-            line += 1;
-            col = 1;
+            advance_char(raw, &mut i, &mut line, &mut col);
             continue;
         }
         // Line comment
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            col += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-                col += 1;
+            advance_char(raw, &mut i, &mut line, &mut col);
+            advance_char(raw, &mut i, &mut line, &mut col);
+            while i < raw.len() && bytes[i] != b'\n' {
+                advance_char(raw, &mut i, &mut line, &mut col);
             }
             continue;
         }
@@ -1625,30 +1741,23 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
         // String literal
         if b == b'"' {
             let begin = i;
-            i += 1;
-            col += 1;
+            advance_char(raw, &mut i, &mut line, &mut col);
             let mut closed = false;
-            while i < bytes.len() {
-                let ch = bytes[i];
-                if ch == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    col += 2;
+            while i < raw.len() {
+                let ch = raw[i..].chars().next().unwrap_or('\0');
+                if ch == '\\' {
+                    advance_char(raw, &mut i, &mut line, &mut col);
+                    if i < raw.len() {
+                        advance_char(raw, &mut i, &mut line, &mut col);
+                    }
                     continue;
                 }
-                if ch == b'"' {
-                    i += 1;
-                    col += 1;
+                if ch == '"' {
+                    advance_char(raw, &mut i, &mut line, &mut col);
                     closed = true;
                     break;
                 }
-                if ch == b'\n' {
-                    i += 1;
-                    line += 1;
-                    col = 1;
-                } else {
-                    i += 1;
-                    col += 1;
-                }
+                advance_char(raw, &mut i, &mut line, &mut col);
             }
             if !closed {
                 return Err(err_at(
@@ -1657,13 +1766,12 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
                 ));
             }
             let slice = &raw[begin..i];
-            let decoded = serde_json::from_str::<String>(slice).unwrap_or_else(|_| {
-                slice
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(slice)
-                    .to_string()
-            });
+            let decoded = serde_json::from_str::<String>(slice).map_err(|err| {
+                err_at(
+                    format!("invalid string escape in extension body: {err}"),
+                    Some(SourceSpan::point(start_line, start_col)),
+                )
+            })?;
             tokens.push(Token {
                 kind: TokenKind::String,
                 text: decoded,
@@ -1677,24 +1785,26 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
             continue;
         }
 
-        // Two-char punctuation (`=>`, `->`)
-        if i + 1 < bytes.len() {
-            let two = &raw[i..i + 2];
-            if two == "=>" || two == "->" {
-                i += 2;
-                col += 2;
-                tokens.push(Token {
-                    kind: TokenKind::Punct,
-                    text: two.to_string(),
-                    span: SourceSpan {
-                        line: start_line,
-                        column: start_col,
-                        end_line: line,
-                        end_column: col,
-                    },
-                });
-                continue;
-            }
+        // Two-char punctuation (`=>`, `->`). Compare bytes so a 3- or 4-byte
+        // UTF-8 character cannot land inside a sliced `&str`.
+        if i + 1 < bytes.len()
+            && ((bytes[i] == b'=' && bytes[i + 1] == b'>')
+                || (bytes[i] == b'-' && bytes[i + 1] == b'>'))
+        {
+            let text = if bytes[i] == b'=' { "=>" } else { "->" };
+            advance_char(raw, &mut i, &mut line, &mut col);
+            advance_char(raw, &mut i, &mut line, &mut col);
+            tokens.push(Token {
+                kind: TokenKind::Punct,
+                text: text.to_string(),
+                span: SourceSpan {
+                    line: start_line,
+                    column: start_col,
+                    end_line: line,
+                    end_column: col,
+                },
+            });
+            continue;
         }
 
         // Signed or unsigned number
@@ -1702,21 +1812,17 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
         {
             let begin = i;
             if b == b'-' {
-                i += 1;
-                col += 1;
+                advance_char(raw, &mut i, &mut line, &mut col);
             }
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                i += 1;
-                col += 1;
+                advance_char(raw, &mut i, &mut line, &mut col);
             }
             let mut is_float = false;
             if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
                 is_float = true;
-                i += 1;
-                col += 1;
+                advance_char(raw, &mut i, &mut line, &mut col);
                 while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                    i += 1;
-                    col += 1;
+                    advance_char(raw, &mut i, &mut line, &mut col);
                 }
             }
             tokens.push(Token {
@@ -1740,8 +1846,7 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
         if b.is_ascii_alphabetic() || b == b'_' {
             let begin = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-                col += 1;
+                advance_char(raw, &mut i, &mut line, &mut col);
             }
             let mut kind = TokenKind::Ident;
             if i + 2 < bytes.len()
@@ -1750,11 +1855,10 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
                 && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
             {
                 kind = TokenKind::QualifiedIdent;
-                i += 2;
-                col += 2;
+                advance_char(raw, &mut i, &mut line, &mut col);
+                advance_char(raw, &mut i, &mut line, &mut col);
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                    col += 1;
+                    advance_char(raw, &mut i, &mut line, &mut col);
                 }
             }
             tokens.push(Token {
@@ -1776,8 +1880,7 @@ fn lex_ext_body(raw: &str, start: SourcePos) -> Result<Vec<Token>, GraphemeError
             b'{' | b'}' | b'(' | b')' | b'[' | b']' | b':' | b'.' | b',' | b';'
         ) {
             let ch = (b as char).to_string();
-            i += 1;
-            col += 1;
+            advance_char(raw, &mut i, &mut line, &mut col);
             tokens.push(Token {
                 kind: TokenKind::Punct,
                 text: ch,

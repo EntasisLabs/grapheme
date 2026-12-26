@@ -105,20 +105,89 @@ pub struct MirCallValue {
 }
 
 /// One typed slot value recorded in `grapheme-ext/1`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Serialization stays untagged to match the RFC-0021 wire examples.
+/// Deserialization dispatches on object keys and `decl_kind` so `Symbol`
+/// values with `variants` are not mistaken for `Operation`, and literal
+/// objects are not mistaken for `Call` / `Prefixed` / `Variant`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum MirExtensionSlotValue {
     Operation(MirResolvedOperation),
     Symbol(MirResolvedSymbol),
     Call(MirCallValue),
-    Prefixed {
-        prefix: String,
-        field: String,
-    },
-    Variant {
-        variant: String,
-    },
+    Prefixed { prefix: String, field: String },
+    Variant { variant: String },
     Literal(JsonValue),
+}
+
+impl<'de> Deserialize<'de> for MirExtensionSlotValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = JsonValue::deserialize(deserializer)?;
+        slot_value_from_json(value).map_err(serde::de::Error::custom)
+    }
+}
+
+fn slot_value_from_json(value: JsonValue) -> Result<MirExtensionSlotValue, String> {
+    let JsonValue::Object(map) = &value else {
+        return Ok(MirExtensionSlotValue::Literal(value));
+    };
+
+    if map.contains_key("decl_kind") && map.contains_key("symbol") {
+        let kind = map
+            .get("decl_kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let is_operation = matches!(kind, "Query" | "Mutation" | "Task")
+            || map.contains_key("params")
+            || map.contains_key("return_type")
+            || map.contains_key("throws")
+            || map.contains_key("capabilities")
+            || map.contains_key("target");
+        return if is_operation {
+            serde_json::from_value(value)
+                .map(MirExtensionSlotValue::Operation)
+                .map_err(|e| e.to_string())
+        } else {
+            serde_json::from_value(value)
+                .map(MirExtensionSlotValue::Symbol)
+                .map_err(|e| e.to_string())
+        };
+    }
+
+    if map.contains_key("call") && (map.len() == 1 || (map.len() == 2 && map.contains_key("args")))
+    {
+        return serde_json::from_value(value)
+            .map(MirExtensionSlotValue::Call)
+            .map_err(|e| e.to_string());
+    }
+
+    if map.len() == 2 && map.contains_key("prefix") && map.contains_key("field") {
+        let prefix = map
+            .get("prefix")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "prefixed slot 'prefix' must be a string".to_string())?
+            .to_string();
+        let field = map
+            .get("field")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "prefixed slot 'field' must be a string".to_string())?
+            .to_string();
+        return Ok(MirExtensionSlotValue::Prefixed { prefix, field });
+    }
+
+    if map.len() == 1
+        && let Some(variant) = map.get("variant").and_then(JsonValue::as_str)
+    {
+        return Ok(MirExtensionSlotValue::Variant {
+            variant: variant.to_string(),
+        });
+    }
+
+    Ok(MirExtensionSlotValue::Literal(value))
 }
 
 /// One key-value mapping entry inside a `map` block (`NotFound => 404`).
@@ -834,4 +903,83 @@ pub enum MirTerminator {
     },
     /// Error / unwind exit (`fail` or `?` propagation) after running LIFO cleanup drops.
     Unwind,
+}
+
+#[cfg(test)]
+mod extension_slot_value_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn roundtrip(value: &MirExtensionSlotValue) -> MirExtensionSlotValue {
+        let encoded = serde_json::to_value(value).expect("serialize slot");
+        serde_json::from_value(encoded).expect("deserialize slot")
+    }
+
+    #[test]
+    fn mir_extension_slot_value_roundtrips_every_variant() {
+        let operation = MirExtensionSlotValue::Operation(MirResolvedOperation {
+            symbol: "GetClaim".into(),
+            decl_kind: "Query".into(),
+            target: Some("Billing".into()),
+            params: vec![MirResolvedParam {
+                name: "id".into(),
+                type_name: "String".into(),
+                required: true,
+            }],
+            return_type: Some("Claim?".into()),
+            throws: vec!["ClaimError".into()],
+            capabilities: vec![],
+        });
+        let symbol = MirExtensionSlotValue::Symbol(MirResolvedSymbol {
+            symbol: "ClaimError".into(),
+            decl_kind: "Error".into(),
+            variants: vec!["NotFound".into(), "Validation".into()],
+        });
+        let call = MirExtensionSlotValue::Call(MirCallValue {
+            call: "Cors".into(),
+            args: [("origins".into(), json!(["https://app.example.com"]))]
+                .into_iter()
+                .collect(),
+        });
+        let prefixed = MirExtensionSlotValue::Prefixed {
+            prefix: "path".into(),
+            field: "id".into(),
+        };
+        let variant = MirExtensionSlotValue::Variant {
+            variant: "body".into(),
+        };
+        let literal_str = MirExtensionSlotValue::Literal(json!("/health"));
+        let literal_obj = MirExtensionSlotValue::Literal(json!({"call": "not-a-call", "extra": 1}));
+        let literal_variantish =
+            MirExtensionSlotValue::Literal(json!({"variant": "body", "extra": true}));
+
+        for value in [
+            operation,
+            symbol,
+            call,
+            prefixed,
+            variant,
+            literal_str,
+            literal_obj,
+            literal_variantish,
+        ] {
+            assert_eq!(roundtrip(&value), value);
+        }
+    }
+
+    #[test]
+    fn symbol_with_variants_does_not_deserialize_as_operation() {
+        let raw = json!({
+            "symbol": "ClaimError",
+            "decl_kind": "Error",
+            "variants": ["NotFound", "Validation"]
+        });
+        let decoded: MirExtensionSlotValue = serde_json::from_value(raw).unwrap();
+        match decoded {
+            MirExtensionSlotValue::Symbol(sym) => {
+                assert_eq!(sym.variants, vec!["NotFound", "Validation"]);
+            }
+            other => panic!("expected Symbol, got {other:?}"),
+        }
+    }
 }

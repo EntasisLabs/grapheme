@@ -119,3 +119,119 @@ fn cli_compile_auto_discovers_local_syntax_gr() {
     assert_eq!(doc["$ir"], "grapheme-ext/1");
     assert_eq!(doc["extensions"][0]["name"], "BillingApi");
 }
+
+#[test]
+fn cli_build_loads_syntax_catalog_and_explicit_syntax_flag() {
+    let dir = temp_dir("build");
+    let syn_path = dir.join("custom.gr");
+    let app_path = dir.join("app.gr");
+    let out_path = dir.join("app.aot.json");
+    fs::write(&syn_path, API_SYNTAX).unwrap();
+    fs::write(&app_path, APP_SOURCE).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_grapheme"))
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "--syntax",
+            syn_path.to_str().unwrap(),
+            "--aot-stage",
+            "stage_a",
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run grapheme build");
+
+    assert!(
+        output.status.success(),
+        "grapheme build should load --syntax; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    fs::write(dir.join("syntax.gr"), API_SYNTAX).unwrap();
+    let discovered = Command::new(env!("CARGO_BIN_EXE_grapheme"))
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "--aot-stage",
+            "stage_a",
+            "--out",
+            dir.join("discovered.aot.json").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run grapheme build with discovered syntax.gr");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        discovered.status.success(),
+        "grapheme build should auto-discover syntax.gr; stderr: {}",
+        String::from_utf8_lossy(&discovered.stderr)
+    );
+}
+
+#[test]
+fn cli_compile_accepts_capability_manifest_json_syntax_flag() {
+    let dir = temp_dir("manifest");
+    let catalog = serde_json::json!({
+        "$schema": "grapheme-syntax/1",
+        "syntaxes": [{
+            "keyword": "api",
+            "target": { "required": true, "kinds": ["Store"] },
+            "headers": [{ "keyword": "at", "name": "base_path", "type": "String", "optional": true }],
+            "body": {
+                "clauses": [{
+                    "keyword": "expose",
+                    "pattern": [
+                        { "slot": "op", "type": { "symbol": ["Query", "Mutation"] }, "scope": "target" },
+                        { "glue": "as" },
+                        { "slot": "method", "type": { "enum": ["get", "post"] } },
+                        { "slot": "path", "type": "String" }
+                    ],
+                    "block": "Route"
+                }]
+            }
+        }],
+        "blocks": {
+            "Route": {
+                "clauses": [
+                    { "keyword": "access", "pattern": [{ "slot": "level", "type": { "enum": ["public", "authenticated"] } }] },
+                    { "keyword": "bind", "pattern": [
+                        { "slot": "param", "type": { "param_of": "op" } },
+                        { "glue": ":" },
+                        { "slot": "source", "type": { "prefixed_enum": [
+                            { "prefix": "path", "tail": "Ident" },
+                            { "variant": "body" }
+                        ] } }
+                    ] }
+                ]
+            }
+        }
+    });
+    let manifest = serde_json::json!({
+        "$schema": "grapheme.capability/v1",
+        "compiler": { "syntax_catalog": catalog }
+    });
+    let syn_path = dir.join("manifest.json");
+    let app_path = dir.join("app.gr");
+    fs::write(&syn_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    fs::write(&app_path, APP_SOURCE).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_grapheme"))
+        .args([
+            "compile",
+            app_path.to_str().unwrap(),
+            "--syntax",
+            syn_path.to_str().unwrap(),
+            "--emit",
+            "ext-ir",
+            "--json",
+        ])
+        .output()
+        .expect("run grapheme compile --syntax manifest.json");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        " --syntax manifest.json should load inline compiler.syntax_catalog; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

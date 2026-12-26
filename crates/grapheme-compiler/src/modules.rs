@@ -1239,27 +1239,28 @@ fn rewrite_module_definitions(
                 }
             }
             Definition::Extension(ext) => {
-                if !is_imported {
-                    let mut ext = ext.clone();
-                    ext.name = mangle(&ext.name);
-                    if let Some(target) = ext.target {
-                        ext.target = Some(scope.resolve_name_if_present(&target, module_id)?);
-                    }
-                    let mut symbol_map = std::collections::BTreeMap::new();
-                    for (local_name, entry) in &scope.locals {
-                        symbol_map.insert(local_name.clone(), entry.canonical_name.clone());
-                    }
-                    for (ns_alias, ns_target) in &scope.namespaces {
-                        for (sym_name, entry) in &ns_target.exports {
-                            symbol_map.insert(
-                                format!("{ns_alias}::{sym_name}"),
-                                entry.canonical_name.clone(),
-                            );
-                        }
-                    }
-                    ext.symbol_map = symbol_map;
-                    out.push(Definition::Extension(ext));
+                // Keep imported extension blocks and rewrite them with the
+                // imported module's scope so fail-closed lowering still sees
+                // unregistered keywords and cross-file symbols.
+                let mut ext = ext.clone();
+                ext.name = mangle(&ext.name);
+                if let Some(target) = ext.target {
+                    ext.target = Some(scope.resolve_name_if_present(&target, module_id)?);
                 }
+                let mut symbol_map = std::collections::BTreeMap::new();
+                for (local_name, entry) in &scope.locals {
+                    symbol_map.insert(local_name.clone(), entry.canonical_name.clone());
+                }
+                for (ns_alias, ns_target) in &scope.namespaces {
+                    for (sym_name, entry) in &ns_target.exports {
+                        symbol_map.insert(
+                            format!("{ns_alias}::{sym_name}"),
+                            entry.canonical_name.clone(),
+                        );
+                    }
+                }
+                ext.symbol_map = symbol_map;
+                out.push(Definition::Extension(ext));
             }
         }
     }

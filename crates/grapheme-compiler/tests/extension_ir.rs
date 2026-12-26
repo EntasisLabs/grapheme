@@ -611,3 +611,320 @@ api BillingApi on BillingStore {
     .expect("aliased cross-file import should compile");
     assert_eq!(aliased_artifact.mir.extensions.len(), 1);
 }
+
+#[test]
+fn utf8_extension_body_does_not_panic_and_tracks_char_columns() {
+    let source = format!(
+        r#"{BILLING_DOMAIN_GR}
+
+api BillingApi on Billing {{
+    expose Health as get "/health" {{
+        access public
+    }}
+    // euro € emdash — arrow →
+}}
+"#
+    );
+    let artifact = compile_with_syntax(&source, API_SYNTAX_GR)
+        .expect("UTF-8 comments in extension body should compile");
+    assert_eq!(artifact.mir.extensions.len(), 1);
+
+    let bad = format!(
+        r#"{BILLING_DOMAIN_GR}
+
+api BillingApi on Billing {{
+    expose Health as get "/he\qalth" {{
+        access public
+    }}
+}}
+"#
+    );
+    let err = compile_with_syntax(&bad, API_SYNTAX_GR).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid string escape"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn imported_module_extensions_are_linked_and_fail_closed() {
+    let syntax_catalog = SyntaxCatalog::compile_source(API_SYNTAX_GR)
+        .expect("api syntax compiles")
+        .catalog;
+    let resolver = Arc::new(
+        MemoryModuleResolver::new()
+            .with_file(
+                "/billing.gr",
+                format!(
+                    r#"{BILLING_DOMAIN_GR}
+
+api BillingApi on Billing {{
+    expose Health as get "/health" {{
+        access public
+    }}
+}}
+"#
+                ),
+            )
+            .with_file(
+                "/unknown.gr",
+                r#"
+mcp GhostTools {
+    expose Nope as tool "nope"
+}
+"#,
+            ),
+    );
+
+    let imported_src = r#"
+import billing from "./billing.gr"
+
+query Ping() -> Bool {
+    return true
+}
+"#;
+    let ast = parse(imported_src).expect("parse import");
+    let artifact = compile_program(
+        ast,
+        CompileOptions {
+            syntax_catalog: syntax_catalog.clone(),
+            source_path: Some("/main.gr".into()),
+            module_resolver: Some(resolver.clone()),
+            ..CompileOptions::default()
+        },
+    )
+    .expect("imported api extension should be linked");
+    assert_eq!(artifact.mir.extensions.len(), 1);
+    assert_eq!(artifact.mir.extensions[0].keyword, "api");
+
+    let unknown_src = r#"
+import unknown from "./unknown.gr"
+
+query Ping() -> Bool {
+    return true
+}
+"#;
+    let unknown_ast = parse(unknown_src).expect("parse unknown import");
+    let err = compile_program(
+        unknown_ast,
+        CompileOptions {
+            syntax_catalog,
+            source_path: Some("/main.gr".into()),
+            module_resolver: Some(resolver),
+            ..CompileOptions::default()
+        },
+    )
+    .expect_err("imported unregistered syntax must fail closed");
+    assert!(
+        err.to_string().contains("unknown declaration kind 'mcp'")
+            || err.to_string().contains("mcp"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn error_declarations_expose_field_variants_for_exhaustive_maps() {
+    let source = r#"
+error ClaimError {
+    NotFound: String,
+    Validation: String,
+}
+
+struct Claim {
+    id: String
+}
+
+state Billing {
+    count: Int = 0
+}
+
+query GetClaim(id: String) on Billing -> Claim? {
+    return None
+}
+
+api BillingApi on Billing {
+    errors ClaimError {
+        NotFound   => 404
+        Validation => 422
+    }
+}
+"#;
+    let artifact = compile_with_syntax(source, API_SYNTAX_GR).expect("error variants map");
+    let err_item = artifact.mir.extensions[0]
+        .items
+        .iter()
+        .find(|item| matches!(item, MirExtensionItem::Clause { clause, .. } if clause == "errors"))
+        .expect("errors clause");
+    match err_item {
+        MirExtensionItem::Clause { slots, entries, .. } => {
+            match slots.get("err") {
+                Some(MirExtensionSlotValue::Symbol(sym)) => {
+                    assert_eq!(sym.variants, vec!["NotFound", "Validation"]);
+                }
+                other => panic!("expected error symbol, got {other:?}"),
+            }
+            assert_eq!(entries.len(), 2);
+        }
+        _ => unreachable!(),
+    }
+
+    let missing = r#"
+error ClaimError {
+    NotFound: String,
+    Validation: String,
+}
+
+state Billing {
+    count: Int = 0
+}
+
+api BillingApi on Billing {
+    errors ClaimError {
+        NotFound => 404
+    }
+}
+"#;
+    let err = compile_with_syntax(missing, API_SYNTAX_GR).unwrap_err();
+    assert!(
+        err.to_string().contains("non-exhaustive mapping")
+            && err.to_string().contains("Validation"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn optional_ident_slot_does_not_swallow_following_clause() {
+    let syntax = r#"
+syntax mcp on Store {
+    clause expose <op: Query> <alias: Ident>?
+}
+"#;
+    let source = r#"
+state Billing { count: Int = 0 }
+query GetClaim() on Billing -> Bool { return true }
+query CreateClaim() on Billing -> Bool { return true }
+
+mcp BillingTools on Billing {
+    expose GetClaim
+    expose CreateClaim
+}
+"#;
+    let artifact = compile_with_syntax(source, syntax).expect("optional alias omitted");
+    let items = &artifact.mir.extensions[0].items;
+    assert_eq!(items.len(), 2);
+    match &items[0] {
+        MirExtensionItem::Clause { slots, .. } => {
+            assert!(slots.contains_key("op"));
+            assert!(!slots.contains_key("alias"), "alias must stay unbound");
+        }
+        other => panic!("expected clause, got {other:?}"),
+    }
+
+    let bad_alias = r#"
+state Billing { count: Int = 0 }
+query GetClaim() on Billing -> Bool { return true }
+
+mcp BillingTools on Billing {
+    expose GetClaim 12
+}
+"#;
+    let err = compile_with_syntax(bad_alias, syntax).unwrap_err();
+    assert!(
+        err.to_string().contains("expected") || err.to_string().contains("unexpected"),
+        "optional slot that begins must surface the error, got: {err}"
+    );
+}
+
+#[test]
+fn unbound_operations_do_not_use_input_type_as_target() {
+    let syntax = r#"
+syntax api {
+    clause expose <op: any Query>
+}
+"#;
+    let source = r#"
+struct ClaimInput { id: String }
+query Health(input: ClaimInput) -> Bool { return true }
+
+api BillingApi {
+    expose Health
+}
+"#;
+    let artifact = compile_with_syntax(source, syntax).expect("unbound query");
+    match &artifact.mir.extensions[0].items[0] {
+        MirExtensionItem::Clause { slots, .. } => match slots.get("op") {
+            Some(MirExtensionSlotValue::Operation(op)) => {
+                assert_eq!(op.target, None);
+            }
+            other => panic!("expected operation, got {other:?}"),
+        },
+        other => panic!("expected clause, got {other:?}"),
+    }
+}
+
+#[test]
+fn call_arguments_reject_unknown_idents_duplicate_names_and_dollar_keys() {
+    let unknown = format!(
+        r#"{BILLING_DOMAIN_GR}
+
+api BillingApi on Billing {{
+    use Cors(origins: mystery)
+}}
+"#
+    );
+    let err = compile_with_syntax(&unknown, API_SYNTAX_GR).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown identifier 'mystery'"),
+        "got: {err}"
+    );
+
+    let dup = format!(
+        r#"{BILLING_DOMAIN_GR}
+
+api BillingApi on Billing {{
+    use Cors(origins: ["a"], origins: ["b"])
+}}
+"#
+    );
+    let err = compile_with_syntax(&dup, API_SYNTAX_GR).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate named call argument"),
+        "got: {err}"
+    );
+
+    let dollar = format!(
+        r#"{BILLING_DOMAIN_GR}
+
+api BillingApi on Billing {{
+    use Cors($0: "x")
+}}
+"#
+    );
+    // `$0` is not an Ident in the extension lexer, so this may fail as unexpected
+    // punctuation or as a named-arg collision if `$0` is tokenized as ident.
+    let err = compile_with_syntax(&dollar, API_SYNTAX_GR).unwrap_err();
+    assert!(
+        !err.to_string().is_empty(),
+        "named $0 must be rejected, got: {err}"
+    );
+}
+
+#[test]
+fn optional_target_can_omit_on_and_resolve_operations() {
+    let syntax = r#"
+syntax api on Store? {
+    clause expose <op: Query>
+}
+"#;
+    let source = r#"
+state Billing { count: Int = 0 }
+query Health() on Billing -> Bool { return true }
+
+api BillingApi {
+    expose Health
+}
+"#;
+    let artifact = compile_with_syntax(source, syntax).expect("optional target omitted");
+    assert_eq!(artifact.mir.extensions.len(), 1);
+    assert!(artifact.mir.extensions[0].target.is_none());
+}

@@ -1186,7 +1186,7 @@ ext_core_def_kw = @{
     | "contract" | "database" | "propose" | "schema" | "module" | "struct"
     | "import" | "glyph" | "query" | "proof" | "error" | "state" | "const"
     | "theme" | "style" | "using" | "task" | "node" | "test" | "sign" | "enum"
-    | "view" | "tag" | "on" )
+    | "view" | "tag" | "on" | "singleton" | "transient" )
     ~ !(ASCII_ALPHANUMERIC | "_")
 }
 

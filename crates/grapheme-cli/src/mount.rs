@@ -145,24 +145,55 @@ pub(crate) fn load_project_mounted_catalogs(
             element_catalog = Some(ElementCatalog::parse(&raw)?);
         }
 
-        if let Some(syn_path) = loaded.syntax_catalog_path.as_ref() {
-            let raw = fs::read_to_string(syn_path).map_err(|e| {
-                CompilerError::RuntimeError(format!(
-                    "read mounted syntax catalog '{}': {e}",
-                    syn_path.display()
-                ))
-            })?;
-            let parsed_syn = SyntaxCatalog::parse_json(&raw)?;
-            syntax_catalog.merge(&parsed_syn)?;
-        } else if let Some(syn_src_path) = loaded.syntax_source_path.as_ref() {
-            let raw = fs::read_to_string(syn_src_path).map_err(|e| {
-                CompilerError::RuntimeError(format!(
-                    "read mounted syntax.gr '{}': {e}",
-                    syn_src_path.display()
-                ))
-            })?;
-            let compiled_syn = SyntaxCatalog::compile_source(&raw)?;
-            syntax_catalog.merge(&compiled_syn.catalog)?;
+        match (
+            loaded.syntax_catalog_path.as_ref(),
+            loaded.syntax_source_path.as_ref(),
+        ) {
+            (Some(syn_path), Some(syn_src_path)) => {
+                let raw = fs::read_to_string(syn_path).map_err(|e| {
+                    CompilerError::RuntimeError(format!(
+                        "read mounted syntax catalog '{}': {e}",
+                        syn_path.display()
+                    ))
+                })?;
+                let parsed_syn = SyntaxCatalog::parse_json(&raw)?;
+                let src = fs::read_to_string(syn_src_path).map_err(|e| {
+                    CompilerError::RuntimeError(format!(
+                        "read mounted syntax.gr '{}': {e}",
+                        syn_src_path.display()
+                    ))
+                })?;
+                let compiled_syn = SyntaxCatalog::compile_source(&src)?;
+                if parsed_syn.to_json_value() != compiled_syn.catalog.to_json_value() {
+                    return Err(CompilerError::type_error(format!(
+                        "mounted syntax_catalog '{}' does not match compiled syntax_source '{}'",
+                        syn_path.display(),
+                        syn_src_path.display()
+                    )));
+                }
+                syntax_catalog.merge(&parsed_syn)?;
+            }
+            (Some(syn_path), None) => {
+                let raw = fs::read_to_string(syn_path).map_err(|e| {
+                    CompilerError::RuntimeError(format!(
+                        "read mounted syntax catalog '{}': {e}",
+                        syn_path.display()
+                    ))
+                })?;
+                let parsed_syn = SyntaxCatalog::parse_json(&raw)?;
+                syntax_catalog.merge(&parsed_syn)?;
+            }
+            (None, Some(syn_src_path)) => {
+                let raw = fs::read_to_string(syn_src_path).map_err(|e| {
+                    CompilerError::RuntimeError(format!(
+                        "read mounted syntax.gr '{}': {e}",
+                        syn_src_path.display()
+                    ))
+                })?;
+                let compiled_syn = SyntaxCatalog::compile_source(&raw)?;
+                syntax_catalog.merge(&compiled_syn.catalog)?;
+            }
+            (None, None) => {}
         }
     }
 
