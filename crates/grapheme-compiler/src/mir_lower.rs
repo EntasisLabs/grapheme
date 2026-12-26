@@ -134,6 +134,7 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
         themes: hir.themes.clone(),
         named_styles: hir.named_styles.clone(),
         databases: hir.databases.clone(),
+        extensions: hir.extensions.clone(),
         errors: hir
             .error_defs
             .iter()

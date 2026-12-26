@@ -1871,6 +1871,38 @@ pub struct SignDef {
     pub methods: Vec<ContractMethodDef>,
 }
 
+/// One header modifier on an [`ExtensionDef`] (e.g. `at "/v1"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionHeaderMod {
+    pub keyword: String,
+    pub value: Value,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
+}
+
+/// Generic declarative syntax extension envelope (`<kw> <Name> [on <Target>] [<mod>...] { ... }`, RFC-0021).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtensionDef {
+    pub keyword: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<ExtensionHeaderMod>,
+    /// Raw balanced body text including outer `{` and `}`.
+    pub raw_body: String,
+    /// 1-based position of the opening `{` of `raw_body`, used to compute exact
+    /// file spans during schema-driven body parsing.
+    #[serde(skip)]
+    pub body_pos: Option<SourcePos>,
+    #[serde(skip)]
+    pub span: Option<SourcePos>,
+    /// Visible local/imported/namespace symbol map captured during module linking
+    /// (`modules::link_program`) so body references resolve across files.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub symbol_map: std::collections::BTreeMap<String, String>,
+}
+
 // ── Program Root ──────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1900,6 +1932,7 @@ pub enum Definition {
     Using(UsingDecl),
     Schema(SchemaDef),
     ModuleProposal(ModuleProposal),
+    Extension(ExtensionDef),
 }
 
 /// The root of a parsed Grapheme program

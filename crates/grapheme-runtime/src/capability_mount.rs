@@ -107,6 +107,15 @@ pub struct CapabilityModuleDecl {
 pub struct CapabilityCompilerSpec {
     #[serde(default)]
     pub element_catalog: Option<String>,
+    /// Precompiled `grapheme-syntax/1` JSON catalog (`syntax.catalog.json`, RFC-0021).
+    #[serde(default)]
+    pub syntax_catalog: Option<String>,
+    /// Declarative `syntax.gr` source file (RFC-0021).
+    #[serde(default)]
+    pub syntax_source: Option<String>,
+    /// Optional pure zero-grant Wasm verifier module for `verify with <fn>` (RFC-0021).
+    #[serde(default)]
+    pub verifier_wasm: Option<String>,
     #[serde(default)]
     pub modules: Vec<CapabilityModuleDecl>,
 }
@@ -165,6 +174,9 @@ pub struct LoadedCapabilityMount {
     pub wasm_path: Option<PathBuf>,
     pub native_bin_path: Option<PathBuf>,
     pub element_catalog_path: Option<PathBuf>,
+    pub syntax_catalog_path: Option<PathBuf>,
+    pub syntax_source_path: Option<PathBuf>,
+    pub verifier_wasm_path: Option<PathBuf>,
 }
 
 /// Errors while discovering, loading, or validating a capability mount.
@@ -312,6 +324,33 @@ pub fn load_capability_manifest(
             .as_ref()
             .and_then(|c| c.element_catalog.as_deref()),
     )?;
+    let syntax_catalog_path = resolve_optional_asset(
+        &manifest.id,
+        manifest_path,
+        &root_dir,
+        manifest
+            .compiler
+            .as_ref()
+            .and_then(|c| c.syntax_catalog.as_deref()),
+    )?;
+    let syntax_source_path = resolve_optional_asset(
+        &manifest.id,
+        manifest_path,
+        &root_dir,
+        manifest
+            .compiler
+            .as_ref()
+            .and_then(|c| c.syntax_source.as_deref()),
+    )?;
+    let verifier_wasm_path = resolve_optional_asset(
+        &manifest.id,
+        manifest_path,
+        &root_dir,
+        manifest
+            .compiler
+            .as_ref()
+            .and_then(|c| c.verifier_wasm.as_deref()),
+    )?;
 
     if let Some(expected_sha) = manifest.runtime.content_sha256.as_deref() {
         let target = wasm_path
@@ -345,6 +384,9 @@ pub fn load_capability_manifest(
         wasm_path,
         native_bin_path,
         element_catalog_path,
+        syntax_catalog_path,
+        syntax_source_path,
+        verifier_wasm_path,
     })
 }
 

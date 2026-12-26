@@ -2658,6 +2658,7 @@ mod tests {
             themes: vec![],
             named_styles: vec![],
             databases: vec![],
+            extensions: vec![],
         };
 
         let artifact = build_artifact_from_mir(&mir, Some("Main")).expect("artifact builds");
@@ -2732,6 +2733,7 @@ mod tests {
             themes: vec![],
             named_styles: vec![],
             databases: vec![],
+            extensions: vec![],
         };
 
         let artifact = build_artifact_from_mir(&mir, Some("Main")).expect("artifact builds");
@@ -3523,6 +3525,7 @@ mod tests {
             themes: vec![],
             named_styles: vec![],
             databases: vec![],
+            extensions: vec![],
         };
         let artifact = build_artifact_from_mir(&mir, Some("NeedsHost")).expect("artifact");
         let stage_a = build_aot_from_artifact(&artifact).expect("stage_a");
@@ -3666,6 +3669,7 @@ mod tests {
             themes: vec![],
             named_styles: vec![],
             databases: vec![],
+            extensions: vec![],
         };
         let artifact = build_artifact_from_mir(&mir, Some("NeedsHost")).expect("artifact");
         let stage_a = build_aot_from_artifact(&artifact).expect("stage_a");
@@ -3772,6 +3776,7 @@ mod tests {
             themes: vec![],
             named_styles: vec![],
             databases: vec![],
+            extensions: vec![],
         };
 
         build_artifact_from_mir(&mir, Some("Main")).expect("artifact builds")

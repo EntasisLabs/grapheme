@@ -1177,6 +1177,38 @@ on_def = {
     ~ "}"
 }
 
+// ── Declarative Syntax Extension Envelope (RFC-0021) ─────────
+
+// Built-in top-level keywords never fall back to `ext_def`, preserving exact
+// parse diagnostics for malformed core declarations.
+ext_core_def_kw = @{
+    ( "state_machine" | "subscription" | "fragment" | "iterator" | "mutation"
+    | "contract" | "database" | "propose" | "schema" | "module" | "struct"
+    | "import" | "glyph" | "query" | "proof" | "error" | "state" | "const"
+    | "theme" | "style" | "using" | "task" | "node" | "test" | "sign" | "enum"
+    | "view" | "tag" | "on" | "singleton" | "transient" )
+    ~ !(ASCII_ALPHANUMERIC | "_")
+}
+
+ext_header_atom = { string_lit | float_lit | int_lit | bool_lit | qualified_ident }
+ext_header_mod  = { !kw_on ~ ident ~ ext_header_atom }
+
+ext_line_comment  = _{ "//" ~ (!"\n" ~ ANY)* }
+ext_balanced_item = _{
+    ext_line_comment
+  | string_lit
+  | char_lit
+  | "{" ~ ext_balanced_item* ~ "}"
+  | "(" ~ ext_balanced_item* ~ ")"
+  | "[" ~ ext_balanced_item* ~ "]"
+  | (!("{" | "}" | "(" | ")" | "[" | "]") ~ ANY)
+}
+ext_raw_body = @{ "{" ~ ext_balanced_item* ~ "}" }
+
+ext_def = {
+    !ext_core_def_kw ~ ident ~ ident ~ (kw_on ~ qualified_ident)? ~ ext_header_mod* ~ ext_raw_body
+}
+
 // ── Program Root ──────────────────────────────────────────────
 
 definition = {
@@ -1208,6 +1240,7 @@ definition = {
     | using_decl
   | schema_def
   | module_proposal
+  | ext_def
 }
 
 program = {

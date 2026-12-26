@@ -296,6 +296,7 @@ fn definition_name(def: &Definition) -> Option<&str> {
         Definition::View(d) => Some(&d.name),
         Definition::Tag(d) => Some(&d.name),
         Definition::Glyph(d) => Some(&d.name),
+        Definition::Extension(d) => Some(&d.name),
         Definition::Test(_)
         | Definition::Proof(_)
         | Definition::Sign(_)

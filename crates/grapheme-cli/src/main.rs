@@ -10,7 +10,7 @@
 ///    grapheme --version
 ///    grapheme <file.gr>
 ///    grapheme parse <file.gr>
-///    grapheme compile <file.gr> --emit ast|hir|mir|view-ir|data-ir|artifact|aot [--catalog file.json]
+///    grapheme compile <file.gr> --emit ast|hir|mir|view-ir|data-ir|ext-ir|artifact|aot [--catalog file.json] [--syntax file.gr|file.json]
 ///    grapheme build <file.gr> [--aot-stage stage_a|stage_b] [--out path]
 ///    grapheme plugins build [all|core|io ...]")
 ///    grapheme run <file.gr> [--glyph <name>] [--bind module=path.wasm ...] [--json] [--native-modules]
@@ -23,7 +23,7 @@ use grapheme_compiler::parser;
 use grapheme_compiler::verifier::{ExecutableKindPolicyMode, LintWarning};
 use grapheme_compiler::{
     CapabilityCatalog, Compiler, CompilerError, CompilerOptions, ElementCatalog, FsModuleResolver,
-    flatten_sources_for_self_hosted, is_file_import_path, load_module_graph,
+    SyntaxCatalog, flatten_sources_for_self_hosted, is_file_import_path, load_module_graph,
 };
 use grapheme_runtime::ModuleLoadError;
 use grapheme_runtime::{
@@ -202,6 +202,8 @@ struct GraphemeProjectSection {
     name: String,
     #[serde(default)]
     main: String,
+    #[serde(default)]
+    syntax: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -2091,7 +2093,8 @@ struct CliRunOutput {
 
 fn run_program(file_path: &str, run_options: RunOptions) -> Result<(), CompilerError> {
     let source = read_source(file_path)?;
-    let (mounted_elements, mounted_capabilities) = discover_mounted_catalogs_for_file(file_path)?;
+    let (mounted_elements, mounted_capabilities, mounted_syntax) =
+        discover_mounted_catalogs_for_file(file_path)?;
     let mut compiler_options = CompilerOptions::default();
     compiler_options.compile_options.executable_kind_policy_mode =
         run_options.executable_kind_policy_mode;
@@ -2100,6 +2103,7 @@ fn run_program(file_path: &str, run_options: RunOptions) -> Result<(), CompilerE
         compiler_options.compile_options.element_catalog = elements;
     }
     compiler_options.compile_options.capability_catalog = mounted_capabilities;
+    compiler_options.compile_options.syntax_catalog = mounted_syntax;
     let compiled = Compiler::compile_source(&source, compiler_options.clone())?;
     if ui_glyph_without_workflow(&compiled.artifact) {
         let glyph = resolve_run_glyph(&compiled.artifact, run_options.glyph.as_deref())?;
@@ -2602,9 +2606,23 @@ fn discover_project_config(
     Ok(None)
 }
 
+fn load_syntax_file(path: &Path) -> Result<SyntaxCatalog, CompilerError> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        CompilerError::RuntimeError(format!(
+            "could not read syntax file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        SyntaxCatalog::parse_json(&raw)
+    } else {
+        Ok(SyntaxCatalog::compile_source(&raw)?.catalog)
+    }
+}
+
 fn discover_mounted_catalogs_for_file(
     file_path: &str,
-) -> Result<(Option<ElementCatalog>, CapabilityCatalog), CompilerError> {
+) -> Result<(Option<ElementCatalog>, CapabilityCatalog, SyntaxCatalog), CompilerError> {
     let path = Path::new(file_path);
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -2617,14 +2635,34 @@ fn discover_mounted_catalogs_for_file(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+
     let Some((cfg_path, cfg)) = discover_project_config(start_dir)? else {
-        return Ok((None, CapabilityCatalog::empty()));
+        let mut syntax_catalog = SyntaxCatalog::empty();
+        let local_syntax = start_dir.join("syntax.gr");
+        if local_syntax.is_file() && local_syntax != abs {
+            syntax_catalog.merge(&load_syntax_file(&local_syntax)?)?;
+        }
+        return Ok((None, CapabilityCatalog::empty(), syntax_catalog));
     };
-    if cfg.capabilities.is_empty() {
-        return Ok((None, CapabilityCatalog::empty()));
-    }
+
     let project_root = cfg_path.parent().unwrap_or(start_dir);
-    mount::load_project_mounted_catalogs(project_root, &cfg.capabilities)
+    let (elements, capabilities, mut syntax_catalog) = if cfg.capabilities.is_empty() {
+        (None, CapabilityCatalog::empty(), SyntaxCatalog::empty())
+    } else {
+        mount::load_project_mounted_catalogs(project_root, &cfg.capabilities)?
+    };
+
+    if let Some(configured) = cfg.project.syntax.as_deref() {
+        let syn_path = project_root.join(configured);
+        syntax_catalog.merge(&load_syntax_file(&syn_path)?)?;
+    } else {
+        let default_syntax = project_root.join("syntax.gr");
+        if default_syntax.is_file() && default_syntax != abs {
+            syntax_catalog.merge(&load_syntax_file(&default_syntax)?)?;
+        }
+    }
+
+    Ok((elements, capabilities, syntax_catalog))
 }
 
 fn is_echo_step(op: &str) -> bool {
@@ -3167,12 +3205,16 @@ fn emit_session_cmd(args: &[String]) -> Result<(), CompilerError> {
     }
 
     let source = read_source(&file_path)?;
+    let (mounted_elements, mounted_capabilities, mounted_syntax) =
+        discover_mounted_catalogs_for_file(&file_path)?;
     let mut engine_builder = GraphemeEngine::builder();
     let mut compile_opts = grapheme_compiler::CompileOptions {
         source_path: Some(PathBuf::from(&file_path)),
+        capability_catalog: mounted_capabilities,
+        syntax_catalog: mounted_syntax,
         ..grapheme_compiler::CompileOptions::default()
     };
-    if let Some(catalog) = element_catalog {
+    if let Some(catalog) = element_catalog.or(mounted_elements) {
         compile_opts.element_catalog = catalog;
     }
     engine_builder = engine_builder.with_compiler_options(CompilerOptions {
@@ -3274,6 +3316,7 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
     let mut output_mode = DiscoveryOutputMode::Yaml;
     let mut executable_kind_policy_mode = ExecutableKindPolicyMode::Compatibility;
     let mut element_catalog = None;
+    let mut explicit_syntax_paths: Vec<String> = Vec::new();
     let mut llvm_entry: Option<String> = None;
     let mut i = consumed;
     while i < args.len() {
@@ -3290,6 +3333,11 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
         }
         if let Some(val) = args[i].strip_prefix("--entry=") {
             llvm_entry = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = args[i].strip_prefix("--syntax=") {
+            explicit_syntax_paths.push(val.to_string());
             i += 1;
             continue;
         }
@@ -3338,6 +3386,15 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
                 element_catalog = Some(load_element_catalog(catalog_path(args, i)?)?);
                 i += 2;
             }
+            "--syntax" => {
+                if i + 1 >= args.len() {
+                    return Err(CompilerError::RuntimeError(
+                        "--syntax requires a path to syntax.gr or syntax.catalog.json".to_string(),
+                    ));
+                }
+                explicit_syntax_paths.push(args[i + 1].clone());
+                i += 2;
+            }
             flag => {
                 return Err(CompilerError::RuntimeError(format!(
                     "unknown compile flag '{}'",
@@ -3355,7 +3412,11 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
         return Ok(());
     }
 
-    let (mounted_elements, mounted_capabilities) = discover_mounted_catalogs_for_file(&file_path)?;
+    let (mounted_elements, mounted_capabilities, mut mounted_syntax) =
+        discover_mounted_catalogs_for_file(&file_path)?;
+    for syn_path in &explicit_syntax_paths {
+        mounted_syntax.merge(&load_syntax_file(Path::new(syn_path))?)?;
+    }
     let compiler_options = CompilerOptions {
         compile_options: grapheme_compiler::CompileOptions {
             executable_kind_policy_mode,
@@ -3363,6 +3424,7 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
                 .or(mounted_elements)
                 .unwrap_or_else(ElementCatalog::builtin),
             capability_catalog: mounted_capabilities,
+            syntax_catalog: mounted_syntax,
             source_path: Some(PathBuf::from(&file_path)),
             ..grapheme_compiler::CompileOptions::default()
         },
@@ -3392,6 +3454,10 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
             ),
             output_mode,
         )?,
+        "ext-ir" => print_discovery(
+            &grapheme_artifact::ext_ir_document(&compilation.mir.extensions),
+            output_mode,
+        )?,
         "artifact" => {
             print_discovery(&compiled.artifact, output_mode)?;
         }
@@ -3414,7 +3480,7 @@ fn emit_compile_cmd(args: &[String]) -> Result<(), CompilerError> {
         }
         other => {
             return Err(CompilerError::RuntimeError(format!(
-                "unsupported emit target '{}'; expected ast|hir|mir|view-ir|data-ir|artifact|aot|llvm",
+                "unsupported emit target '{}'; expected ast|hir|mir|view-ir|data-ir|ext-ir|artifact|aot|llvm",
                 other
             )));
         }
@@ -3573,6 +3639,7 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
     let mut output_path: Option<PathBuf> = None;
     let mut element_catalog = None;
     let mut llvm_entry: Option<String> = None;
+    let mut explicit_syntax_paths: Vec<String> = Vec::new();
     let mut i = consumed;
     while i < args.len() {
         if let Some(mode) = parse_structured_output_flag(&args[i]) {
@@ -3588,6 +3655,11 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
         }
         if let Some(val) = args[i].strip_prefix("--entry=") {
             llvm_entry = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = args[i].strip_prefix("--syntax=") {
+            explicit_syntax_paths.push(val.to_string());
             i += 1;
             continue;
         }
@@ -3631,6 +3703,15 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
             }
             "--catalog" => {
                 element_catalog = Some(load_element_catalog(catalog_path(args, i)?)?);
+                i += 2;
+            }
+            "--syntax" => {
+                if i + 1 >= args.len() {
+                    return Err(CompilerError::RuntimeError(
+                        "--syntax requires a path to syntax.gr or syntax.catalog.json".to_string(),
+                    ));
+                }
+                explicit_syntax_paths.push(args[i + 1].clone());
                 i += 2;
             }
             other => {
@@ -3713,9 +3794,18 @@ fn emit_build_cmd(args: &[String]) -> Result<(), CompilerError> {
         )));
     }
 
+    let (mounted_elements, mounted_capabilities, mut mounted_syntax) =
+        discover_mounted_catalogs_for_file(&file_path)?;
+    for syn_path in &explicit_syntax_paths {
+        mounted_syntax.merge(&load_syntax_file(Path::new(syn_path))?)?;
+    }
     let compiler_options = CompilerOptions {
         compile_options: grapheme_compiler::CompileOptions {
-            element_catalog: element_catalog.unwrap_or_else(ElementCatalog::builtin),
+            element_catalog: element_catalog
+                .or(mounted_elements)
+                .unwrap_or_else(ElementCatalog::builtin),
+            capability_catalog: mounted_capabilities,
+            syntax_catalog: mounted_syntax,
             source_path: Some(PathBuf::from(&file_path)),
             ..grapheme_compiler::CompileOptions::default()
         },
@@ -3844,10 +3934,10 @@ fn print_usage() {
     eprintln!("  grapheme <file.gr>");
     eprintln!("  grapheme parse [<file.gr>] [--yaml|--json]");
     eprintln!(
-        "  grapheme compile [<file.gr>] [--emit ast|hir|mir|view-ir|data-ir|artifact|aot|llvm] [--entry <Fn>] [--aot-stage stage_a|stage_b] [--type-policy warn|strict] [--catalog file.json] [--yaml|--json]"
+        "  grapheme compile [<file.gr>] [--emit ast|hir|mir|view-ir|data-ir|ext-ir|artifact|aot|llvm] [--entry <Fn>] [--aot-stage stage_a|stage_b] [--type-policy warn|strict] [--catalog file.json] [--syntax file.gr|file.json] [--yaml|--json]"
     );
     eprintln!(
-        "  grapheme build [<file.gr>] [--emit aot|llvm|native] [--entry <Fn>] [--aot-stage stage_a|stage_b] [--out path] [--catalog file.json] [--yaml|--json]"
+        "  grapheme build [<file.gr>] [--emit aot|llvm|native] [--entry <Fn>] [--aot-stage stage_a|stage_b] [--out path] [--catalog file.json] [--syntax file.gr|file.json] [--yaml|--json]"
     );
     eprintln!("  grapheme plugins build [all|core|io ...]");
     eprintln!(

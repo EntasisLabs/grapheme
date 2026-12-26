@@ -195,6 +195,9 @@ fn parse_program(pair: Pair<Rule>, state: &mut ParseState) -> Result<Program, Gr
                     Rule::module_proposal => {
                         definitions.push(Definition::ModuleProposal(parse_module_proposal(def)?))
                     }
+                    Rule::ext_def => {
+                        definitions.push(Definition::Extension(parse_extension_def(def)?))
+                    }
                     r => return Err(GraphemeError::UnexpectedRule(format!("{r:?}"))),
                 }
             }
@@ -6144,6 +6147,84 @@ fn read_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
         value = (value << 4) | digit;
     }
     Some(value)
+}
+
+fn parse_extension_def(pair: Pair<Rule>) -> Result<crate::ast::ExtensionDef, GraphemeError> {
+    let span = Some(source_pos(&pair));
+    let mut inner = pair.into_inner();
+    let keyword = inner
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("extension definition missing keyword"))?
+        .as_str()
+        .to_string();
+    let name = inner
+        .next()
+        .ok_or_else(|| GraphemeError::parse_error("extension definition missing name"))?
+        .as_str()
+        .to_string();
+
+    let mut target = None;
+    let mut headers = Vec::new();
+    let mut raw_body = String::new();
+    let mut body_pos = None;
+
+    for part in inner {
+        match part.as_rule() {
+            Rule::kw_on => {}
+            Rule::qualified_ident => {
+                target = Some(part.as_str().to_string());
+            }
+            Rule::ext_header_mod => {
+                let h_span = Some(source_pos(&part));
+                let mut h_inner = part.into_inner();
+                let h_kw = h_inner
+                    .next()
+                    .ok_or_else(|| GraphemeError::parse_error("extension header missing keyword"))?
+                    .as_str()
+                    .to_string();
+                let atom_pair = h_inner
+                    .next()
+                    .ok_or_else(|| GraphemeError::parse_error("extension header missing value"))?;
+                let atom = atom_pair
+                    .into_inner()
+                    .next()
+                    .ok_or_else(|| GraphemeError::parse_error("empty extension header atom"))?;
+                let value = match atom.as_rule() {
+                    Rule::string_lit => Value::String(decode_string_literal(atom.as_str())),
+                    Rule::int_lit => parse_int_literal(atom.as_str())?,
+                    Rule::float_lit => parse_float_literal(atom.as_str())?,
+                    Rule::bool_lit => Value::Bool(atom.as_str() == "true"),
+                    Rule::qualified_ident => Value::Symbol(atom.as_str().to_string()),
+                    other => {
+                        return Err(GraphemeError::UnexpectedRule(format!("{other:?}")));
+                    }
+                };
+                headers.push(crate::ast::ExtensionHeaderMod {
+                    keyword: h_kw,
+                    value,
+                    span: h_span,
+                });
+            }
+            Rule::ext_raw_body => {
+                body_pos = Some(source_pos(&part));
+                raw_body = part.as_str().to_string();
+            }
+            other => {
+                return Err(GraphemeError::UnexpectedRule(format!("{other:?}")));
+            }
+        }
+    }
+
+    Ok(crate::ast::ExtensionDef {
+        keyword,
+        name,
+        target,
+        headers,
+        raw_body,
+        body_pos,
+        span,
+        symbol_map: std::collections::BTreeMap::new(),
+    })
 }
 
 #[cfg(test)]
