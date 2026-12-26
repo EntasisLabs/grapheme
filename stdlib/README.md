@@ -36,9 +36,14 @@ IO, and SQL, and pure CSV / YAML / HTML transforms.
 6. **`crates/grapheme-stdlib` and `grapheme/core` stay unchanged.** Pipeline
    programs keep `import core from "grapheme/core"` and `core.*` ops. The
    Grapheme library is a separate typed API.
-7. **`compiler/*.gr` stays built-in-only.** The bootstrap compiler does not
-   import this library. `stdlib/` is not part of the 3-stage C99/LLVM fixed
-   point.
+7. **`compiler/*.gr` dogfoods selected pure `std::` modules.** The bootstrap
+   compiler imports `std::strings`, `std::lists`, and `std::maps`. Those
+   embedded library sources are part of the 3-stage C99/LLVM fixed point.
+   Stage 0, Stage 1, Stage 2, and Stage 3 compile the same prepared bytes,
+   loaded from the embedded library rather than a user project tree.
+   Overlapping helper names such as `IsEmpty` and `Len` stay safe because
+   the bootstrap driver mangles imported stdlib names into the flat
+   self-hosted namespace.
 
 ## Import examples
 
@@ -106,12 +111,11 @@ top-level names, so a program can import `std::strings`, `std::lists`,
 `std::sql`, `std::csv`, `std::yaml`, and `std::html` together even though
 several modules export overlapping helper names.
 Generic helpers monomorphize on the interpreter, Wasm, and native LLVM paths.
-Native LLVM does not yet compare lists with `==`; compare length and elements
-when a native binary needs to inspect a returned list.
-Native LLVM emits `Char.from_int` / `char.from_int` and `Char.to_int`. It
-does not yet lower `throws` / `?`. Stage 3 helpers therefore scan with
-`len_bytes` / `byte_at` / `slice_bytes` / `next_char_offset` and report
-errors through result structs. Decoded payloads are validated as UTF-8 and
+Native LLVM compares lists with `==` and lowers `throws` / `?`. Native LLVM
+emits `Char.from_int` / `char.from_int` and `Char.to_int`. Stage 3 and
+Stage 6 helpers still scan with `len_bytes` / `byte_at` / `slice_bytes` /
+`next_char_offset` and report errors through result structs so the same
+API works on every backend. Decoded payloads are validated as UTF-8 and
 rebuilt with `char.from_int` on the interpreter, Wasm, and native LLVM
 paths. JSON `Parse` copies unescaped UTF-8 from the source string and
 decodes `\uXXXX` escapes, including surrogate pairs. `HexDecode`,
@@ -196,8 +200,9 @@ string or `""`.
 ## Stage 3 modules
 
 Malformed encode, URL, and JSON input returns a result struct with
-`ok: false` and an `error` message. Native LLVM does not yet lower
-`throws` / `?`, so Stage 3 helpers use these result structs on every path.
+`ok: false` and an `error` message. Stage 3 helpers use these result
+structs on every path so the API stays consistent across the interpreter,
+Wasm, C99, and native LLVM backends.
 
 ### `"std::encode"`
 
@@ -311,9 +316,9 @@ Wraps `sql.query` / `execute` / `health` / `transaction`. Empty
 ## Stage 6 modules
 
 Malformed CSV, YAML, and HTML input returns a result struct with `ok: false`
-and an `error` message. Native LLVM does not yet lower `throws` / `?`, so
-Stage 6 helpers use these result structs on every path. Nesting deeper than
-16 fails closed.
+and an `error` message. Stage 6 helpers use these result structs on every
+path so the API stays consistent across the interpreter, Wasm, C99, and
+native LLVM backends. Nesting deeper than 16 fails closed.
 
 ### `"std::csv"`
 

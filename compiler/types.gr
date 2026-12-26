@@ -2,6 +2,7 @@
 
 import { Span } from "./span.gr"
 import { TypeExpr, ReceiverMode } from "./ast.gr"
+import { EndsWith } from "std::strings"
 
 // ── Diagnostics ───────────────────────────────────────────────
 
@@ -686,13 +687,9 @@ query LookupBuiltinMethod(recv_ty: Ty, method: String) -> Ty? {
 }
 
 query StrEndsWith(s: String, suffix: String) -> Bool {
-    let sl = s.len_bytes()
-    let fl = suffix.len_bytes()
-    if fl > sl {
-        return false
-    }
-    let tail = s.slice_bytes(sl - fl, sl) ?? ""
-    return tail == suffix
+    // Compiler token text for suffixes is ASCII, so character-indexed
+    // `std::strings.EndsWith` matches the previous byte-slice check.
+    return EndsWith(s: s, suffix: suffix)
 }
 
 query InferIntLitTy(raw: String) -> Ty {

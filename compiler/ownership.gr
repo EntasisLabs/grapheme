@@ -11,6 +11,7 @@ import {
     TyIsBorrowed
 } from "./types.gr"
 import { CheckModules } from "./check.gr"
+import { Contains } from "std::lists"
 
 // ── Ownership State Machine & Borrow Graph ────────────────────
 
@@ -169,12 +170,7 @@ query ExtractPlace(expr: Expr) -> Place? {
 }
 
 query ContainsStr(items: [String], target: String) -> Bool {
-    for x in items {
-        if x == target {
-            return true
-        }
-    }
-    return false
+    return Contains(items: items, target: target)
 }
 
 // ── Ownership Checker Methods ─────────────────────────────────
@@ -1152,12 +1148,7 @@ on OwnershipChecker {
 }
 
 query ContainsInt(items: [Int], target: Int) -> Bool {
-    for x in items {
-        if x == target {
-            return true
-        }
-    }
-    return false
+    return Contains(items: items, target: target)
 }
 
 // ── Public Entrypoints ────────────────────────────────────────

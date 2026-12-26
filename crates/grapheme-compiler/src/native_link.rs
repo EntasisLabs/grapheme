@@ -5,17 +5,19 @@
 //! graph, including embedded `std::` modules, then either rewrites imports so
 //! the flat namespace can see them, mangling imported names so overlapping
 //! stdlib helpers such as `IsEmpty` do not collide.
-//! `compiler/*.gr` is not modified and `stdlib/` is not added to the bootstrap
-//! closure.
+//!
+//! RFC-0019 Stage 5 dogfoods selected pure `std::` modules from `compiler/*.gr`.
+//! [`prepare_bootstrap_sources`] expands that bootstrap closure with the
+//! embedded library bytes and applies the same flat-namespace mangling.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::ast::{Definition, ImportKind, Program};
 use crate::error::GraphemeError;
-use crate::modules::{is_file_import_path, ModuleResolver, StdlibFirstResolver};
+use crate::modules::{ModuleResolver, StdlibFirstResolver, is_file_import_path};
 use crate::parser;
-use crate::stdlib::is_stdlib_import_path;
+use crate::stdlib::{is_stdlib_import_path, resolve_stdlib_module};
 
 /// One loaded `.gr` module in a native emit graph.
 #[derive(Debug, Clone)]
@@ -496,6 +498,222 @@ fn is_ident_continue(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// Expand a compiler bootstrap module list with every embedded `std::` module
+/// those files import, then flatten for the self-hosted checker.
+///
+/// Compiler modules keep their original top-level names so existing
+/// `compiler_cli` entrypoints (`CompileModulesToC`, `CompileModulesToLlvm`,
+/// `CompileModulesToMirJson`) stay stable. Imported stdlib modules are loaded
+/// only from the embedded library sources — never from a user project tree —
+/// and mangled so overlapping helpers such as `IsEmpty` / `Len` cannot collide.
+///
+/// Returned modules are stdlib first (discovery order), then the original
+/// compiler modules in the caller-supplied order. Stage 0, Stage 1, Stage 2,
+/// and Stage 3 must compile these exact bytes.
+pub fn prepare_bootstrap_sources(
+    compiler_modules: &[LoadedSource],
+) -> Result<Vec<LoadedSource>, GraphemeError> {
+    if compiler_modules.is_empty() {
+        return Err(GraphemeError::type_error(
+            "bootstrap closure requires at least one compiler module".to_string(),
+        ));
+    }
+
+    let mut parsed_compiler: Vec<(LoadedSource, Program)> = Vec::new();
+    for module in compiler_modules {
+        let program = parser::parse(&module.source).map_err(|err| {
+            GraphemeError::parse_error(format!("in module '{}': {err}", module.canonical_id))
+        })?;
+        parsed_compiler.push((module.clone(), program));
+    }
+
+    let mut stdlib_modules: Vec<LoadedSource> = Vec::new();
+    let mut stdlib_parsed: HashMap<String, Program> = HashMap::new();
+    let mut edges: HashMap<(String, String), String> = HashMap::new();
+    let mut pending: Vec<String> = Vec::new();
+
+    for (module, program) in &parsed_compiler {
+        collect_stdlib_imports(
+            &module.canonical_id,
+            program,
+            &mut pending,
+            &mut edges,
+            &stdlib_parsed,
+        )?;
+        collect_compiler_relative_edges(module, program, compiler_modules, &mut edges)?;
+    }
+
+    let mut pending_index = 0usize;
+    while pending_index < pending.len() {
+        let specifier = pending[pending_index].clone();
+        pending_index += 1;
+        let resolved = resolve_stdlib_module(&specifier)?;
+        if stdlib_parsed.contains_key(&resolved.canonical_id) {
+            continue;
+        }
+        let program = parser::parse(&resolved.source).map_err(|err| {
+            GraphemeError::parse_error(format!(
+                "in imported module '{}': {err}",
+                resolved.canonical_id
+            ))
+        })?;
+        collect_stdlib_imports(
+            &resolved.canonical_id,
+            &program,
+            &mut pending,
+            &mut edges,
+            &stdlib_parsed,
+        )?;
+        stdlib_parsed.insert(resolved.canonical_id.clone(), program);
+        stdlib_modules.push(LoadedSource {
+            canonical_id: resolved.canonical_id,
+            source: resolved.source,
+        });
+    }
+
+    let mut prefixes: HashMap<String, Option<String>> = HashMap::new();
+    for (index, module) in stdlib_modules.iter().enumerate() {
+        prefixes.insert(
+            module.canonical_id.clone(),
+            Some(make_native_module_prefix(index, &module.canonical_id)),
+        );
+    }
+    for module in compiler_modules {
+        prefixes.insert(module.canonical_id.clone(), None);
+    }
+
+    let mut exports_by_id: HashMap<String, HashSet<String>> = HashMap::new();
+    for module in &stdlib_modules {
+        let program = stdlib_parsed
+            .get(&module.canonical_id)
+            .expect("parsed stdlib module");
+        exports_by_id.insert(module.canonical_id.clone(), top_level_names(program));
+    }
+    for (module, program) in &parsed_compiler {
+        exports_by_id.insert(module.canonical_id.clone(), top_level_names(program));
+    }
+
+    let mut owners: HashMap<String, String> = HashMap::new();
+    let mut check_owner = |module_id: &str, name: &str| -> Result<(), GraphemeError> {
+        let flat = flatten_symbol_name(&prefixes, module_id, name);
+        if let Some(existing) = owners.get(&flat) {
+            return Err(GraphemeError::type_error(format!(
+                "native emit name collision: '{flat}' is defined in both '{existing}' and '{module_id}'; rename one definition or compile with the interpreter path"
+            )));
+        }
+        owners.insert(flat, module_id.to_string());
+        Ok(())
+    };
+    for module in &stdlib_modules {
+        for name in exports_by_id
+            .get(&module.canonical_id)
+            .into_iter()
+            .flatten()
+        {
+            check_owner(&module.canonical_id, name)?;
+        }
+    }
+    for module in compiler_modules {
+        for name in exports_by_id
+            .get(&module.canonical_id)
+            .into_iter()
+            .flatten()
+        {
+            check_owner(&module.canonical_id, name)?;
+        }
+    }
+
+    let mut prepared = Vec::new();
+    for module in &stdlib_modules {
+        let program = stdlib_parsed
+            .get(&module.canonical_id)
+            .expect("parsed stdlib module");
+        prepared.push(LoadedSource {
+            canonical_id: module.canonical_id.clone(),
+            source: rewrite_module_source(module, program, &edges, &exports_by_id, &prefixes)?,
+        });
+    }
+    for (module, program) in parsed_compiler {
+        prepared.push(LoadedSource {
+            canonical_id: module.canonical_id.clone(),
+            source: rewrite_module_source(&module, &program, &edges, &exports_by_id, &prefixes)?,
+        });
+    }
+    Ok(prepared)
+}
+
+fn collect_stdlib_imports(
+    from_id: &str,
+    program: &Program,
+    pending: &mut Vec<String>,
+    edges: &mut HashMap<(String, String), String>,
+    already_loaded: &HashMap<String, Program>,
+) -> Result<(), GraphemeError> {
+    for imp in &program.imports {
+        if !is_stdlib_import_path(&imp.path) {
+            continue;
+        }
+        let resolved = resolve_stdlib_module(&imp.path)?;
+        edges.insert(
+            (from_id.to_string(), imp.path.clone()),
+            resolved.canonical_id.clone(),
+        );
+        if !already_loaded.contains_key(&resolved.canonical_id) {
+            pending.push(imp.path.clone());
+        }
+    }
+    Ok(())
+}
+
+fn collect_compiler_relative_edges(
+    module: &LoadedSource,
+    program: &Program,
+    compiler_modules: &[LoadedSource],
+    edges: &mut HashMap<(String, String), String>,
+) -> Result<(), GraphemeError> {
+    for imp in &program.imports {
+        if is_stdlib_import_path(&imp.path) || !is_file_import_path(&imp.path) {
+            continue;
+        }
+        let target =
+            resolve_compiler_relative_import(&imp.path, compiler_modules).ok_or_else(|| {
+                GraphemeError::type_error(format!(
+                    "bootstrap closure cannot resolve import '{}' from '{}'",
+                    imp.path, module.canonical_id
+                ))
+            })?;
+        edges.insert(
+            (module.canonical_id.clone(), imp.path.clone()),
+            target.to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn resolve_compiler_relative_import<'a>(
+    specifier: &str,
+    compiler_modules: &'a [LoadedSource],
+) -> Option<&'a str> {
+    let wanted = specifier
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(specifier)
+        .trim_end_matches(".gr");
+    compiler_modules.iter().find_map(|module| {
+        let stem = module
+            .canonical_id
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&module.canonical_id)
+            .trim_end_matches(".gr");
+        if stem == wanted {
+            Some(module.canonical_id.as_str())
+        } else {
+            None
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,10 +730,12 @@ query Main() -> Bool {
 }
 "#;
         let graph = load_module_graph(root, Some("main.gr"), None).expect("load graph");
-        assert!(graph
-            .modules
-            .iter()
-            .any(|m| m.canonical_id == "stdlib/strings.gr"));
+        assert!(
+            graph
+                .modules
+                .iter()
+                .any(|m| m.canonical_id == "stdlib/strings.gr")
+        );
         let flat = flatten_sources_for_self_hosted(&graph).expect("flatten");
         let joined = flat.join("\n");
         assert!(joined.contains("StartsWith(s: \"grapheme\""));
@@ -568,5 +788,68 @@ query Main() -> Bool {
         let joined = flat.join("\n");
         assert!(!joined.contains("LibStartsWith("));
         assert!(joined.contains("StartsWith(s: \"a\""));
+    }
+
+    #[test]
+    fn prepare_bootstrap_sources_loads_embedded_stdlib_and_mangles_collisions() {
+        let types = LoadedSource {
+            canonical_id: "compiler/types.gr".to_string(),
+            source: r#"
+import { EndsWith } from "std::strings"
+query StrEndsWith(s: String, suffix: String) -> Bool {
+    return EndsWith(s: s, suffix: suffix)
+}
+"#
+            .to_string(),
+        };
+        let ownership = LoadedSource {
+            canonical_id: "compiler/ownership.gr".to_string(),
+            source: r#"
+import { Contains } from "std::lists"
+query ContainsStr(items: [String], target: String) -> Bool {
+    return Contains(items: items, target: target)
+}
+"#
+            .to_string(),
+        };
+        let llvm = LoadedSource {
+            canonical_id: "compiler/llvm.gr".to_string(),
+            source: r#"
+import { GetOr } from "std::maps"
+query Lookup(sizes: Map<String, Int>, n: String) -> Int {
+    return GetOr(m: sizes, key: n, fallback: 8)
+}
+"#
+            .to_string(),
+        };
+
+        let prepared =
+            prepare_bootstrap_sources(&[types, ownership, llvm]).expect("prepare bootstrap");
+        let ids: Vec<&str> = prepared.iter().map(|m| m.canonical_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "stdlib/strings.gr",
+                "stdlib/lists.gr",
+                "stdlib/maps.gr",
+                "compiler/types.gr",
+                "compiler/ownership.gr",
+                "compiler/llvm.gr",
+            ]
+        );
+
+        let joined = prepared
+            .iter()
+            .map(|m| m.source.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("query __m"));
+        assert!(joined.contains("IsEmpty"));
+        assert!(!joined.contains("return EndsWith("));
+        assert!(!joined.contains("return Contains("));
+        assert!(!joined.contains("return GetOr("));
+        assert!(joined.contains("query StrEndsWith"));
+        assert!(joined.contains("query ContainsStr"));
+        assert!(joined.contains("query Lookup"));
     }
 }

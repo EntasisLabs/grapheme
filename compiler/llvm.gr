@@ -24,6 +24,8 @@ import {
 import { BuildTargetTy, BuildSubstMap, LowerFnSig, CheckModules } from "./check.gr"
 import { CheckOwnershipModules } from "./ownership.gr"
 import { LowerModulesToMir } from "./mir.gr"
+import { Join, Slice, StartsWith } from "std::strings"
+import { GetOr } from "std::maps"
 
 // ── Standalone String & Literal Helpers ───────────────────────
 
@@ -108,7 +110,7 @@ query SplitIntLitSuffix(clean: String) -> (String, String?) {
 }
 
 query StrAfterPrefix(s: String, prefix_len: Int) -> String {
-    return s.slice_chars(prefix_len, s.len())
+    return Slice(s: s, start: prefix_len, end: s.len())
 }
 
 query ParseIntSimple(s: String) -> Int {
@@ -517,7 +519,7 @@ query LookupTyBytesCached(ty: Ty, sizes: Map<String, Int>) -> Int {
             return if sum == 0 then 8 else sum
         },
         Ty::Named(n) => {
-            return sizes.get(n) ?? 8
+            return GetOr(m: sizes, key: n, fallback: 8)
         },
         _ => { return 8 }
     }
@@ -5860,10 +5862,10 @@ on LlvmCodegen {
         }
         let mut memcheck = false
         let mut entry = ""
-        if main_mode.len() > 13 && main_mode.slice_chars(0, 13) == "run_memcheck:" {
+        if StartsWith(s: main_mode, prefix: "run_memcheck:") {
             memcheck = true
             entry = StrAfterPrefix(s: main_mode, prefix_len: 13)
-        } else if main_mode.len() > 4 && main_mode.slice_chars(0, 4) == "run:" {
+        } else if StartsWith(s: main_mode, prefix: "run:") {
             memcheck = false
             entry = StrAfterPrefix(s: main_mode, prefix_len: 4)
         } else {
@@ -6634,16 +6636,7 @@ query IsUntypedNumeric(expr: Expr) -> Bool {
 }
 
 query JoinCommaLl(items: [String]) -> String {
-    let mut out = ""
-    let mut i = 0
-    for it in items {
-        if i > 0 {
-            out = out + ", "
-        }
-        out = out + it
-        i += 1
-    }
-    return out
+    return Join(items: items, sep: ", ")
 }
 
 // ── Public Entrypoints ────────────────────────────────────────

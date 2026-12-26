@@ -3,6 +3,7 @@ use std::process::Command;
 
 use grapheme_artifact::MirProgram;
 use grapheme_compiler::mir_verify;
+use grapheme_compiler::{LoadedSource, prepare_bootstrap_sources};
 use grapheme_sdk::{GraphemeEngine, TestRunOptions};
 use serde_json::json;
 
@@ -25,6 +26,34 @@ fn repo_root() -> PathBuf {
         .and_then(Path::parent)
         .expect("workspace root")
         .to_path_buf()
+}
+
+fn load_compiler_modules(root: &Path, files: &[&str]) -> Vec<LoadedSource> {
+    files
+        .iter()
+        .map(|rel| LoadedSource {
+            canonical_id: (*rel).to_string(),
+            source: std::fs::read_to_string(root.join(rel))
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}")),
+        })
+        .collect()
+}
+
+fn write_prepared_modules(dir: &Path, modules: &[LoadedSource]) -> Vec<PathBuf> {
+    modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| {
+            let file_name = format!(
+                "{index:02}_{}",
+                module.canonical_id.replace(['/', '\\'], "_")
+            );
+            let path = dir.join(file_name);
+            std::fs::write(&path, &module.source)
+                .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
+            path
+        })
+        .collect()
 }
 
 fn compile_c_binary(root: &Path, c_path: &Path, out_bin: &Path) {
@@ -213,9 +242,9 @@ query Main() -> String {
 #[test]
 fn stage2_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
     // Full 3-stage self-hosting bootstrap proof:
-    //   Stage 0 (Rust)   compiles compiler/*.gr (10 modules) -> stage1.c -> cc -> ./stage1
-    //   Stage 1 (native) compiles compiler/*.gr (10 modules) -> stage2.c -> cc -> ./stage2
-    //   Stage 2 (native) compiles compiler/*.gr (10 modules) -> stage3.c
+    //   Stage 0 (Rust)   compiles compiler/*.gr + imported std:: modules -> stage1.c -> cc -> ./stage1
+    //   Stage 1 (native) compiles the same bootstrap bytes -> stage2.c -> cc -> ./stage2
+    //   Stage 2 (native) compiles the same bootstrap bytes -> stage3.c
     //   Fixed point:     stage1.c == stage2.c == stage3.c (byte-for-byte identical!)
     //   Bonus gate:      ./stage2 emit-mir -> grapheme_artifact::MirProgram -> mir_verify::verify_function!
     std::thread::Builder::new()
@@ -229,20 +258,16 @@ fn stage2_fixed_point_bootstrap_stage1_equals_stage2_equals_stage3() {
                 .compile_file_for_eval(&codegen_path)
                 .expect("compiler/codegen.gr compiles");
 
-            let mut full_paths: Vec<PathBuf> = Vec::with_capacity(COMPILER_FILES.len());
-            let mut sources: Vec<String> = Vec::with_capacity(COMPILER_FILES.len());
-            for rel in COMPILER_FILES {
-                let p = root.join(rel);
-                let src = std::fs::read_to_string(&p)
-                    .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-                full_paths.push(p);
-                sources.push(src);
-            }
+            let compiler_modules = load_compiler_modules(&root, COMPILER_FILES);
+            let prepared = prepare_bootstrap_sources(&compiler_modules)
+                .unwrap_or_else(|e| panic!("prepare C99 bootstrap sources: {e}"));
+            let sources: Vec<String> = prepared.iter().map(|m| m.source.clone()).collect();
 
             let tmp_dir = std::env::temp_dir()
                 .join(format!("grapheme_stage2_bootstrap_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp_dir);
             std::fs::create_dir_all(&tmp_dir).expect("create bootstrap tmp dir");
+            let full_paths = write_prepared_modules(&tmp_dir, &prepared);
 
             // ── Stage 0 -> Stage 1 ──────────────────────────────────────────
             let stage1_out = engine
