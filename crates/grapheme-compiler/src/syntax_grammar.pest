@@ -1,0 +1,208 @@
+// ─────────────────────────────────────────────────────────────
+//  Grapheme Syntax Extension Schema Grammar (`syntax.gr`)
+//  RFC-0021: Declarative Syntax Extensions v1
+// ─────────────────────────────────────────────────────────────
+
+// Horizontal whitespace and line comments are implicit trivia so
+// clause patterns remain strictly line-bounded (LL(1)) without
+// accidentally consuming the next clause declaration.
+WHITESPACE = _{ " " | "\t" }
+COMMENT    = _{ "//" ~ (!("\r" | "\n") ~ ANY)* }
+
+nl     = _{ ("\r"? ~ "\n")+ }
+ws_nl  = _{ (nl | ";")* }
+
+// ── Primitives ───────────────────────────────────────────────
+
+ident      = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+string_lit = @{ "\"" ~ (("\\" ~ ANY) | (!("\"" | "\\" | "\r" | "\n") ~ ANY))* ~ "\"" }
+int_lit    = @{ "-"? ~ ASCII_DIGIT ~ (ASCII_DIGIT | "_")* }
+float_lit  = @{ "-"? ~ ASCII_DIGIT ~ (ASCII_DIGIT | "_")* ~ "." ~ ASCII_DIGIT ~ (ASCII_DIGIT | "_")* }
+bool_lit   = @{ ("true" | "false") ~ !(ASCII_ALPHANUMERIC | "_") }
+
+// ── Schema Keywords ──────────────────────────────────────────
+
+kw_syntax      = @{ "syntax" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_block       = @{ "block" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_const       = @{ "const" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_on          = @{ "on" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_header      = @{ "header" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_clause      = @{ "clause" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_prop        = @{ "prop" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_map         = @{ "map" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_unique      = @{ "unique" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_exhaustive  = @{ "exhaustive" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_required    = @{ "required" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_at_most_one = @{ "at_most_one" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_verify      = @{ "verify" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_with        = @{ "with" ~ !(ASCII_ALPHANUMERIC | "_") }
+kw_any         = @{ "any" ~ !(ASCII_ALPHANUMERIC | "_") }
+optional_mark  =  { "?" }
+
+// ── Top-level `const` ────────────────────────────────────────
+
+const_value = { string_lit | float_lit | int_lit | bool_lit }
+const_def   = { kw_const ~ ident ~ "=" ~ const_value }
+
+// ── Slot Types ───────────────────────────────────────────────
+
+int_bound = { int_lit | ident }
+
+ty_string  = @{ "String" ~ !(ASCII_ALPHANUMERIC | "_") }
+ty_int     = @{ "Int" ~ !(ASCII_ALPHANUMERIC | "_") }
+ty_float   = @{ "Float" ~ !(ASCII_ALPHANUMERIC | "_") }
+ty_bool    = @{ "Bool" ~ !(ASCII_ALPHANUMERIC | "_") }
+ty_ident   = @{ "Ident" ~ !(ASCII_ALPHANUMERIC | "_") }
+ty_path    = @{ "Path" ~ !(ASCII_ALPHANUMERIC | "_") }
+ty_call    = @{ "Call" ~ !(ASCII_ALPHANUMERIC | "_") }
+ty_param   = @{ "Param" ~ !(ASCII_ALPHANUMERIC | "_") }
+ty_variant = @{ "Variant" ~ !(ASCII_ALPHANUMERIC | "_") }
+
+symbol_kind = @{
+    ( "StateMachine"
+    | "Database"
+    | "Mutation"
+    | "Struct"
+    | "Query"
+    | "Store"
+    | "Error"
+    | "Enum"
+    | "Task"
+    | "View" )
+    ~ !(ASCII_ALPHANUMERIC | "_")
+}
+
+int_range_type   = { ty_int ~ "(" ~ int_bound ~ "..=" ~ int_bound ~ ")" }
+param_of_type    = { ty_param ~ "(" ~ ident ~ ")" }
+variant_of_type  = { ty_variant ~ "(" ~ ident ~ ")" }
+symbol_union_type = { kw_any? ~ symbol_kind ~ (nl? ~ "|" ~ nl? ~ symbol_kind)* }
+
+// Prefix-typed or plain enum branch: `body` or `path.<Ident>`
+enum_tail_ident = @{ "Ident" ~ !(ASCII_ALPHANUMERIC | "_") }
+enum_branch     = { ident ~ ("." ~ "<" ~ enum_tail_ident ~ ">")? }
+enum_union_type = { enum_branch ~ (nl? ~ "|" ~ nl? ~ enum_branch)* }
+
+scalar_or_ref_atom = {
+    int_range_type
+  | param_of_type
+  | variant_of_type
+  | ty_string
+  | ty_int
+  | ty_float
+  | ty_bool
+  | ty_ident
+  | ty_path
+  | ty_call
+}
+
+// Generic union of built-in slot atoms, e.g. `Path | Ident`
+atom_union_type = { scalar_or_ref_atom ~ (nl? ~ "|" ~ nl? ~ scalar_or_ref_atom)+ }
+
+slot_type = {
+    symbol_union_type
+  | atom_union_type
+  | scalar_or_ref_atom
+  | enum_union_type
+}
+
+// ── Clause Patterns & Members ────────────────────────────────
+
+slot_decl = { "<" ~ ident ~ ":" ~ slot_type ~ ">" ~ optional_mark? }
+
+// Glue tokens accept valid glue (`->`, `=>`, `:`, bare word) as well as
+// quoted or raw forbidden delimiters so SYN006 produces a targeted precheck error.
+// Raw `{` and `}` are excluded here so single-line `syntax`/`block` bodies close cleanly;
+// quoted `"{"`, `"}"`, `";"`, `"//"`, etc. are caught by SYN006 via `glue_quoted`.
+glue_quoted    = { string_lit }
+glue_arrow     = @{ "->" | "=>" }
+glue_colon     = @{ ":" }
+glue_forbidden = @{ "(" | ")" | "[" | "]" | "," | "@" | "$" | "'" }
+glue_word      = @{ !(kw_block ~ (" " | "\t")+ ~ ident) ~ ident }
+
+glue_token = {
+    glue_quoted
+  | glue_arrow
+  | glue_colon
+  | glue_forbidden
+  | glue_word
+}
+
+pattern_item = { slot_decl | glue_token }
+
+clause_block_ref = { kw_block ~ ident ~ optional_mark? }
+
+header_decl = { kw_header ~ ident ~ slot_decl ~ optional_mark? }
+
+clause_decl = {
+    kw_clause ~ ident ~ pattern_item* ~ clause_block_ref?
+}
+
+prop_decl = { kw_prop ~ ident ~ ":" ~ slot_type ~ optional_mark? }
+
+map_decl = { kw_map ~ slot_decl ~ "=>" ~ slot_decl }
+
+unique_constraint      = { kw_unique ~ "(" ~ ident ~ ("," ~ ident)* ~ ","? ~ ")" }
+exhaustive_constraint  = { kw_exhaustive }
+required_constraint    = { kw_required ~ ident }
+at_most_one_constraint = { kw_at_most_one ~ ident }
+
+constraint_decl = {
+    unique_constraint
+  | exhaustive_constraint
+  | required_constraint
+  | at_most_one_constraint
+}
+
+verify_decl = { kw_verify ~ kw_with ~ ident }
+
+syntax_member = {
+    header_decl
+  | clause_decl
+  | prop_decl
+  | map_decl
+  | constraint_decl
+  | verify_decl
+}
+
+block_member = {
+    clause_decl
+  | prop_decl
+  | map_decl
+  | constraint_decl
+}
+
+// ── Top-level `syntax` and `block` Declarations ──────────────
+
+target_kind = @{
+    ( "StateMachine"
+    | "Database"
+    | "Struct"
+    | "Module"
+    | "Store"
+    | "Error"
+    | "Enum"
+    | "View" )
+    ~ !(ASCII_ALPHANUMERIC | "_")
+}
+
+target_clause = { kw_on ~ target_kind ~ ("|" ~ target_kind)* ~ optional_mark? }
+
+member_end = _{ ";" | nl | &"}" }
+
+syntax_def = {
+    kw_syntax ~ ident ~ target_clause? ~ nl? ~ "{" ~ ws_nl
+    ~ (syntax_member ~ member_end ~ ws_nl)*
+    ~ "}"
+}
+
+block_def = {
+    kw_block ~ ident ~ nl? ~ "{" ~ ws_nl
+    ~ (block_member ~ member_end ~ ws_nl)*
+    ~ "}"
+}
+
+top_item = _{ syntax_def | block_def | const_def }
+
+syntax_program = {
+    SOI ~ ws_nl ~ (top_item ~ ws_nl)+ ~ EOI
+}
