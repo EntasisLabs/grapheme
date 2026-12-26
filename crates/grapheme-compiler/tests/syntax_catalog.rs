@@ -565,4 +565,286 @@ fn keyword_helper_tables_are_consistent() {
     assert!(!is_future_reserved_keyword("api"));
     assert!(!is_core_keyword("mcp"));
     assert!(!is_future_reserved_keyword("mcp"));
+    assert!(is_core_keyword("singleton"));
+    assert!(is_core_keyword("transient"));
+    assert!(is_future_reserved_keyword("using"));
+    assert!(is_future_reserved_keyword("on"));
+}
+
+#[test]
+fn parses_same_line_members_without_swallowing() {
+    let src =
+        "syntax daemon { clause listen <port: Int> prop host: String clause ping <name: String> }";
+    let out = SyntaxCatalog::compile_source(src).expect("same-line members should parse");
+    let daemon = out.catalog.syntax("daemon").unwrap();
+    assert_eq!(
+        daemon
+            .body
+            .clauses
+            .iter()
+            .map(|c| c.keyword.as_str())
+            .collect::<Vec<_>>(),
+        vec!["listen", "ping"]
+    );
+    assert_eq!(daemon.body.clauses[0].pattern.len(), 1);
+    assert_eq!(daemon.body.props.len(), 1);
+    assert_eq!(daemon.body.props[0].name, "host");
+}
+
+#[test]
+fn shared_block_between_targeted_and_targetless_syntax_compiles() {
+    let src = r#"
+syntax api on Store {
+    clause expose <op: Query> block Route
+}
+syntax router {
+    clause expose <op: Query> block Route
+}
+block Route {
+    clause call <op: Query>
+}
+"#;
+    let out =
+        SyntaxCatalog::compile_source(src).expect("shared block must not raise a false SYN005");
+    assert!(out.catalog.syntax("api").is_some());
+    assert!(out.catalog.syntax("router").is_some());
+    assert!(out.catalog.block("Route").is_some());
+}
+
+#[test]
+fn parse_json_loads_inline_capability_syntax_catalog() {
+    let compiled = SyntaxCatalog::compile_source(API_SYNTAX_GR).expect("api compiles");
+    let wrapped = serde_json::json!({
+        "$schema": "grapheme.capability/v1",
+        "compiler": {
+            "syntax_catalog": compiled.catalog.to_json_value()
+        }
+    });
+    let loaded = SyntaxCatalog::from_json_value(&wrapped).expect("inline manifest catalog");
+    assert!(loaded.syntax("api").is_some());
+}
+
+#[test]
+fn parse_json_rejects_capability_manifest_path_and_legacy_syntax_key() {
+    let path_only = r#"{
+      "compiler": { "syntax_catalog": "syntax.catalog.json" }
+    }"#;
+    let err = SyntaxCatalog::parse_json(path_only).expect_err("path-only manifest");
+    assert!(
+        err.to_string()
+            .contains("compiler.syntax_catalog is a path"),
+        "got: {err}"
+    );
+
+    let legacy = r#"{
+      "compiler": { "syntax": { "$schema": "grapheme-syntax/1", "syntaxes": [] } }
+    }"#;
+    let err = SyntaxCatalog::parse_json(legacy).expect_err("legacy compiler.syntax");
+    assert!(
+        err.to_string().contains("compiler.syntax_catalog"),
+        "got: {err}"
+    );
+
+    let empty_manifest = r#"{ "compiler": { "modules": [] } }"#;
+    let err = SyntaxCatalog::parse_json(empty_manifest).expect_err("manifest without syntax");
+    assert!(
+        err.to_string()
+            .contains("does not contain compiler.syntax_catalog"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn parse_json_requires_schema_and_rejects_unknown_fields_and_duplicates() {
+    let missing_schema =
+        SyntaxCatalog::parse_json(r#"{ "syntaxes": [] }"#).expect_err("missing $schema");
+    assert!(missing_schema.to_string().contains("missing '$schema'"));
+
+    let unknown = SyntaxCatalog::parse_json(
+        r#"{ "$schema": "grapheme-syntax/1", "syntaxes": [], "mystery": true }"#,
+    )
+    .expect_err("unknown field");
+    assert!(unknown.to_string().contains("unknown field 'mystery'"));
+
+    let compiled = SyntaxCatalog::compile_source("syntax api { clause ping <n: String> }").unwrap();
+    let mut json = compiled.catalog.to_json_value();
+    let first = json["syntaxes"][0].clone();
+    json["syntaxes"] = serde_json::json!([first.clone(), first]);
+    let dup = SyntaxCatalog::from_json_value(&json).expect_err("duplicate syntax");
+    assert!(dup.to_string().contains("SYN003"), "got: {dup}");
+
+    let bad_ident = SyntaxCatalog::parse_json(
+        r#"{ "$schema": "grapheme-syntax/1", "syntaxes": [{ "keyword": "not-valid", "body": { "clauses": [] } }] }"#,
+    )
+    .expect_err("invalid identifier");
+    assert!(bad_ident.to_string().contains("not a valid identifier"));
+
+    let empty_kinds = SyntaxCatalog::parse_json(
+        r#"{ "$schema": "grapheme-syntax/1", "syntaxes": [{ "keyword": "api", "target": { "required": true, "kinds": [] }, "body": { "clauses": [] } }] }"#,
+    )
+    .expect_err("empty kinds");
+    assert!(empty_kinds.to_string().contains("must not be empty"));
+}
+
+#[test]
+fn merge_rejects_conflicting_consts_and_block_schemas() {
+    let mut left = SyntaxCatalog::compile_source(
+        r#"
+const MAX = 10
+syntax alpha { clause a <n: Int(0..=MAX)> }
+"#,
+    )
+    .unwrap()
+    .catalog;
+    let right = SyntaxCatalog::compile_source(
+        r#"
+const MAX = 99
+syntax beta { clause b <n: Int> }
+"#,
+    )
+    .unwrap()
+    .catalog;
+    let err = left.merge(&right).expect_err("conflicting const");
+    assert!(
+        err.to_string().contains("conflicting const 'MAX'"),
+        "got: {err}"
+    );
+    assert_eq!(
+        left.consts().get("MAX"),
+        Some(&SyntaxConstValue::Int(10)),
+        "failed merge must leave catalog intact"
+    );
+
+    let mut a = SyntaxCatalog::compile_source(
+        r#"
+syntax alpha { clause go <n: String> block Shared }
+block Shared { clause x <n: String> }
+"#,
+    )
+    .unwrap()
+    .catalog;
+    let b = SyntaxCatalog::compile_source(
+        r#"
+syntax beta { clause go <n: String> block Shared }
+block Shared { clause y <n: Int> }
+"#,
+    )
+    .unwrap()
+    .catalog;
+    let err = a.merge(&b).expect_err("conflicting block");
+    assert!(
+        err.to_string().contains("conflicting block schema"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn preserves_optional_marks_on_map_slots() {
+    let out = SyntaxCatalog::compile_source(
+        r#"
+syntax codes {
+    map <variant: Ident>? => <status: Int>?
+}
+"#,
+    )
+    .expect("optional map slots");
+    let map = out
+        .catalog
+        .syntax("codes")
+        .unwrap()
+        .body
+        .map
+        .as_ref()
+        .unwrap();
+    assert!(map.key_optional);
+    assert!(map.value_optional);
+
+    let json = out.catalog.to_json_pretty().unwrap();
+    let reparsed = SyntaxCatalog::parse_json(&json).unwrap();
+    let map = reparsed.syntax("codes").unwrap().body.map.as_ref().unwrap();
+    assert!(map.key_optional);
+    assert!(map.value_optional);
+}
+
+#[test]
+fn rejects_empty_whitespace_and_newline_quoted_glue() {
+    for glue in ["\"\"", "\" \"", "\"\\n\""] {
+        let src = format!("syntax router {{\n    clause item {glue} <name: String>\n}}\n");
+        let err = SyntaxCatalog::compile_source_detailed(&src)
+            .expect_err(&format!("glue {glue} must fail"));
+        assert!(
+            err.errors.iter().any(|d| d.code == "SYN006"),
+            "expected SYN006 for {glue}, got {:?}",
+            err.errors
+        );
+    }
+}
+
+#[test]
+fn reserved_head_keywords_using_on_singleton_transient() {
+    for kw in ["using", "on"] {
+        let src = format!("syntax {kw} {{\n    clause item <name: String>\n}}\n");
+        let failure = SyntaxCatalog::compile_source_detailed(&src)
+            .expect_err(&format!("`{kw}` must be reserved"));
+        assert!(
+            failure.errors.iter().any(|d| d.code == "SYN002"),
+            "RFC-0021 lists `{kw}` as SYN002, got {:?}",
+            failure.errors
+        );
+    }
+    for kw in ["singleton", "transient"] {
+        let src = format!("syntax {kw} {{\n    clause item <name: String>\n}}\n");
+        let failure = SyntaxCatalog::compile_source_detailed(&src)
+            .expect_err(&format!("`{kw}` must collide with a core keyword"));
+        assert!(
+            failure.errors.iter().any(|d| d.code == "SYN001"),
+            "expected SYN001 for `{kw}`, got {:?}",
+            failure.errors
+        );
+    }
+}
+
+#[test]
+fn optional_target_and_struct_target_scoping() {
+    let optional = SyntaxCatalog::compile_source(
+        r#"
+syntax api on Store? {
+    clause expose <op: Query>
+}
+"#,
+    )
+    .expect("optional target compiles");
+    let api = optional.catalog.syntax("api").unwrap();
+    let target = api.target.as_ref().unwrap();
+    assert!(!target.required);
+    assert!(matches!(
+        &api.body.clauses[0].pattern[0],
+        PatternItem::Slot {
+            ty: SlotType::Symbol {
+                scope: SymbolScope::Target,
+                ..
+            },
+            ..
+        }
+    ));
+
+    let strukt = SyntaxCatalog::compile_source(
+        r#"
+syntax model on Struct {
+    clause field <op: Query>
+}
+"#,
+    )
+    .expect("Struct target compiles");
+    let model = strukt.catalog.syntax("model").unwrap();
+    assert!(matches!(
+        &model.body.clauses[0].pattern[0],
+        PatternItem::Slot {
+            ty: SlotType::Symbol {
+                scope: SymbolScope::Any,
+                ..
+            },
+            ..
+        }
+    ));
 }

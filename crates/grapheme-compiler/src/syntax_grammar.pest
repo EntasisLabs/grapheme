@@ -113,11 +113,17 @@ slot_decl = { "<" ~ ident ~ ":" ~ slot_type ~ ">" ~ optional_mark? }
 // quoted or raw forbidden delimiters so SYN006 produces a targeted precheck error.
 // Raw `{` and `}` are excluded here so single-line `syntax`/`block` bodies close cleanly;
 // quoted `"{"`, `"}"`, `";"`, `"//"`, etc. are caught by SYN006 via `glue_quoted`.
+// Member keywords are excluded so same-line members are not swallowed into the prior clause.
 glue_quoted    = { string_lit }
 glue_arrow     = @{ "->" | "=>" }
 glue_colon     = @{ ":" }
 glue_forbidden = @{ "(" | ")" | "[" | "]" | "," | "@" | "$" | "'" }
-glue_word      = @{ !(kw_block ~ (" " | "\t")+ ~ ident) ~ ident }
+member_kw      = @{
+    ( "header" | "clause" | "prop" | "map" | "unique" | "exhaustive"
+    | "required" | "at_most_one" | "verify" | "block" )
+    ~ !(ASCII_ALPHANUMERIC | "_")
+}
+glue_word      = @{ !member_kw ~ ident }
 
 glue_token = {
     glue_quoted
@@ -187,7 +193,13 @@ target_kind = @{
 
 target_clause = { kw_on ~ target_kind ~ ("|" ~ target_kind)* ~ optional_mark? }
 
-member_end = _{ ";" | nl | &"}" }
+member_start = _{
+    kw_header | kw_clause | kw_prop | kw_map | kw_unique | kw_exhaustive
+  | kw_required | kw_at_most_one | kw_verify
+}
+
+// Members may be separated by `;`, a newline, or simply abut on the same line.
+member_end = _{ ";" | nl | &"}" | &member_start }
 
 syntax_def = {
     kw_syntax ~ ident ~ target_clause? ~ nl? ~ "{" ~ ws_nl

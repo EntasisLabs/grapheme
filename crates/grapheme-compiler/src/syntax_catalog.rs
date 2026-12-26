@@ -43,6 +43,8 @@ pub const CORE_KEYWORDS: &[&str] = &[
     "enum",
     "state_machine",
     "state",
+    "singleton",
+    "transient",
     "database",
     "const",
     "theme",
@@ -513,9 +515,11 @@ pub struct PropSpec {
 pub struct MapEntrySpec {
     pub key_name: String,
     pub key_ty: SlotType,
+    pub key_optional: bool,
     pub key_span: Option<SourceSpan>,
     pub value_name: String,
     pub value_ty: SlotType,
+    pub value_optional: bool,
     pub value_span: Option<SourceSpan>,
     pub span: Option<SourceSpan>,
 }
@@ -652,8 +656,11 @@ impl SyntaxCatalog {
         })
     }
 
-    /// Parse a `grapheme-syntax/1` JSON document (or a `grapheme.capability/v1`
-    /// manifest containing `compiler.syntax`) and run the precheck gate.
+    /// Parse a `grapheme-syntax/1` JSON document, or extract an inline catalog
+    /// from a `grapheme.capability/v1` manifest (`compiler.syntax_catalog`).
+    ///
+    /// Capability manifests that only name a catalog path, or that omit syntax
+    /// fields entirely, return a clear error instead of an empty catalog.
     pub fn parse_json(raw: &str) -> Result<Self, CompilerError> {
         let doc: JsonValue = serde_json::from_str(raw).map_err(|err| {
             CompilerError::type_error(format!("invalid syntax catalog JSON: {err}"))
@@ -667,12 +674,83 @@ impl SyntaxCatalog {
             CompilerError::type_error("syntax catalog document must be a JSON object")
         })?;
 
-        if let Some(schema) = obj.get("$schema").and_then(JsonValue::as_str)
-            && schema != SYNTAX_CATALOG_SCHEMA
-        {
-            return Err(CompilerError::type_error(format!(
-                "unsupported syntax catalog schema '{schema}'; expected '{SYNTAX_CATALOG_SCHEMA}'"
-            )));
+        if looks_like_capability_manifest(obj) {
+            return Self::from_capability_manifest(obj);
+        }
+
+        Self::from_catalog_object(obj)
+    }
+
+    fn from_capability_manifest(obj: &Map<String, JsonValue>) -> Result<Self, CompilerError> {
+        if let Some(schema) = obj.get("$schema") {
+            let schema = schema.as_str().ok_or_else(|| {
+                CompilerError::type_error("capability manifest '$schema' must be a string")
+            })?;
+            if schema != crate::capability_catalog::CAPABILITY_MANIFEST_SCHEMA
+                && schema != SYNTAX_CATALOG_SCHEMA
+            {
+                return Err(CompilerError::type_error(format!(
+                    "unsupported capability manifest schema '{schema}'; expected '{}'",
+                    crate::capability_catalog::CAPABILITY_MANIFEST_SCHEMA
+                )));
+            }
+        }
+
+        let compiler = obj.get("compiler").ok_or_else(|| {
+            CompilerError::type_error(
+                "capability manifest is missing 'compiler'; RFC-0021 §3.1 requires compiler.syntax_catalog",
+            )
+        })?;
+        let compiler_obj = compiler.as_object().ok_or_else(|| {
+            CompilerError::type_error("capability manifest 'compiler' field must be an object")
+        })?;
+
+        if compiler_obj.contains_key("syntax") && !compiler_obj.contains_key("syntax_catalog") {
+            return Err(CompilerError::type_error(
+                "capability manifest uses 'compiler.syntax'; RFC-0021 §3.1 requires 'compiler.syntax_catalog'",
+            ));
+        }
+
+        match compiler_obj.get("syntax_catalog") {
+            Some(JsonValue::Object(catalog_obj)) => Self::from_catalog_object(catalog_obj),
+            Some(JsonValue::String(path)) => Err(CompilerError::type_error(format!(
+                "capability manifest compiler.syntax_catalog is a path '{path}'; load the catalog file instead of passing the manifest to SyntaxCatalog::parse_json"
+            ))),
+            Some(_) => Err(CompilerError::type_error(
+                "capability manifest compiler.syntax_catalog must be a catalog object or a file path string",
+            )),
+            None if compiler_obj.contains_key("syntax_source") => Err(CompilerError::type_error(
+                "capability manifest declares compiler.syntax_source but no compiler.syntax_catalog; compile syntax.gr before loading the catalog",
+            )),
+            None => Err(CompilerError::type_error(
+                "capability manifest does not contain compiler.syntax_catalog",
+            )),
+        }
+    }
+
+    fn from_catalog_object(obj: &Map<String, JsonValue>) -> Result<Self, CompilerError> {
+        reject_unknown_fields(
+            obj,
+            &["$schema", "syntaxes", "blocks", "consts"],
+            "syntax catalog",
+        )?;
+
+        match obj.get("$schema") {
+            Some(schema_val) => {
+                let schema = schema_val.as_str().ok_or_else(|| {
+                    CompilerError::type_error("syntax catalog '$schema' must be a string")
+                })?;
+                if schema != SYNTAX_CATALOG_SCHEMA {
+                    return Err(CompilerError::type_error(format!(
+                        "unsupported syntax catalog schema '{schema}'; expected '{SYNTAX_CATALOG_SCHEMA}'"
+                    )));
+                }
+            }
+            None => {
+                return Err(CompilerError::type_error(format!(
+                    "syntax catalog is missing '$schema'; expected '{SYNTAX_CATALOG_SCHEMA}'"
+                )));
+            }
         }
 
         let mut catalog = Self::empty();
@@ -682,6 +760,7 @@ impl SyntaxCatalog {
                 CompilerError::type_error("syntax catalog 'consts' must be a JSON object")
             })?;
             for (k, v) in consts_obj {
+                require_ident(k, "syntax catalog const name")?;
                 let cv = parse_const_json(v, k)?;
                 catalog.consts.insert(k.clone(), cv);
             }
@@ -692,28 +771,27 @@ impl SyntaxCatalog {
                 CompilerError::type_error("syntax catalog 'blocks' must be a JSON object")
             })?;
             for (name, block_val) in blocks_obj {
+                require_ident(name, "syntax catalog block name")?;
                 let block = parse_block_json(block_val, name)?;
                 catalog.blocks.insert(name.clone(), block);
             }
         }
 
-        if let Some(syntaxes_val) = obj.get("syntaxes") {
-            let arr = syntaxes_val.as_array().ok_or_else(|| {
-                CompilerError::type_error("syntax catalog 'syntaxes' must be a JSON array")
-            })?;
-            for (idx, item) in arr.iter().enumerate() {
-                let spec = parse_syntax_json(item, idx)?;
-                if let Some(existing) = catalog.syntaxes.get(&spec.keyword) {
-                    if existing != &spec {
-                        return Err(CompilerError::type_error(format!(
-                            "[SYN003] conflicting syntax registration for keyword '{}'",
-                            spec.keyword
-                        )));
-                    }
-                } else {
-                    catalog.syntaxes.insert(spec.keyword.clone(), spec);
-                }
+        let syntaxes_val = obj.get("syntaxes").ok_or_else(|| {
+            CompilerError::type_error("syntax catalog is missing 'syntaxes' array")
+        })?;
+        let arr = syntaxes_val.as_array().ok_or_else(|| {
+            CompilerError::type_error("syntax catalog 'syntaxes' must be a JSON array")
+        })?;
+        for (idx, item) in arr.iter().enumerate() {
+            let spec = parse_syntax_json(item, idx)?;
+            if catalog.syntaxes.contains_key(&spec.keyword) {
+                return Err(CompilerError::type_error(format!(
+                    "[SYN003] duplicate syntax registration for keyword '{}'",
+                    spec.keyword
+                )));
             }
+            catalog.syntaxes.insert(spec.keyword.clone(), spec);
         }
 
         let report = catalog.precheck();
@@ -783,22 +861,41 @@ impl SyntaxCatalog {
                 )));
             }
         }
+        for (name, val) in &other.consts {
+            if let Some(existing) = self.consts.get(name)
+                && existing != val
+            {
+                return Err(CompilerError::type_error(format!(
+                    "[SYN003] conflicting const '{name}' across capabilities"
+                )));
+            }
+        }
 
+        let mut merged = self.clone();
         for (kw, spec) in &other.syntaxes {
-            self.syntaxes
+            merged
+                .syntaxes
                 .entry(kw.clone())
                 .or_insert_with(|| spec.clone());
         }
         for (name, block) in &other.blocks {
-            self.blocks
+            merged
+                .blocks
                 .entry(name.clone())
                 .or_insert_with(|| block.clone());
         }
         for (name, val) in &other.consts {
-            self.consts
+            merged
+                .consts
                 .entry(name.clone())
                 .or_insert_with(|| val.clone());
         }
+
+        let report = merged.precheck();
+        if let Some(err) = report.into_compiler_error() {
+            return Err(err);
+        }
+        *self = merged;
         Ok(())
     }
 
@@ -923,7 +1020,10 @@ fn precheck_syntax(
         root_env.insert(header.name.clone(), header.ty.clone());
     }
 
-    let has_target = syntax.target.is_some();
+    let has_target = syntax
+        .target
+        .as_ref()
+        .is_some_and(target_spec_owns_operations);
     let mut visited = BTreeSet::new();
     let mut uses_target_scoped_symbol = false;
 
@@ -1087,7 +1187,20 @@ fn precheck_block_with_tracking(
         for item in &clause.pattern {
             match item {
                 PatternItem::Glue { token, span } => {
-                    if is_forbidden_glue_token(token) {
+                    if token.is_empty()
+                        || token.chars().all(char::is_whitespace)
+                        || token.contains('\n')
+                        || token.contains('\r')
+                    {
+                        report.errors.push(SyntaxDiagnostic::error(
+                            "SYN006",
+                            format!(
+                                "invalid glue token {token:?} in clause '{}' of {context_name}: glue cannot be empty, whitespace-only, or contain a newline",
+                                clause.keyword
+                            ),
+                            *span,
+                        ));
+                    } else if is_forbidden_glue_token(token) {
                         report.errors.push(
                             SyntaxDiagnostic::error(
                                 "SYN006",
@@ -1115,19 +1228,12 @@ fn precheck_block_with_tracking(
                         ));
                     }
                     precheck_slot_type(ty, name, &clause_env, *span, report);
-                    if slot_uses_target_scope(ty) {
-                        if !has_target {
-                            report.errors.push(SyntaxDiagnostic::error(
-                                "SYN005",
-                                format!(
-                                    "slot '{name}' requires target scoping, but enclosing syntax declares no `on <Target>`"
-                                ),
-                                *span,
-                            ));
-                        } else {
-                            *uses_target_scoped_symbol = true;
-                        }
+                    if slot_uses_target_scope(ty) && has_target {
+                        *uses_target_scoped_symbol = true;
                     }
+                    // Shared nested blocks may carry Target scope from another
+                    // syntax. When this enclosing syntax has no operation-owning
+                    // target, the slot is resolved unscoped instead of SYN005.
                     clause_env.insert(name.clone(), ty.clone());
                 }
             }
@@ -1181,19 +1287,8 @@ fn precheck_block_with_tracking(
             ));
         }
         precheck_slot_type(&prop.ty, &prop.name, enclosing_env, prop.span, report);
-        if slot_uses_target_scope(&prop.ty) {
-            if !has_target {
-                report.errors.push(SyntaxDiagnostic::error(
-                    "SYN005",
-                    format!(
-                        "property '{}' requires target scoping, but enclosing syntax declares no `on <Target>`",
-                        prop.name
-                    ),
-                    prop.span,
-                ));
-            } else {
-                *uses_target_scoped_symbol = true;
-            }
+        if slot_uses_target_scope(&prop.ty) && has_target {
+            *uses_target_scoped_symbol = true;
         }
     }
 
@@ -1384,6 +1479,18 @@ fn precheck_slot_type(
     }
 }
 
+fn target_kind_owns_operations(kind: SyntaxTargetKind) -> bool {
+    matches!(kind, SyntaxTargetKind::Store | SyntaxTargetKind::Database)
+}
+
+fn target_spec_owns_operations(target: &SyntaxTargetSpec) -> bool {
+    target
+        .kinds
+        .iter()
+        .copied()
+        .any(target_kind_owns_operations)
+}
+
 fn slot_uses_target_scope(ty: &SlotType) -> bool {
     match ty {
         SlotType::Symbol {
@@ -1504,7 +1611,11 @@ fn parse_syntax_source(source: &str) -> Result<ParsedSyntaxFile, SyntaxDiagnosti
     for syn_pair in raw_syntaxes {
         let span = pair_span(&syn_pair);
         let spec = parse_syntax_def(syn_pair, &catalog.consts, &mut diags)?;
-        if spec.target.is_some() {
+        if spec
+            .target
+            .as_ref()
+            .is_some_and(target_spec_owns_operations)
+        {
             for clause in &spec.body.clauses {
                 if let Some(b) = &clause.block {
                     target_blocks.insert(b.clone());
@@ -1700,7 +1811,7 @@ fn parse_syntax_def(
                 });
             }
             Rule::syntax_member => {
-                let default_target_scope = target.is_some();
+                let default_target_scope = target.as_ref().is_some_and(target_spec_owns_operations);
                 let sub = part.into_inner().next().unwrap();
                 match sub.as_rule() {
                     Rule::header_decl => {
@@ -1863,7 +1974,9 @@ fn parse_clause_decl(
                         let token = match g_inner.as_rule() {
                             Rule::glue_quoted => {
                                 let str_pair = g_inner.into_inner().next().unwrap();
-                                unquote_string(str_pair.as_str())?
+                                let token = unquote_string(str_pair.as_str())?;
+                                validate_quoted_glue(&token, g_span)?;
+                                token
                             }
                             _ => g_inner.as_str().to_string(),
                         };
@@ -1930,16 +2043,18 @@ fn parse_map_decl(
     let _kw = inner.next();
     let key_pair = inner.next().unwrap();
     let val_pair = inner.next().unwrap();
-    let (key_name, key_ty, _, key_span) =
+    let (key_name, key_ty, key_optional, key_span) =
         parse_slot_decl(key_pair, consts, default_target_scope, diags)?;
-    let (value_name, value_ty, _, value_span) =
+    let (value_name, value_ty, value_optional, value_span) =
         parse_slot_decl(val_pair, consts, default_target_scope, diags)?;
     Ok(MapEntrySpec {
         key_name,
         key_ty,
+        key_optional,
         key_span: Some(key_span),
         value_name,
         value_ty,
+        value_optional,
         value_span: Some(value_span),
         span: Some(span),
     })
@@ -2178,6 +2293,65 @@ fn unquote_string(raw: &str) -> Result<String, SyntaxDiagnostic> {
     })
 }
 
+fn validate_quoted_glue(token: &str, span: SourceSpan) -> Result<(), SyntaxDiagnostic> {
+    if token.is_empty()
+        || token.chars().all(char::is_whitespace)
+        || token.contains('\n')
+        || token.contains('\r')
+    {
+        return Err(SyntaxDiagnostic::error(
+            "SYN006",
+            format!(
+                "quoted glue literal {token:?} is empty, whitespace-only, or contains a newline"
+            ),
+            Some(span),
+        ));
+    }
+    Ok(())
+}
+
+fn looks_like_capability_manifest(obj: &Map<String, JsonValue>) -> bool {
+    if obj
+        .get("$schema")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|s| s == crate::capability_catalog::CAPABILITY_MANIFEST_SCHEMA)
+    {
+        return true;
+    }
+    obj.contains_key("compiler") && !obj.contains_key("syntaxes")
+}
+
+fn reject_unknown_fields(
+    obj: &Map<String, JsonValue>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), CompilerError> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(CompilerError::type_error(format!(
+                "{context} has unknown field '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_syntax_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn require_ident(s: &str, context: &str) -> Result<(), CompilerError> {
+    if is_syntax_ident(s) {
+        Ok(())
+    } else {
+        Err(CompilerError::type_error(format!(
+            "{context} '{s}' is not a valid identifier"
+        )))
+    }
+}
+
 // ── JSON Serialization (`grapheme-syntax/1`) ─────────────────
 
 fn syntax_to_json(spec: &SyntaxSpec) -> JsonValue {
@@ -2226,10 +2400,17 @@ fn block_to_json(block: &BlockSpec) -> JsonValue {
     if let Some(map_spec) = &block.map {
         obj.insert(
             "map".to_string(),
-            json!({
-                "key": { "name": map_spec.key_name, "type": slot_type_to_json(&map_spec.key_ty) },
-                "value": { "name": map_spec.value_name, "type": slot_type_to_json(&map_spec.value_ty) },
-            }),
+            {
+                let mut key = json!({ "name": map_spec.key_name, "type": slot_type_to_json(&map_spec.key_ty) });
+                let mut value = json!({ "name": map_spec.value_name, "type": slot_type_to_json(&map_spec.value_ty) });
+                if map_spec.key_optional {
+                    key["optional"] = JsonValue::Bool(true);
+                }
+                if map_spec.value_optional {
+                    value["optional"] = JsonValue::Bool(true);
+                }
+                json!({ "key": key, "value": value })
+            },
         );
     } else {
         let clauses: Vec<JsonValue> = block.clauses.iter().map(clause_to_json).collect();
@@ -2392,6 +2573,12 @@ fn parse_syntax_json(val: &JsonValue, idx: usize) -> Result<SyntaxSpec, Compiler
     let obj = val.as_object().ok_or_else(|| {
         CompilerError::type_error(format!("syntaxes[{idx}] must be a JSON object"))
     })?;
+    reject_unknown_fields(
+        obj,
+        &["keyword", "target", "headers", "body", "verify"],
+        &format!("syntaxes[{idx}]"),
+    )?;
+
     let keyword = obj
         .get("keyword")
         .and_then(JsonValue::as_str)
@@ -2399,11 +2586,17 @@ fn parse_syntax_json(val: &JsonValue, idx: usize) -> Result<SyntaxSpec, Compiler
             CompilerError::type_error(format!("syntaxes[{idx}].keyword must be a string"))
         })?
         .to_string();
+    require_ident(&keyword, &format!("syntaxes[{idx}].keyword"))?;
 
     let target = if let Some(t_val) = obj.get("target") {
         let t_obj = t_val.as_object().ok_or_else(|| {
             CompilerError::type_error(format!("syntaxes[{idx}].target must be an object"))
         })?;
+        reject_unknown_fields(
+            t_obj,
+            &["required", "kinds"],
+            &format!("syntaxes[{idx}].target"),
+        )?;
         let required = t_obj
             .get("required")
             .and_then(JsonValue::as_bool)
@@ -2414,7 +2607,13 @@ fn parse_syntax_json(val: &JsonValue, idx: usize) -> Result<SyntaxSpec, Compiler
             .ok_or_else(|| {
                 CompilerError::type_error(format!("syntaxes[{idx}].target.kinds must be an array"))
             })?;
+        if kinds_arr.is_empty() {
+            return Err(CompilerError::type_error(format!(
+                "syntaxes[{idx}].target.kinds must not be empty"
+            )));
+        }
         let mut kinds = Vec::new();
+        let mut seen_kinds = BTreeSet::new();
         for kv in kinds_arr {
             let ks = kv.as_str().ok_or_else(|| {
                 CompilerError::type_error(format!(
@@ -2426,6 +2625,11 @@ fn parse_syntax_json(val: &JsonValue, idx: usize) -> Result<SyntaxSpec, Compiler
                     "unknown target kind '{ks}' in syntax '{keyword}'"
                 ))
             })?;
+            if !seen_kinds.insert(kind) {
+                return Err(CompilerError::type_error(format!(
+                    "duplicate target kind '{ks}' in syntax '{keyword}'"
+                )));
+            }
             kinds.push(kind);
         }
         Some(SyntaxTargetSpec {
@@ -2448,6 +2652,11 @@ fn parse_syntax_json(val: &JsonValue, idx: usize) -> Result<SyntaxSpec, Compiler
                     "syntaxes[{idx}].headers[{h_idx}] must be an object"
                 ))
             })?;
+            reject_unknown_fields(
+                ho,
+                &["keyword", "name", "type", "optional"],
+                &format!("syntaxes[{idx}].headers[{h_idx}]"),
+            )?;
             let h_kw = ho
                 .get("keyword")
                 .and_then(JsonValue::as_str)
@@ -2457,6 +2666,7 @@ fn parse_syntax_json(val: &JsonValue, idx: usize) -> Result<SyntaxSpec, Compiler
                     ))
                 })?
                 .to_string();
+            require_ident(&h_kw, &format!("syntaxes[{idx}].headers[{h_idx}].keyword"))?;
             let h_name = ho
                 .get("name")
                 .and_then(JsonValue::as_str)
@@ -2466,6 +2676,7 @@ fn parse_syntax_json(val: &JsonValue, idx: usize) -> Result<SyntaxSpec, Compiler
                     ))
                 })?
                 .to_string();
+            require_ident(&h_name, &format!("syntaxes[{idx}].headers[{h_idx}].name"))?;
             let h_ty_val = ho.get("type").ok_or_else(|| {
                 CompilerError::type_error(format!(
                     "syntaxes[{idx}].headers[{h_idx}] missing 'type'"
@@ -2491,10 +2702,16 @@ fn parse_syntax_json(val: &JsonValue, idx: usize) -> Result<SyntaxSpec, Compiler
     })?;
     let body = parse_block_json(body_val, &format!("syntax {keyword}"))?;
 
-    let verify = obj
-        .get("verify")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
+    let verify = match obj.get("verify") {
+        Some(v) => {
+            let name = v.as_str().ok_or_else(|| {
+                CompilerError::type_error(format!("syntaxes[{idx}].verify must be a string"))
+            })?;
+            require_ident(name, &format!("syntaxes[{idx}].verify"))?;
+            Some(name.to_string())
+        }
+        None => None,
+    };
 
     Ok(SyntaxSpec {
         keyword,
@@ -2510,6 +2727,11 @@ fn parse_block_json(val: &JsonValue, context: &str) -> Result<BlockSpec, Compile
     let obj = val.as_object().ok_or_else(|| {
         CompilerError::type_error(format!("block '{context}' must be a JSON object"))
     })?;
+    reject_unknown_fields(
+        obj,
+        &["clauses", "props", "map", "constraints"],
+        &format!("block '{context}'"),
+    )?;
 
     let mut block = BlockSpec::default();
 
@@ -2532,6 +2754,11 @@ fn parse_block_json(val: &JsonValue, context: &str) -> Result<BlockSpec, Compile
                     "block '{context}'.props[{idx}] must be an object"
                 ))
             })?;
+            reject_unknown_fields(
+                po,
+                &["name", "type", "optional", "scope"],
+                &format!("block '{context}'.props[{idx}]"),
+            )?;
             let name = po
                 .get("name")
                 .and_then(JsonValue::as_str)
@@ -2541,6 +2768,7 @@ fn parse_block_json(val: &JsonValue, context: &str) -> Result<BlockSpec, Compile
                     ))
                 })?
                 .to_string();
+            require_ident(&name, &format!("block '{context}'.props[{idx}].name"))?;
             let ty_val = po.get("type").ok_or_else(|| {
                 CompilerError::type_error(format!("block '{context}'.props[{idx}] missing 'type'"))
             })?;
@@ -2562,18 +2790,29 @@ fn parse_block_json(val: &JsonValue, context: &str) -> Result<BlockSpec, Compile
         let mo = map_val.as_object().ok_or_else(|| {
             CompilerError::type_error(format!("block '{context}'.map must be an object"))
         })?;
+        reject_unknown_fields(mo, &["key", "value"], &format!("block '{context}'.map"))?;
         let key_obj = mo
             .get("key")
             .and_then(JsonValue::as_object)
             .ok_or_else(|| {
                 CompilerError::type_error(format!("block '{context}'.map.key must be an object"))
             })?;
+        reject_unknown_fields(
+            key_obj,
+            &["name", "type", "optional", "scope"],
+            &format!("block '{context}'.map.key"),
+        )?;
         let val_obj = mo
             .get("value")
             .and_then(JsonValue::as_object)
             .ok_or_else(|| {
                 CompilerError::type_error(format!("block '{context}'.map.value must be an object"))
             })?;
+        reject_unknown_fields(
+            val_obj,
+            &["name", "type", "optional", "scope"],
+            &format!("block '{context}'.map.value"),
+        )?;
         let key_name = key_obj
             .get("name")
             .and_then(JsonValue::as_str)
@@ -2583,12 +2822,17 @@ fn parse_block_json(val: &JsonValue, context: &str) -> Result<BlockSpec, Compile
                 ))
             })?
             .to_string();
+        require_ident(&key_name, &format!("block '{context}'.map.key.name"))?;
         let key_ty = parse_slot_type_json(
             key_obj.get("type").ok_or_else(|| {
                 CompilerError::type_error(format!("block '{context}'.map.key missing 'type'"))
             })?,
             key_obj.get("scope").and_then(JsonValue::as_str),
         )?;
+        let key_optional = key_obj
+            .get("optional")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         let value_name = val_obj
             .get("name")
             .and_then(JsonValue::as_str)
@@ -2598,18 +2842,25 @@ fn parse_block_json(val: &JsonValue, context: &str) -> Result<BlockSpec, Compile
                 ))
             })?
             .to_string();
+        require_ident(&value_name, &format!("block '{context}'.map.value.name"))?;
         let value_ty = parse_slot_type_json(
             val_obj.get("type").ok_or_else(|| {
                 CompilerError::type_error(format!("block '{context}'.map.value missing 'type'"))
             })?,
             val_obj.get("scope").and_then(JsonValue::as_str),
         )?;
+        let value_optional = val_obj
+            .get("optional")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
         block.map = Some(MapEntrySpec {
             key_name,
             key_ty,
+            key_optional,
             key_span: None,
             value_name,
             value_ty,
+            value_optional,
             value_span: None,
             span: None,
         });
@@ -2639,6 +2890,11 @@ fn parse_clause_json(
             "block '{context}'.clauses[{idx}] must be an object"
         ))
     })?;
+    reject_unknown_fields(
+        obj,
+        &["keyword", "pattern", "block", "block_optional"],
+        &format!("block '{context}'.clauses[{idx}]"),
+    )?;
     let keyword = obj
         .get("keyword")
         .and_then(JsonValue::as_str)
@@ -2648,6 +2904,10 @@ fn parse_clause_json(
             ))
         })?
         .to_string();
+    require_ident(
+        &keyword,
+        &format!("block '{context}'.clauses[{idx}].keyword"),
+    )?;
 
     let mut pattern = Vec::new();
     if let Some(pat_val) = obj.get("pattern") {
@@ -2663,11 +2923,25 @@ fn parse_clause_json(
                 ))
             })?;
             if let Some(glue) = po.get("glue").and_then(JsonValue::as_str) {
+                reject_unknown_fields(
+                    po,
+                    &["glue"],
+                    &format!("block '{context}'.clauses[{idx}].pattern[{p_idx}]"),
+                )?;
                 pattern.push(PatternItem::Glue {
                     token: glue.to_string(),
                     span: None,
                 });
             } else if let Some(slot_name) = po.get("slot").and_then(JsonValue::as_str) {
+                reject_unknown_fields(
+                    po,
+                    &["slot", "type", "optional", "scope"],
+                    &format!("block '{context}'.clauses[{idx}].pattern[{p_idx}]"),
+                )?;
+                require_ident(
+                    slot_name,
+                    &format!("block '{context}'.clauses[{idx}].pattern[{p_idx}].slot"),
+                )?;
                 let ty_val = po.get("type").ok_or_else(|| {
                     CompilerError::type_error(format!(
                         "block '{context}'.clauses[{idx}].pattern[{p_idx}] missing 'type'"
@@ -2692,10 +2966,18 @@ fn parse_clause_json(
         }
     }
 
-    let block = obj
-        .get("block")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
+    let block = match obj.get("block") {
+        Some(v) => {
+            let name = v.as_str().ok_or_else(|| {
+                CompilerError::type_error(format!(
+                    "block '{context}'.clauses[{idx}].block must be a string"
+                ))
+            })?;
+            require_ident(name, &format!("block '{context}'.clauses[{idx}].block"))?;
+            Some(name.to_string())
+        }
+        None => None,
+    };
     let block_optional = obj
         .get("block_optional")
         .and_then(JsonValue::as_bool)
@@ -2720,25 +3002,50 @@ fn parse_constraint_json(
             "block '{context}'.constraints[{idx}] must be an object"
         ))
     })?;
+    if obj.len() != 1 {
+        return Err(CompilerError::type_error(format!(
+            "block '{context}'.constraints[{idx}] must declare exactly one constraint kind"
+        )));
+    }
     if let Some(u) = obj.get("unique").and_then(JsonValue::as_array) {
+        if u.is_empty() {
+            return Err(CompilerError::type_error(format!(
+                "block '{context}'.constraints[{idx}].unique must not be empty"
+            )));
+        }
         let mut fields = Vec::new();
+        let mut seen = BTreeSet::new();
         for f in u {
             let s = f.as_str().ok_or_else(|| {
                 CompilerError::type_error(format!(
                     "block '{context}'.constraints[{idx}].unique entries must be strings"
                 ))
             })?;
+            require_ident(
+                s,
+                &format!("block '{context}'.constraints[{idx}].unique entry"),
+            )?;
+            if !seen.insert(s.to_string()) {
+                return Err(CompilerError::type_error(format!(
+                    "block '{context}'.constraints[{idx}].unique has duplicate field '{s}'"
+                )));
+            }
             fields.push(s.to_string());
         }
         Ok(ConstraintSpec::Unique { fields, span: None })
     } else if obj.get("exhaustive").and_then(JsonValue::as_bool) == Some(true) {
         Ok(ConstraintSpec::Exhaustive { span: None })
     } else if let Some(m) = obj.get("required").and_then(JsonValue::as_str) {
+        require_ident(m, &format!("block '{context}'.constraints[{idx}].required"))?;
         Ok(ConstraintSpec::Required {
             member: m.to_string(),
             span: None,
         })
     } else if let Some(m) = obj.get("at_most_one").and_then(JsonValue::as_str) {
+        require_ident(
+            m,
+            &format!("block '{context}'.constraints[{idx}].at_most_one"),
+        )?;
         Ok(ConstraintSpec::AtMostOne {
             member: m.to_string(),
             span: None,
@@ -2773,7 +3080,16 @@ fn parse_slot_type_json(
         .as_object()
         .ok_or_else(|| CompilerError::type_error("slot type must be a string or object"))?;
 
+    if obj.len() != 1
+        && !(obj.len() == 2 && obj.contains_key("symbol") && obj.contains_key("scope"))
+    {
+        return Err(CompilerError::type_error(format!(
+            "slot type object must declare exactly one type kind: {val}"
+        )));
+    }
+
     if let Some(range) = obj.get("int_range").and_then(JsonValue::as_array) {
+        reject_unknown_fields(obj, &["int_range"], "int_range slot type")?;
         if range.len() != 2 {
             return Err(CompilerError::type_error(
                 "int_range must be a 2-element array [min, max]",
@@ -2789,30 +3105,58 @@ fn parse_slot_type_json(
     }
 
     if let Some(variants) = obj.get("enum").and_then(JsonValue::as_array) {
+        reject_unknown_fields(obj, &["enum"], "enum slot type")?;
+        if variants.len() < 2 {
+            return Err(CompilerError::type_error(
+                "enum slot type must declare at least 2 variants",
+            ));
+        }
         let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
         for v in variants {
             let s = v
                 .as_str()
                 .ok_or_else(|| CompilerError::type_error("enum variants must be strings"))?;
+            require_ident(s, "enum variant")?;
+            if !seen.insert(s.to_string()) {
+                return Err(CompilerError::type_error(format!(
+                    "duplicate enum variant '{s}'"
+                )));
+            }
             out.push(s.to_string());
         }
         return Ok(SlotType::Enum(out));
     }
 
     if let Some(branches) = obj.get("prefixed_enum").and_then(JsonValue::as_array) {
+        reject_unknown_fields(obj, &["prefixed_enum"], "prefixed_enum slot type")?;
+        if branches.is_empty() {
+            return Err(CompilerError::type_error(
+                "prefixed_enum slot type must not be empty",
+            ));
+        }
         let mut out = Vec::new();
         for b in branches {
             let bo = b.as_object().ok_or_else(|| {
                 CompilerError::type_error("prefixed_enum entries must be objects")
             })?;
             if let Some(v) = bo.get("variant").and_then(JsonValue::as_str) {
+                reject_unknown_fields(bo, &["variant"], "prefixed_enum variant")?;
+                require_ident(v, "prefixed_enum variant")?;
                 out.push(PrefixedEnumBranch::Variant(v.to_string()));
             } else if let Some(prefix) = bo.get("prefix").and_then(JsonValue::as_str) {
+                reject_unknown_fields(bo, &["prefix", "tail"], "prefixed_enum prefix")?;
+                require_ident(prefix, "prefixed_enum prefix")?;
                 let tail = bo
                     .get("tail")
                     .and_then(JsonValue::as_str)
                     .unwrap_or("Ident")
                     .to_string();
+                if tail != "Ident" {
+                    return Err(CompilerError::type_error(format!(
+                        "prefixed_enum tail must be 'Ident', found '{tail}'"
+                    )));
+                }
                 out.push(PrefixedEnumBranch::Prefixed {
                     prefix: prefix.to_string(),
                     tail,
@@ -2827,13 +3171,25 @@ fn parse_slot_type_json(
     }
 
     if let Some(sym_arr) = obj.get("symbol").and_then(JsonValue::as_array) {
+        reject_unknown_fields(obj, &["symbol", "scope"], "symbol slot type")?;
+        if sym_arr.is_empty() {
+            return Err(CompilerError::type_error(
+                "symbol slot type must declare at least one kind",
+            ));
+        }
         let mut kinds = Vec::new();
+        let mut seen = BTreeSet::new();
         for k in sym_arr {
             let ks = k
                 .as_str()
                 .ok_or_else(|| CompilerError::type_error("symbol kinds must be strings"))?;
             let kind = SyntaxSymbolKind::parse(ks)
                 .ok_or_else(|| CompilerError::type_error(format!("unknown symbol kind '{ks}'")))?;
+            if !seen.insert(kind) {
+                return Err(CompilerError::type_error(format!(
+                    "duplicate symbol kind '{ks}'"
+                )));
+            }
             kinds.push(kind);
         }
         let scope_str = outer_scope
@@ -2852,14 +3208,24 @@ fn parse_slot_type_json(
     }
 
     if let Some(slot) = obj.get("param_of").and_then(JsonValue::as_str) {
+        reject_unknown_fields(obj, &["param_of"], "param_of slot type")?;
+        require_ident(slot, "param_of slot")?;
         return Ok(SlotType::ParamOf(slot.to_string()));
     }
 
     if let Some(slot) = obj.get("variant_of").and_then(JsonValue::as_str) {
+        reject_unknown_fields(obj, &["variant_of"], "variant_of slot type")?;
+        require_ident(slot, "variant_of slot")?;
         return Ok(SlotType::VariantOf(slot.to_string()));
     }
 
     if let Some(arr) = obj.get("union").and_then(JsonValue::as_array) {
+        reject_unknown_fields(obj, &["union"], "union slot type")?;
+        if arr.len() < 2 {
+            return Err(CompilerError::type_error(
+                "union slot type must declare at least 2 members",
+            ));
+        }
         let mut members = Vec::new();
         for m in arr {
             members.push(parse_slot_type_json(m, None)?);
