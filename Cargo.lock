@@ -2284,6 +2284,7 @@ dependencies = [
  "tar",
  "toml",
  "ureq",
+ "wat",
 ]
 
 [[package]]

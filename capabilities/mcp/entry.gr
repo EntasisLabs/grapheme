@@ -1,0 +1,5 @@
+// Reference `mcp` capability entry stub.
+
+query McpCapabilityVersion() -> String {
+    return "0.1.0"
+}

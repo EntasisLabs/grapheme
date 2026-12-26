@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{Value as JsonValue, json};
-use wasmtime::{Engine, InstancePre, Linker, Module, Store};
+use wasmtime::{Config, Engine, InstancePre, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{I32Exit, WasiCtxBuilder};
@@ -270,6 +270,173 @@ impl WasixBackend {
         cache.insert(wasm_path.to_path_buf(), instance_pre.clone());
         Ok((instance_pre, false))
     }
+
+    /// Execute a pure, zero-grant WASI verifier module (`verify with <fn>`,
+    /// RFC-0021 Phase 4) from disk with strict deterministic fuel and memory
+    /// caps and zero host filesystem, environment, or network capabilities.
+    pub fn execute_pure_verifier(
+        &self,
+        wasm_path: &Path,
+        input: &JsonValue,
+        limits: VerifierSandboxLimits,
+    ) -> Result<JsonValue, RuntimeError> {
+        let wasm_bytes = std::fs::read(wasm_path).map_err(|e| {
+            RuntimeError::RuntimeError(format!(
+                "read verifier wasm module '{}': {e}",
+                wasm_path.display()
+            ))
+        })?;
+        self.execute_pure_verifier_bytes(&wasm_bytes, input, limits)
+    }
+
+    /// Execute a pure, zero-grant WASI verifier module from raw `.wasm` bytes.
+    ///
+    /// Unlike [`Self::execute_call`], this runs inside a fuel-metered, memory-
+    /// bounded Wasmtime engine with empty environment and zero host grants, and
+    /// returns the parsed JSON document from stdout directly (e.g.
+    /// `{ "diagnostics": [...] }`).
+    pub fn execute_pure_verifier_bytes(
+        &self,
+        wasm_bytes: &[u8],
+        input: &JsonValue,
+        limits: VerifierSandboxLimits,
+    ) -> Result<JsonValue, RuntimeError> {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).map_err(|e| {
+            RuntimeError::RuntimeError(format!("create pure verifier engine: {e}"))
+        })?;
+
+        let module = Module::new(&engine, wasm_bytes).map_err(|e| {
+            RuntimeError::RuntimeError(format!("compile pure verifier wasm module: {e}"))
+        })?;
+        if !is_wasi_module(&module) {
+            return Err(RuntimeError::ArtifactCompatibilityError(
+                "verifier wasm module is not WASI/WASIX compatible".to_string(),
+            ));
+        }
+
+        let mut linker: Linker<PureVerifierState> = Linker::new(&engine);
+        p1::add_to_linker_sync(&mut linker, |state: &mut PureVerifierState| &mut state.wasi)
+            .map_err(|e| {
+                RuntimeError::RuntimeError(format!("link pure verifier WASI imports: {e}"))
+            })?;
+
+        let input_bytes = serde_json::to_vec(input).map_err(|e| {
+            RuntimeError::RuntimeError(format!("serialize verifier input json: {e}"))
+        })?;
+
+        let stdin = MemoryInputPipe::new(input_bytes);
+        let stdout = MemoryOutputPipe::new(limits.max_stdout_bytes);
+        let stderr = MemoryOutputPipe::new(MAX_STDERR_BYTES);
+
+        // Zero preopened dirs, zero inherited env vars, zero network sockets.
+        let wasi = WasiCtxBuilder::new()
+            .stdin(stdin)
+            .stdout(stdout.clone())
+            .stderr(stderr.clone())
+            .build_p1();
+
+        let store_limits = StoreLimitsBuilder::new()
+            .memory_size(limits.max_memory_bytes)
+            .instances(1)
+            .tables(16)
+            .memories(1)
+            .build();
+
+        let mut store = Store::new(
+            &engine,
+            PureVerifierState {
+                wasi,
+                limits: store_limits,
+            },
+        );
+        store.limiter(|state| &mut state.limits);
+        store.set_fuel(limits.max_fuel).map_err(|e| {
+            RuntimeError::RuntimeError(format!("set verifier fuel budget: {e}"))
+        })?;
+
+        let instance = linker.instantiate(&mut store, &module).map_err(|e| {
+            RuntimeError::RuntimeError(format!("instantiate pure verifier wasm: {e}"))
+        })?;
+        let start = instance
+            .get_typed_func::<(), ()>(&mut store, "_start")
+            .map_err(|e| {
+                RuntimeError::RuntimeError(format!("resolve pure verifier _start: {e}"))
+            })?;
+
+        if let Err(err) = start.call(&mut store, ()) {
+            if let Some(exit) = err.downcast_ref::<I32Exit>() {
+                if exit.0 != 0 {
+                    let detail = String::from_utf8_lossy(&stderr.contents())
+                        .trim()
+                        .to_string();
+                    return Err(RuntimeError::RuntimeError(if detail.is_empty() {
+                        format!("pure verifier exited with status {}", exit.0)
+                    } else {
+                        format!("pure verifier exited with status {}: {detail}", exit.0)
+                    }));
+                }
+            } else {
+                let remaining = store.get_fuel().unwrap_or(0);
+                if remaining == 0 {
+                    return Err(RuntimeError::RuntimeError(format!(
+                        "pure verifier exceeded deterministic fuel limit ({})",
+                        limits.max_fuel
+                    )));
+                }
+                let detail = String::from_utf8_lossy(&stderr.contents())
+                    .trim()
+                    .to_string();
+                return Err(RuntimeError::RuntimeError(if detail.is_empty() {
+                    format!("pure verifier trap: {err}")
+                } else {
+                    format!("pure verifier trap: {err} (stderr: {detail})")
+                }));
+            }
+        }
+
+        let stdout_bytes = stdout.contents();
+        let stdout_text = String::from_utf8(stdout_bytes.to_vec()).map_err(|e| {
+            RuntimeError::RuntimeError(format!("read pure verifier stdout utf-8: {e}"))
+        })?;
+        let trimmed = stdout_text.trim();
+        if trimmed.is_empty() {
+            return Ok(json!({ "diagnostics": [] }));
+        }
+        serde_json::from_str::<JsonValue>(trimmed).map_err(|e| {
+            RuntimeError::RuntimeError(format!(
+                "pure verifier emitted invalid JSON diagnostics: {e}"
+            ))
+        })
+    }
+}
+
+/// Deterministic resource caps for pure, zero-grant `verify with <fn>` Wasm
+/// verifiers (RFC-0021 Section 6.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifierSandboxLimits {
+    /// Deterministic Wasmtime instruction fuel budget.
+    pub max_fuel: u64,
+    /// Maximum linear memory size in bytes (default: 64 MiB).
+    pub max_memory_bytes: usize,
+    /// Maximum stdout JSON bytes (default: 4 MiB).
+    pub max_stdout_bytes: usize,
+}
+
+impl Default for VerifierSandboxLimits {
+    fn default() -> Self {
+        Self {
+            max_fuel: 50_000_000,
+            max_memory_bytes: 64 * 1024 * 1024,
+            max_stdout_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+struct PureVerifierState {
+    wasi: WasiP1Ctx,
+    limits: StoreLimits,
 }
 
 impl Default for WasixBackend {
@@ -491,5 +658,81 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pure_verifier_executes_json_diagnostics_in_zero_grant_sandbox() {
+        let payload = r#"{"diagnostics":[{"severity":"warning","code":"APIW01","message":"unmapped"}]}"#;
+        let len_hex = format!("\\{:02x}\\00\\00\\00", payload.len());
+        let wat_src = format!(
+            r#"(module
+                (import "wasi_snapshot_preview1" "fd_read"
+                    (func $fd_read (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "fd_write"
+                    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+                (import "wasi_snapshot_preview1" "proc_exit"
+                    (func $proc_exit (param i32)))
+                (memory 1)
+                (export "memory" (memory 0))
+                (data (i32.const 0) "\00\02\00\00\00\02\00\00")
+                (data (i32.const 64) {payload:?})
+                (data (i32.const 16) "\40\00\00\00{len_hex}")
+                (func $_start
+                    (drop (call $fd_read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 32)))
+                    (if (i32.eqz (i32.load (i32.const 32)))
+                        (then (call $proc_exit (i32.const 9)))
+                    )
+                    (drop (call $fd_write (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 36)))
+                    (call $proc_exit (i32.const 0))
+                )
+                (export "_start" (func $_start))
+            )"#
+        );
+        let wasm = wat::parse_str(&wat_src).expect("compile verifier WAT");
+
+        let backend = WasixBackend::new();
+        let out = backend
+            .execute_pure_verifier_bytes(
+                &wasm,
+                &json!({ "schema": "grapheme-ext-verify/1", "verifier": "check_api" }),
+                VerifierSandboxLimits::default(),
+            )
+            .expect("execute pure verifier");
+        assert_eq!(out["diagnostics"][0]["severity"], json!("warning"));
+        assert_eq!(out["diagnostics"][0]["code"], json!("APIW01"));
+    }
+
+    #[test]
+    fn pure_verifier_enforces_deterministic_fuel_limit_on_infinite_loop() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
+                (memory 1)
+                (export "memory" (memory 0))
+                (func $_start
+                    (loop $spin
+                        (br $spin)
+                    )
+                )
+                (export "_start" (func $_start))
+            )"#,
+        )
+        .expect("compile spin WAT");
+
+        let backend = WasixBackend::new();
+        let err = backend
+            .execute_pure_verifier_bytes(
+                &wasm,
+                &json!({ "schema": "grapheme-ext-verify/1" }),
+                VerifierSandboxLimits {
+                    max_fuel: 10_000,
+                    ..VerifierSandboxLimits::default()
+                },
+            )
+            .expect_err("infinite loop should exhaust deterministic fuel");
+        assert!(
+            err.to_string().contains("fuel limit"),
+            "expected fuel limit error, got: {err}"
+        );
     }
 }
