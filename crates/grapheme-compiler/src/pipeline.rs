@@ -25,6 +25,9 @@ pub struct CompileOptions {
     /// workflow steps. Loaded from `grapheme.capability/v1` manifests or
     /// `{ "modules": [ ... ] }` documents via [`crate::CapabilityCatalog::parse`].
     pub capability_catalog: crate::CapabilityCatalog,
+    /// Declarative syntax extensions (`grapheme-syntax/1`) compiled from `syntax.gr`
+    /// or mounted capability manifests (RFC-0021).
+    pub syntax_catalog: crate::SyntaxCatalog,
     /// Optional path of the entry `.gr` source file, used to resolve relative
     /// (`./`, `../`) and project-root (`@/`) imports when compiling from disk.
     pub source_path: Option<PathBuf>,
@@ -40,6 +43,7 @@ impl Default for CompileOptions {
             executable_kind_policy_mode: ExecutableKindPolicyMode::Compatibility,
             element_catalog: crate::ElementCatalog::builtin(),
             capability_catalog: crate::CapabilityCatalog::empty(),
+            syntax_catalog: crate::SyntaxCatalog::empty(),
             source_path: None,
             module_resolver: None,
         }
@@ -62,7 +66,9 @@ pub fn compile_program(
     let mut hir = hir::lower_from_ast_with_catalog(&ast, &options.element_catalog)?;
     let mut contracts = crate::contracts::lower_and_validate(&mut ast, &mut hir)?;
     let had_generics = crate::generics::check_and_monomorphize(&mut ast, &mut hir, &mut contracts)?;
+    hir.extensions = crate::extensions::lower_and_verify(&ast, &hir, &options.syntax_catalog)?;
     if (had_generics || contracts.active) && hir.executable_defs.is_empty() {
+        let extensions = hir.extensions.clone();
         return Ok(CompilationArtifact {
             ast,
             hir,
@@ -77,6 +83,7 @@ pub fn compile_program(
                 themes: Vec::new(),
                 named_styles: Vec::new(),
                 databases: Vec::new(),
+                extensions,
             },
             lint_warnings: Vec::new(),
         });

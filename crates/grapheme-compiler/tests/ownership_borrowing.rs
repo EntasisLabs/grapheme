@@ -546,6 +546,7 @@ query Pipeline(a: String) -> String {
         themes: vec![],
         named_styles: vec![],
         databases: vec![],
+        extensions: vec![],
     };
 
     let policy = CapabilityPolicy::default();

@@ -46,6 +46,140 @@ pub struct MirProgram {
     /// `database` declarations (RFC-0018).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub databases: Vec<MirDatabase>,
+    /// Verified declarative syntax extensions (RFC-0021).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<MirExtension>,
+}
+
+/// Version tag for compiler `--emit ext-ir` documents (RFC-0021).
+pub const EXT_IR_VERSION: &str = "grapheme-ext/1";
+
+/// Resolved `on <Target>` metadata on a [`MirExtension`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirExtensionTarget {
+    pub name: String,
+    pub kind: String,
+}
+
+/// One compiler-verified parameter on a [`MirResolvedOperation`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirResolvedParam {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub required: bool,
+}
+
+/// Compiler-enriched metadata for a resolved `Query`, `Mutation`, or `Task` symbol slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirResolvedOperation {
+    pub symbol: String,
+    pub decl_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<MirResolvedParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub throws: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+/// Compiler-enriched metadata for a non-operation resolved symbol slot (`Error`, `Enum`, `Struct`, etc.).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirResolvedSymbol {
+    pub symbol: String,
+    pub decl_kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+}
+
+/// Structured call capture for a `Call` slot (`RequestId`, `Cors(origins: [...])`, `Auth("billing:read")`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirCallValue {
+    pub call: String,
+    #[serde(default)]
+    pub args: BTreeMap<String, JsonValue>,
+}
+
+/// One typed slot value recorded in `grapheme-ext/1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MirExtensionSlotValue {
+    Operation(MirResolvedOperation),
+    Symbol(MirResolvedSymbol),
+    Call(MirCallValue),
+    Prefixed {
+        prefix: String,
+        field: String,
+    },
+    Variant {
+        variant: String,
+    },
+    Literal(JsonValue),
+}
+
+/// One key-value mapping entry inside a `map` block (`NotFound => 404`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirExtensionMapEntry {
+    pub key: MirExtensionSlotValue,
+    pub value: MirExtensionSlotValue,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<MirSpan>,
+}
+
+/// One lowered item inside a [`MirExtension`] or nested clause block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MirExtensionItem {
+    Clause {
+        clause: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        slots: BTreeMap<String, MirExtensionSlotValue>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        children: Vec<MirExtensionItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        entries: Vec<MirExtensionMapEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span: Option<MirSpan>,
+    },
+    Prop {
+        name: String,
+        value: MirExtensionSlotValue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        span: Option<MirSpan>,
+    },
+}
+
+/// A verified declarative syntax extension lowered into MIR (RFC-0021).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MirExtension {
+    pub schema: String,
+    pub keyword: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<MirExtensionTarget>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, MirExtensionSlotValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<MirExtensionItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<MirExtensionMapEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<MirSpan>,
+}
+
+/// A program's lowered declarative syntax extensions as a versioned compiler
+/// Extension IR document (`grapheme-ext/1`).
+pub fn ext_ir_document(extensions: &[MirExtension]) -> JsonValue {
+    serde_json::json!({
+        "$ir": EXT_IR_VERSION,
+        "extensions": extensions,
+    })
 }
 
 /// Version tag for compiler `--emit data-ir` documents (RFC-0018).

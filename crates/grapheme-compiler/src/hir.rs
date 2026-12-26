@@ -40,6 +40,9 @@ pub struct HirProgram {
     /// Program-level `using` handles. Statement bodies resolve `$name` here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tag_bindings: Vec<HirTagBinding>,
+    /// Verified declarative syntax extensions lowered to `grapheme-ext/1` IR (RFC-0021).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<grapheme_artifact::MirExtension>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,7 +276,8 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Proof(_)
             | Definition::Contract(_)
             | Definition::Sign(_)
-            | Definition::ModuleProposal(_) => None,
+            | Definition::ModuleProposal(_)
+            | Definition::Extension(_) => None,
         })
         .collect::<HashSet<_>>();
 
@@ -622,7 +626,8 @@ pub(crate) fn lower_from_ast_with_catalog(
             | Definition::Proof(_)
             | Definition::Contract(_)
             | Definition::Sign(_)
-            | Definition::ModuleProposal(_) => {}
+            | Definition::ModuleProposal(_)
+            | Definition::Extension(_) => {}
         }
     }
 
@@ -736,6 +741,7 @@ pub(crate) fn lower_from_ast_with_catalog(
         databases,
         error_defs,
         tag_bindings,
+        extensions: Vec::new(),
     })
 }
 

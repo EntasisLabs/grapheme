@@ -57,6 +57,7 @@ fn make_program(
         themes: Vec::new(),
         named_styles: Vec::new(),
         databases: Vec::new(),
+        extensions: Vec::new(),
     }
 }
 

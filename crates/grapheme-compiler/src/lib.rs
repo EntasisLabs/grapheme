@@ -12,6 +12,7 @@ mod databases;
 mod edges;
 pub mod error;
 mod expr_types;
+pub mod extensions;
 pub mod generics;
 pub mod hir;
 pub mod layout;

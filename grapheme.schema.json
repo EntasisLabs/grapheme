@@ -28,6 +28,11 @@
           "type": "string",
           "minLength": 1,
           "description": "Canonical default entry .gr file for CLI commands"
+        },
+        "syntax": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional path to project-local syntax.gr declarative syntax schema (RFC-0021)"
         }
       }
     },

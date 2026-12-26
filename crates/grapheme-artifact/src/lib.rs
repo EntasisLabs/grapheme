@@ -20,13 +20,15 @@ pub use capability::{Capability, CapabilityPolicy};
 pub use data_driver::DataPlanExecutor;
 pub use data_exec::{MemoryDataStore, params_from_locals};
 pub use mir::{
-    DATA_IR_VERSION, MirBlock, MirColumn, MirCompareOp, MirConst, MirDataExpr, MirDatabase,
-    MirErrorDef, MirErrorField, MirFunction, MirFunctionKind, MirInst, MirIntentConfig, MirJoin,
-    MirJoinKind, MirLifecycle, MirLoopConfig, MirLoopMergeMode, MirLoopUntil, MirMatchCase,
-    MirMatchTarget, MirMutationKind, MirMutationPlan, MirNamedStyle, MirOrderBy, MirOwnershipMode,
-    MirParam, MirProgram, MirQueryPlan, MirRelation, MirRetryConfig, MirReturning, MirSelect,
-    MirSortDir, MirSpan, MirStore, MirStoreField, MirStoreFieldKind, MirTable, MirTerminator,
-    MirTheme, MirThemeToken, MirTimeoutConfig, MirUiGlyph, MirView, MirViewBinding, MirViewFor,
-    MirViewNode, MirViewParam, VIEW_IR_COMPILER_VERSION, VIEW_IR_VERSION, data_ir_document,
-    view_ir_document,
+    DATA_IR_VERSION, EXT_IR_VERSION, MirBlock, MirCallValue, MirColumn, MirCompareOp, MirConst,
+    MirDataExpr, MirDatabase, MirErrorDef, MirErrorField, MirExtension, MirExtensionItem,
+    MirExtensionMapEntry, MirExtensionSlotValue, MirExtensionTarget, MirFunction, MirFunctionKind,
+    MirInst, MirIntentConfig, MirJoin, MirJoinKind, MirLifecycle, MirLoopConfig, MirLoopMergeMode,
+    MirLoopUntil, MirMatchCase, MirMatchTarget, MirMutationKind, MirMutationPlan, MirNamedStyle,
+    MirOrderBy, MirOwnershipMode, MirParam, MirProgram, MirQueryPlan, MirRelation,
+    MirResolvedOperation, MirResolvedParam, MirResolvedSymbol, MirRetryConfig, MirReturning,
+    MirSelect, MirSortDir, MirSpan, MirStore, MirStoreField, MirStoreFieldKind, MirTable,
+    MirTerminator, MirTheme, MirThemeToken, MirTimeoutConfig, MirUiGlyph, MirView, MirViewBinding,
+    MirViewFor, MirViewNode, MirViewParam, VIEW_IR_COMPILER_VERSION, VIEW_IR_VERSION,
+    data_ir_document, ext_ir_document, view_ir_document,
 };

@@ -18,7 +18,7 @@ use std::time::UNIX_EPOCH;
 use grapheme_artifact::build_artifact_from_mir;
 use grapheme_compiler::{
     CapabilityCatalog, CompileOptions, CompiledScript, Compiler, CompilerError, CompilerOptions,
-    ElementCatalog, FsModuleResolver,
+    ElementCatalog, FsModuleResolver, SyntaxCatalog,
 };
 use grapheme_runtime::{
     CapabilityCall, CapabilityRuntimeKind, HostCallError, HttpRequest, HttpResponse,
@@ -104,15 +104,17 @@ pub(crate) fn capability_search_dirs_for_project(project_root: Option<&Path>) ->
     dirs
 }
 
-/// Load merged `ElementCatalog` (if any mounted capability provides one) and
-/// `CapabilityCatalog` across all capabilities configured in `grapheme.toml`.
+/// Load merged `ElementCatalog` (if any mounted capability provides one),
+/// `CapabilityCatalog`, and `SyntaxCatalog` across all capabilities configured
+/// in `grapheme.toml`.
 pub(crate) fn load_project_mounted_catalogs(
     project_root: &Path,
     capabilities: &BTreeMap<String, CapabilityMountConfig>,
-) -> Result<(Option<ElementCatalog>, CapabilityCatalog), CompilerError> {
+) -> Result<(Option<ElementCatalog>, CapabilityCatalog, SyntaxCatalog), CompilerError> {
     let search_dirs = capability_search_dirs_for_project(Some(project_root));
     let mut element_catalog: Option<ElementCatalog> = None;
     let mut capability_catalog = CapabilityCatalog::empty();
+    let mut syntax_catalog = SyntaxCatalog::empty();
 
     for (name, cfg) in capabilities {
         let Some(manifest_path) = resolve_capability_manifest_path_versioned(
@@ -142,9 +144,29 @@ pub(crate) fn load_project_mounted_catalogs(
             })?;
             element_catalog = Some(ElementCatalog::parse(&raw)?);
         }
+
+        if let Some(syn_path) = loaded.syntax_catalog_path.as_ref() {
+            let raw = fs::read_to_string(syn_path).map_err(|e| {
+                CompilerError::RuntimeError(format!(
+                    "read mounted syntax catalog '{}': {e}",
+                    syn_path.display()
+                ))
+            })?;
+            let parsed_syn = SyntaxCatalog::parse_json(&raw)?;
+            syntax_catalog.merge(&parsed_syn)?;
+        } else if let Some(syn_src_path) = loaded.syntax_source_path.as_ref() {
+            let raw = fs::read_to_string(syn_src_path).map_err(|e| {
+                CompilerError::RuntimeError(format!(
+                    "read mounted syntax.gr '{}': {e}",
+                    syn_src_path.display()
+                ))
+            })?;
+            let compiled_syn = SyntaxCatalog::compile_source(&raw)?;
+            syntax_catalog.merge(&compiled_syn.catalog)?;
+        }
     }
 
-    Ok((element_catalog, capability_catalog))
+    Ok((element_catalog, capability_catalog, syntax_catalog))
 }
 
 /// Resolve an unknown CLI subcommand `command` to a mounted capability.
