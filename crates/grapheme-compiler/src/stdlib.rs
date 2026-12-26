@@ -5,6 +5,10 @@
 //! `"std::maps"`, `"std::encode"`, `"std::url"`, `"std::json"`, `"std::http"`,
 //! `"std::io"`, `"std::sql"`, `"std::csv"`, `"std::yaml"`, and `"std::html"`
 //! without a git checkout, and so a user directory cannot shadow the library.
+//!
+//! Canonical sources live in repo-root `stdlib/`. This crate vendors a
+//! byte-identical copy under `stdlib/` so `cargo package` can ship the files
+//! inside the crate tarball.
 
 use crate::error::GraphemeError;
 use crate::modules::ResolvedModule;
@@ -24,51 +28,51 @@ struct EmbeddedModule {
 const EMBEDDED_MODULES: &[EmbeddedModule] = &[
     EmbeddedModule {
         name: "strings",
-        source: include_str!("../../../stdlib/strings.gr"),
+        source: include_str!("../stdlib/strings.gr"),
     },
     EmbeddedModule {
         name: "lists",
-        source: include_str!("../../../stdlib/lists.gr"),
+        source: include_str!("../stdlib/lists.gr"),
     },
     EmbeddedModule {
         name: "maps",
-        source: include_str!("../../../stdlib/maps.gr"),
+        source: include_str!("../stdlib/maps.gr"),
     },
     EmbeddedModule {
         name: "encode",
-        source: include_str!("../../../stdlib/encode.gr"),
+        source: include_str!("../stdlib/encode.gr"),
     },
     EmbeddedModule {
         name: "url",
-        source: include_str!("../../../stdlib/url.gr"),
+        source: include_str!("../stdlib/url.gr"),
     },
     EmbeddedModule {
         name: "json",
-        source: include_str!("../../../stdlib/json.gr"),
+        source: include_str!("../stdlib/json.gr"),
     },
     EmbeddedModule {
         name: "http",
-        source: include_str!("../../../stdlib/http.gr"),
+        source: include_str!("../stdlib/http.gr"),
     },
     EmbeddedModule {
         name: "io",
-        source: include_str!("../../../stdlib/io.gr"),
+        source: include_str!("../stdlib/io.gr"),
     },
     EmbeddedModule {
         name: "sql",
-        source: include_str!("../../../stdlib/sql.gr"),
+        source: include_str!("../stdlib/sql.gr"),
     },
     EmbeddedModule {
         name: "csv",
-        source: include_str!("../../../stdlib/csv.gr"),
+        source: include_str!("../stdlib/csv.gr"),
     },
     EmbeddedModule {
         name: "yaml",
-        source: include_str!("../../../stdlib/yaml.gr"),
+        source: include_str!("../stdlib/yaml.gr"),
     },
     EmbeddedModule {
         name: "html",
-        source: include_str!("../../../stdlib/html.gr"),
+        source: include_str!("../stdlib/html.gr"),
     },
 ];
 

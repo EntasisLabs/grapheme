@@ -1,0 +1,167 @@
+// RFC-0019 Stage 4 typed SQL wrappers.
+//
+// These queries are interpreter / CLI / host-Wasm facades. Each one calls the
+// existing `grapheme/sql` capability (`query`, `execute`, `health`,
+// `transaction`) so PolicyGuard connection allowlists apply exactly as they
+// do for a direct host call.
+//
+// Native LLVM/C99 does not execute SQL. Pure `std::` modules remain the
+// native-portable subset.
+
+import sql from "grapheme/sql"
+
+struct SqlQueryResult {
+    ok: Bool
+    connection: String
+    row_count: Int
+    rows: [Any]
+    elapsed_ms: Int
+    error: String
+    error_kind: String
+    error_code: String
+}
+
+struct SqlExecResult {
+    ok: Bool
+    connection: String
+    rows_affected: Int
+    elapsed_ms: Int
+    error: String
+    error_kind: String
+    error_code: String
+}
+
+struct SqlHealthResult {
+    ok: Bool
+    connection: String
+    latency_ms: Int
+    error: String
+    error_kind: String
+    error_code: String
+}
+
+struct SqlStep {
+    mode: String
+    sql: String
+    params: [Any]
+}
+
+struct SqlTransactionResult {
+    ok: Bool
+    connection: String
+    committed: Bool
+    failed_step: Int
+    results: [Any]
+    elapsed_ms: Int
+    error: String
+    error_kind: String
+    error_code: String
+}
+
+query AsBool(value: Any, fallback: Bool) -> Bool {
+    if value is None {
+        return fallback
+    }
+    return value as Bool
+}
+
+query AsInt(value: Any, fallback: Int) -> Int {
+    if value is None {
+        return fallback
+    }
+    return value as Int
+}
+
+query AsString(value: Any, fallback: String) -> String {
+    if value is None {
+        return fallback
+    }
+    return value as String
+}
+
+query AsAnyList(value: Any) -> [Any] {
+    if value is None {
+        let empty: [Any] = []
+        return empty
+    }
+    let items: [Any] = value
+    return items
+}
+
+query SqlErrorMessage(raw: Any) -> String {
+    if raw.error is None {
+        return ""
+    }
+    if raw.error.message is None {
+        return AsString(value: raw.error, fallback: "")
+    }
+    return AsString(value: raw.error.message, fallback: "")
+}
+
+query SqlErrorKind(raw: Any) -> String {
+    if raw.error is None {
+        return ""
+    }
+    return AsString(value: raw.error.kind, fallback: "")
+}
+
+query SqlErrorCode(raw: Any) -> String {
+    if raw.error is None {
+        return ""
+    }
+    return AsString(value: raw.error.code, fallback: "")
+}
+
+query Query(connection: String, statement: String, params: [Any] = []) throws CapabilityError -> SqlQueryResult {
+    let raw = sql.query(connection: connection, sql: statement, params: params)?
+    return SqlQueryResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        connection: AsString(value: raw.connection, fallback: connection),
+        row_count: AsInt(value: raw.row_count, fallback: 0),
+        rows: AsAnyList(value: raw.rows),
+        elapsed_ms: AsInt(value: raw.elapsed_ms, fallback: 0),
+        error: SqlErrorMessage(raw: raw),
+        error_kind: SqlErrorKind(raw: raw),
+        error_code: SqlErrorCode(raw: raw)
+    }
+}
+
+query Exec(connection: String, statement: String, params: [Any] = []) throws CapabilityError -> SqlExecResult {
+    let raw = sql.execute(connection: connection, sql: statement, params: params)?
+    return SqlExecResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        connection: AsString(value: raw.connection, fallback: connection),
+        rows_affected: AsInt(value: raw.rows_affected, fallback: 0),
+        elapsed_ms: AsInt(value: raw.elapsed_ms, fallback: 0),
+        error: SqlErrorMessage(raw: raw),
+        error_kind: SqlErrorKind(raw: raw),
+        error_code: SqlErrorCode(raw: raw)
+    }
+}
+
+query Health(connection: String) throws CapabilityError -> SqlHealthResult {
+    let raw = sql.health(connection: connection)?
+    return SqlHealthResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        connection: AsString(value: raw.connection, fallback: connection),
+        latency_ms: AsInt(value: raw.latency_ms, fallback: 0),
+        error: SqlErrorMessage(raw: raw),
+        error_kind: SqlErrorKind(raw: raw),
+        error_code: SqlErrorCode(raw: raw)
+    }
+}
+
+query Transaction(connection: String, steps: [SqlStep]) throws CapabilityError -> SqlTransactionResult {
+    let raw = sql.transaction(connection: connection, steps: steps)?
+    return SqlTransactionResult {
+        ok: AsBool(value: raw.ok, fallback: false),
+        connection: AsString(value: raw.connection, fallback: connection),
+        committed: AsBool(value: raw.committed, fallback: false),
+        failed_step: AsInt(value: raw.failed_step, fallback: -1),
+        results: AsAnyList(value: raw.results),
+        elapsed_ms: AsInt(value: raw.elapsed_ms, fallback: 0),
+        error: SqlErrorMessage(raw: raw),
+        error_kind: SqlErrorKind(raw: raw),
+        error_code: SqlErrorCode(raw: raw)
+    }
+}
