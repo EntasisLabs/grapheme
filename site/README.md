@@ -69,9 +69,10 @@ npm run preview   # serves at http://localhost:4173/grapheme/
 
 1. Checks out this repo and [EntasisLabs/grapheme-ui](https://github.com/EntasisLabs/grapheme-ui) at `main` into `grapheme-ui/`.
 2. Installs stable Rust with the `wasm32-unknown-unknown` target and the `wasm-bindgen-cli` version pinned in `grapheme-ui/Cargo.lock`.
-3. Runs `DOCS_DIR=$GITHUB_WORKSPACE/docs OUT=$GITHUB_WORKSPACE/site-out ./grapheme-ui/scripts/site-build.sh`.
-4. Verifies `site-out` (`index.html`, `404.html`, `playground/index.html`, `docs/index.html`, `docs/why-grapheme/index.html`, `CNAME` equal to `grapheme-lang.org`, `.nojekyll`, `favicon.svg`, `og.png`, `robots.txt`, `sitemap.xml`, and a non-empty `pkg/hydrate_web.js` + `pkg/hydrate_web_bg.wasm`).
-5. Uploads `site-out` with `actions/upload-pages-artifact` and publishes it with `actions/deploy-pages` to the `github-pages` environment.
+3. Downloads `grapheme-linux-x64` and `SHA256SUMS` from the latest [EntasisLabs/grapheme GitHub Release](https://github.com/EntasisLabs/grapheme/releases/latest), verifies the binary checksum, and uses that CLI for the site build.
+4. Runs `GRAPHEME_BIN=$RUNNER_TEMP/grapheme-bin/grapheme-linux-x64 DOCS_DIR=$GITHUB_WORKSPACE/docs OUT=$GITHUB_WORKSPACE/site-out ./grapheme-ui/scripts/site-build.sh`.
+5. Verifies `site-out` (`index.html`, `404.html`, `playground/index.html`, `docs/index.html`, `docs/why-grapheme/index.html`, `CNAME` equal to `grapheme-lang.org`, `.nojekyll`, `favicon.svg`, `og.png`, `robots.txt`, `sitemap.xml`, a non-empty `pkg/hydrate_web.js` + `pkg/hydrate_web_bg.wasm`, and the `/rndr/` bundle: `rndr/site.js`, `rndr/pkg/site_rndr.js`, `rndr/pkg/site_rndr_bg.wasm`, `rndr/pkg/webgl/site_rndr.js`, `rndr/pkg/webgl/site_rndr_bg.wasm`).
+6. Uploads `site-out` with `actions/upload-pages-artifact` and publishes it with `actions/deploy-pages` to the `github-pages` environment.
 
 Pull requests that touch the workflow or `docs/**` run the same build and output checks. `actions/configure-pages`, the artifact upload, and the deploy job are skipped on those runs.
 
