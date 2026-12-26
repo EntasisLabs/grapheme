@@ -718,7 +718,7 @@ mod tests {
         params.insert("patientId".to_string(), json!("p1"));
         let compiled = compile_query(SqlDialect::Postgres, &db, &plan, &params).unwrap();
         assert!(compiled.sql.contains("INNER JOIN"), "expected INNER JOIN");
-        assert!(compiled.sql.contains("LEFT JOIN") == false);
+        assert!(!compiled.sql.contains("LEFT JOIN"));
 
         plan.joins[0].kind = MirJoinKind::Left;
         let compiled = compile_query(SqlDialect::Sqlite, &db, &plan, &params).unwrap();

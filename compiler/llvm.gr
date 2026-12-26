@@ -1606,6 +1606,19 @@ on LlvmCodegen {
         self.EmitSingleArcHook(fn_name: "@gr_arc_drop_" + mangled, ty: ty, is_retain: false)
     }
 
+    query EmitArcIndexedField(ll_ty: String, index: Int, field_ty: Ty, is_retain: Bool) on mut Self {
+        let em = StripRef(ty: self.MaterializeConcreteTy(ty: field_ty))
+        if self.TyNeedsArc(ty: em, depth: 0) {
+            let fp = self.FreshReg()
+            self.EmitInst(s: fp + " = getelementptr inbounds " + ll_ty + ", ptr %p, i32 0, i32 " + index.to_string())
+            if is_retain {
+                self.EmitRetainPtr(ptr_reg: fp, ty: em)
+            } else {
+                self.EmitDropPtr(ptr_reg: fp, ty: em)
+            }
+        }
+    }
+
     query EmitArcVariantField(vtype: String, pay_p: String, enum_name: String, fi: Int, ft: Ty, is_retain: Bool) on mut Self {
         let fm = StripRef(ty: self.MaterializeConcreteTy(ty: ft))
         if TyReachesEnumFast(ty: fm, target_enum: enum_name, reaches_map: self.reaches_map) {
@@ -1668,19 +1681,8 @@ on LlvmCodegen {
             },
             Ty::Tuple(elems) => {
                 let tll = TyToLlvm(ty: t, symbols: self.symbols)
-                let mut i = 0
-                for e in elems {
-                    let em = StripRef(ty: self.MaterializeConcreteTy(ty: e))
-                    if self.TyNeedsArc(ty: em, depth: 0) {
-                        let fp = self.FreshReg()
-                        self.EmitInst(s: fp + " = getelementptr inbounds " + tll + ", ptr %p, i32 0, i32 " + i.to_string())
-                        if is_retain {
-                            self.EmitRetainPtr(ptr_reg: fp, ty: em)
-                        } else {
-                            self.EmitDropPtr(ptr_reg: fp, ty: em)
-                        }
-                    }
-                    i += 1
+                for e, i in elems {
+                    self.EmitArcIndexedField(ll_ty: tll, index: i, field_ty: e, is_retain: is_retain)
                 }
                 self.EmitTerm(s: "ret void")
             },
@@ -1787,19 +1789,8 @@ on LlvmCodegen {
                     } else {
                         fields = s_opt.fields
                     }
-                    let mut fi = 0
-                    for f in fields {
-                        let fty = StripRef(ty: self.MaterializeConcreteTy(ty: f.ty))
-                        if self.TyNeedsArc(ty: fty, depth: 0) {
-                            let fp = self.FreshReg()
-                            self.EmitInst(s: fp + " = getelementptr inbounds " + sll + ", ptr %p, i32 0, i32 " + fi.to_string())
-                            if is_retain {
-                                self.EmitRetainPtr(ptr_reg: fp, ty: fty)
-                            } else {
-                                self.EmitDropPtr(ptr_reg: fp, ty: fty)
-                            }
-                        }
-                        fi += 1
+                    for f, fi in fields {
+                        self.EmitArcIndexedField(ll_ty: sll, index: fi, field_ty: f.ty, is_retain: is_retain)
                     }
                     self.EmitTerm(s: "ret void")
                 }
@@ -4974,33 +4965,37 @@ on LlvmCodegen {
         if a0_opt is None {
             return LlvmVal { reg: "0", ty: Ty::Int }
         }
-        if method == "from_int" {
-            let n = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
-            let out_slot = self.FreshReg()
-            self.EmitAlloca(s: out_slot + " = alloca i32")
-            self.EmitInst(s: "store i32 0, ptr " + out_slot)
-            let ok = self.FreshReg()
-            let ch = self.FreshReg()
-            let o1 = self.FreshReg()
-            let o2 = self.FreshReg()
-            self.EmitInst(s: ok + " = call i1 @gr_rt_char_from_int(i64 " + n.reg + ", ptr " + out_slot + ")")
-            self.EmitInst(s: ch + " = load i32, ptr " + out_slot)
-            self.EmitInst(s: o1 + " = insertvalue { i1, i32 } zeroinitializer, i1 " + ok + ", 0")
-            self.EmitInst(s: o2 + " = insertvalue { i1, i32 } " + o1 + ", i32 " + ch + ", 1")
-            return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Char) }
+        match method {
+            "from_int" => {
+                let n = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                let out_slot = self.FreshReg()
+                self.EmitAlloca(s: out_slot + " = alloca i32")
+                self.EmitInst(s: "store i32 0, ptr " + out_slot)
+                let ok = self.FreshReg()
+                let ch = self.FreshReg()
+                let o1 = self.FreshReg()
+                let o2 = self.FreshReg()
+                self.EmitInst(s: ok + " = call i1 @gr_rt_char_from_int(i64 " + n.reg + ", ptr " + out_slot + ")")
+                self.EmitInst(s: ch + " = load i32, ptr " + out_slot)
+                self.EmitInst(s: o1 + " = insertvalue { i1, i32 } zeroinitializer, i1 " + ok + ", 0")
+                self.EmitInst(s: o2 + " = insertvalue { i1, i32 } " + o1 + ", i32 " + ch + ", 1")
+                return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Char) }
+            },
+            "to_int" => {
+                let c = self.EmitExpr(expr: a0_opt.value, expected: Ty::Char)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i64 @gr_rt_char_to_int(i32 " + c.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Int }
+            },
+            "to_string" => {
+                let c = self.EmitExpr(expr: a0_opt.value, expected: Ty::Char)
+                return self.EmitToString(val: c)
+            },
+            _ => {
+                let c = self.EmitExpr(expr: a0_opt.value, expected: Ty::Char)
+                return self.EmitCharMethod(recv: c, method: method)
+            }
         }
-        if method == "to_int" {
-            let c = self.EmitExpr(expr: a0_opt.value, expected: Ty::Char)
-            let r = self.FreshReg()
-            self.EmitInst(s: r + " = call i64 @gr_rt_char_to_int(i32 " + c.reg + ")")
-            return LlvmVal { reg: r, ty: Ty::Int }
-        }
-        if method == "to_string" {
-            let c = self.EmitExpr(expr: a0_opt.value, expected: Ty::Char)
-            return self.EmitToString(val: c)
-        }
-        let c = self.EmitExpr(expr: a0_opt.value, expected: Ty::Char)
-        return self.EmitCharMethod(recv: c, method: method)
     }
 
     query EmitMethodCallExpr(receiver: Expr, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
@@ -6203,14 +6198,7 @@ on LlvmCodegen {
                 let tll = TyToLlvm(ty: ty, symbols: self.symbols)
                 let mut acc = "true"
                 for et, i in elems {
-                    let lv = self.FreshReg()
-                    let rv = self.FreshReg()
-                    self.EmitInst(s: lv + " = extractvalue " + tll + " " + lhs.reg + ", " + i.to_string())
-                    self.EmitInst(s: rv + " = extractvalue " + tll + " " + rhs.reg + ", " + i.to_string())
-                    let eq = self.EmitValEq(lhs: LlvmVal { reg: lv, ty: et }, rhs: LlvmVal { reg: rv, ty: et })
-                    let nxt = self.FreshReg()
-                    self.EmitInst(s: nxt + " = and i1 " + acc + ", " + eq)
-                    acc = nxt
+                    acc = self.EmitAndIndexedEq(ll_ty: tll, lhs: lhs, rhs: rhs, index: i, field_ty: et, acc: acc)
                 }
                 return acc
             },
@@ -6243,6 +6231,17 @@ on LlvmCodegen {
                 return r
             }
         }
+    }
+
+    query EmitAndIndexedEq(ll_ty: String, lhs: LlvmVal, rhs: LlvmVal, index: Int, field_ty: Ty, acc: String) on mut Self -> String {
+        let lv = self.FreshReg()
+        let rv = self.FreshReg()
+        self.EmitInst(s: lv + " = extractvalue " + ll_ty + " " + lhs.reg + ", " + index.to_string())
+        self.EmitInst(s: rv + " = extractvalue " + ll_ty + " " + rhs.reg + ", " + index.to_string())
+        let eq = self.EmitValEq(lhs: LlvmVal { reg: lv, ty: field_ty }, rhs: LlvmVal { reg: rv, ty: field_ty })
+        let nxt = self.FreshReg()
+        self.EmitInst(s: nxt + " = and i1 " + acc + ", " + eq)
+        return nxt
     }
 
     query EmitListEq(lhs: LlvmVal, rhs: LlvmVal, elem_ty: Ty) on mut Self -> String {
@@ -6327,14 +6326,7 @@ on LlvmCodegen {
         let sll = "%struct." + name
         let mut acc = "true"
         for f, i in fields {
-            let lv = self.FreshReg()
-            let rv = self.FreshReg()
-            self.EmitInst(s: lv + " = extractvalue " + sll + " " + lhs.reg + ", " + i.to_string())
-            self.EmitInst(s: rv + " = extractvalue " + sll + " " + rhs.reg + ", " + i.to_string())
-            let eq = self.EmitValEq(lhs: LlvmVal { reg: lv, ty: f.ty }, rhs: LlvmVal { reg: rv, ty: f.ty })
-            let nxt = self.FreshReg()
-            self.EmitInst(s: nxt + " = and i1 " + acc + ", " + eq)
-            acc = nxt
+            acc = self.EmitAndIndexedEq(ll_ty: sll, lhs: lhs, rhs: rhs, index: i, field_ty: f.ty, acc: acc)
         }
         return acc
     }

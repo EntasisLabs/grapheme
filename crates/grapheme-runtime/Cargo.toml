@@ -6,7 +6,6 @@ rust-version = "1.95"
 description = "Policy-governed Grapheme runtime engine"
 license = "Apache-2.0"
 repository = "https://github.com/entasislabs/grapheme"
-homepage = "https://github.com/entasislabs/grapheme"
 
 [features]
 default = ["stage-b"]
