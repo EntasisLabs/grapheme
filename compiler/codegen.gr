@@ -6,7 +6,7 @@ import {
     MatchArm, ForBinding, ForIterable, IfCond, Stmt, ReceiverMode, FnDef,
     StructDef, EnumDef, SignDef, OnBlockDef, ConstDef, TopDecl, Program
 } from "./ast.gr"
-import { Parse, DesugarProgramPipes } from "./parser.gr"
+import { Parse, DesugarModulesPipes } from "./parser.gr"
 import {
     Diagnostic, Ty, FieldSym, StructSym, EnumVariantSym, VariantPayloadSym,
     FnSym, ProgramSymbols, EmptySymbols, LowerTypeExpr, StripRef, TyBaseName,
@@ -2417,7 +2417,7 @@ query EmitCForModules(programs: [Program], symbols: ProgramSymbols, main_mode: S
 }
 
 query CompileModulesToC(sources: [String], main_mode: String) -> CodegenOutput {
-    let mut programs: [Program] = []
+    let mut parsed_programs: [Program] = []
     let mut parse_errors: [Diagnostic] = []
     for src in sources {
         let parsed = Parse(source: move src)
@@ -2428,8 +2428,9 @@ query CompileModulesToC(sources: [String], main_mode: String) -> CodegenOutput {
                 span: pe.span
             })
         }
-        programs = programs.push(DesugarProgramPipes(program: parsed.program))
+        parsed_programs = parsed_programs.push(parsed.program)
     }
+    let programs = DesugarModulesPipes(programs: parsed_programs)
 
     let checked = CheckModules(programs: programs)
     let own = CheckOwnershipModules(programs: programs, symbols: checked.symbols)

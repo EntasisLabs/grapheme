@@ -1,16 +1,17 @@
-// Pure-Grapheme x86_64 programs built through the generic IR, two-pass
-// assembler, and static ELF64 emitter.
+// Pure-Grapheme x86_64 and aarch64 programs built through the generic IR,
+// two-pass assembler, and static ELF64 emitter.
 
 import { JsonValue } from "std::json"
-import { LoadIsaSpec } from "./isa_spec.gr"
+import { IsaSpec, LoadIsaSpec } from "./isa_spec.gr"
 import {
-    Program, NewProgram, TextLabel, TextInsn, RodataLabel, RodataAscii,
-    DataLabel, DataQuad, OpReg, OpImm, OpMem, OpLabel, Ops1, Ops2,
+    Operand, Program, NewProgram, TextLabel, TextInsn, RodataLabel, RodataAscii,
+    DataLabel, DataQuad, OpReg, OpImm, OpMem, OpLabel, Ops1, Ops2, Ops3,
     EmptyOperands
 } from "./ir.gr"
 import { AssembleProgram } from "./asm.gr"
-import { EmitStaticElf64 } from "./format/elf64.gr"
-import { ImageToHex } from "./bytes.gr"
+import { EmitStaticElf64Machine, ElfMachineX86_64, ElfMachineAArch64 } from "./format/elf64.gr"
+import { BytesToHex, ImageToHex } from "./bytes.gr"
+import { EncodeAArch64 } from "./aarch64.gr"
 
 query IsaHelloMessage() -> String {
     return "hello from grapheme isa\n"
@@ -21,95 +22,165 @@ query IsaHelloExitCode() -> Int {
 }
 
 query LinuxWriteExit(prog: Program, msg_label: String, msg_len: Int, exit_reg: String) -> Program {
-    let mut p = prog
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 1)))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: 1)))
-    p = TextInsn(prog: p, mnemonic: "lea_rip", operands: Ops2(a: OpReg(name: "rsi"), b: OpLabel(name: msg_label)))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdx"), b: OpImm(v: msg_len)))
-    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpReg(name: exit_reg)))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 60)))
-    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
-    return p
+    return prog
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "lea_rip", operands: Ops2(a: OpReg(name: "rsi"), b: OpLabel(name: msg_label)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdx"), b: OpImm(v: msg_len)))
+        |> TextInsn(mnemonic: "syscall", operands: EmptyOperands())
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpReg(name: exit_reg)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 60)))
+        |> TextInsn(mnemonic: "syscall", operands: EmptyOperands())
 }
 
 query HelloProgram() -> Program {
     let msg = IsaHelloMessage()
-    let mut p = NewProgram(entry: "_start")
-    p = RodataLabel(prog: p, name: "msg")
-    p = RodataAscii(prog: p, text: msg)
-    p = TextLabel(prog: p, name: "_start")
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 1)))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: 1)))
-    p = TextInsn(prog: p, mnemonic: "lea_rip", operands: Ops2(a: OpReg(name: "rsi"), b: OpLabel(name: "msg")))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdx"), b: OpImm(v: msg.len_bytes())))
-    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 60)))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: IsaHelloExitCode())))
-    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
-    return p
+    return NewProgram(entry: "_start")
+        |> RodataLabel(name: "msg")
+        |> RodataAscii(text: msg)
+        |> TextLabel(name: "_start")
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "lea_rip", operands: Ops2(a: OpReg(name: "rsi"), b: OpLabel(name: "msg")))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdx"), b: OpImm(v: msg.len_bytes())))
+        |> TextInsn(mnemonic: "syscall", operands: EmptyOperands())
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 60)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: IsaHelloExitCode())))
+        |> TextInsn(mnemonic: "syscall", operands: EmptyOperands())
 }
 
 query SumProgram() -> Program {
     // Sum 1..10 in a loop, then exit with the total (55).
-    let mut p = NewProgram(entry: "_start")
-    p = TextLabel(prog: p, name: "_start")
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 0)))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rcx"), b: OpImm(v: 1)))
-    p = TextLabel(prog: p, name: "loop")
-    p = TextInsn(prog: p, mnemonic: "add", operands: Ops2(a: OpReg(name: "rax"), b: OpReg(name: "rcx")))
-    p = TextInsn(prog: p, mnemonic: "add", operands: Ops2(a: OpReg(name: "rcx"), b: OpImm(v: 1)))
-    p = TextInsn(prog: p, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "rcx"), b: OpImm(v: 10)))
-    p = TextInsn(prog: p, mnemonic: "jle", operands: Ops1(a: OpLabel(name: "loop")))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpReg(name: "rax")))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 60)))
-    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
-    return p
+    return NewProgram(entry: "_start")
+        |> TextLabel(name: "_start")
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 0)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rcx"), b: OpImm(v: 1)))
+        |> TextLabel(name: "loop")
+        |> TextInsn(mnemonic: "add", operands: Ops2(a: OpReg(name: "rax"), b: OpReg(name: "rcx")))
+        |> TextInsn(mnemonic: "add", operands: Ops2(a: OpReg(name: "rcx"), b: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "cmp", operands: Ops2(a: OpReg(name: "rcx"), b: OpImm(v: 10)))
+        |> TextInsn(mnemonic: "jle", operands: Ops1(a: OpLabel(name: "loop")))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpReg(name: "rax")))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 60)))
+        |> TextInsn(mnemonic: "syscall", operands: EmptyOperands())
 }
 
 query CallProgram() -> Program {
     // call/ret, stack frame, memory store/load, .rodata string, .data slot.
     let msg = "call-ok\n"
-    let mut p = NewProgram(entry: "_start")
-    p = RodataLabel(prog: p, name: "msg")
-    p = RodataAscii(prog: p, text: msg)
-    p = DataLabel(prog: p, name: "slot")
-    p = DataQuad(prog: p, v: 0)
+    return NewProgram(entry: "_start")
+        |> RodataLabel(name: "msg")
+        |> RodataAscii(text: msg)
+        |> DataLabel(name: "slot")
+        |> DataQuad(v: 0)
+        |> TextLabel(name: "_start")
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: 41)))
+        |> TextInsn(mnemonic: "call", operands: Ops1(a: OpLabel(name: "add1")))
+        |> TextInsn(mnemonic: "lea_rip", operands: Ops2(a: OpReg(name: "rbx"), b: OpLabel(name: "slot")))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpMem(base: "rbx", disp: 0), b: OpReg(name: "rax")))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rcx"), b: OpMem(base: "rbx", disp: 0)))
+        // Linux syscalls clobber rcx/r11, so keep the loaded value in rbx across write.
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rbx"), b: OpReg(name: "rcx")))
+        |> LinuxWriteExit(msg_label: "msg", msg_len: msg.len_bytes(), exit_reg: "rbx")
+        |> TextLabel(name: "add1")
+        |> TextInsn(mnemonic: "push", operands: Ops1(a: OpReg(name: "rbp")))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rbp"), b: OpReg(name: "rsp")))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpReg(name: "rdi")))
+        |> TextInsn(mnemonic: "add", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "pop", operands: Ops1(a: OpReg(name: "rbp")))
+        |> TextInsn(mnemonic: "ret", operands: EmptyOperands())
+}
 
-    p = TextLabel(prog: p, name: "_start")
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: 41)))
-    p = TextInsn(prog: p, mnemonic: "call", operands: Ops1(a: OpLabel(name: "add1")))
-    p = TextInsn(prog: p, mnemonic: "lea_rip", operands: Ops2(a: OpReg(name: "rbx"), b: OpLabel(name: "slot")))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpMem(base: "rbx", disp: 0), b: OpReg(name: "rax")))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rcx"), b: OpMem(base: "rbx", disp: 0)))
-    // Linux syscalls clobber rcx/r11, so keep the loaded value in rbx across write.
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rbx"), b: OpReg(name: "rcx")))
-    p = LinuxWriteExit(prog: p, msg_label: "msg", msg_len: msg.len_bytes(), exit_reg: "rbx")
+query LinuxA64WriteExit(prog: Program, msg_label: String, msg_len: Int, exit_reg: String) -> Program {
+    return prog
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x8"), b: OpImm(v: 64)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "adr", operands: Ops2(a: OpReg(name: "x1"), b: OpLabel(name: msg_label)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x2"), b: OpImm(v: msg_len)))
+        |> TextInsn(mnemonic: "svc", operands: EmptyOperands())
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x0"), b: OpReg(name: exit_reg)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x8"), b: OpImm(v: 93)))
+        |> TextInsn(mnemonic: "svc", operands: EmptyOperands())
+}
 
-    p = TextLabel(prog: p, name: "add1")
-    p = TextInsn(prog: p, mnemonic: "push", operands: Ops1(a: OpReg(name: "rbp")))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rbp"), b: OpReg(name: "rsp")))
-    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpReg(name: "rdi")))
-    p = TextInsn(prog: p, mnemonic: "add", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 1)))
-    p = TextInsn(prog: p, mnemonic: "pop", operands: Ops1(a: OpReg(name: "rbp")))
-    p = TextInsn(prog: p, mnemonic: "ret", operands: EmptyOperands())
-    return p
+query HelloProgramA64() -> Program {
+    let msg = IsaHelloMessage()
+    return NewProgram(entry: "_start")
+        |> RodataLabel(name: "msg")
+        |> RodataAscii(text: msg)
+        |> TextLabel(name: "_start")
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x8"), b: OpImm(v: 64)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "adr", operands: Ops2(a: OpReg(name: "x1"), b: OpLabel(name: "msg")))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x2"), b: OpImm(v: msg.len_bytes())))
+        |> TextInsn(mnemonic: "svc", operands: EmptyOperands())
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x8"), b: OpImm(v: 93)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: IsaHelloExitCode())))
+        |> TextInsn(mnemonic: "svc", operands: EmptyOperands())
+}
+
+query SumProgramA64() -> Program {
+    // Sum 1..10 in a loop, then exit with the total (55).
+    return NewProgram(entry: "_start")
+        |> TextLabel(name: "_start")
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: 0)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x1"), b: OpImm(v: 1)))
+        |> TextLabel(name: "loop")
+        |> TextInsn(mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x0"), c: OpReg(name: "x1")))
+        |> TextInsn(mnemonic: "add", operands: Ops3(a: OpReg(name: "x1"), b: OpReg(name: "x1"), c: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "cmp", operands: Ops2(a: OpReg(name: "x1"), b: OpImm(v: 10)))
+        |> TextInsn(mnemonic: "ble", operands: Ops1(a: OpLabel(name: "loop")))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x8"), b: OpImm(v: 93)))
+        |> TextInsn(mnemonic: "svc", operands: EmptyOperands())
+}
+
+query CallProgramA64() -> Program {
+    // bl/ret, stack frame, memory store/load, .rodata string, .data slot.
+    let msg = "call-ok\n"
+    return NewProgram(entry: "_start")
+        |> RodataLabel(name: "msg")
+        |> RodataAscii(text: msg)
+        |> DataLabel(name: "slot")
+        |> DataQuad(v: 0)
+        |> TextLabel(name: "_start")
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: 41)))
+        |> TextInsn(mnemonic: "bl", operands: Ops1(a: OpLabel(name: "add1")))
+        |> TextInsn(mnemonic: "adr", operands: Ops2(a: OpReg(name: "x19"), b: OpLabel(name: "slot")))
+        |> TextInsn(mnemonic: "str", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "x19", disp: 0)))
+        |> TextInsn(mnemonic: "ldr", operands: Ops2(a: OpReg(name: "x2"), b: OpMem(base: "x19", disp: 0)))
+        |> TextInsn(mnemonic: "mov", operands: Ops2(a: OpReg(name: "x19"), b: OpReg(name: "x2")))
+        |> LinuxA64WriteExit(msg_label: "msg", msg_len: msg.len_bytes(), exit_reg: "x19")
+        |> TextLabel(name: "add1")
+        |> TextInsn(mnemonic: "sub", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "sp"), c: OpImm(v: 16)))
+        |> TextInsn(mnemonic: "str", operands: Ops2(a: OpReg(name: "x30"), b: OpMem(base: "sp", disp: 0)))
+        |> TextInsn(mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x0"), c: OpImm(v: 1)))
+        |> TextInsn(mnemonic: "ldr", operands: Ops2(a: OpReg(name: "x30"), b: OpMem(base: "sp", disp: 0)))
+        |> TextInsn(mnemonic: "add", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "sp"), c: OpImm(v: 16)))
+        |> TextInsn(mnemonic: "ret", operands: EmptyOperands())
+}
+
+query MachineForArch(arch: String) -> Int {
+    if arch == "aarch64" {
+        return ElfMachineAArch64()
+    }
+    return ElfMachineX86_64()
 }
 
 query EmitProgramElf(ir: JsonValue, prog: Program) -> Bytes {
     let spec = LoadIsaSpec(ir: ir)
-    if spec.arch != "x86_64" {
+    if spec.arch != "x86_64" && spec.arch != "aarch64" {
         return bytes.empty()
     }
     let assembled = AssembleProgram(spec: spec, prog: prog)
     if !assembled.ok {
         return bytes.empty()
     }
-    return EmitStaticElf64(
+    return EmitStaticElf64Machine(
         text: assembled.text,
         rodata: assembled.rodata,
         data: assembled.data,
-        entry_off: assembled.entry_off
+        entry_off: assembled.entry_off,
+        machine: MachineForArch(arch: spec.arch)
     )
 }
 
@@ -137,18 +208,224 @@ query EmitCallElfHex(ir: JsonValue) -> String {
     return ImageToHex(image: EmitCallElf(ir: ir))
 }
 
+query EmitHelloA64Elf(ir: JsonValue) -> Bytes {
+    return EmitProgramElf(ir: ir, prog: HelloProgramA64())
+}
+
+query EmitHelloA64ElfHex(ir: JsonValue) -> String {
+    return ImageToHex(image: EmitHelloA64Elf(ir: ir))
+}
+
+query EmitSumA64Elf(ir: JsonValue) -> Bytes {
+    return EmitProgramElf(ir: ir, prog: SumProgramA64())
+}
+
+query EmitSumA64ElfHex(ir: JsonValue) -> String {
+    return ImageToHex(image: EmitSumA64Elf(ir: ir))
+}
+
+query EmitCallA64Elf(ir: JsonValue) -> Bytes {
+    return EmitProgramElf(ir: ir, prog: CallProgramA64())
+}
+
+query EmitCallA64ElfHex(ir: JsonValue) -> String {
+    return ImageToHex(image: EmitCallA64Elf(ir: ir))
+}
+
 query EmitProgramError(ir: JsonValue, which: String) -> String {
     let spec = LoadIsaSpec(ir: ir)
     let mut prog = HelloProgram()
+    if spec.arch == "aarch64" {
+        prog = HelloProgramA64()
+    }
     if which == "sum" {
         prog = SumProgram()
+        if spec.arch == "aarch64" {
+            prog = SumProgramA64()
+        }
     }
     if which == "call" {
         prog = CallProgram()
+        if spec.arch == "aarch64" {
+            prog = CallProgramA64()
+        }
     }
     let assembled = AssembleProgram(spec: spec, prog: prog)
     if assembled.ok {
         return "ok"
     }
     return assembled.err
+}
+
+query EncodeOneHex(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> String {
+    let enc = EncodeAArch64(spec: spec, mnemonic: mnemonic, operands: operands)
+    if !enc.ok {
+        return "err:" + enc.err
+    }
+    return BytesToHex(buf: enc.bytes)
+}
+
+query EncodeA64Catalog(ir: JsonValue) -> String {
+    let spec = LoadIsaSpec(ir: ir)
+    let mut out = ""
+    out = out + EncodeOneHex(spec: spec, mnemonic: "mov", operands: Ops2(a: OpReg(name: "x2"), b: OpReg(name: "x3")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "mov", operands: Ops2(a: OpReg(name: "sp"), b: OpReg(name: "x0")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "mov", operands: Ops2(a: OpReg(name: "x0"), b: OpReg(name: "sp")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "movz", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: 42)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "movk", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: 43981)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpImm(v: 7)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "sp"), c: OpReg(name: "x1")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "x0"), c: OpReg(name: "x1")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "sp"), c: OpReg(name: "xzr")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "mov", operands: Ops2(a: OpReg(name: "sp"), b: OpReg(name: "sp")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "sp"), c: OpImm(v: 16)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "sp"), c: OpImm(v: 8)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpImm(v: 7)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "sp"), c: OpImm(v: 16)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "sp"), c: OpReg(name: "x1")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "x0"), c: OpReg(name: "x1")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "mul", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "and", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "orr", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "eor", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "lsl", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "lsr", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "lsl", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpImm(v: 3)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "lsr", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpImm(v: 3)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "x1"), b: OpReg(name: "x2")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "x1"), b: OpImm(v: 10)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "sp"), b: OpImm(v: 0)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "sp"), b: OpReg(name: "x0")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "sp"), b: OpReg(name: "xzr")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "ret", operands: EmptyOperands())
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "ldr", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "x1", disp: 0)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "ldr", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "x1", disp: 16)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "ldr", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "sp", disp: 0)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "str", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "x1", disp: 0)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "str", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "sp", disp: 16)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "svc", operands: EmptyOperands())
+    return out
+}
+
+query EncodeA64Error(ir: JsonValue, which: String) -> String {
+    let spec = LoadIsaSpec(ir: ir)
+    if which == "unknown_reg" {
+        return EncodeOneHex(spec: spec, mnemonic: "mov", operands: Ops2(a: OpReg(name: "x99"), b: OpReg(name: "x0")))
+    }
+    if which == "missing_label" {
+        return EncodeOneHex(spec: spec, mnemonic: "b", operands: EmptyOperands())
+    }
+    if which == "empty_label" {
+        return EncodeOneHex(spec: spec, mnemonic: "b", operands: Ops1(a: OpLabel(name: "")))
+    }
+    if which == "sp_and" {
+        return EncodeOneHex(spec: spec, mnemonic: "and", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "x0"), c: OpReg(name: "x1")))
+    }
+    if which == "xzr_base" {
+        return EncodeOneHex(spec: spec, mnemonic: "ldr", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "xzr", disp: 0)))
+    }
+    if which == "xzr_add_imm" {
+        return EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "xzr"), c: OpImm(v: 1)))
+    }
+    if which == "movz_range" {
+        return EncodeOneHex(spec: spec, mnemonic: "movz", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: 65536)))
+    }
+    if which == "shift_range" {
+        return EncodeOneHex(spec: spec, mnemonic: "lsl", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpImm(v: 64)))
+    }
+    if which == "ldr_range" {
+        return EncodeOneHex(spec: spec, mnemonic: "ldr", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "x1", disp: 32768)))
+    }
+    if which == "two_op_add" {
+        return EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops2(a: OpReg(name: "x0"), b: OpReg(name: "x1")))
+    }
+    if which == "sp_movz" {
+        return EncodeOneHex(spec: spec, mnemonic: "movz", operands: Ops2(a: OpReg(name: "sp"), b: OpImm(v: 1)))
+    }
+    if which == "add_xzr_sp" {
+        return EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "xzr"), b: OpReg(name: "sp"), c: OpReg(name: "x1")))
+    }
+    if which == "add_sp_xzr" {
+        return EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "xzr"), c: OpReg(name: "x1")))
+    }
+    if which == "sub_xzr_sp" {
+        return EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "xzr"), b: OpReg(name: "sp"), c: OpReg(name: "x1")))
+    }
+    if which == "cmp_sp_src" {
+        return EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "x0"), b: OpReg(name: "sp")))
+    }
+    if which == "movk_hw" {
+        return EncodeOneHex(spec: spec, mnemonic: "movk", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: 1)))
+    }
+    return "err:unknown case"
+}
+
+query BranchProbeA64() -> Program {
+    return NewProgram(entry: "_start")
+        |> TextLabel(name: "_start")
+        |> TextInsn(mnemonic: "b", operands: Ops1(a: OpLabel(name: "fwd")))
+        |> TextLabel(name: "back")
+        |> TextInsn(mnemonic: "b", operands: Ops1(a: OpLabel(name: "fwd")))
+        |> TextInsn(mnemonic: "beq", operands: Ops1(a: OpLabel(name: "fwd")))
+        |> TextInsn(mnemonic: "bne", operands: Ops1(a: OpLabel(name: "back")))
+        |> TextInsn(mnemonic: "blt", operands: Ops1(a: OpLabel(name: "fwd")))
+        |> TextInsn(mnemonic: "ble", operands: Ops1(a: OpLabel(name: "fwd")))
+        |> TextInsn(mnemonic: "bgt", operands: Ops1(a: OpLabel(name: "fwd")))
+        |> TextInsn(mnemonic: "bge", operands: Ops1(a: OpLabel(name: "fwd")))
+        |> TextInsn(mnemonic: "bl", operands: Ops1(a: OpLabel(name: "fwd")))
+        |> TextInsn(mnemonic: "adr", operands: Ops2(a: OpReg(name: "x0"), b: OpLabel(name: "back")))
+        |> TextLabel(name: "fwd")
+        |> TextInsn(mnemonic: "ret", operands: EmptyOperands())
+}
+
+query Pad4096() -> String {
+    let mut s = ""
+    let mut i = 0
+    while i < 4096 {
+        s = s + "x"
+        i = i + 1
+    }
+    return s
+}
+
+query AdrpProbeA64() -> Program {
+    return NewProgram(entry: "_start")
+        |> TextLabel(name: "_start")
+        |> TextInsn(mnemonic: "adrp", operands: Ops2(a: OpReg(name: "x0"), b: OpLabel(name: "far")))
+        |> TextInsn(mnemonic: "ret", operands: EmptyOperands())
+        |> RodataLabel(name: "pad")
+        |> RodataAscii(text: Pad4096())
+        |> DataLabel(name: "far")
+        |> DataQuad(v: 0)
+}
+
+query EmitAssembledTextHex(ir: JsonValue, prog: Program) -> String {
+    let spec = LoadIsaSpec(ir: ir)
+    let assembled = AssembleProgram(spec: spec, prog: prog)
+    if !assembled.ok {
+        return "err:" + assembled.err
+    }
+    return BytesToHex(buf: assembled.text)
+}
+
+query EmitBranchProbeHex(ir: JsonValue) -> String {
+    return EmitAssembledTextHex(ir: ir, prog: BranchProbeA64())
+}
+
+query EmitAdrpProbeHex(ir: JsonValue) -> String {
+    return EmitAssembledTextHex(ir: ir, prog: AdrpProbeA64())
+}
+
+query EmitHelloA64TextHex(ir: JsonValue) -> String {
+    return EmitAssembledTextHex(ir: ir, prog: HelloProgramA64())
+}
+
+query EmitSumA64TextHex(ir: JsonValue) -> String {
+    return EmitAssembledTextHex(ir: ir, prog: SumProgramA64())
+}
+
+query EmitCallA64TextHex(ir: JsonValue) -> String {
+    return EmitAssembledTextHex(ir: ir, prog: CallProgramA64())
 }

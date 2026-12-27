@@ -1,5 +1,6 @@
 // Load a lowered `isa` ExtensionIr (`grapheme-ext/1`) into maps the encoder
-// and `check_isa` can share.
+// and `check_isa` can share. The loaded spec is architecture-generic: `arch`,
+// register numbers, instruction forms, and ABI roles all come from the IR.
 
 import { JsonValue } from "std::json"
 import {

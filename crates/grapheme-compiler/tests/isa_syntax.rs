@@ -2,6 +2,7 @@ use grapheme_compiler::{compile_program, parse, CompileOptions, SlotType, Syntax
 
 const ISA_SYNTAX_GR: &str = include_str!("../../../capabilities/isa/syntax.gr");
 const X86_64_GR: &str = include_str!("../../../capabilities/isa/targets/x86_64.gr");
+const AARCH64_GR: &str = include_str!("../../../capabilities/isa/targets/aarch64.gr");
 
 #[test]
 fn isa_syntax_gr_loads_and_passes_precheck() {
@@ -83,6 +84,34 @@ fn x86_64_target_lowers_to_grapheme_ext_ir() {
     let doc = grapheme_artifact::ext_ir_document(&artifact.mir.extensions);
     assert_eq!(doc["$ir"], "grapheme-ext/1");
     assert_eq!(doc["extensions"][0]["name"], "x86_64");
+}
+
+#[test]
+fn aarch64_target_lowers_to_grapheme_ext_ir() {
+    let syntax_catalog = SyntaxCatalog::compile_source(ISA_SYNTAX_GR)
+        .expect("isa syntax.gr")
+        .catalog;
+    let ast = parse(AARCH64_GR).expect("parse aarch64 target");
+    let artifact = compile_program(
+        ast,
+        CompileOptions {
+            syntax_catalog,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("aarch64 isa target should lower");
+
+    assert_eq!(artifact.mir.extensions.len(), 1);
+    let ext = &artifact.mir.extensions[0];
+    assert_eq!(ext.schema, "grapheme-ext/1");
+    assert_eq!(ext.keyword, "isa");
+    assert_eq!(ext.name, "aarch64");
+    assert_eq!(ext.verify.as_deref(), Some("check_isa"));
+    assert!(ext.items.len() >= 12);
+
+    let doc = grapheme_artifact::ext_ir_document(&artifact.mir.extensions);
+    assert_eq!(doc["$ir"], "grapheme-ext/1");
+    assert_eq!(doc["extensions"][0]["name"], "aarch64");
 }
 
 #[test]

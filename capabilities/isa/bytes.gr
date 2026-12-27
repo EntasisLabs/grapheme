@@ -10,24 +10,15 @@ query PushU8(buf: [u8], v: Int) -> [u8] {
 }
 
 query PushU16(buf: [u8], v: Int) -> [u8] {
-    let mut out = buf
-    out = PushU8(buf: out, v: v)
-    out = PushU8(buf: out, v: v >> 8)
-    return out
+    return buf |> PushU8(v: v) |> PushU8(v: v >> 8)
 }
 
 query PushU32(buf: [u8], v: Int) -> [u8] {
-    let mut out = buf
-    out = PushU16(buf: out, v: v)
-    out = PushU16(buf: out, v: v >> 16)
-    return out
+    return buf |> PushU16(v: v) |> PushU16(v: v >> 16)
 }
 
 query PushU64(buf: [u8], v: Int) -> [u8] {
-    let mut out = buf
-    out = PushU32(buf: out, v: v)
-    out = PushU32(buf: out, v: v >> 32)
-    return out
+    return buf |> PushU32(v: v) |> PushU32(v: v >> 32)
 }
 
 query PatchU32(buf: [u8], offset: Int, v: Int) -> [u8] {
@@ -37,6 +28,14 @@ query PatchU32(buf: [u8], offset: Int, v: Int) -> [u8] {
     out = out.set(offset + 2, ByteOf(v: v >> 16))
     out = out.set(offset + 3, ByteOf(v: v >> 24))
     return out
+}
+
+query ReadU32(buf: [u8], offset: Int) -> Int {
+    let b0 = (buf.get(offset) ?? 0) as Int
+    let b1 = (buf.get(offset + 1) ?? 0) as Int
+    let b2 = (buf.get(offset + 2) ?? 0) as Int
+    let b3 = (buf.get(offset + 3) ?? 0) as Int
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 }
 
 query AppendBytes(buf: [u8], more: [u8]) -> [u8] {
