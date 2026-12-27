@@ -1,0 +1,95 @@
+// Browser + Server Linux playground powered by Grapheme `serve` + `unkernel`.
+struct ExecResult {
+  ok: Bool
+  exit_code: Int
+  stdout: String
+  stderr: String
+  duration_ms: Int
+}
+
+struct ServerRunResponse {
+  ok: Bool
+  status: Int
+  state: ServerLinuxSnapshot
+}
+
+struct ServerLinuxSnapshot {
+  command: String
+  last_run: ExecResult
+}
+
+state LinuxState {
+  command: String = "uname -a"
+  last_run: ExecResult = {
+    ok: false,
+    exit_code: 0,
+    stdout: "Click a button to run Linux in your browser or on the server.",
+    stderr: "",
+    duration_ms: 0
+  }
+  server_resp: ServerRunResponse = {
+    ok: false,
+    status: 0,
+    state: {
+      command: "uname -a",
+      last_run: {
+        ok: false,
+        exit_code: 0,
+        stdout: "",
+        stderr: "",
+        duration_ms: 0
+      }
+    }
+  }
+}
+
+mutation SetCommand($value: String) on LinuxState {
+  apply { command: $value }
+}
+
+// Runs inside the user's browser via `window.__graphemeCapabilities.unkernel.exec`.
+task RunInBrowser on LinuxState {
+  unkernel.exec(cmd: "sh", args: ["-c", $command])
+  apply { last_run: $current }
+}
+
+// Runs on the server inside the warm `unkernel` RPC worker when invoked via `serve.action`.
+task RunOnServer on LinuxState {
+  unkernel.exec(cmd: "sh", args: ["-c", $command])
+  apply { last_run: $current }
+}
+
+task TriggerServerRun on LinuxState {
+  serve.action(name: "RunOnServer")
+  apply { server_resp: $current }
+}
+
+view LinuxView on LinuxState {
+  Column(gap: 16) {
+    style {
+      padding: 32
+      max: { width: 820 }
+    }
+    title: Text("{{project_name}} — Linux on WebAssembly") {
+      style {
+        size: 26
+        weight: bold
+      }
+    }
+    subtitle: Text("Powered by Grapheme serve (COOP/COEP) + pithings/unkernel.")
+    cmd_input: TextField(value: $command, placeholder: "Enter a shell command...") {
+      on change: SetCommand
+    }
+    actions: Row(gap: 12) {
+      browser_btn: Button(label: "Run in Browser Linux") { on click: RunInBrowser }
+      server_btn: Button(label: "Run on Server Linux") { on click: TriggerServerRun }
+    }
+    browser_out: Text("Browser output (exit {$last_run.exit_code}, {$last_run.duration_ms} ms): {$last_run.stdout}")
+    server_out: Text("Server output (HTTP {$server_resp.status}): {$server_resp.state.last_run.stdout}")
+  }
+}
+
+glyph LinuxPage on LinuxState {
+  expose RunOnServer
+  LinuxView
+}

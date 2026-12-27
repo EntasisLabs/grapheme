@@ -570,7 +570,11 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
                         )));
                     }
                 }
-                return mount::execute_mounted_capability(resolved, forwarded_args);
+                return mount::execute_mounted_capability_with_project(
+                    resolved,
+                    forwarded_args,
+                    &capabilities,
+                );
             }
             print_usage();
             Err(CompilerError::RuntimeError(format!(
@@ -2179,6 +2183,18 @@ fn run_program(file_path: &str, run_options: RunOptions) -> Result<(), CompilerE
         engine_builder = engine_builder.with_module_path(&module, path);
     }
 
+    if let Some(mounted_runtime) = discover_mounted_runtime_for_file(file_path)? {
+        let rt_reg = std::sync::Arc::new(mounted_runtime);
+        let rt_call = std::sync::Arc::clone(&rt_reg);
+        engine_builder = engine_builder
+            .configure_module_registry(move |registry| {
+                for manifest in rt_reg.module_manifests() {
+                    registry.register_host_module(manifest);
+                }
+            })
+            .with_capability_interceptor(move |call| rt_call.intercept(call));
+    }
+
     let engine = engine_builder.build();
     let mut result = match run_options.aot_stage {
         None => engine
@@ -2675,6 +2691,37 @@ fn discover_mounted_catalogs_for_file(
     }
 
     Ok((elements, capabilities, syntax_catalog, verifier))
+}
+
+fn discover_mounted_runtime_for_file(
+    file_path: &str,
+) -> Result<Option<mount::MountedProjectRuntime>, CompilerError> {
+    let path = Path::new(file_path);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let start_dir = abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let Some((cfg_path, cfg)) = discover_project_config(start_dir)? else {
+        return Ok(None);
+    };
+    if cfg.capabilities.is_empty() {
+        return Ok(None);
+    }
+    let project_root = cfg_path.parent().unwrap_or(start_dir);
+    let runtime = mount::load_project_mounted_runtime(project_root, &cfg.capabilities)?;
+    if runtime.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(runtime))
+    }
 }
 
 fn is_echo_step(op: &str) -> bool {

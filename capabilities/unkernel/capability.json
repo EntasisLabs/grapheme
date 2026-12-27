@@ -1,0 +1,94 @@
+{
+  "$schema": "grapheme.capability/v1",
+  "id": "unkernel",
+  "version": "0.1.0",
+  "grapheme_version": ">=0.16.0",
+  "assets_dir": "assets",
+  "runtime": {
+    "kind": "native",
+    "native_bin": "bin/grapheme-unkernel"
+  },
+  "cli": {
+    "command": "unkernel",
+    "summary": "Boot a policy-governed Linux VM (unkernel.wasm) for shells, workflows, and browser sandboxes",
+    "interactive": true
+  },
+  "compiler": {
+    "modules": [
+      {
+        "module_id": "unkernel",
+        "backing": "host",
+        "ops": [
+          {
+            "op": "boot",
+            "effect": "io",
+            "args": [
+              { "name": "distro", "type": "String", "required": false },
+              { "name": "memory_mib", "type": "Int", "required": false },
+              { "name": "cpus", "type": "Int", "required": false },
+              { "name": "jit", "type": "Bool", "required": false },
+              { "name": "user", "type": "String", "required": false }
+            ]
+          },
+          {
+            "op": "exec",
+            "effect": "io",
+            "args": [
+              { "name": "cmd", "type": "String", "required": true },
+              { "name": "args", "type": "Array", "required": false },
+              { "name": "cwd", "type": "String", "required": false },
+              { "name": "env", "type": "Object", "required": false },
+              { "name": "input", "type": "String", "required": false },
+              { "name": "user", "type": "String", "required": false },
+              { "name": "timeout_ms", "type": "Int", "required": false }
+            ]
+          },
+          {
+            "op": "read_file",
+            "effect": "io",
+            "args": [
+              { "name": "path", "type": "String", "required": true },
+              { "name": "user", "type": "String", "required": false }
+            ]
+          },
+          {
+            "op": "write_file",
+            "effect": "io",
+            "args": [
+              { "name": "path", "type": "String", "required": true },
+              { "name": "content", "type": "String", "required": true },
+              { "name": "user", "type": "String", "required": false }
+            ]
+          },
+          {
+            "op": "status",
+            "effect": "pure",
+            "args": []
+          },
+          {
+            "op": "stop",
+            "effect": "io",
+            "args": []
+          }
+        ]
+      }
+    ]
+  },
+  "grants": {
+    "requires": [
+      "exec.native"
+    ]
+  },
+  "templates": [
+    {
+      "id": "alpine",
+      "summary": "Policy-governed Alpine Linux sandbox with CLI shell and .gr workflow example",
+      "dir": "templates/alpine"
+    },
+    {
+      "id": "web-linux",
+      "summary": "Full-stack Grapheme serve app with client-side Linux (unkernel/web) + COOP/COEP isolation",
+      "dir": "templates/web-linux"
+    }
+  ]
+}

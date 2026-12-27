@@ -1,0 +1,14 @@
+[project]
+name = "{{project_name}}"
+
+[capabilities.unkernel]
+allow = [
+  "exec.native",
+  "fs.read:./workspace",
+]
+
+[capabilities.unkernel.config]
+distro = "alpine"
+memory_mib = 512
+cpus = 1
+jit = true

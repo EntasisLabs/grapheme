@@ -58,6 +58,11 @@ pub struct CapabilityCliSpec {
     /// Entrypoint glyph/query/mutation/task inside `entry_gr` (or op for pure `.wasm`).
     #[serde(default)]
     pub entry: Option<String>,
+    /// When true for a `native` capability, inherit the terminal's stdin/stdout/stderr
+    /// instead of piping mount context JSON onto stdin (context is always provided via
+    /// the `GRAPHEME_MOUNT_CONTEXT` environment variable).
+    #[serde(default)]
+    pub interactive: bool,
 }
 
 /// Named argument declaration for an exported capability op.
@@ -225,7 +230,7 @@ impl LoadedCapabilityMount {
             let backing = module.backing.as_deref().map(str::to_ascii_lowercase);
             let uses_wasm = match backing.as_deref() {
                 Some("wasm") => self.wasm_path.is_some(),
-                Some("host") | Some("client") | Some("gr") => false,
+                Some("host") | Some("native") | Some("client") | Some("gr") => false,
                 _ => {
                     matches!(self.manifest.runtime.kind, CapabilityRuntimeKind::Wasm)
                         && self.wasm_path.is_some()
