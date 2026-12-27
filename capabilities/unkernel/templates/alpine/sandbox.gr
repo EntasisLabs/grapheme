@@ -1,0 +1,15 @@
+// Run real commands inside a policy-governed Alpine Linux VM (unkernel.wasm).
+// Execute with: `grapheme run sandbox.gr`
+
+glyph Main { InspectLinux }
+
+query InspectLinux on Any -> Any {
+  unkernel.write_file(
+    path: "/tmp/greeting.txt",
+    content: "Hello from Grapheme inside unkernel!"
+  )
+  |> unkernel.exec(
+    cmd: "sh",
+    args: ["-c", "uname -a && cat /tmp/greeting.txt && echo '' && cat /workspace/hello.txt"]
+  )
+}

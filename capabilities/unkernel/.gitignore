@@ -1,0 +1,6 @@
+host/node_modules/
+host/vendor/
+host/pnpm-lock.yaml
+host/package-lock.json
+assets/unkernel/
+dist/

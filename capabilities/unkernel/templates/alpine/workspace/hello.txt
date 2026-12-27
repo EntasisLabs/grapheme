@@ -1,0 +1,1 @@
+Mounted read-only from host ./workspace via 9p under Grapheme fs.read grant!

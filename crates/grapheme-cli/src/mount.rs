@@ -9,9 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -23,8 +24,8 @@ use grapheme_compiler::{
 };
 use grapheme_runtime::{
     CapabilityCall, CapabilityRuntimeKind, HostCallError, HttpRequest, HttpResponse,
-    HttpServeConfig, LoadedCapabilityMount, ModuleAbi, PolicyGuard, ResolvedModuleCall,
-    VerifierSandboxLimits, WasixBackend, base64_encode, check_required_grants,
+    HttpServeConfig, LoadedCapabilityMount, ModuleAbi, ModuleManifest, PolicyGuard,
+    ResolvedModuleCall, VerifierSandboxLimits, WasixBackend, base64_encode, check_required_grants,
     discover_installed_capabilities, fs_list_dir, fs_read_base64, fs_read_file, fs_stat,
     fs_write_base64, fs_write_file, host_primitive_capability_catalog_json,
     host_primitive_module_manifests, load_capability_manifest, net_http_serve,
@@ -559,6 +560,7 @@ struct MountRuntimeEnv {
     project_root: PathBuf,
     project_element_catalog: ElementCatalog,
     project_capability_catalog: CapabilityCatalog,
+    project_runtime: Option<Arc<MountedProjectRuntime>>,
     mount_context: JsonValue,
     wasm_modules: HashMap<String, PathBuf>,
     wasix: Arc<WasixBackend>,
@@ -566,9 +568,22 @@ struct MountRuntimeEnv {
 }
 
 /// Execute a resolved mounted capability (`grapheme <cap> [args…]`).
+#[allow(dead_code)]
 pub(crate) fn execute_mounted_capability(
     resolved: ResolvedCliCapability,
     cli_args: &[String],
+) -> Result<(), CompilerError> {
+    execute_mounted_capability_with_project(resolved, cli_args, &BTreeMap::new())
+}
+
+/// Execute a resolved mounted capability while also wiring sibling project
+/// capabilities declared in `grapheme.toml` (so e.g. `grapheme serve` routes
+/// and server actions can compile and invoke sibling capabilities such as
+/// `unkernel.*`).
+pub(crate) fn execute_mounted_capability_with_project(
+    resolved: ResolvedCliCapability,
+    cli_args: &[String],
+    project_capabilities: &BTreeMap<String, CapabilityMountConfig>,
 ) -> Result<(), CompilerError> {
     // 1. Fail-closed grant admission check before touching any OS resource.
     if let Err(missing) =
@@ -605,7 +620,7 @@ pub(crate) fn execute_mounted_capability(
         }
         CapabilityRuntimeKind::Wasm => execute_wasm_capability(&resolved, &mount_context),
         CapabilityRuntimeKind::Gr | CapabilityRuntimeKind::Hybrid => {
-            execute_gr_capability(resolved, policy_guard, mount_context)
+            execute_gr_capability(resolved, policy_guard, mount_context, project_capabilities)
         }
     }
 }
@@ -630,20 +645,34 @@ fn execute_native_capability(
     let context_json = serde_json::to_string(mount_context)
         .map_err(|e| CompilerError::RuntimeError(format!("serialize mount context: {e}")))?;
 
-    let mut child = Command::new(bin_path)
-        .args(cli_args)
-        .current_dir(&resolved.project_root)
-        .env("GRAPHEME_MOUNT_CONTEXT", &context_json)
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            CompilerError::RuntimeError(format!(
-                "spawn native capability '{}': {e}",
-                bin_path.display()
-            ))
-        })?;
+    let interactive = resolved
+        .loaded
+        .manifest
+        .cli
+        .as_ref()
+        .is_some_and(|cli| cli.interactive);
 
-    if let Some(mut stdin) = child.stdin.take() {
+    let mut cmd = Command::new(bin_path);
+    cmd.args(cli_args)
+        .current_dir(&resolved.project_root)
+        .env("GRAPHEME_MOUNT_CONTEXT", &context_json);
+
+    if interactive {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    } else {
+        cmd.stdin(Stdio::piped());
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        CompilerError::RuntimeError(format!(
+            "spawn native capability '{}': {e}",
+            bin_path.display()
+        ))
+    })?;
+
+    if !interactive && let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(context_json.as_bytes());
     }
 
@@ -721,6 +750,7 @@ fn execute_gr_capability(
     resolved: ResolvedCliCapability,
     policy_guard: PolicyGuard,
     mount_context: JsonValue,
+    project_capabilities: &BTreeMap<String, CapabilityMountConfig>,
 ) -> Result<(), CompilerError> {
     let entry_gr_path = resolved.loaded.entry_gr_path.as_ref().ok_or_else(|| {
         CompilerError::RuntimeError(format!(
@@ -738,7 +768,7 @@ fn execute_gr_capability(
     // Build compiler catalog for compiling the capability's own `.gr` source:
     // host primitives (`net.*`, `fs.*`, `compiler.*`) + capability's own declared modules.
     let mut cap_entry_catalog = CapabilityCatalog::parse(host_primitive_capability_catalog_json())?;
-    let declared_catalog = CapabilityCatalog::parse(&resolved.loaded.raw_json)?;
+    let mut declared_catalog = CapabilityCatalog::parse(&resolved.loaded.raw_json)?;
     cap_entry_catalog.merge(&declared_catalog)?;
 
     let cli_entry = resolved
@@ -773,6 +803,20 @@ fn execute_gr_capability(
         None => ElementCatalog::builtin(),
     };
 
+    let project_runtime = if !project_capabilities.is_empty() {
+        let (_, sibling_catalog, _, _) =
+            load_project_mounted_catalogs(&resolved.project_root, project_capabilities)?;
+        declared_catalog.merge(&sibling_catalog)?;
+        let rt = load_project_mounted_runtime(&resolved.project_root, project_capabilities)?;
+        if rt.is_empty() {
+            None
+        } else {
+            Some(Arc::new(rt))
+        }
+    } else {
+        None
+    };
+
     let mut wasm_modules = HashMap::new();
     for (manifest, maybe_wasm) in resolved.loaded.to_module_manifests() {
         if let Some(wasm_path) = maybe_wasm {
@@ -787,6 +831,7 @@ fn execute_gr_capability(
         project_root: resolved.project_root,
         project_element_catalog,
         project_capability_catalog: declared_catalog,
+        project_runtime,
         mount_context: mount_context.clone(),
         wasm_modules,
         wasix: Arc::new(WasixBackend::new()),
@@ -1318,13 +1363,20 @@ fn route_store_engine(
     compiler_options: CompilerOptions,
 ) -> GraphemeEngine {
     let env_for_fs = Arc::clone(env);
+    let project_runtime_for_reg = env.project_runtime.clone();
+    let project_runtime_for_call = env.project_runtime.clone();
     GraphemeEngine::builder()
         .with_policy_guard(env.policy_guard.clone())
         .with_compiler_options(compiler_options)
-        .configure_module_registry(|registry| {
+        .configure_module_registry(move |registry| {
             for host_manifest in host_primitive_module_manifests() {
                 if host_manifest.module_id == "fs" {
                     registry.register_host_module(host_manifest);
+                }
+            }
+            if let Some(ref rt) = project_runtime_for_reg {
+                for manifest in rt.module_manifests() {
+                    registry.register_host_module(manifest);
                 }
             }
         })
@@ -1339,7 +1391,9 @@ fn route_store_engine(
                 ("fs", "read_base64") => Some(handle_fs_read_base64(&env_for_fs, &call.args)),
                 ("fs", "list_dir") => Some(handle_fs_list_dir(&env_for_fs, &call.args)),
                 ("fs", "stat") => Some(handle_fs_stat(&env_for_fs, &call.args)),
-                _ => None,
+                _ => project_runtime_for_call
+                    .as_ref()
+                    .and_then(|rt| rt.intercept(call)),
             }
         })
         .build()
@@ -1798,6 +1852,335 @@ fn toml_opt_to_json(val: Option<&toml::Value>) -> JsonValue {
     }
 }
 
+struct NativeRpcWorker {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Drop for NativeRpcWorker {
+    fn drop(&mut self) {
+        // Close stdin first to signal a clean EOF shutdown to the worker.
+        let _ = self.stdin.take();
+        // Give the worker a brief moment to exit cleanly before terminating it.
+        for _ in 0..20 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct NativeRpcTarget {
+    mount_key: String,
+    loaded: LoadedCapabilityMount,
+    project_root: PathBuf,
+    allow: Vec<String>,
+    config: JsonValue,
+    worker: Mutex<Option<NativeRpcWorker>>,
+    next_id: AtomicU64,
+}
+
+impl NativeRpcTarget {
+    fn call(&self, module: &str, op: &str, args: &JsonValue) -> Result<JsonValue, HostCallError> {
+        // Fail-closed grant admission check before spawning or invoking the native worker.
+        if let Err(missing) =
+            check_required_grants(&self.loaded.manifest.grants.requires, &self.allow)
+        {
+            return Err(HostCallError::Fatal(format!(
+                "policy refused capability '{}' ({module}.{op}): missing grants [{}] under [capabilities.{}] in grapheme.toml",
+                self.loaded.manifest.id,
+                missing.join(", "),
+                self.mount_key,
+            )));
+        }
+
+        let policy_guard = PolicyGuard::from_grants(&self.project_root, &self.allow);
+        policy_guard
+            .check_native_exec()
+            .map_err(|e| HostCallError::Fatal(e.to_string()))?;
+
+        let bin_path = self.loaded.native_bin_path.as_ref().ok_or_else(|| {
+            HostCallError::Fatal(format!(
+                "capability '{}' missing runtime.native_bin",
+                self.loaded.manifest.id
+            ))
+        })?;
+
+        let mut guard = self
+            .worker
+            .lock()
+            .map_err(|_| HostCallError::Fatal("native capability worker lock poisoned".into()))?;
+
+        // Reap an exited worker before respawning.
+        let needs_spawn = match guard.as_mut() {
+            None => true,
+            Some(w) => matches!(w.child.try_wait(), Ok(Some(_)) | Err(_)),
+        };
+        if needs_spawn {
+            *guard = None;
+            let context = json!({
+                "mode": "rpc",
+                "capability_id": self.loaded.manifest.id,
+                "capability_dir": self.loaded.root_dir.display().to_string(),
+                "project_root": self.project_root.display().to_string(),
+                "config": self.config,
+                "grants": self.allow,
+            });
+            let context_json = serde_json::to_string(&context)
+                .map_err(|e| HostCallError::Fatal(format!("serialize rpc mount context: {e}")))?;
+
+            let mut child = Command::new(bin_path)
+                .arg("--rpc")
+                .current_dir(&self.project_root)
+                .env("GRAPHEME_MOUNT_CONTEXT", &context_json)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| {
+                    HostCallError::Fatal(format!(
+                        "spawn native capability worker '{}': {e}",
+                        bin_path.display()
+                    ))
+                })?;
+
+            let stdin = child.stdin.take().ok_or_else(|| {
+                HostCallError::Fatal(format!(
+                    "native capability worker '{}' missing stdin pipe",
+                    bin_path.display()
+                ))
+            })?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                HostCallError::Fatal(format!(
+                    "native capability worker '{}' missing stdout pipe",
+                    bin_path.display()
+                ))
+            })?;
+
+            *guard = Some(NativeRpcWorker {
+                child,
+                stdin: Some(stdin),
+                stdout: BufReader::new(stdout),
+            });
+        }
+
+        let worker = guard
+            .as_mut()
+            .ok_or_else(|| HostCallError::Fatal("native capability worker unavailable".into()))?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let req = json!({
+            "id": id,
+            "module": module,
+            "op": op,
+            "args": args,
+        });
+        let req_line = serde_json::to_string(&req)
+            .map_err(|e| HostCallError::Fatal(format!("serialize rpc request: {e}")))?;
+
+        let stdin = worker
+            .stdin
+            .as_mut()
+            .ok_or_else(|| HostCallError::Fatal("native capability worker stdin closed".into()))?;
+        writeln!(stdin, "{req_line}")
+            .and_then(|_| stdin.flush())
+            .map_err(|e| {
+                HostCallError::Fatal(format!(
+                    "write rpc request to '{}': {e}",
+                    self.loaded.manifest.id
+                ))
+            })?;
+
+        let mut resp_line = String::new();
+        loop {
+            resp_line.clear();
+            let n = worker.stdout.read_line(&mut resp_line).map_err(|e| {
+                HostCallError::Fatal(format!(
+                    "read rpc response from '{}': {e}",
+                    self.loaded.manifest.id
+                ))
+            })?;
+            if n == 0 {
+                *guard = None;
+                return Err(HostCallError::Fatal(format!(
+                    "native capability worker '{}' closed stdout unexpectedly while handling {module}.{op}",
+                    self.loaded.manifest.id
+                )));
+            }
+            if !resp_line.trim().is_empty() {
+                break;
+            }
+        }
+
+        let resp: JsonValue = serde_json::from_str(resp_line.trim()).map_err(|e| {
+            HostCallError::Fatal(format!(
+                "invalid json rpc response from '{}': {e}",
+                self.loaded.manifest.id
+            ))
+        })?;
+
+        if resp.get("ok").and_then(JsonValue::as_bool) == Some(false) {
+            let msg = resp
+                .get("error")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("native capability call failed");
+            return Err(HostCallError::Fatal(msg.to_string()));
+        }
+        if let Some(err) = resp.get("error").and_then(JsonValue::as_str)
+            && !err.is_empty()
+        {
+            return Err(HostCallError::Fatal(err.to_string()));
+        }
+        Ok(resp.get("data").cloned().unwrap_or(JsonValue::Null))
+    }
+}
+
+/// Runtime dispatcher for external capabilities mounted in `grapheme.toml`.
+///
+/// Wires declared `compiler.modules` from project-configured `native` (via
+/// persistent stdio NDJSON RPC worker `--rpc`) and `wasm` capabilities into
+/// `GraphemeEngine` for `grapheme run` and `grapheme serve` server actions.
+pub(crate) struct MountedProjectRuntime {
+    manifests: Vec<ModuleManifest>,
+    native_by_module: HashMap<String, Arc<NativeRpcTarget>>,
+    wasm_by_module: HashMap<String, PathBuf>,
+    wasix: Arc<WasixBackend>,
+}
+
+impl MountedProjectRuntime {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.manifests.is_empty()
+    }
+
+    pub(crate) fn module_manifests(&self) -> Vec<ModuleManifest> {
+        self.manifests.clone()
+    }
+
+    pub(crate) fn intercept(
+        &self,
+        call: &CapabilityCall,
+    ) -> Option<Result<JsonValue, HostCallError>> {
+        let module = call
+            .module
+            .as_deref()
+            .or_else(|| call.capability.split('.').next())?
+            .to_ascii_lowercase();
+        let op = call.op.as_str();
+
+        if let Some(target) = self.native_by_module.get(&module) {
+            return Some(target.call(&module, op, &call.args));
+        }
+        if let Some(wasm_path) = self.wasm_by_module.get(&module) {
+            let resolved_call = ResolvedModuleCall {
+                module_id: module,
+                op: op.to_string(),
+                abi: ModuleAbi::WasixV1,
+                wasm_path: Some(wasm_path.clone()),
+                generation_id: None,
+                content_hash: None,
+            };
+            let outcome = self
+                .wasix
+                .execute_call(wasm_path, &resolved_call, &call.args)
+                .map_err(|e| HostCallError::Fatal(e.to_string()))
+                .and_then(|envelope| {
+                    if let Some(obj) = envelope.as_object()
+                        && obj.contains_key("data")
+                        && obj.contains_key("meta")
+                        && obj.contains_key("error")
+                    {
+                        if let Some(err) = obj.get("error").and_then(JsonValue::as_str) {
+                            return Err(HostCallError::Fatal(err.to_string()));
+                        }
+                        return Ok(obj.get("data").cloned().unwrap_or(JsonValue::Null));
+                    }
+                    Ok(envelope)
+                });
+            return Some(outcome);
+        }
+        None
+    }
+}
+
+/// Resolve runtime dispatch targets for project-configured capabilities in
+/// `grapheme.toml`.
+pub(crate) fn load_project_mounted_runtime(
+    project_root: &Path,
+    capabilities: &BTreeMap<String, CapabilityMountConfig>,
+) -> Result<MountedProjectRuntime, CompilerError> {
+    let search_dirs = capability_search_dirs_for_project(Some(project_root));
+    let mut manifests = Vec::new();
+    let mut native_by_module = HashMap::new();
+    let mut wasm_by_module = HashMap::new();
+
+    for (mount_key, cfg) in capabilities {
+        let Some(manifest_path) = resolve_capability_manifest_path_versioned(
+            mount_key,
+            Some(project_root),
+            cfg.source.as_deref(),
+            cfg.version.as_deref(),
+            &search_dirs,
+        ) else {
+            continue;
+        };
+        let loaded = load_capability_manifest(&manifest_path)
+            .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+
+        let Some(compiler) = loaded.manifest.compiler.as_ref() else {
+            continue;
+        };
+        let is_native = matches!(loaded.manifest.runtime.kind, CapabilityRuntimeKind::Native)
+            && loaded.native_bin_path.is_some();
+
+        let shared_native_target = if is_native {
+            Some(Arc::new(NativeRpcTarget {
+                mount_key: mount_key.clone(),
+                loaded: loaded.clone(),
+                project_root: project_root.to_path_buf(),
+                allow: cfg.allow.clone(),
+                config: toml_opt_to_json(cfg.config.as_ref()),
+                worker: Mutex::new(None),
+                next_id: AtomicU64::new(0),
+            }))
+        } else {
+            None
+        };
+
+        for (mut mod_manifest, maybe_wasm) in loaded.to_module_manifests() {
+            let mod_id = mod_manifest.module_id.clone();
+            let backing = compiler
+                .modules
+                .iter()
+                .find(|m| m.module_id.eq_ignore_ascii_case(&mod_id))
+                .and_then(|m| m.backing.as_deref())
+                .map(str::to_ascii_lowercase);
+
+            if let Some(wasm_path) = maybe_wasm {
+                mod_manifest.abi = ModuleAbi::MirV1;
+                wasm_by_module.insert(mod_id, wasm_path);
+                manifests.push(mod_manifest);
+            } else if let Some(ref target) = shared_native_target
+                && !matches!(backing.as_deref(), Some("client"))
+            {
+                mod_manifest.abi = ModuleAbi::MirV1;
+                native_by_module.insert(mod_id, Arc::clone(target));
+                manifests.push(mod_manifest);
+            }
+        }
+    }
+
+    Ok(MountedProjectRuntime {
+        manifests,
+        native_by_module,
+        wasm_by_module,
+        wasix: Arc::new(WasixBackend::new()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2024,6 +2407,7 @@ glyph PostPage on PostState {
             project_root: dir.clone(),
             project_element_catalog: ElementCatalog::builtin(),
             project_capability_catalog: CapabilityCatalog::empty(),
+            project_runtime: None,
             mount_context: json!({}),
             wasm_modules: HashMap::new(),
             wasix: Arc::new(WasixBackend::new()),
@@ -2218,6 +2602,117 @@ query Run($context: Any) {
             err.contains("conflicting") || err.contains("SYN003"),
             "{err}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mounted_native_rpc_worker_enforces_grants_and_stays_warm() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("grapheme_mount_native_rpc");
+        let cap_dir = dir.join("fake-unkernel");
+        fs::create_dir_all(&cap_dir).unwrap();
+
+        let worker_path = cap_dir.join("worker.sh");
+        fs::write(
+            &worker_path,
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+count=0
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  count=$((count + 1))
+  printf '{"id":%d,"ok":true,"data":{"count":%d,"pid":%d,"mode":"rpc"}}\n' "$count" "$count" "$$"
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&worker_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            cap_dir.join("capability.json"),
+            r#"{
+              "$schema": "grapheme.capability/v1",
+              "id": "fakevm",
+              "version": "0.1.0",
+              "runtime": { "kind": "native", "native_bin": "worker.sh" },
+              "cli": { "command": "fakevm", "summary": "Fake VM", "interactive": true },
+              "compiler": {
+                "modules": [
+                  {
+                    "module_id": "fakevm",
+                    "backing": "host",
+                    "ops": [
+                      { "op": "ping", "effect": "io", "args": [] }
+                    ]
+                  }
+                ]
+              },
+              "grants": { "requires": ["exec.native"] }
+            }"#,
+        )
+        .unwrap();
+
+        let call = CapabilityCall {
+            capability: "fakevm.ping".to_string(),
+            module: Some("fakevm".to_string()),
+            op: "ping".to_string(),
+            args: json!({}),
+            arg_count: 0,
+            step_index: 0,
+        };
+
+        // 1. Fail-closed when exec.native grant is missing.
+        let mut denied_caps = BTreeMap::new();
+        denied_caps.insert(
+            "fakevm".to_string(),
+            CapabilityMountConfig {
+                source: Some(cap_dir.display().to_string()),
+                allow: vec![],
+                ..CapabilityMountConfig::default()
+            },
+        );
+        let denied_rt = load_project_mounted_runtime(&dir, &denied_caps).expect("load denied rt");
+        let err = denied_rt
+            .intercept(&call)
+            .expect("handled")
+            .expect_err("must refuse without exec.native");
+        let err_debug = format!("{err:?}");
+        assert!(
+            err_debug.contains("exec.native"),
+            "unexpected refusal: {err_debug}"
+        );
+
+        // 2. Allowed: worker spawns lazily and stays warm (same PID, incrementing count).
+        let mut allowed_caps = BTreeMap::new();
+        allowed_caps.insert(
+            "fakevm".to_string(),
+            CapabilityMountConfig {
+                source: Some(cap_dir.display().to_string()),
+                allow: vec!["exec.native".to_string()],
+                ..CapabilityMountConfig::default()
+            },
+        );
+        let allowed_rt =
+            load_project_mounted_runtime(&dir, &allowed_caps).expect("load allowed rt");
+        let first = allowed_rt
+            .intercept(&call)
+            .expect("handled")
+            .expect("first call succeeds");
+        let second = allowed_rt
+            .intercept(&call)
+            .expect("handled")
+            .expect("second call succeeds");
+
+        assert_eq!(first["count"], 1);
+        assert_eq!(second["count"], 2);
+        assert_eq!(
+            first["pid"], second["pid"],
+            "worker should stay warm across calls"
+        );
+
+        drop(allowed_rt);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -29,7 +29,10 @@ pub(crate) const DEFAULT_REGISTRY_URL: &str = "https://grapheme-lang.org/capabil
 
 /// Official short-name fallback GitHub repositories when the static registry
 /// index does not yet list a release tag.
-const OFFICIAL_GITHUB_FALLBACKS: &[(&str, &str)] = &[("serve", "EntasisLabs/grapheme-ui")];
+const OFFICIAL_GITHUB_FALLBACKS: &[(&str, &str)] = &[
+    ("serve", "EntasisLabs/grapheme-ui"),
+    ("unkernel", "EntasisLabs/grapheme"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstallScope {
