@@ -453,6 +453,10 @@ fn reject_generic_in_sexpr(expr: &SExpr) -> Result<(), GraphemeError> {
         | SExpr::Move(base)
         | SExpr::Ref(base)
         | SExpr::MutArg(base) => reject_generic_in_sexpr(base),
+        SExpr::Pipe { left, right } => {
+            reject_generic_in_sexpr(left)?;
+            reject_generic_in_sexpr(right)
+        }
         SExpr::Binary(_, l, r) => {
             reject_generic_in_sexpr(l)?;
             reject_generic_in_sexpr(r)
@@ -1310,6 +1314,10 @@ impl<'a> Monomorphizer<'a> {
                     }
                 }
                 Ok(res)
+            }
+            SExpr::Pipe { left, right } => {
+                self.check_sexpr_bounds(left, env, scope, fn_name)?;
+                self.check_sexpr_bounds(right, env, scope, fn_name)
             }
             SExpr::Object(fields) => {
                 for (_, v) in fields {
@@ -2509,6 +2517,10 @@ impl<'a> Monomorphizer<'a> {
             SExpr::Match { scrutinee, arms } => {
                 let scr_ty = self.monomorphize_sexpr(scrutinee, env, None, depth)?;
                 self.monomorphize_match_arms(arms, &scr_ty, env, None, expected, depth)
+            }
+            SExpr::Pipe { left, right } => {
+                self.monomorphize_sexpr(left, env, None, depth)?;
+                self.monomorphize_sexpr(right, env, expected, depth)
             }
             SExpr::Object(fields) => {
                 for (_, v) in fields {
@@ -3874,6 +3886,10 @@ fn subst_sexpr(expr: &mut SExpr, subst: &HashMap<String, TypeRef>) {
                     subst_stmts(b, subst);
                 }
             }
+        }
+        SExpr::Pipe { left, right } => {
+            subst_sexpr(left, subst);
+            subst_sexpr(right, subst);
         }
         SExpr::Value(_) | SExpr::Name(_) => {}
     }

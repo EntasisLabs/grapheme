@@ -5,7 +5,7 @@ import {
     TypeExpr, NamedArg, FieldInit, Expr, MatchPattern, MatchArm, ForBinding,
     ForIterable, IfCond, Stmt, ReceiverMode, FnDef, TopDecl, Program
 } from "./ast.gr"
-import { Parse } from "./parser.gr"
+import { Parse, DesugarProgramPipes } from "./parser.gr"
 import {
     Diagnostic, Ty, ProgramSymbols, EmptySymbols, LowerTypeExpr,
     TyToString, TyIsBorrowed
@@ -1428,6 +1428,10 @@ on CfgLowerer {
                         }
                     }
                 }
+            },
+            Expr::Pipe { left, right } => {
+                self.LowerExprEffects(expr: left)
+                self.LowerExprEffects(expr: right)
             }
         }
     }
@@ -1752,7 +1756,7 @@ query CompileModulesToMirJson(sources: [String]) -> CompileMirOutput {
                 span: pe.span
             })
         }
-        programs = programs.push(parsed.program)
+        programs = programs.push(DesugarProgramPipes(program: parsed.program))
     }
 
     let checked = CheckModules(programs: programs)

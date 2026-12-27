@@ -20,6 +20,7 @@ This RFC introduces a **self-hosted AST linter written in Grapheme** (`compiler/
 - **`prefer-match-if-chain`** — `if / else if` chain (≥ 2 branches) testing the same scrutinee with `==`, `!=`, or `||` of equality tests against constants/enum variants/strings.
 - **`prefer-coalesce-optional`** — `if x is None { fallback } else { x }` or `let mut y = fallback; if !(x is None) { y = x }` replaceable with `x ?? fallback` or `match`.
 - **`collapsible-if`** — nested `if a { if b { ... } }` with no `else` branch, collapsible to `if a && b { ... }`.
+- **`prefer-pipe-chain`** — three or more consecutive straight-line reassignments of the same mutable variable where each step calls a function with that variable as the first written argument (`x = Fn(first: x, ...)`). Suggests the equivalent `|>` chain. Does not fire on one or two reassignments, loops, conditionals, or non-first-argument uses.
 
 ### 2.2 Repeated Loop Actions (`loops`)
 - **`manual-index-loop`** — `let mut i = 0; while i < xs.len() { ... xs.get(i) ...; i += 1 }` replaceable with `for item in xs` or `for i in 0..n`.

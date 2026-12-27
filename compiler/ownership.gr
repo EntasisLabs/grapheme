@@ -1062,6 +1062,10 @@ on OwnershipChecker {
                 }
                 self.env = joined
                 return out
+            },
+            Expr::Pipe { left, right } => {
+                let _lr = self.CheckExprAndCollectBorrowRoots(expr: left, span: span)
+                return self.CheckExprAndCollectBorrowRoots(expr: right, span: span)
             }
         }
     }

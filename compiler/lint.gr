@@ -1,11 +1,12 @@
 // Self-Hosted Grapheme Linter (RFC-0017)
 //
 // AST-based structural linter written in Grapheme itself.
-// Covers three rule families (10 rules):
+// Covers four rule families (11 rules):
 //   - control-flow:    prefer-match-if-chain, prefer-coalesce-optional, collapsible-if
 //   - loops:           manual-index-loop, manual-list-rebuild-loop, repeated-loop-skeleton
 //   - state-lifecycle: parallel-state-collections, stringly-typed-state,
 //                      flat-phase-state-reset, unbalanced-lifecycle-pair
+//   - pipes:           prefer-pipe-chain
 
 import { Span } from "./span.gr"
 import {
@@ -14,7 +15,7 @@ import {
     ReceiverMode, FnDef, StructDef, EnumDef, OnBlockDef, SignDef,
     TopDecl, Program, ParseError, ParseOutput
 } from "./ast.gr"
-import { Parse } from "./parser.gr"
+import { Parse, DesugarProgramPipes } from "./parser.gr"
 import { Join, StartsWith, Trim } from "std::strings"
 
 // ── Public Data Types ─────────────────────────────────────────
@@ -27,7 +28,8 @@ enum LintSeverity {
 enum LintCategory {
     ControlFlow,
     Loops,
-    StateLifecycle
+    StateLifecycle,
+    Pipes
 }
 
 enum LintRule {
@@ -40,7 +42,8 @@ enum LintRule {
     ParallelStateCollections,
     StringlyTypedState,
     FlatPhaseStateReset,
-    UnbalancedLifecyclePair
+    UnbalancedLifecyclePair,
+    PreferPipeChain
 }
 
 struct LintFinding {
@@ -85,7 +88,8 @@ query RuleId(rule: LintRule) -> String {
         LintRule::ParallelStateCollections => { return "parallel-state-collections" },
         LintRule::StringlyTypedState => { return "stringly-typed-state" },
         LintRule::FlatPhaseStateReset => { return "flat-phase-state-reset" },
-        LintRule::UnbalancedLifecyclePair => { return "unbalanced-lifecycle-pair" }
+        LintRule::UnbalancedLifecyclePair => { return "unbalanced-lifecycle-pair" },
+        LintRule::PreferPipeChain => { return "prefer-pipe-chain" }
     }
 }
 
@@ -106,6 +110,9 @@ query RuleCategory(rule: LintRule) -> LintCategory {
         | LintRule::FlatPhaseStateReset
         | LintRule::UnbalancedLifecyclePair => {
             return LintCategory::StateLifecycle
+        },
+        LintRule::PreferPipeChain => {
+            return LintCategory::Pipes
         }
     }
 }
@@ -114,7 +121,8 @@ query CategoryName(cat: LintCategory) -> String {
     match cat {
         LintCategory::ControlFlow => { return "control-flow" },
         LintCategory::Loops => { return "loops" },
-        LintCategory::StateLifecycle => { return "state-lifecycle" }
+        LintCategory::StateLifecycle => { return "state-lifecycle" },
+        LintCategory::Pipes => { return "pipes" }
     }
 }
 
@@ -123,6 +131,73 @@ query SeverityName(sev: LintSeverity) -> String {
         LintSeverity::Warning => { return "warning" },
         LintSeverity::Error => { return "error" }
     }
+}
+
+struct PipeChainHit {
+    ok: Bool
+    name: String
+    callee: String
+    span: Span
+}
+
+query EmptyPipeChainHit() -> PipeChainHit {
+    return PipeChainHit {
+        ok: false,
+        name: "",
+        callee: "",
+        span: Span { start: 0, end: 0, line: 1, col: 1 }
+    }
+}
+
+query PipeChainAssign(stmt: Stmt?) -> PipeChainHit {
+    if stmt is None {
+        return EmptyPipeChainHit()
+    }
+    match stmt {
+        Stmt::Assign { target, fields, op, value, span } => {
+            if fields.len() > 0 {
+                return EmptyPipeChainHit()
+            }
+            if op != "=" {
+                return EmptyPipeChainHit()
+            }
+            match value {
+                Expr::Call { callee, type_args: _, args } => {
+                    let first = args.get(0)
+                    if first is None {
+                        return EmptyPipeChainHit()
+                    }
+                    match first.value {
+                        Expr::Ident(name) => {
+                            if name == target {
+                                return PipeChainHit { ok: true, name: target, callee: callee, span: span }
+                            }
+                            return EmptyPipeChainHit()
+                        },
+                        _ => { return EmptyPipeChainHit() }
+                    }
+                },
+                _ => { return EmptyPipeChainHit() }
+            }
+        },
+        _ => { return EmptyPipeChainHit() }
+    }
+    return EmptyPipeChainHit()
+}
+
+query PipeChainSuggestion(stmts: [Stmt], start: Int, end: Int) -> String {
+    let hit = PipeChainAssign(stmt: stmts.get(start))
+    if !hit.ok {
+        return "rewrite the consecutive first-argument reassignments as a `|>` chain"
+    }
+    let mut out = hit.name + " = " + hit.name
+    for i in start..end {
+        let step = PipeChainAssign(stmt: stmts.get(i))
+        if step.ok {
+            out = out + " |> " + step.callee + "(...)"
+        }
+    }
+    return "rewrite as `" + out + "`"
 }
 
 // ── Byte-Safe String & Suppression Comment Parsing ────────────
@@ -545,6 +620,9 @@ query ExprSkeleton(expr: Expr) -> String {
         },
         Expr::IfExpr { cond, then_expr, else_expr } => {
             return "if(" + ExprSkeleton(expr: cond) + "?" + ExprSkeleton(expr: then_expr) + ":" + ExprSkeleton(expr: else_expr) + ")"
+        },
+        Expr::Pipe { left, right } => {
+            return "(" + ExprSkeleton(expr: left) + "|>" + ExprSkeleton(expr: right) + ")"
         },
         Expr::ErrorExpr => { return "<err>" }
     }
@@ -1861,6 +1939,7 @@ on FileLinter {
         let len_vars = self.CollectLenVars(stmts: stmts)
         let fresh_empty_lists = self.CollectFreshEmptyLists(stmts: stmts)
         self.CheckBlockLifecyclePairs(stmts: stmts, is_lifecycle_helper: is_lifecycle_helper)
+        self.CheckPreferPipeChain(stmts: stmts)
 
         for st, idx in stmts {
             if idx + 1 < stmts.len() {
@@ -1872,6 +1951,46 @@ on FileLinter {
                 }
             }
             self.LintStmt(stmt: st, len_vars: len_vars, fresh_empty_lists: fresh_empty_lists)
+        }
+    }
+
+    query CheckPreferPipeChain(stmts: [Stmt]) on mut Self {
+        let mut i = 0
+        for _ in 0..stmts.len() {
+            if i >= stmts.len() {
+                break
+            }
+            let start = PipeChainAssign(stmt: stmts.get(i))
+            if !start.ok {
+                i += 1
+            } else {
+                let mut j = i + 1
+                for k in (i + 1)..stmts.len() {
+                    let next = PipeChainAssign(stmt: stmts.get(k))
+                    if !next.ok {
+                        break
+                    }
+                    if next.name != start.name {
+                        break
+                    }
+                    j = k + 1
+                }
+                let run = j - i
+                if run >= 3 {
+                    let suggestion = PipeChainSuggestion(stmts: stmts, start: i, end: j)
+                    self.Emit(
+                        rule: LintRule::PreferPipeChain,
+                        message: "variable '" + start.name + "' is reassigned through "
+                            + run.to_string()
+                            + " consecutive first-argument calls",
+                        suggestion: suggestion,
+                        span: start.span
+                    )
+                    i = j
+                } else {
+                    i += 1
+                }
+            }
         }
     }
 
@@ -2378,7 +2497,7 @@ query FormatLintReportJson(report: LintReport) -> String {
 query LintSource(file: String, source: String) -> LintOutput {
     let parsed = Parse(source: source)
     let mut linter = FileLinter::New(file: file, source: source)
-    linter.LintProgram(program: parsed.program)
+    linter.LintProgram(program: DesugarProgramPipes(program: parsed.program))
     return LintOutput {
         file: file,
         findings: linter.findings,

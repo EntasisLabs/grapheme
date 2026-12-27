@@ -2564,6 +2564,9 @@ fn sexpr_references_ident(expr: &SExpr, ident: &str) -> bool {
                             .is_some_and(|b| stmts_reference_ident(b, ident))
                 })
         }
+        SExpr::Pipe { left, right } => {
+            sexpr_references_ident(left, ident) || sexpr_references_ident(right, ident)
+        }
         SExpr::Value(_) | SExpr::VariantUnit { .. } => false,
     }
 }

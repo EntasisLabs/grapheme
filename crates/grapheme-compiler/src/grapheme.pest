@@ -595,7 +595,13 @@ kw_return = @{ "return" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_error  = @{ "error" ~ !(ASCII_ALPHANUMERIC | "_") }
 kw_match_stmt = @{ "match" ~ !(ASCII_ALPHANUMERIC | "_") }
 
-stmt_expr = { stmt_if_expr | stmt_match_expr | stmt_coalesce_expr }
+stmt_expr = { stmt_if_expr | stmt_match_expr | stmt_pipe_expr }
+
+// Value-threading: `lhs |> Fn(...)` supplies `lhs` as the callee's first parameter.
+// Looser than `??` / arithmetic so `x + 1 |> F()` is `(x + 1) |> F()`.
+stmt_pipe_expr = { stmt_coalesce_expr ~ (pipe_gt ~ stmt_pipe_rhs)* }
+pipe_gt = { "|>" }
+stmt_pipe_rhs = { stmt_postfix }
 
 stmt_if_expr = { kw_if ~ stmt_coalesce_expr ~ kw_then ~ stmt_expr ~ kw_else ~ stmt_expr }
 
@@ -834,13 +840,17 @@ expr_body = { value }
 // starts that way is the statement form.
 query_def = {
     "query" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (data_query_body ~ &"}" | !(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}") | stmt_list)
+    ~ (data_query_body ~ &"}" | !(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ (pipeline+ ~ &"}" | expr_body ~ &"}" | stmt_pipe_body ~ &"}") | stmt_list)
     ~ "}"
 }
 
+// A query/statement body that is a single value-threading expression, e.g. `{ "hi" |> Trim() }`.
+// At least one `|>` is required so `{ $state.count }` stays a rejected mutation body.
+stmt_pipe_body = { stmt_coalesce_expr ~ (pipe_gt ~ stmt_pipe_rhs)+ }
+
 mutation_def = {
     "mutation" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (data_mutation_body ~ &"}" | !(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (data_mutation_body ~ &"}" | !(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ (pipeline+ ~ &"}" | stmt_pipe_body ~ &"}") | stmt_list)
     ~ "}"
 }
 
@@ -848,14 +858,14 @@ mutation_def = {
 // may call capabilities. Declared `on Store` (enforced in lowering).
 task_def = {
     "task" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ (pipeline+ ~ &"}" | stmt_pipe_body ~ &"}") | stmt_list)
     ~ "}"
 }
 
 // Iterators: reusable named executable pipelines (like functions)
 iterator_def = {
     "iterator" ~ ident ~ type_params? ~ variable_defs? ~ executable_signature? ~ throws_clause? ~ directive* ~ "{"
-    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ pipeline+ ~ &"}" | stmt_list)
+    ~ (!(fail_stmt | return_stmt | if_stmt | while_stmt | loop_stmt | for_stmt) ~ (pipeline+ ~ &"}" | stmt_pipe_body ~ &"}") | stmt_list)
     ~ "}"
 }
 

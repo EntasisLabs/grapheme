@@ -2012,11 +2012,31 @@ fn parse_operation_body<'a>(
             Rule::directive => directives.push(parse_directive(p)?),
             Rule::pipeline => pipelines.push(parse_pipeline(p, state)?),
             Rule::expr_body => pipelines.push(parse_expr_body(p)?),
+            Rule::stmt_pipe_body => {
+                let span = source_pos(&p);
+                let expr = parse_stmt_pipe_expr(p)?;
+                statements = vec![Stmt::Return {
+                    expr: Some(expr),
+                    span,
+                }];
+            }
             Rule::stmt_list => statements = parse_stmt_list(p)?,
             Rule::data_query_body => data_query = Some(parse_data_query_body(p)?),
             Rule::data_mutation_body => data_mutation = Some(parse_data_mutation_body(p)?),
             _ => {}
         }
+    }
+
+    if statements.is_empty()
+        && data_query.is_none()
+        && data_mutation.is_none()
+        && let Some(expr) = pipeline_as_value_pipe(&pipelines, &variables)
+    {
+        statements = vec![Stmt::Return {
+            expr: Some(expr),
+            span: SourcePos { line: 0, column: 0 },
+        }];
+        pipelines.clear();
     }
 
     Ok(OperationBody {
@@ -2030,6 +2050,133 @@ fn parse_operation_body<'a>(
         data_query,
         data_mutation,
     })
+}
+
+/// Reinterpret `{ param |> Fn(...) }` as a statement-body value pipe.
+/// Workflow pipelines such as `{ PollJob |> Next() }` stay pipelines because
+/// the first step is not a parameter of this executable.
+fn pipeline_as_value_pipe(pipelines: &[Pipeline], variables: &[VariableDef]) -> Option<SExpr> {
+    if pipelines.len() != 1 {
+        return None;
+    }
+    let steps = &pipelines[0].steps;
+    if steps.len() < 2 {
+        return None;
+    }
+    let PipelineStep::Field(first) = &steps[0] else {
+        return None;
+    };
+    if first.module.is_some()
+        || !first.args.is_empty()
+        || first.selection.is_some()
+        || !first.directives.is_empty()
+    {
+        return None;
+    }
+    if !variables.iter().any(|v| v.name == first.name) {
+        return None;
+    }
+    let mut expr = SExpr::Name(first.name.clone());
+    for step in &steps[1..] {
+        let PipelineStep::Field(call) = step else {
+            return None;
+        };
+        if call.selection.is_some() || !call.directives.is_empty() {
+            return None;
+        }
+        let mut args = Vec::with_capacity(call.args.len());
+        for (name, value) in &call.args {
+            args.push((name.clone(), value_to_sexpr(value)));
+        }
+        let right = SExpr::Call {
+            module: call.module.clone(),
+            name: call.name.clone(),
+            type_args: Vec::new(),
+            args,
+        };
+        expr = SExpr::Pipe {
+            left: Box::new(expr),
+            right: Box::new(right),
+        };
+    }
+    Some(expr)
+}
+
+fn value_to_sexpr(value: &Value) -> SExpr {
+    match value {
+        Value::Symbol(name) => SExpr::Name(name.clone()),
+        Value::Path(path) => {
+            let mut parts = path.split('.');
+            let first = parts.next().unwrap_or("");
+            let mut expr = SExpr::Name(first.to_string());
+            for field in parts {
+                expr = SExpr::Field {
+                    base: Box::new(expr),
+                    field: field.to_string(),
+                };
+            }
+            expr
+        }
+        Value::List(items) => SExpr::List(items.iter().map(value_to_sexpr).collect()),
+        Value::Tuple(items) => SExpr::Tuple(items.iter().map(value_to_sexpr).collect()),
+        Value::Object(fields) => SExpr::Object(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), value_to_sexpr(v)))
+                .collect(),
+        ),
+        Value::Map {
+            key_ty,
+            val_ty,
+            entries,
+        } => SExpr::Map {
+            key_ty: key_ty.as_deref().cloned(),
+            val_ty: val_ty.as_deref().cloned(),
+            entries: entries
+                .iter()
+                .map(|(k, v)| (value_to_sexpr(k), value_to_sexpr(v)))
+                .collect(),
+        },
+        Value::Set { elem_ty, items } => SExpr::Set {
+            elem_ty: elem_ty.as_deref().cloned(),
+            items: items.iter().map(value_to_sexpr).collect(),
+        },
+        Value::Expr(expr) => value_expr_to_sexpr(expr),
+        other => SExpr::Value(other.clone()),
+    }
+}
+
+fn value_expr_to_sexpr(expr: &ValueExpr) -> SExpr {
+    match expr {
+        ValueExpr::Unary(op, inner) => SExpr::Unary(*op, Box::new(value_to_sexpr(inner))),
+        ValueExpr::Binary(op, left, right) => SExpr::Binary(
+            *op,
+            Box::new(value_to_sexpr(left)),
+            Box::new(value_to_sexpr(right)),
+        ),
+        ValueExpr::Cast { expr, target_ty } => SExpr::Cast {
+            expr: Box::new(value_to_sexpr(expr)),
+            target_ty: target_ty.clone(),
+        },
+        ValueExpr::If(cond, then_v, else_v) => SExpr::If {
+            cond: Box::new(value_to_sexpr(cond)),
+            then_expr: Box::new(value_to_sexpr(then_v)),
+            else_expr: Box::new(value_to_sexpr(else_v)),
+        },
+        ValueExpr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => SExpr::MethodCall {
+            receiver: Box::new(value_to_sexpr(receiver)),
+            method: method.clone(),
+            args: args.iter().map(|a| (None, value_to_sexpr(a))).collect(),
+        },
+        ValueExpr::TupleIndex { tuple, index } => SExpr::TupleIndex {
+            tuple: Box::new(value_to_sexpr(tuple)),
+            index: *index,
+        },
+    }
 }
 
 fn parse_database_def(pair: Pair<Rule>) -> Result<DatabaseDef, GraphemeError> {
@@ -4168,6 +4315,7 @@ fn parse_stmt_expr_rule(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
         Rule::stmt_expr | Rule::stmt_paren => {
             parse_stmt_expr_rule(pair.into_inner().next().unwrap())
         }
+        Rule::stmt_pipe_expr | Rule::stmt_pipe_body => parse_stmt_pipe_expr(pair),
         Rule::stmt_if_expr => {
             let mut parts = pair.into_inner().filter(|child| {
                 matches!(
@@ -4241,7 +4389,42 @@ fn parse_stmt_expr_rule(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
         }
         Rule::stmt_unary_expr => parse_stmt_unary(pair),
         Rule::stmt_postfix => parse_stmt_postfix(pair),
+        Rule::stmt_pipe_rhs => parse_stmt_expr_rule(pair.into_inner().next().unwrap()),
         other => Err(GraphemeError::UnexpectedRule(format!("{other:?}"))),
+    }
+}
+
+fn parse_stmt_pipe_expr(pair: Pair<Rule>) -> Result<SExpr, GraphemeError> {
+    let mut inner = pair.into_inner().filter(|child| {
+        matches!(
+            child.as_rule(),
+            Rule::stmt_coalesce_expr | Rule::stmt_pipe_rhs | Rule::stmt_postfix
+        )
+    });
+    let mut left = parse_stmt_expr_rule(inner.next().ok_or_else(|| {
+        GraphemeError::parse_error("pipe expression is missing a left-hand side".to_string())
+    })?)?;
+    for rhs_pair in inner {
+        let right = parse_stmt_expr_rule(rhs_pair)?;
+        if !pipe_rhs_is_call(&right) {
+            return Err(GraphemeError::parse_error(
+                "error[invalid_pipe]: right-hand side of '|>' must be a function call such as 'Fn(...)', 'Mod.Fn(...)', or 'Mod::Fn(...)'"
+                    .to_string(),
+            ));
+        }
+        left = SExpr::Pipe {
+            left: Box::new(left),
+            right: Box::new(right),
+        };
+    }
+    Ok(left)
+}
+
+fn pipe_rhs_is_call(expr: &SExpr) -> bool {
+    match expr {
+        SExpr::Call { .. } | SExpr::MethodCall { .. } => true,
+        SExpr::Question(inner) => pipe_rhs_is_call(inner),
+        _ => false,
     }
 }
 

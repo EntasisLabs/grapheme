@@ -1080,6 +1080,10 @@ impl<'a> OwnershipChecker<'a> {
                 let scrut_edges = self.eval_expr(scrutinee)?;
                 self.check_match_arms(&scrut_edges, arms)
             }
+            SExpr::Pipe { left, right } => {
+                self.eval_expr(left)?;
+                self.eval_expr(right)
+            }
         }
     }
 
@@ -1457,6 +1461,10 @@ fn collect_expr_refs(expr: &SExpr, out: &mut HashSet<String>) {
                     }
                 }
             }
+        }
+        SExpr::Pipe { left, right } => {
+            collect_expr_refs(left, out);
+            collect_expr_refs(right, out);
         }
     }
 }

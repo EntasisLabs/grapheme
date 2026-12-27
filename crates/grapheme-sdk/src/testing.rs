@@ -2487,6 +2487,10 @@ fn eval_sexpr(
             Ok(v.borrow_ref())
         }
         SExpr::MutArg(inner) => eval_sexpr(inner, env, compilation, host),
+        SExpr::Pipe { left, right } => {
+            let _ = eval_sexpr(left, env, compilation, host)?;
+            eval_sexpr(right, env, compilation, host)
+        }
         SExpr::Match { scrutinee, arms } => {
             let res = eval_sexpr(scrutinee, env, compilation, host);
             for arm in arms {

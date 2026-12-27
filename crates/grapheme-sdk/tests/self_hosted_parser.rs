@@ -476,6 +476,11 @@ fn canonical_rust_sexpr(expr: &SExpr) -> Json {
         SExpr::Move(inner) => json!({ "kind": "Move", "expr": canonical_rust_sexpr(inner) }),
         SExpr::Ref(inner) => json!({ "kind": "Ref", "expr": canonical_rust_sexpr(inner) }),
         SExpr::MutArg(inner) => json!({ "kind": "MutArg", "expr": canonical_rust_sexpr(inner) }),
+        SExpr::Pipe { left, right } => json!({
+            "kind": "Pipe",
+            "left": canonical_rust_sexpr(left),
+            "right": canonical_rust_sexpr(right),
+        }),
     }
 }
 

@@ -78,6 +78,7 @@ enum Expr {
     SetLit([Expr]),
     MatchExpr { scrutinee: Expr, arms: [MatchArm] },
     IfExpr { cond: Expr, then_expr: Expr, else_expr: Expr },
+    Pipe { left: Expr, right: Expr },
     ErrorExpr
 }
 
