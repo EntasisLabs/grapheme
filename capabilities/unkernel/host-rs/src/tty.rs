@@ -1,0 +1,340 @@
+//! `kwtty` host client over `kwvsock` port 1022:
+//! - `exec_command`: runs a guest command with pipes (stdout/stderr/stdin/exit_code)
+//! - `spawn_pty`: attaches an interactive PTY shell to the host terminal
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::vsock::{VsockHost, VsockStream};
+
+pub const TTY_PORT: u32 = 1022;
+const TTY_VERSION: u16 = 1;
+const TTY_MAX_WRITE: usize = 4096;
+
+const TTY_FLAG_CRITICAL: u8 = 1;
+const TTY_OPT_CRITICAL: u8 = 0x80;
+
+const TTY_OPEN: u8 = 1;
+const TTY_DATA: u8 = 2;
+const TTY_RESIZE: u8 = 3;
+const TTY_EXIT: u8 = 4;
+const TTY_ERROR: u8 = 5;
+const TTY_EOF: u8 = 7;
+const TTY_STDERR: u8 = 8;
+
+const TTY_OPT_TERM: u8 = 1;
+const TTY_OPT_ENV: u8 = 2;
+const TTY_OPT_ARG: u8 = 3;
+const TTY_OPT_CWD: u8 = 4;
+const TTY_OPT_PIPES: u8 = 5;
+const TTY_OPT_USER: u8 = 7;
+
+pub struct ExecRequest {
+    pub cmd: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub input: Option<Vec<u8>>,
+    pub user: Option<String>,
+    pub timeout_ms: u64,
+}
+
+pub struct ExecOutput {
+    pub exit_code: i32,
+    pub signal: Option<u8>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub duration_ms: u128,
+}
+
+fn push_tlv(buf: &mut Vec<u8>, tag: u8, critical: bool, value: &[u8]) {
+    buf.push(if critical {
+        tag | TTY_OPT_CRITICAL
+    } else {
+        tag
+    });
+    buf.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    buf.extend_from_slice(value);
+}
+
+fn send_frame(stream: &VsockStream, ftype: u8, flags: u8, payload: &[u8]) -> Result<(), String> {
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.push(ftype);
+    frame.push(flags);
+    frame.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame)
+}
+
+fn read_frame(stream: &VsockStream) -> Result<Option<(u8, u8, Vec<u8>)>, String> {
+    let mut hdr = [0u8; 4];
+    if !stream.read_exact(&mut hdr)? {
+        return Ok(None);
+    }
+    let ftype = hdr[0];
+    let flags = hdr[1];
+    let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+    let mut payload = vec![0u8; len];
+    if len > 0 && !stream.read_exact(&mut payload)? {
+        return Ok(None);
+    }
+    Ok(Some((ftype, flags, payload)))
+}
+
+fn connect_kwtty(vsock: &Arc<VsockHost>, timeout: Duration) -> Result<VsockStream, String> {
+    let deadline = Instant::now() + timeout;
+    vsock.wait_ready(timeout);
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("timed out waiting for guest kwtty on vsock port 1022".to_string());
+        };
+        match vsock.connect(TTY_PORT, rem.min(Duration::from_millis(500))) {
+            Ok(stream) => return Ok(stream),
+            Err(_) => {
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+}
+
+pub fn exec_command(vsock: &Arc<VsockHost>, req: &ExecRequest) -> Result<ExecOutput, String> {
+    let started = Instant::now();
+    let timeout = Duration::from_millis(req.timeout_ms.max(1000));
+    let stream = connect_kwtty(vsock, timeout)?;
+
+    let mut open_payload = Vec::new();
+    open_payload.extend_from_slice(&TTY_VERSION.to_le_bytes());
+    open_payload.extend_from_slice(&24u16.to_le_bytes()); // rows
+    open_payload.extend_from_slice(&80u16.to_le_bytes()); // cols
+    open_payload.extend_from_slice(&0u16.to_le_bytes()); // xpixel
+    open_payload.extend_from_slice(&0u16.to_le_bytes()); // ypixel
+
+    push_tlv(&mut open_payload, TTY_OPT_PIPES, true, &[]);
+    push_tlv(&mut open_payload, TTY_OPT_ARG, true, req.cmd.as_bytes());
+    for arg in &req.args {
+        push_tlv(&mut open_payload, TTY_OPT_ARG, true, arg.as_bytes());
+    }
+    if let Some(cwd) = req.cwd.as_deref()
+        && !cwd.is_empty()
+    {
+        push_tlv(&mut open_payload, TTY_OPT_CWD, true, cwd.as_bytes());
+    }
+    for (k, v) in &req.env {
+        push_tlv(
+            &mut open_payload,
+            TTY_OPT_ENV,
+            false,
+            format!("{k}={v}").as_bytes(),
+        );
+    }
+    let user_str = req.user.as_deref().unwrap_or("");
+    let user_critical = !matches!(user_str, "" | "root" | "0");
+    push_tlv(
+        &mut open_payload,
+        TTY_OPT_USER,
+        user_critical,
+        user_str.as_bytes(),
+    );
+
+    send_frame(&stream, TTY_OPEN, TTY_FLAG_CRITICAL, &open_payload)?;
+
+    // Wait for OPENED or ERROR.
+    let Some((ftype, _flags, payload)) = read_frame(&stream)? else {
+        return Err("kwtty closed before OPENED".to_string());
+    };
+    if ftype == TTY_ERROR {
+        return Err(String::from_utf8_lossy(&payload).into_owned());
+    }
+    if ftype != TTY_OPEN {
+        return Err(format!("unexpected kwtty frame {ftype} before OPENED"));
+    }
+
+    // Send stdin input (if any) and close stdin with EOF.
+    if let Some(input) = req.input.as_deref() {
+        for chunk in input.chunks(TTY_MAX_WRITE) {
+            send_frame(&stream, TTY_DATA, 0, chunk)?;
+        }
+    }
+    send_frame(&stream, TTY_EOF, 0, &[])?;
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut exit_code = 1;
+    let mut signal = None;
+
+    while let Some((ftype, _flags, payload)) = read_frame(&stream)? {
+        match ftype {
+            TTY_DATA => stdout.extend_from_slice(&payload),
+            TTY_STDERR => stderr.extend_from_slice(&payload),
+            TTY_EXIT => {
+                if payload.len() >= 2 {
+                    let how = payload[0];
+                    let code = payload[1];
+                    if how == 0 {
+                        exit_code = i32::from(code);
+                    } else {
+                        exit_code = 128 + i32::from(code);
+                        signal = Some(code);
+                    }
+                }
+                break;
+            }
+            TTY_ERROR => {
+                return Err(String::from_utf8_lossy(&payload).into_owned());
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ExecOutput {
+        exit_code,
+        signal,
+        stdout,
+        stderr,
+        duration_ms: started.elapsed().as_millis(),
+    })
+}
+
+pub fn run_interactive_pty(
+    vsock: &Arc<VsockHost>,
+    cwd: Option<&str>,
+    user: Option<&str>,
+) -> Result<i32, String> {
+    let stream = Arc::new(connect_kwtty(vsock, Duration::from_secs(30))?);
+    let (cols, rows) = terminal_size().unwrap_or((80, 24));
+
+    let mut open_payload = Vec::new();
+    open_payload.extend_from_slice(&TTY_VERSION.to_le_bytes());
+    open_payload.extend_from_slice(&rows.to_le_bytes());
+    open_payload.extend_from_slice(&cols.to_le_bytes());
+    open_payload.extend_from_slice(&0u16.to_le_bytes());
+    open_payload.extend_from_slice(&0u16.to_le_bytes());
+    push_tlv(&mut open_payload, TTY_OPT_TERM, false, b"xterm-256color");
+    if let Some(cwd) = cwd.filter(|s| !s.is_empty()) {
+        push_tlv(&mut open_payload, TTY_OPT_CWD, true, cwd.as_bytes());
+    }
+    let user_str = user.unwrap_or("");
+    let user_critical = !matches!(user_str, "" | "root" | "0");
+    push_tlv(
+        &mut open_payload,
+        TTY_OPT_USER,
+        user_critical,
+        user_str.as_bytes(),
+    );
+
+    send_frame(&stream, TTY_OPEN, TTY_FLAG_CRITICAL, &open_payload)?;
+    let Some((ftype, _, payload)) = read_frame(&stream)? else {
+        return Err("kwtty closed before OPENED".to_string());
+    };
+    if ftype == TTY_ERROR {
+        return Err(String::from_utf8_lossy(&payload).into_owned());
+    }
+
+    let _raw_guard = RawTermGuard::enter();
+    let stream_in = Arc::clone(&stream);
+    let _in_thread = thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    // Ctrl-] (0x1d) quits cleanly
+                    if n == 1 && buf[0] == 0x1d {
+                        stream_in.close();
+                        break;
+                    }
+                    if send_frame(&stream_in, TTY_DATA, 0, &buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut exit_code = 0;
+    let mut stdout = std::io::stdout();
+    while let Some((ftype, _, payload)) = read_frame(&stream)? {
+        match ftype {
+            TTY_DATA => {
+                let _ = stdout.write_all(&payload);
+                let _ = stdout.flush();
+            }
+            TTY_EXIT => {
+                if payload.len() >= 2 {
+                    exit_code = if payload[0] == 0 {
+                        i32::from(payload[1])
+                    } else {
+                        128 + i32::from(payload[1])
+                    };
+                }
+                break;
+            }
+            TTY_ERROR => {
+                return Err(String::from_utf8_lossy(&payload).into_owned());
+            }
+            _ => {}
+        }
+    }
+    let _ = send_frame(&stream, TTY_RESIZE, 0, &[0; 8]);
+    Ok(exit_code)
+}
+
+#[cfg(unix)]
+fn terminal_size() -> Option<(u16, u16)> {
+    unsafe {
+        let mut ws: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            return Some((ws.ws_col, ws.ws_row));
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn terminal_size() -> Option<(u16, u16)> {
+    None
+}
+
+struct RawTermGuard {
+    #[cfg(unix)]
+    orig: Option<libc::termios>,
+}
+
+impl RawTermGuard {
+    fn enter() -> Self {
+        #[cfg(unix)]
+        unsafe {
+            if libc::isatty(libc::STDIN_FILENO) != 1 {
+                return Self { orig: None };
+            }
+            let mut orig: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut orig) != 0 {
+                return Self { orig: None };
+            }
+            let mut raw = orig;
+            libc::cfmakeraw(&mut raw);
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw);
+            Self { orig: Some(orig) }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+}
+
+impl Drop for RawTermGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(orig) = self.orig {
+            unsafe {
+                let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &orig);
+            }
+        }
+    }
+}

@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Build (and optionally pack) the `unkernel` external capability bundle:
-# - Installs the zero-dependency `unkernel` npm SDK and stages its runtime into `host/vendor/unkernel/`
-#   (flat directory with no `node_modules` or symlinks, so `grapheme install` copies it cleanly)
-# - Copies browser assets (`web.mjs`, `unkernel.wasm`) into `assets/unkernel/`
-# - Ensures `bin/grapheme-unkernel` is executable
+# Build (and optionally pack) the pure-Rust `unkernel` external capability bundle:
+# - Compiles the zero-JS Wasmtime 48 host (`host-rs`) in release mode into `bin/grapheme-unkernel`
+# - Downloads & SHA-256 verifies `unkernel.wasm` directly from the pithings/unkernel GitHub release
+#   into `assets/unkernel/unkernel.wasm` (no Node.js, npm, or pnpm required)
 # - With `--pack`: creates `dist/grapheme-unkernel-<version>.tar.gz` + `SHA256SUMS`
 set -euo pipefail
 
 CAP_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$CAP_DIR/../.." && pwd)"
+RELEASE_TAG="v0.3.0-261211-8c60aa6"
+RELEASE_URL="${UNKERNEL_RELEASE_URL:-https://github.com/pithings/unkernel/releases/download/${RELEASE_TAG}}"
+WASM_SHA256="462be42ae29e3b0797dbb49fd55bf1a092d8b7f31c4dcd781c42038edd52d61b"
+
 PACK=0
 for arg in "$@"; do
   case "$arg" in
@@ -16,51 +20,41 @@ for arg in "$@"; do
   esac
 done
 
+echo "Building pure-Rust Wasmtime host (host-rs)..."
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release --manifest-path "$CAP_DIR/host-rs/Cargo.toml"
+
+mkdir -p "$CAP_DIR/bin"
+cp "$TARGET_DIR/release/grapheme-unkernel" "$CAP_DIR/bin/grapheme-unkernel"
 chmod +x "$CAP_DIR/bin/grapheme-unkernel"
 
-echo "Installing unkernel SDK in $CAP_DIR/host..."
-if command -v pnpm >/dev/null 2>&1; then
-  (cd "$CAP_DIR/host" && pnpm install --prod --no-frozen-lockfile)
-elif command -v npm >/dev/null 2>&1; then
-  (cd "$CAP_DIR/host" && npm install --omit=dev --no-audit --no-fund)
-else
-  echo "error: npm or pnpm is required to install unkernel" >&2
-  exit 1
-fi
-
-UNK_PKG="$CAP_DIR/host/node_modules/unkernel"
-if [ ! -d "$UNK_PKG/dist" ]; then
-  echo "error: expected $UNK_PKG/dist after install" >&2
-  exit 1
-fi
-
-# Stage flat copy into host/vendor/unkernel (grapheme install filters out node_modules).
-rm -rf "$CAP_DIR/host/vendor/unkernel"
-mkdir -p "$CAP_DIR/host/vendor/unkernel"
-cp -RL "$UNK_PKG/dist" "$CAP_DIR/host/vendor/unkernel/dist"
-for f in package.json LICENSE LICENSE-MIT THIRD-PARTY.md; do
-  [ -f "$UNK_PKG/$f" ] && cp -L "$UNK_PKG/$f" "$CAP_DIR/host/vendor/unkernel/$f"
-done
-
-# Stage browser assets under assets/unkernel/ for serve apps.
+# Fetch & verify unkernel.wasm directly (no Node/npm/pnpm needed).
 mkdir -p "$CAP_DIR/assets/unkernel"
-for f in web.mjs unkernel.wasm; do
-  [ -f "$UNK_PKG/dist/$f" ] && cp -L "$UNK_PKG/dist/$f" "$CAP_DIR/assets/unkernel/$f"
-done
+WASM_OUT="$CAP_DIR/assets/unkernel/unkernel.wasm"
+if [ ! -f "$WASM_OUT" ]; then
+  echo "Fetching unkernel.wasm (${RELEASE_TAG})..."
+  TMP_WASM="$WASM_OUT.tmp.$$"
+  curl -fL --retry 3 -o "$TMP_WASM" "${RELEASE_URL}/unkernel.wasm"
+  ACTUAL_SHA="$(sha256sum "$TMP_WASM" | awk '{print $1}')"
+  if [ "$ACTUAL_SHA" != "$WASM_SHA256" ]; then
+    rm -f "$TMP_WASM"
+    echo "error: SHA-256 mismatch for unkernel.wasm (expected $WASM_SHA256, got $ACTUAL_SHA)" >&2
+    exit 1
+  fi
+  mv "$TMP_WASM" "$WASM_OUT"
+fi
 
-echo "Built capabilities/unkernel:"
-ls -lh "$CAP_DIR/bin/grapheme-unkernel" "$CAP_DIR/host/vendor/unkernel/dist/" 2>/dev/null || true
+echo "Built capabilities/unkernel (pure Rust, zero JS):"
+ls -lh "$CAP_DIR/bin/grapheme-unkernel" "$WASM_OUT"
 
 if [ "$PACK" = "1" ]; then
   VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CAP_DIR/capability.json" | head -n1)"
   DIST="$CAP_DIR/dist"
   STAGE="$DIST/grapheme-unkernel-$VERSION"
   rm -rf "$STAGE"
-  mkdir -p "$STAGE/host"
+  mkdir -p "$STAGE"
   cp "$CAP_DIR/capability.json" "$CAP_DIR/README.md" "$STAGE/"
   cp -R "$CAP_DIR/bin" "$CAP_DIR/assets" "$CAP_DIR/templates" "$STAGE/"
-  cp "$CAP_DIR/host/package.json" "$CAP_DIR/host/cli.mjs" "$CAP_DIR/host/policy.mjs" "$STAGE/host/"
-  cp -R "$CAP_DIR/host/vendor" "$STAGE/host/vendor"
   ARCHIVE="$DIST/grapheme-unkernel-$VERSION.tar.gz"
   tar -czf "$ARCHIVE" -C "$DIST" "grapheme-unkernel-$VERSION"
   (cd "$DIST" && sha256sum "grapheme-unkernel-$VERSION.tar.gz" > SHA256SUMS)
