@@ -308,9 +308,16 @@ query FormMatches(form: IsaForm, operands: [Operand]) -> Bool {
     return true
 }
 
+query IsExplicitSpForm(name: String) -> Bool {
+    return name == "rx" || name == "rsp"
+}
+
 query SelectDeclaredForm(inst: IsaInst, operands: [Operand]) -> IsaForm {
     let empty_ops: [IsaOperand] = []
     for form in inst.forms {
+        if IsExplicitSpForm(name: form.name) {
+            continue
+        }
         if FormMatches(form: form, operands: operands) {
             return form
         }
@@ -409,16 +416,16 @@ query FinishReloc(enc: Encoded, mnemonic: String, operands: [Operand]) -> Encode
     return EncodedOk(bytes: enc.bytes, relocs: relocs)
 }
 
-query EncodeAddSubSp(spec: IsaSpec, mnemonic: String, operands: [Operand], form_name: String) -> Encoded {
-    let dst = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 0)), slot: mnemonic + " dst", allow_sp: true, allow_xzr: form_name == "rr")
+query EncodeAddSubSp(spec: IsaSpec, mnemonic: String, form: IsaForm, operands: [Operand]) -> Encoded {
+    let dst = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 0)), slot: mnemonic + " dst", allow_sp: true, allow_xzr: form.name == "rr")
     if dst.err != "" {
         return EncodedFail(err: dst.err)
     }
-    let src = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 1)), slot: mnemonic + " src", allow_sp: true, allow_xzr: form_name == "rr")
+    let src = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 1)), slot: mnemonic + " src", allow_sp: true, allow_xzr: form.name == "rr")
     if src.err != "" {
         return EncodedFail(err: src.err)
     }
-    if form_name == "ri" {
+    if form.name == "ri" {
         if dst.name == "xzr" || src.name == "xzr" {
             return EncodedFail(err: mnemonic + " immediate cannot use xzr")
         }
@@ -426,19 +433,24 @@ query EncodeAddSubSp(spec: IsaSpec, mnemonic: String, operands: [Operand], form_
         if !FitsImm12(v: imm) {
             return EncodedFail(err: mnemonic + " immediate does not fit imm12")
         }
-        let encoding = if mnemonic == "add" then "1 00 100010 0 imm12:12 rn:5 rd:5" else "1 10 100010 0 imm12:12 rn:5 rd:5"
-        return EncodeWord(encoding: encoding, rd: dst.n, rn: src.n, rm: 0, imm: imm, hw: 0, immr: 0, imms: 0, cond: 0)
+        return EncodeWord(encoding: form.encoding, rd: dst.n, rn: src.n, rm: 0, imm: imm, hw: 0, immr: 0, imms: 0, cond: 0)
     }
     let src2 = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 2)), slot: mnemonic + " src2", allow_sp: false, allow_xzr: true)
     if src2.err != "" {
         return EncodedFail(err: src2.err)
     }
     if dst.name == "sp" || src.name == "sp" {
-        let encoding = if mnemonic == "add" then "1 00 01011 00 1 rm:5 011 000 rn:5 rd:5" else "1 10 01011 00 1 rm:5 011 000 rn:5 rd:5"
-        return EncodeWord(encoding: encoding, rd: dst.n, rn: src.n, rm: src2.n, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
+        if dst.name == "xzr" || src.name == "xzr" {
+            return EncodedFail(err: mnemonic + " extended-register form cannot use xzr in dst or src")
+        }
+        let inst = FindInst(spec: spec, mnemonic: mnemonic)
+        let rx = FindForm(inst: inst, name: "rx")
+        if rx.encoding == "" {
+            return EncodedFail(err: "instruction '" + mnemonic + "' is missing the sp extended-register form")
+        }
+        return EncodeWord(encoding: rx.encoding, rd: dst.n, rn: src.n, rm: src2.n, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
     }
-    let encoding = if mnemonic == "add" then "1 00 01011 00 0 rm:5 000000 rn:5 rd:5" else "1 10 01011 00 0 rm:5 000000 rn:5 rd:5"
-    return EncodeWord(encoding: encoding, rd: dst.n, rn: src.n, rm: src2.n, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
+    return EncodeWord(encoding: form.encoding, rd: dst.n, rn: src.n, rm: src2.n, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
 }
 
 query EncodeOne(spec: IsaSpec, mnemonic: String, form: IsaForm, operands: [Operand], hw: Int, imm_override: Int, use_imm_override: Bool) -> Encoded {
@@ -450,7 +462,7 @@ query EncodeOne(spec: IsaSpec, mnemonic: String, form: IsaForm, operands: [Opera
     }
 
     if mnemonic == "add" || mnemonic == "sub" {
-        return EncodeAddSubSp(spec: spec, mnemonic: mnemonic, operands: operands, form_name: form.name)
+        return EncodeAddSubSp(spec: spec, mnemonic: mnemonic, form: form, operands: operands)
     }
 
     let mut rd = 0
@@ -472,7 +484,12 @@ query EncodeOne(spec: IsaSpec, mnemonic: String, form: IsaForm, operands: [Opera
             if src.err != "" {
                 return EncodedFail(err: src.err)
             }
-            return EncodeWord(encoding: "1 00 100010 0 imm12:12 rn:5 rd:5", rd: dst.n, rn: src.n, rm: 0, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
+            let inst = FindInst(spec: spec, mnemonic: "mov")
+            let rsp = FindForm(inst: inst, name: "rsp")
+            if rsp.encoding == "" {
+                return EncodedFail(err: "instruction 'mov' is missing the sp form")
+            }
+            return EncodeWord(encoding: rsp.encoding, rd: dst.n, rn: src.n, rm: 0, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
         }
         let dst = LookupReg(spec: spec, name: dst_name, slot: "mov dst", allow_sp: false, allow_xzr: true)
         if dst.err != "" {
@@ -499,7 +516,8 @@ query EncodeOne(spec: IsaSpec, mnemonic: String, form: IsaForm, operands: [Opera
             return EncodedFail(err: mnemonic + " immediate does not fit imm16")
         }
     } else if mnemonic == "cmp" {
-        let dst = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 0)), slot: "cmp dst", allow_sp: form.name == "ri", allow_xzr: form.name == "rr")
+        let dst_name = OperandRegName(op: OperandAt(operands: operands, i: 0))
+        let dst = LookupReg(spec: spec, name: dst_name, slot: "cmp dst", allow_sp: form.name == "ri" || form.name == "rr", allow_xzr: form.name == "rr")
         if dst.err != "" {
             return EncodedFail(err: dst.err)
         }
@@ -511,6 +529,14 @@ query EncodeOne(spec: IsaSpec, mnemonic: String, form: IsaForm, operands: [Opera
                 return EncodedFail(err: src.err)
             }
             rm = src.n
+            if dst.name == "sp" {
+                let inst = FindInst(spec: spec, mnemonic: "cmp")
+                let rx = FindForm(inst: inst, name: "rx")
+                if rx.encoding == "" {
+                    return EncodedFail(err: "instruction 'cmp' is missing the sp extended-register form")
+                }
+                return EncodeWord(encoding: rx.encoding, rd: 31, rn: rn, rm: rm, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
+            }
         } else {
             imm = OperandImm(op: OperandAt(operands: operands, i: 1))
             if !FitsImm12(v: imm) {

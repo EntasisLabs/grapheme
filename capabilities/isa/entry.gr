@@ -465,6 +465,14 @@ query check_isa(input: JsonValue) -> IsaVerifyOutput {
                 if num < 0 || num > max_reg {
                     diags = PushDiag(diags: diags, code: "ISA005", message: "register '" + reg + "' number " + num.to_string() + " is out of bounds for arch " + arch)
                 }
+                if arch == "aarch64" {
+                    if (reg == "sp" || reg == "xzr") && num != 31 {
+                        diags = PushDiag(diags: diags, code: "ISA005", message: "aarch64 register '" + reg + "' must be numbered 31")
+                    }
+                    if num == 31 && reg != "sp" && reg != "xzr" {
+                        diags = PushDiag(diags: diags, code: "ISA005", message: "aarch64 register number 31 is reserved for sp and xzr, not '" + reg + "'")
+                    }
+                }
                 let key = num.to_string()
                 if seen_nums.has(key) {
                     let prev = seen_nums.get(key) ?? ""
@@ -551,6 +559,15 @@ query check_isa(input: JsonValue) -> IsaVerifyOutput {
         }
     }
 
+    if arch == "aarch64" {
+        let regs = CollectRegs(items: items)
+        if (regs.get("sp") ?? -1) != 31 {
+            diags = PushDiag(diags: diags, code: "ISA005", message: "aarch64 must declare sp as register 31")
+        }
+        if (regs.get("xzr") ?? -1) != 31 {
+            diags = PushDiag(diags: diags, code: "ISA005", message: "aarch64 must declare xzr as register 31")
+        }
+    }
     if !saw_regs {
         diags = PushDiag(diags: diags, code: "ISA003", message: "isa declares no register classes")
     }

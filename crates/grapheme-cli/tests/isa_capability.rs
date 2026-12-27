@@ -520,6 +520,16 @@ fn check_isa_accepts_aarch64_and_rejects_malformed_definitions() {
     });
     let opcode_ir = compile_ext_ir(&opcode_src);
 
+    let sp_src = write_named_target_variant(&dir, "targets/aarch64.gr", "sp.gr", |src| {
+        src.replace("sp  => 31", "sp  => 30")
+    });
+    let sp_ir = compile_ext_ir(&sp_src);
+
+    let zr_src = write_named_target_variant(&dir, "targets/aarch64.gr", "zr.gr", |src| {
+        src.replace("x0  => 0", "x0  => 31")
+    });
+    let zr_ir = compile_ext_ir(&zr_src);
+
     let driver = dir.join("check_driver.gr");
     fs::write(
         &driver,
@@ -546,7 +556,9 @@ query Main() -> String {{
     let conv = CheckText(text: "{conv}")
     let endian = CheckText(text: "{endian}")
     let opcode = CheckText(text: "{opcode}")
-    return "valid=" + valid + "\ndup=" + dup + "bound=" + bound + "enc=" + enc + "tok=" + tok + "abi=" + abi + "conv=" + conv + "endian=" + endian + "opcode=" + opcode
+    let sp = CheckText(text: "{sp}")
+    let zr = CheckText(text: "{zr}")
+    return "valid=" + valid + "\ndup=" + dup + "bound=" + bound + "enc=" + enc + "tok=" + tok + "abi=" + abi + "conv=" + conv + "endian=" + endian + "opcode=" + opcode + "sp=" + sp + "zr=" + zr
 }}
 "#,
             valid = escape_gr_string(&valid_ir.to_string()),
@@ -558,6 +570,8 @@ query Main() -> String {{
             conv = escape_gr_string(&conv_ir.to_string()),
             endian = escape_gr_string(&endian_ir.to_string()),
             opcode = escape_gr_string(&opcode_ir.to_string()),
+            sp = escape_gr_string(&sp_ir.to_string()),
+            zr = escape_gr_string(&zr_ir.to_string()),
         ),
     )
     .unwrap();
@@ -601,6 +615,14 @@ query Main() -> String {{
     assert!(
         stdout.contains("[ISA015]") && stdout.contains("does not match encoding"),
         "aarch64 opcode/encoding mismatch must fail check_isa, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("sp=") && stdout.contains("must be numbered 31"),
+        "aarch64 sp must be register 31, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("zr=") && stdout.contains("reserved for sp and xzr"),
+        "aarch64 register 31 must be reserved for sp/xzr, got:\n{stdout}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -721,6 +743,7 @@ fn encode_aarch64_instruction_words_match_gnu_as() {
             r#"
 import {{ Parse, JsonValue }} from "std::json"
 import {{ EncodeA64Catalog, EmitBranchProbeHex, EmitAdrpProbeHex, EncodeA64Error }} from "./encode.gr"
+import {{ ProbePatchA64 }} from "./asm.gr"
 
 query Main() -> String {{
     let parsed = Parse(text: "{ir}")
@@ -742,6 +765,25 @@ query Main() -> String {{
         + "\nldr_range=" + EncodeA64Error(ir: irv, which: "ldr_range")
         + "\ntwo_op_add=" + EncodeA64Error(ir: irv, which: "two_op_add")
         + "\nsp_movz=" + EncodeA64Error(ir: irv, which: "sp_movz")
+        + "\nadd_xzr_sp=" + EncodeA64Error(ir: irv, which: "add_xzr_sp")
+        + "\nadd_sp_xzr=" + EncodeA64Error(ir: irv, which: "add_sp_xzr")
+        + "\nsub_xzr_sp=" + EncodeA64Error(ir: irv, which: "sub_xzr_sp")
+        + "\ncmp_sp_src=" + EncodeA64Error(ir: irv, which: "cmp_sp_src")
+        + "\nmovk_hw=" + EncodeA64Error(ir: irv, which: "movk_hw")
+        + "\nb26_max=" + ProbePatchA64(kind: "b26", at: 0, target: 134217724)
+        + "\nb26_min=" + ProbePatchA64(kind: "b26", at: 134217728, target: 0)
+        + "\nb26_oor=" + ProbePatchA64(kind: "b26", at: 0, target: 134217728)
+        + "\nb19_max=" + ProbePatchA64(kind: "b19", at: 0, target: 1048572)
+        + "\nb19_min=" + ProbePatchA64(kind: "b19", at: 1048576, target: 0)
+        + "\nb19_oor=" + ProbePatchA64(kind: "b19", at: 0, target: 1048576)
+        + "\nb_align=" + ProbePatchA64(kind: "b26", at: 0, target: 2)
+        + "\nadr_max=" + ProbePatchA64(kind: "adr", at: 0, target: 1048575)
+        + "\nadr_min=" + ProbePatchA64(kind: "adr", at: 1048576, target: 0)
+        + "\nadr_oor=" + ProbePatchA64(kind: "adr", at: 0, target: 1048576)
+        + "\nadrp_max=" + ProbePatchA64(kind: "adrp", at: 0, target: 4294963080)
+        + "\nadrp_min=" + ProbePatchA64(kind: "adrp", at: 4294967176, target: 0)
+        + "\nadrp_oor=" + ProbePatchA64(kind: "adrp", at: 0, target: 4294967176)
+        + "\nreloc_kind=" + ProbePatchA64(kind: "nope", at: 0, target: 0)
 }}
 "#,
             ir = escape_gr_string(&ir.to_string()),
@@ -753,7 +795,7 @@ query Main() -> String {{
     build_native(&driver, &bin);
     let stdout = run_native(&bin);
     assert!(
-        stdout.contains("catalog=e20303aa 1f000091 e0030091 400580d2 a07995f2 2000028b 201c0091 e063218b 1f60218b ff430091 e0230091 200002cb 201c00d1 ff4300d1 e06321cb 207c029b 2000028a 200002aa 200002ca 2020c29a 2024c29a 20f07dd3 20fc43d3 3f0002eb 3f2800f1 ff0300f1 c0035fd6 200040f9 200840f9 e00340f9 200000f9 e00b00f9 010000d4"),
+        stdout.contains("catalog=e20303aa 1f000091 e0030091 400580d2 a07995f2 2000028b 201c0091 e063218b 1f60218b e0633f8b ff030091 ff430091 e0230091 200002cb 201c00d1 ff4300d1 e06321cb 1f6021cb 207c029b 2000028a 200002aa 200002ca 2020c29a 2024c29a 20f07dd3 20fc43d3 3f0002eb 3f2800f1 ff0300f1 ff6320eb ff633feb c0035fd6 200040f9 200840f9 e00340f9 200000f9 e00b00f9 010000d4"),
         "encoded aarch64 catalog must match GNU as, got {stdout}"
     );
     assert!(
@@ -776,8 +818,26 @@ query Main() -> String {{
         "ldr_range=err:ldr scaled displacement does not fit imm12",
         "two_op_add=err:unsupported operand form",
         "sp_movz=err:sp cannot be used",
+        "add_xzr_sp=err:add extended-register form cannot use xzr",
+        "add_sp_xzr=err:add extended-register form cannot use xzr",
+        "sub_xzr_sp=err:sub extended-register form cannot use xzr",
+        "cmp_sp_src=err:sp cannot be used",
+        "movk_hw=200080f2",
+        "b26_oor=err:aarch64 b26 offset is out of range",
+        "b19_oor=err:aarch64 b19 offset is out of range",
+        "b_align=err:aarch64 branch target is not 4-byte aligned",
+        "adr_oor=err:aarch64 adr offset is out of range",
+        "adrp_oor=err:aarch64 adrp offset is out of range",
+        "reloc_kind=err:unknown aarch64 relocation kind",
     ] {
         assert!(stdout.contains(needle), "missing negative case {needle} in:\n{stdout}");
+    }
+    for needle in ["b26_max=", "b26_min=", "b19_max=", "b19_min=", "adr_max=", "adr_min=", "adrp_max=", "adrp_min="] {
+        let line = stdout.lines().find(|line| line.starts_with(needle)).unwrap_or("");
+        assert!(
+            !line.is_empty() && !line.contains("err:"),
+            "in-range reloc boundary {needle} must succeed, got {line} in:\n{stdout}"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);

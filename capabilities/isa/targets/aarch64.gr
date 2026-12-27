@@ -53,6 +53,12 @@ isa aarch64 {
             operand dst: reg
             operand src: reg
         }
+        form rsp {
+            opcode: 2432696320
+            encoding: "1 00 100010 0 imm12:12 rn:5 rd:5"
+            operand dst: reg
+            operand src: reg
+        }
         form rz {
             opcode: 3531603968
             encoding: "1 10 100101 hw:2 imm16:16 rd:5"
@@ -96,6 +102,13 @@ isa aarch64 {
             operand src: reg
             operand imm: imm
         }
+        form rx {
+            opcode: 2334154752
+            encoding: "1 00 01011 00 1 rm:5 011 000 rn:5 rd:5"
+            operand dst: reg
+            operand src: reg
+            operand src2: reg
+        }
     }
 
     inst sub {
@@ -112,6 +125,13 @@ isa aarch64 {
             operand dst: reg
             operand src: reg
             operand imm: imm
+        }
+        form rx {
+            opcode: 3407896576
+            encoding: "1 10 01011 00 1 rm:5 011 000 rn:5 rd:5"
+            operand dst: reg
+            operand src: reg
+            operand src2: reg
         }
     }
 
@@ -193,6 +213,12 @@ isa aarch64 {
             encoding: "1 11 100010 0 imm12:12 rn:5 11111"
             operand dst: reg
             operand imm: imm
+        }
+        form rx {
+            opcode: 3944767519
+            encoding: "1 11 01011 00 1 rm:5 011 000 rn:5 11111"
+            operand dst: reg
+            operand src: reg
         }
     }
 

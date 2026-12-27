@@ -277,12 +277,15 @@ query EncodeA64Catalog(ir: JsonValue) -> String {
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpImm(v: 7)))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "sp"), c: OpReg(name: "x1")))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "x0"), c: OpReg(name: "x1")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "sp"), c: OpReg(name: "xzr")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "mov", operands: Ops2(a: OpReg(name: "sp"), b: OpReg(name: "sp")))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "sp"), c: OpImm(v: 16)))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "sp"), c: OpImm(v: 8)))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpImm(v: 7)))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "sp"), c: OpImm(v: 16)))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "sp"), c: OpReg(name: "x1")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "x0"), c: OpReg(name: "x1")))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "mul", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "and", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "orr", operands: Ops3(a: OpReg(name: "x0"), b: OpReg(name: "x1"), c: OpReg(name: "x2")))
@@ -294,6 +297,8 @@ query EncodeA64Catalog(ir: JsonValue) -> String {
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "x1"), b: OpReg(name: "x2")))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "x1"), b: OpImm(v: 10)))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "sp"), b: OpImm(v: 0)))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "sp"), b: OpReg(name: "x0")))
+    out = out + " " + EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "sp"), b: OpReg(name: "xzr")))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "ret", operands: EmptyOperands())
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "ldr", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "x1", disp: 0)))
     out = out + " " + EncodeOneHex(spec: spec, mnemonic: "ldr", operands: Ops2(a: OpReg(name: "x0"), b: OpMem(base: "x1", disp: 16)))
@@ -338,6 +343,21 @@ query EncodeA64Error(ir: JsonValue, which: String) -> String {
     }
     if which == "sp_movz" {
         return EncodeOneHex(spec: spec, mnemonic: "movz", operands: Ops2(a: OpReg(name: "sp"), b: OpImm(v: 1)))
+    }
+    if which == "add_xzr_sp" {
+        return EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "xzr"), b: OpReg(name: "sp"), c: OpReg(name: "x1")))
+    }
+    if which == "add_sp_xzr" {
+        return EncodeOneHex(spec: spec, mnemonic: "add", operands: Ops3(a: OpReg(name: "sp"), b: OpReg(name: "xzr"), c: OpReg(name: "x1")))
+    }
+    if which == "sub_xzr_sp" {
+        return EncodeOneHex(spec: spec, mnemonic: "sub", operands: Ops3(a: OpReg(name: "xzr"), b: OpReg(name: "sp"), c: OpReg(name: "x1")))
+    }
+    if which == "cmp_sp_src" {
+        return EncodeOneHex(spec: spec, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "x0"), b: OpReg(name: "sp")))
+    }
+    if which == "movk_hw" {
+        return EncodeOneHex(spec: spec, mnemonic: "movk", operands: Ops2(a: OpReg(name: "x0"), b: OpImm(v: 1)))
     }
     return "err:unknown case"
 }

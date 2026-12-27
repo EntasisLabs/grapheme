@@ -10,7 +10,7 @@ import { Item, Operand, Program, Section, FindSection } from "./ir.gr"
 import { EncodeX86, Encoded } from "./x86.gr"
 import { EncodeAArch64 } from "./aarch64.gr"
 import {
-    AlignUp, AppendBytes, AppendUtf8, PadTo, PatchU32, PushU64, ReadU32
+    AlignUp, AppendBytes, AppendUtf8, BytesToHex, PadTo, PatchU32, PushU64, ReadU32
 } from "./bytes.gr"
 
 struct LabelLoc {
@@ -179,6 +179,19 @@ query FitsSigned(v: Int, bits: Int) -> Bool {
 
 query PatchFail(buf: [u8], err: String) -> PatchResult {
     return PatchResult { bytes: buf, ok: false, err: err }
+}
+
+query ProbePatchA64(kind: String, at: Int, target: Int) -> String {
+    let mut buf: [u8] = []
+    buf = buf.push(0 as u8)
+    buf = buf.push(0 as u8)
+    buf = buf.push(0 as u8)
+    buf = buf.push(0 as u8)
+    let patched = PatchA64Reloc(buf: buf, offset: 0, kind: kind, at: at, target: target)
+    if !patched.ok {
+        return "err:" + patched.err
+    }
+    return BytesToHex(buf: patched.bytes)
 }
 
 query PatchA64Reloc(buf: [u8], offset: Int, kind: String, at: Int, target: Int) -> PatchResult {
