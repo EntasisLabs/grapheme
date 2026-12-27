@@ -10,6 +10,7 @@
 mod block;
 mod distro;
 mod kernel;
+mod net;
 mod p9;
 mod scheduler;
 mod tty;
@@ -18,7 +19,8 @@ mod vsock;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +32,7 @@ use serde_json::{Map, Value, json};
 use crate::block::BlockDisk;
 use crate::distro::{ensure_distro, ensure_kernel_wasm, release_cache_dir};
 use crate::kernel::VmHandle;
+use crate::net::NetPolicy;
 use crate::p9::P9Export;
 use crate::tty::ExecRequest;
 
@@ -42,6 +45,7 @@ Commands:
   shell                      Boot interactive Linux shell on this terminal (default)
   exec <cmd> [args...]       Run a command inside the policy-governed Linux VM
   status                     Show Wasmtime runtime info, active grants, and VM config
+  daemon [--bind HOST:PORT]  Start a policy-gated loopback JSON-RPC HTTP server
   init <dir> [--template ID] Scaffold a project (templates: alpine, web-linux)
 
 Options:
@@ -51,10 +55,12 @@ Options:
   --mount HOST:GUEST[:ro|rw] Mount a host directory (must match fs.read/fs.write grants)
   --data FILE                Attach persistent ext4 data disk
   --kernel FILE              Explicit path to unkernel.wasm
+  --no-net                   Disable guest network even if http:/tcp: grants exist
   --no-jit                   Disable kwemu Cranelift Wasm JIT (interpreter only)
   --run \"shell command\"      Run a shell command non-interactively and exit
   --cwd GUESTDIR             Working directory inside the guest
   --timeout MS               Command timeout in ms (default: 30000)
+  --bind HOST:PORT           Daemon listen address (default: 127.0.0.1:4199)
   --verbose                  Stream Linux boot console messages to stderr
   --help, -h                 Show this help
 ";
@@ -108,6 +114,7 @@ enum Mode {
     Shell,
     Exec,
     Status,
+    Daemon,
     Rpc,
 }
 
@@ -118,9 +125,11 @@ struct CliOpts {
     user: Option<String>,
     data_disk: Option<String>,
     kernel_path: Option<PathBuf>,
+    no_net: bool,
     jit: Option<bool>,
     cwd: Option<String>,
     timeout_ms: Option<u64>,
+    bind: String,
     mounts: Vec<String>,
     exec_cmd: Option<String>,
     exec_args: Vec<String>,
@@ -137,9 +146,11 @@ impl Default for CliOpts {
             user: None,
             data_disk: None,
             kernel_path: None,
+            no_net: false,
             jit: None,
             cwd: None,
             timeout_ms: None,
+            bind: "127.0.0.1:4199".to_string(),
             mounts: Vec::new(),
             exec_cmd: None,
             exec_args: Vec::new(),
@@ -165,6 +176,10 @@ fn parse_cli_args(args: &[String]) -> Result<CliOpts, String> {
             }
             "status" => {
                 opts.mode = Mode::Status;
+                i = 1;
+            }
+            "daemon" => {
+                opts.mode = Mode::Daemon;
                 i = 1;
             }
             "exec" => {
@@ -269,7 +284,11 @@ fn consume_flag(args: &[String], i: usize, opts: &mut CliOpts) -> Result<usize, 
             opts.mounts.push(need()?.to_string());
             Ok(i + 2)
         }
-        "--no-net" | "--wasi" => Ok(i + 1),
+        "--no-net" => {
+            opts.no_net = true;
+            Ok(i + 1)
+        }
+        "--wasi" => Ok(i + 1),
         "--no-jit" => {
             opts.jit = Some(false);
             Ok(i + 1)
@@ -284,6 +303,10 @@ fn consume_flag(args: &[String], i: usize, opts: &mut CliOpts) -> Result<usize, 
                     .parse::<u64>()
                     .map_err(|_| "invalid --timeout value".to_string())?,
             );
+            Ok(i + 2)
+        }
+        "--bind" | "-b" => {
+            opts.bind = need()?.to_string();
             Ok(i + 2)
         }
         "--verbose" | "-v" => {
@@ -408,6 +431,12 @@ impl ManagedVm {
             disks.push(BlockDisk::open(&disk_abs, false)?);
         }
 
+        let no_net = overrides.get("net").and_then(Value::as_bool) == Some(false)
+            || self.opts.no_net
+            || self.ctx.config.get("net").and_then(Value::as_bool) == Some(false);
+        let net_policy = NetPolicy::from_grants(&self.ctx.grants, no_net);
+        let net_enabled = net_policy.is_guest_net_enabled();
+
         let verbose = self.opts.verbose;
         let on_stdout: Arc<dyn Fn(&[u8]) + Send + Sync> = Arc::new(move |chunk: &[u8]| {
             if verbose {
@@ -416,7 +445,9 @@ impl ManagedVm {
             }
         });
 
-        let handle = VmHandle::spawn(wasm_bytes, memory_mib, None, jit, disks, on_stdout)?;
+        let handle = VmHandle::spawn(
+            wasm_bytes, memory_mib, None, jit, disks, net_policy, on_stdout,
+        )?;
         handle.wait_ready(Duration::from_secs(60))?;
 
         if !exports.is_empty() {
@@ -435,7 +466,7 @@ impl ManagedVm {
             memory_mib,
             cpus: 1,
             jit,
-            net_enabled: false,
+            net_enabled,
             mounts: mounted_paths,
             boot_ms: started.elapsed().as_millis(),
         });
@@ -631,6 +662,11 @@ impl ManagedVm {
             Some(meta) => serde_json::to_value(meta).unwrap_or(json!({ "booted": true })),
             None => json!({ "booted": false }),
         };
+        let telemetry = self
+            .vm
+            .as_ref()
+            .map(|vm| serde_json::to_value(vm.telemetry_snapshot()).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null);
         json!({
             "engine": "wasmtime-rust-stack-switching",
             "wasmtime": "48.0",
@@ -639,6 +675,7 @@ impl ManagedVm {
                 "ok": true,
                 "stack_switching": true,
                 "cranelift_jit": true,
+                "kwnet_policy_proxy": true,
                 "problems": []
             },
             "cache_dir": release_cache_dir(),
@@ -646,6 +683,7 @@ impl ManagedVm {
             "grants": self.ctx.grants,
             "config": self.ctx.config,
             "vm": vm_val,
+            "telemetry": telemetry,
         })
     }
 
@@ -901,6 +939,119 @@ fn run_rpc_mode(manager: &mut ManagedVm) -> Result<(), String> {
     Ok(())
 }
 
+fn run_daemon_mode(manager: &mut ManagedVm) -> Result<(), String> {
+    let bind = manager.opts.bind.clone();
+    let net_policy = NetPolicy::from_grants(&manager.ctx.grants, false);
+    net_policy.check_listen_grant(&bind)?;
+
+    let listener =
+        TcpListener::bind(&bind).map_err(|e| format!("daemon bind '{bind}' failed: {e}"))?;
+    let actual_addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind.clone());
+    eprintln!("[grapheme-unkernel] daemon listening on http://{actual_addr}");
+
+    for stream_res in listener.incoming() {
+        let Ok(mut stream) = stream_res else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let Some((method, path, body)) = read_http_request(&mut stream) else {
+            continue;
+        };
+
+        let (status, resp_json) = if method == "GET" && path == "/health" {
+            (
+                "200 OK",
+                json!({ "ok": true, "status": manager.status_op() }),
+            )
+        } else if method == "POST" && path == "/rpc" {
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(parsed) => {
+                    let id = parsed.get("id").cloned().unwrap_or(json!(0));
+                    let op = parsed.get("op").and_then(Value::as_str).unwrap_or("");
+                    let empty = Map::new();
+                    let args = parsed
+                        .get("args")
+                        .and_then(Value::as_object)
+                        .unwrap_or(&empty);
+                    match manager.dispatch(op, args) {
+                        Ok(data) => (
+                            "200 OK",
+                            json!({ "id": id, "ok": true, "data": data, "error": null }),
+                        ),
+                        Err(err) => (
+                            "200 OK",
+                            json!({ "id": id, "ok": false, "data": null, "error": err }),
+                        ),
+                    }
+                }
+                Err(e) => (
+                    "400 Bad Request",
+                    json!({ "ok": false, "error": format!("invalid JSON: {e}") }),
+                ),
+            }
+        } else {
+            (
+                "404 Not Found",
+                json!({ "ok": false, "error": "not found" }),
+            )
+        };
+
+        let payload = resp_json.to_string();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    }
+    Ok(())
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_len && body.len() < 4 * 1024 * 1024 {
+        let n = stream.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    body.truncate(content_len);
+    Some((method, path, body))
+}
+
 fn main() {
     match run_main() {
         Ok(code) => std::process::exit(code),
@@ -923,6 +1074,7 @@ fn run_main() -> Result<i32, String> {
     let mode = match opts.mode {
         Mode::Rpc => Mode::Rpc,
         Mode::Status => Mode::Status,
+        Mode::Daemon => Mode::Daemon,
         Mode::Exec => Mode::Exec,
         Mode::Shell => Mode::Shell,
     };
@@ -939,6 +1091,10 @@ fn run_main() -> Result<i32, String> {
                 "{}",
                 serde_json::to_string_pretty(&info).unwrap_or_else(|_| info.to_string())
             );
+            Ok(0)
+        }
+        Mode::Daemon => {
+            run_daemon_mode(&mut manager)?;
             Ok(0)
         }
         Mode::Exec => {
@@ -981,6 +1137,7 @@ fn run_main() -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn scheduler_wat_compiles_with_wasmtime_stack_switching() {
@@ -1042,23 +1199,115 @@ mod tests {
     }
 
     #[test]
-    fn cli_parser_supports_exec_run_status_and_rpc() {
+    fn net_policy_enforces_http_tcp_and_listen_grants_fail_closed() {
+        let empty = NetPolicy::from_grants(&[], false);
+        assert!(!empty.is_guest_net_enabled());
+        assert!(empty.check_listen_grant("127.0.0.1:4199").is_err());
+
+        let grants = vec![
+            "http:*.alpinelinux.org".to_string(),
+            "http:example.com".to_string(),
+            "tcp:127.0.0.1:18080".to_string(),
+            "net.listen:127.0.0.1:4199".to_string(),
+        ];
+        let pol = NetPolicy::from_grants(&grants, false);
+        assert!(pol.is_guest_net_enabled());
+        assert!(pol.is_dns_allowed("dl-cdn.alpinelinux.org"));
+        assert!(pol.is_dns_allowed("example.com"));
+        assert!(!pol.is_dns_allowed("evil.org"));
+
+        assert!(pol.allows_http_host("dl-cdn.alpinelinux.org", 443));
+        assert!(pol.allows_http_host("example.com", 80));
+        assert!(!pol.allows_http_host("example.com", 22));
+        assert!(!pol.allows_http_host("evil.org", 443));
+
+        // 10.0.2.2 maps to host loopback 127.0.0.1 only for explicitly granted ports.
+        assert!(pol.allows_tcp_direct(Ipv4Addr::new(10, 0, 2, 2), None, 18080));
+        assert!(!pol.allows_tcp_direct(Ipv4Addr::new(10, 0, 2, 2), None, 22));
+
+        assert!(pol.check_listen_grant("127.0.0.1:4199").is_ok());
+        assert!(pol.check_listen_grant("0.0.0.0:4199").is_err());
+
+        // --no-net disables guest network even with grants present.
+        let disabled = NetPolicy::from_grants(&grants, true);
+        assert!(!disabled.is_guest_net_enabled());
+    }
+
+    #[test]
+    fn http_host_and_tls_sni_sniffers_extract_hostnames() {
+        let req = b"GET /index.html HTTP/1.1\r\nHost: Example.COM:8080\r\nUser-Agent: curl\r\n\r\n";
+        assert_eq!(
+            net::sniff_http_host(req),
+            Ok(Some("example.com".to_string()))
+        );
+        assert_eq!(net::sniff_http_host(b"SSH-2.0-OpenSSH\r\n\r\n"), Err(()));
+
+        // Build minimal valid TLS ClientHello with SNI = "api.github.com".
+        let host = b"api.github.com";
+        let mut sni_ext = Vec::new();
+        sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        let list_len = (3 + host.len()) as u16;
+        let ext_len = 2 + list_len;
+        sni_ext.extend_from_slice(&ext_len.to_be_bytes());
+        sni_ext.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext.push(0); // host_name
+        sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(host);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+        body.extend_from_slice(&[0u8; 32]); // random
+        body.push(0); // session_id len
+        body.extend_from_slice(&2u16.to_be_bytes()); // cipher suites len
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1); // compression methods len
+        body.push(0); // null compression
+        body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&sni_ext);
+
+        let mut hs = vec![
+            0x01,
+            0,
+            ((body.len() >> 8) & 0xff) as u8,
+            (body.len() & 0xff) as u8,
+        ];
+        hs.extend_from_slice(&body);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+
+        assert_eq!(
+            net::sniff_tls_sni(&rec),
+            Ok(Some("api.github.com".to_string()))
+        );
+        assert_eq!(net::sniff_tls_sni(b"GET / HTTP/1.1\r\n\r\n"), Err(()));
+    }
+
+    #[test]
+    fn cli_parser_supports_exec_run_status_daemon_and_rpc() {
         let rpc = parse_cli_args(&["--rpc".into()]).unwrap();
         assert_eq!(rpc.mode, Mode::Rpc);
 
         let st = parse_cli_args(&["status".into()]).unwrap();
         assert_eq!(st.mode, Mode::Status);
 
+        let dm =
+            parse_cli_args(&["daemon".into(), "--bind".into(), "127.0.0.1:4200".into()]).unwrap();
+        assert_eq!(dm.mode, Mode::Daemon);
+        assert_eq!(dm.bind, "127.0.0.1:4200");
+
         let ex = parse_cli_args(&[
             "exec".into(),
             "--distro".into(),
             "alpine".into(),
+            "--no-net".into(),
             "uname".into(),
             "-a".into(),
         ])
         .unwrap();
         assert_eq!(ex.mode, Mode::Exec);
         assert_eq!(ex.distro.as_deref(), Some("alpine"));
+        assert!(ex.no_net);
         assert_eq!(ex.exec_cmd.as_deref(), Some("uname"));
         assert_eq!(ex.exec_args, vec!["-a"]);
 

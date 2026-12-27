@@ -7,12 +7,13 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use grapheme_runtime::PolicyGuard;
+use serde::Serialize;
 use wasmtime::{
     Config, Engine, Func, Instance, Linker, Memory, MemoryType, Module, Ref, Store, Table, Val,
     ValType,
@@ -20,6 +21,7 @@ use wasmtime::{
 
 use crate::block::{BlockDisk, BlockHost};
 use crate::distro::compiled_kernel_cache_path;
+use crate::net::{GUEST_MAC, IRQ_NET, NetHost, NetPolicy, NetStatsSnapshot};
 use crate::p9::{P9Export, start_p9_server};
 use crate::scheduler::compile_scheduler_wasm;
 use crate::tty::{ExecOutput, ExecRequest, exec_command, run_interactive_pty};
@@ -203,6 +205,21 @@ enum OpenFd {
     },
 }
 
+#[derive(Default)]
+pub struct VmTelemetry {
+    pub switches: AtomicU64,
+    pub jit_compiled: AtomicU64,
+    pub jit_failed: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VmTelemetrySnapshot {
+    pub switches: u64,
+    pub jit_compiled: u64,
+    pub jit_failed: u64,
+    pub net: NetStatsSnapshot,
+}
+
 /// Host state held inside `wasmtime::Store<HostState>`.
 struct HostState {
     memory: Option<Memory>,
@@ -211,19 +228,18 @@ struct HostState {
     engine: Engine,
     jit_enabled: bool,
     jit_stubs: HashMap<u32, Option<Func>>,
-    jit_compiled: u64,
-    jit_failed: u64,
+    telemetry: Arc<VmTelemetry>,
 
     // Scheduler slot table: Linux `task_struct *` -> Wasm continuation table slot.
     task_to_slot: HashMap<i64, i32>,
     free_slots: Vec<i32>,
     next_slot: i32,
-    switches: u64,
     exit_code: Option<i32>,
 
     // Devices.
     block: BlockHost,
     vsock: Arc<VsockHost>,
+    net: Arc<NetHost>,
 
     // WASI p1 state.
     args: Vec<Vec<u8>>,
@@ -246,6 +262,8 @@ impl HostState {
         jit_enabled: bool,
         disks: Vec<BlockDisk>,
         vsock: Arc<VsockHost>,
+        net: Arc<NetHost>,
+        telemetry: Arc<VmTelemetry>,
         console: Arc<ConsoleBridge>,
         on_stdout: Arc<dyn Fn(&[u8]) + Send + Sync>,
     ) -> Self {
@@ -279,15 +297,14 @@ impl HostState {
             engine,
             jit_enabled,
             jit_stubs: HashMap::new(),
-            jit_compiled: 0,
-            jit_failed: 0,
+            telemetry,
             task_to_slot: HashMap::new(),
             free_slots: Vec::new(),
             next_slot: 0,
-            switches: 0,
             exit_code: None,
             block: BlockHost::new(disks),
             vsock,
+            net,
             args,
             fds,
             next_fd: 4,
@@ -301,7 +318,7 @@ impl HostState {
     }
 
     fn alloc_slot(&mut self, task: i64) -> i32 {
-        self.switches += 1;
+        self.telemetry.switches.fetch_add(1, Ordering::Relaxed);
         if let Some(&slot) = self.task_to_slot.get(&task) {
             return slot;
         }
@@ -358,6 +375,8 @@ pub struct BootConfig {
     pub disks: Vec<BlockDisk>,
     pub console: Arc<ConsoleBridge>,
     pub vsock: Arc<VsockHost>,
+    pub net: Arc<NetHost>,
+    pub telemetry: Arc<VmTelemetry>,
     pub on_stdout: Arc<dyn Fn(&[u8]) + Send + Sync>,
 }
 
@@ -440,6 +459,8 @@ fn load_or_compile_kernel(engine: &Engine, wasm_bytes: &[u8]) -> Result<Module, 
 pub struct VmHandle {
     pub console: Arc<ConsoleBridge>,
     pub vsock: Arc<VsockHost>,
+    pub net: Arc<NetHost>,
+    telemetry: Arc<VmTelemetry>,
     error: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
     join: Option<JoinHandle<Result<BootSummary, String>>>,
@@ -452,13 +473,22 @@ impl VmHandle {
         cmdline_extra: Option<String>,
         jit: bool,
         disks: Vec<BlockDisk>,
+        net_policy: NetPolicy,
         on_stdout: Arc<dyn Fn(&[u8]) + Send + Sync>,
     ) -> Result<Self, String> {
         let console = ConsoleBridge::new();
-        let console_irq = Arc::clone(&console);
+        let console_vsock = Arc::clone(&console);
         let vsock = VsockHost::new(Arc::new(move || {
-            console_irq.raise_irq(IRQ_VSOCK);
+            console_vsock.raise_irq(IRQ_VSOCK);
         }));
+        let console_net = Arc::clone(&console);
+        let net = NetHost::new(
+            net_policy,
+            Arc::new(move || {
+                console_net.raise_irq(IRQ_NET);
+            }),
+        );
+        let telemetry = Arc::new(VmTelemetry::default());
         let error = Arc::new(Mutex::new(None));
         let exited = Arc::new(AtomicBool::new(false));
 
@@ -470,11 +500,14 @@ impl VmHandle {
             disks,
             console: Arc::clone(&console),
             vsock: Arc::clone(&vsock),
+            net: Arc::clone(&net),
+            telemetry: Arc::clone(&telemetry),
             on_stdout,
         };
         let error_bg = Arc::clone(&error);
         let exited_bg = Arc::clone(&exited);
         let vsock_bg = Arc::clone(&vsock);
+        let net_bg = Arc::clone(&net);
 
         let join = thread::Builder::new()
             .name("grapheme-unkernel-vm".to_string())
@@ -486,6 +519,7 @@ impl VmHandle {
                 }
                 exited_bg.store(true, Ordering::SeqCst);
                 vsock_bg.close_all();
+                net_bg.close_all();
                 res
             })
             .map_err(|e| format!("spawn VM thread: {e}"))?;
@@ -493,10 +527,21 @@ impl VmHandle {
         Ok(Self {
             console,
             vsock,
+            net,
+            telemetry,
             error,
             exited,
             join: Some(join),
         })
+    }
+
+    pub fn telemetry_snapshot(&self) -> VmTelemetrySnapshot {
+        VmTelemetrySnapshot {
+            switches: self.telemetry.switches.load(Ordering::Relaxed),
+            jit_compiled: self.telemetry.jit_compiled.load(Ordering::Relaxed),
+            jit_failed: self.telemetry.jit_failed.load(Ordering::Relaxed),
+            net: self.net.stats_snapshot(),
+        }
     }
 
     pub fn wait_ready(&self, timeout: Duration) -> Result<(), String> {
@@ -595,6 +640,7 @@ impl VmHandle {
         }
         self.console.request_stop();
         self.vsock.close_all();
+        self.net.close_all();
         if let Some(handle) = self.join.take() {
             // Wait briefly for clean kernel exit without hanging process shutdown.
             let deadline = Instant::now() + Duration::from_millis(1500);
@@ -646,6 +692,8 @@ pub fn boot_unkernel(cfg: BootConfig) -> Result<BootSummary, String> {
         cfg.jit,
         cfg.disks,
         Arc::clone(&cfg.vsock),
+        Arc::clone(&cfg.net),
+        Arc::clone(&cfg.telemetry),
         Arc::clone(&cfg.console),
         Arc::clone(&cfg.on_stdout),
     );
@@ -785,9 +833,9 @@ pub fn boot_unkernel(cfg: BootConfig) -> Result<BootSummary, String> {
     Ok(BootSummary {
         exit_code: st.exit_code.unwrap_or(exit_code),
         banner,
-        switches: st.switches,
-        jit_compiled: st.jit_compiled,
-        jit_failed: st.jit_failed,
+        switches: st.telemetry.switches.load(Ordering::Relaxed),
+        jit_compiled: st.telemetry.jit_compiled.load(Ordering::Relaxed),
+        jit_failed: st.telemetry.jit_failed.load(Ordering::Relaxed),
         elapsed_ms: started.elapsed().as_millis(),
     })
 }
@@ -1412,6 +1460,78 @@ fn wire_unkernel_imports(
         )
         .map_err(|e| format!("link wasm_driver_vsock_keep: {e}"))?;
 
+    // `kwnet` virtual Ethernet host + fail-closed Grapheme policy proxy.
+    linker
+        .func_wrap(
+            "unkernel",
+            "wasm_driver_net_init",
+            |mut caller: wasmtime::Caller<'_, HostState>, mac_ptr: i64| -> i64 {
+                if !caller.data().net.is_enabled() {
+                    return -19; // -ENODEV: stay completely offline
+                }
+                let mem = caller.data().memory.unwrap();
+                let data = mem.data_mut(&mut caller);
+                let start = mac_ptr as usize;
+                if start + 6 <= data.len() {
+                    data[start..start + 6].copy_from_slice(&GUEST_MAC);
+                }
+                0
+            },
+        )
+        .map_err(|e| format!("link wasm_driver_net_init: {e}"))?;
+
+    linker
+        .func_wrap(
+            "unkernel",
+            "wasm_driver_net_send",
+            |mut caller: wasmtime::Caller<'_, HostState>, buf_ptr: i64, len: i64| -> i64 {
+                let mem = caller.data().memory.unwrap();
+                let n = (len.max(0)) as usize;
+                let frame = {
+                    let data = mem.data(&caller);
+                    let start = buf_ptr as usize;
+                    if start.saturating_add(n) > data.len() {
+                        return -22;
+                    }
+                    data[start..start + n].to_vec()
+                };
+                let net = Arc::clone(&caller.data().net);
+                net.on_guest_frame(&frame);
+                flush_irqs(&mut caller);
+                len
+            },
+        )
+        .map_err(|e| format!("link wasm_driver_net_send: {e}"))?;
+
+    linker
+        .func_wrap(
+            "unkernel",
+            "wasm_driver_net_rx_len",
+            |caller: wasmtime::Caller<'_, HostState>| -> i64 {
+                caller.data().net.next_to_guest_len()
+            },
+        )
+        .map_err(|e| format!("link wasm_driver_net_rx_len: {e}"))?;
+
+    linker
+        .func_wrap(
+            "unkernel",
+            "wasm_driver_net_recv",
+            |mut caller: wasmtime::Caller<'_, HostState>, buf_ptr: i64, max: i64| -> i64 {
+                let net = Arc::clone(&caller.data().net);
+                if buf_ptr == 0 {
+                    return net.pop_to_guest(None);
+                }
+                let mem = caller.data().memory.unwrap();
+                let data = mem.data_mut(&mut caller);
+                let start = buf_ptr as usize;
+                let max_u = (max.max(0)) as usize;
+                let end = start.saturating_add(max_u).min(data.len());
+                net.pop_to_guest(Some(&mut data[start..end]))
+            },
+        )
+        .map_err(|e| format!("link wasm_driver_net_recv: {e}"))?;
+
     linker
         .func_wrap(
             "unkernel",
@@ -1470,7 +1590,11 @@ fn wire_unkernel_imports(
                     let start = buf_ptr as usize;
                     let end = start.saturating_add(buf_len as usize);
                     if end > data.len() {
-                        caller.data_mut().jit_failed += 1;
+                        caller
+                            .data()
+                            .telemetry
+                            .jit_failed
+                            .fetch_add(1, Ordering::Relaxed);
                         return -1;
                     }
                     data[start..end].to_vec()
@@ -1478,7 +1602,11 @@ fn wire_unkernel_imports(
 
                 let engine = caller.data().engine.clone();
                 let Ok(jit_mod) = Module::new(&engine, &wasm_bytes) else {
-                    caller.data_mut().jit_failed += 1;
+                    caller
+                        .data()
+                        .telemetry
+                        .jit_failed
+                        .fetch_add(1, Ordering::Relaxed);
                     return -1;
                 };
 
@@ -1488,18 +1616,30 @@ fn wire_unkernel_imports(
                         ("env", "memory") => jit_imports.push(mem.into()),
                         ("env", "table") => jit_imports.push(table.into()),
                         _ => {
-                            caller.data_mut().jit_failed += 1;
+                            caller
+                                .data()
+                                .telemetry
+                                .jit_failed
+                                .fetch_add(1, Ordering::Relaxed);
                             return -1;
                         }
                     }
                 }
 
                 let Ok(jit_inst) = Instance::new(&mut caller, &jit_mod, &jit_imports) else {
-                    caller.data_mut().jit_failed += 1;
+                    caller
+                        .data()
+                        .telemetry
+                        .jit_failed
+                        .fetch_add(1, Ordering::Relaxed);
                     return -1;
                 };
                 let Some(jit_fn) = jit_inst.get_func(&mut caller, "f") else {
-                    caller.data_mut().jit_failed += 1;
+                    caller
+                        .data()
+                        .telemetry
+                        .jit_failed
+                        .fetch_add(1, Ordering::Relaxed);
                     return -1;
                 };
 
@@ -1514,10 +1654,18 @@ fn wire_unkernel_imports(
                     .set(&mut caller, u64::from(slot_u), Ref::Func(Some(jit_fn)))
                     .is_err()
                 {
-                    caller.data_mut().jit_failed += 1;
+                    caller
+                        .data()
+                        .telemetry
+                        .jit_failed
+                        .fetch_add(1, Ordering::Relaxed);
                     return -1;
                 }
-                caller.data_mut().jit_compiled += 1;
+                caller
+                    .data()
+                    .telemetry
+                    .jit_compiled
+                    .fetch_add(1, Ordering::Relaxed);
                 0
             },
         )

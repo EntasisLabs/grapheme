@@ -436,10 +436,26 @@ pub struct VsockStream {
 }
 
 impl VsockStream {
-    pub fn read(&self, dst: &mut [u8]) -> Result<usize, String> {
+    pub fn read_with_deadline(
+        &self,
+        dst: &mut [u8],
+        deadline: Option<Instant>,
+    ) -> Result<usize, String> {
         let mut st = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.rx_buf.is_empty() && !st.peer_eof && st.phase == ConnPhase::Open {
-            st = self.handle.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            if let Some(dl) = deadline {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return Err("vsock read timed out".to_string());
+                };
+                let (nst, _) = self
+                    .handle
+                    .cv
+                    .wait_timeout(st, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                st = nst;
+            } else {
+                st = self.handle.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
         }
         if st.rx_buf.is_empty() {
             return Ok(0);
@@ -474,9 +490,17 @@ impl VsockStream {
         Ok(n)
     }
 
-    pub fn read_exact(&self, mut dst: &mut [u8]) -> Result<bool, String> {
+    pub fn read_exact(&self, dst: &mut [u8]) -> Result<bool, String> {
+        self.read_exact_deadline(dst, None)
+    }
+
+    pub fn read_exact_deadline(
+        &self,
+        mut dst: &mut [u8],
+        deadline: Option<Instant>,
+    ) -> Result<bool, String> {
         while !dst.is_empty() {
-            let n = self.read(dst)?;
+            let n = self.read_with_deadline(dst, deadline)?;
             if n == 0 {
                 return Ok(false);
             }

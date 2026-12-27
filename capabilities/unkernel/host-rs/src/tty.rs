@@ -69,19 +69,33 @@ fn send_frame(stream: &VsockStream, ftype: u8, flags: u8, payload: &[u8]) -> Res
     stream.write_all(&frame)
 }
 
-fn read_frame(stream: &VsockStream) -> Result<Option<(u8, u8, Vec<u8>)>, String> {
+fn read_frame_deadline(
+    stream: &VsockStream,
+    deadline: Option<Instant>,
+) -> Result<Option<(u8, u8, Vec<u8>)>, String> {
     let mut hdr = [0u8; 4];
-    if !stream.read_exact(&mut hdr)? {
+    if !stream.read_exact_deadline(&mut hdr, deadline)? {
         return Ok(None);
     }
     let ftype = hdr[0];
     let flags = hdr[1];
     let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
     let mut payload = vec![0u8; len];
-    if len > 0 && !stream.read_exact(&mut payload)? {
+    if len > 0 && !stream.read_exact_deadline(&mut payload, deadline)? {
         return Ok(None);
     }
     Ok(Some((ftype, flags, payload)))
+}
+
+fn read_frame(stream: &VsockStream) -> Result<Option<(u8, u8, Vec<u8>)>, String> {
+    read_frame_deadline(stream, None)
+}
+
+fn encode_resize_payload(cols: u16, rows: u16) -> [u8; 8] {
+    let mut buf = [0u8; 8];
+    buf[0..2].copy_from_slice(&rows.to_le_bytes());
+    buf[2..4].copy_from_slice(&cols.to_le_bytes());
+    buf
 }
 
 fn connect_kwtty(vsock: &Arc<VsockHost>, timeout: Duration) -> Result<VsockStream, String> {
@@ -102,7 +116,8 @@ fn connect_kwtty(vsock: &Arc<VsockHost>, timeout: Duration) -> Result<VsockStrea
 
 pub fn exec_command(vsock: &Arc<VsockHost>, req: &ExecRequest) -> Result<ExecOutput, String> {
     let started = Instant::now();
-    let timeout = Duration::from_millis(req.timeout_ms.max(1000));
+    let timeout = Duration::from_millis(req.timeout_ms.max(500));
+    let deadline = started + timeout;
     let stream = connect_kwtty(vsock, timeout)?;
 
     let mut open_payload = Vec::new();
@@ -142,7 +157,7 @@ pub fn exec_command(vsock: &Arc<VsockHost>, req: &ExecRequest) -> Result<ExecOut
     send_frame(&stream, TTY_OPEN, TTY_FLAG_CRITICAL, &open_payload)?;
 
     // Wait for OPENED or ERROR.
-    let Some((ftype, _flags, payload)) = read_frame(&stream)? else {
+    let Some((ftype, _flags, payload)) = read_frame_deadline(&stream, Some(deadline))? else {
         return Err("kwtty closed before OPENED".to_string());
     };
     if ftype == TTY_ERROR {
@@ -165,7 +180,20 @@ pub fn exec_command(vsock: &Arc<VsockHost>, req: &ExecRequest) -> Result<ExecOut
     let mut exit_code = 1;
     let mut signal = None;
 
-    while let Some((ftype, _flags, payload)) = read_frame(&stream)? {
+    while let Some((ftype, _flags, payload)) = read_frame_deadline(&stream, Some(deadline))
+        .map_err(|e| {
+            if e.contains("timed out") {
+                stream.close();
+                format!(
+                    "command '{}' timed out after {}ms",
+                    req.cmd,
+                    timeout.as_millis()
+                )
+            } else {
+                e
+            }
+        })?
+    {
         match ftype {
             TTY_DATA => stdout.extend_from_slice(&payload),
             TTY_STDERR => stderr.extend_from_slice(&payload),
@@ -198,18 +226,26 @@ pub fn exec_command(vsock: &Arc<VsockHost>, req: &ExecRequest) -> Result<ExecOut
     })
 }
 
+#[cfg(unix)]
+static WINCH_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_sigwinch(_sig: libc::c_int) {
+    WINCH_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn run_interactive_pty(
     vsock: &Arc<VsockHost>,
     cwd: Option<&str>,
     user: Option<&str>,
 ) -> Result<i32, String> {
     let stream = Arc::new(connect_kwtty(vsock, Duration::from_secs(30))?);
-    let (cols, rows) = terminal_size().unwrap_or((80, 24));
+    let (mut last_cols, mut last_rows) = terminal_size().unwrap_or((80, 24));
 
     let mut open_payload = Vec::new();
     open_payload.extend_from_slice(&TTY_VERSION.to_le_bytes());
-    open_payload.extend_from_slice(&rows.to_le_bytes());
-    open_payload.extend_from_slice(&cols.to_le_bytes());
+    open_payload.extend_from_slice(&last_rows.to_le_bytes());
+    open_payload.extend_from_slice(&last_cols.to_le_bytes());
     open_payload.extend_from_slice(&0u16.to_le_bytes());
     open_payload.extend_from_slice(&0u16.to_le_bytes());
     push_tlv(&mut open_payload, TTY_OPT_TERM, false, b"xterm-256color");
@@ -234,6 +270,37 @@ pub fn run_interactive_pty(
     }
 
     let _raw_guard = RawTermGuard::enter();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    #[cfg(unix)]
+    {
+        WINCH_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+        unsafe {
+            libc::signal(
+                libc::SIGWINCH,
+                on_sigwinch as *const () as libc::sighandler_t,
+            );
+        }
+        let stream_winch = Arc::clone(&stream);
+        let done_winch = Arc::clone(&done);
+        let _winch_thread = thread::spawn(move || {
+            while !done_winch.load(std::sync::atomic::Ordering::Relaxed) {
+                if WINCH_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst)
+                    && let Some((cols, rows)) = terminal_size()
+                    && (cols != last_cols || rows != last_rows)
+                {
+                    last_cols = cols;
+                    last_rows = rows;
+                    let payload = encode_resize_payload(cols, rows);
+                    if send_frame(&stream_winch, TTY_RESIZE, 0, &payload).is_err() {
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+
     let stream_in = Arc::clone(&stream);
     let _in_thread = thread::spawn(move || {
         let mut stdin = std::io::stdin();
@@ -274,12 +341,13 @@ pub fn run_interactive_pty(
                 break;
             }
             TTY_ERROR => {
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(String::from_utf8_lossy(&payload).into_owned());
             }
             _ => {}
         }
     }
-    let _ = send_frame(&stream, TTY_RESIZE, 0, &[0; 8]);
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(exit_code)
 }
 
