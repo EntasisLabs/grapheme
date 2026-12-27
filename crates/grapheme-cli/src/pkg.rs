@@ -501,9 +501,12 @@ pub(crate) fn verify_pinned_sha256(
     }
     let actual = hash_directory_deterministic(root_dir)?;
     if !actual.eq_ignore_ascii_case(expected) {
-        // Also accept matching the archive sha recorded in the package's `.grapheme-install.json`.
-        if let Some(meta_sha) = read_install_archive_sha(root_dir)
-            && meta_sha.eq_ignore_ascii_case(expected)
+        // Also accept matching the archive sha recorded in `.grapheme-install.json`,
+        // ONLY if the installed directory hash also matches the recorded `dir_sha256`
+        // (preventing post-install tampering with extracted files).
+        if let Some((meta_archive_sha, meta_dir_sha)) = read_install_shas(root_dir)
+            && meta_archive_sha.eq_ignore_ascii_case(expected)
+            && meta_dir_sha.eq_ignore_ascii_case(&actual)
         {
             return Ok(());
         }
@@ -673,8 +676,14 @@ fn install_package_staged(
             None => (raw_spec, None),
         };
         validate_package_name(name)?;
-        let (url, reg_sha) = resolve_named_package(name, version, opts.registry.as_deref())?;
+        let (url, reg_sha, registry_is_remote) =
+            resolve_named_package(name, version, opts.registry.as_deref())?;
         let is_remote = url.starts_with("https://") || url.starts_with("http://");
+        if registry_is_remote && !is_remote {
+            return Err(err(format!(
+                "refusing non-HTTP(S) asset URL '{url}' from remote registry"
+            )));
+        }
         let bytes = if is_remote {
             http_get_bytes(&url)?
         } else {
@@ -759,11 +768,13 @@ fn install_package_staged(
     copy_dir_filtered(&staged_pkg_dir, &dest_dir)?;
 
     if let Some(arch_sha) = archive_sha {
+        let dir_sha = hash_directory_deterministic(&dest_dir)?;
         let meta = json!({
             "id": id,
             "version": version,
             "source": canonical_source,
             "archive_sha256": arch_sha,
+            "dir_sha256": dir_sha,
         });
         let _ = fs::write(
             dest_dir.join(".grapheme-install.json"),
@@ -842,11 +853,13 @@ fn resolve_named_package(
     name: &str,
     version: Option<&str>,
     registry_override: Option<&str>,
-) -> Result<(String, Option<String>), CompilerError> {
+) -> Result<(String, Option<String>, bool), CompilerError> {
     let registry_ref = registry_override
         .map(str::to_string)
         .or_else(|| env::var("GRAPHEME_REGISTRY_URL").ok())
         .unwrap_or_else(|| DEFAULT_REGISTRY_URL.to_string());
+    let registry_is_remote =
+        registry_ref.starts_with("https://") || registry_ref.starts_with("http://");
 
     let index_result = fetch_registry_index(&registry_ref);
     if let Ok(index) = index_result
@@ -870,7 +883,7 @@ fn resolve_named_package(
                 )));
             }
         }
-        return Ok((entry.url.clone(), entry.sha256.clone()));
+        return Ok((entry.url.clone(), entry.sha256.clone(), registry_is_remote));
     }
 
     // Official named capability fallback via GitHub Releases.
@@ -891,7 +904,7 @@ fn resolve_named_package(
             for tag in candidate_tags {
                 let spec = format!("{repo}@{tag}");
                 match resolve_github_release_asset(&spec, Some(name)) {
-                    Ok(found) => return Ok(found),
+                    Ok((url, sha)) => return Ok((url, sha, true)),
                     Err(e) => last_err = Some(e),
                 }
             }
@@ -899,7 +912,8 @@ fn resolve_named_package(
                 return Err(e);
             }
         }
-        return resolve_github_release_asset(repo, Some(name));
+        let (url, sha) = resolve_github_release_asset(repo, Some(name))?;
+        return Ok((url, sha, true));
     }
 
     Err(err(format!(
@@ -1044,6 +1058,10 @@ fn resolve_github_release_asset(
     Ok((download_url, sha))
 }
 
+const MAX_HTTP_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+const MAX_ARCHIVE_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
 fn http_get_bytes(url: &str) -> Result<Vec<u8>, CompilerError> {
     let mut response = ureq::get(url)
         .header(
@@ -1056,9 +1074,14 @@ fn http_get_bytes(url: &str) -> Result<Vec<u8>, CompilerError> {
     response
         .body_mut()
         .as_reader()
-        .take(64 * 1024 * 1024)
+        .take(MAX_HTTP_DOWNLOAD_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| err(format!("read response body from '{url}': {e}")))?;
+    if bytes.len() as u64 > MAX_HTTP_DOWNLOAD_BYTES {
+        return Err(err(format!(
+            "download from '{url}' exceeded maximum allowed size ({MAX_HTTP_DOWNLOAD_BYTES} bytes)"
+        )));
+    }
     Ok(bytes)
 }
 
@@ -1072,7 +1095,16 @@ fn extract_tar_gz_bytes(bytes: &[u8], stage_root: &Path) -> Result<PathBuf, Comp
         .entries()
         .map_err(|e| err(format!("read tar.gz archive: {e}")))?;
 
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+
     for entry in entries {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(err(format!(
+                "refusing archive with more than {MAX_ARCHIVE_ENTRIES} entries"
+            )));
+        }
         let mut entry = entry.map_err(|e| err(format!("read tar entry: {e}")))?;
         let rel = entry
             .path()
@@ -1091,18 +1123,48 @@ fn extract_tar_gz_bytes(bytes: &[u8], stage_root: &Path) -> Result<PathBuf, Comp
                 rel.display()
             )));
         }
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(err(format!(
+                "refusing symlink/hardlink archive entry '{}'",
+                rel.display()
+            )));
+        }
         let target = extract_dir.join(&rel);
-        if entry.header().entry_type().is_dir() {
+        if entry_type.is_dir() {
             fs::create_dir_all(&target)
                 .map_err(|e| err(format!("create extracted dir '{}': {e}", target.display())))?;
-        } else if entry.header().entry_type().is_file() {
+        } else if entry_type.is_file() {
+            let remaining = MAX_ARCHIVE_DECOMPRESSED_BYTES.saturating_sub(total_bytes);
+            if let Ok(sz) = entry.header().size()
+                && sz > remaining
+            {
+                return Err(err(format!(
+                    "refusing archive exceeding decompressed size limit ({MAX_ARCHIVE_DECOMPRESSED_BYTES} bytes)"
+                )));
+            }
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| err(format!("create parent '{}': {e}", parent.display())))?;
             }
-            entry
-                .unpack(&target)
+            let mut out = fs::File::create(&target)
+                .map_err(|e| err(format!("create extracted file '{}': {e}", target.display())))?;
+            let copied = std::io::copy(&mut entry.by_ref().take(remaining + 1), &mut out)
                 .map_err(|e| err(format!("extract '{}': {e}", target.display())))?;
+            if copied > remaining {
+                let _ = fs::remove_file(&target);
+                return Err(err(format!(
+                    "refusing archive exceeding decompressed size limit ({MAX_ARCHIVE_DECOMPRESSED_BYTES} bytes)"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(copied);
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                // Preserve execute bits safely while masking out setuid/setgid/sticky bits.
+                let safe_mode = mode & 0o777;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(safe_mode));
+            }
         }
     }
 
@@ -1216,12 +1278,18 @@ fn hash_directory_deterministic(root: &Path) -> Result<String, CompilerError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn read_install_archive_sha(root: &Path) -> Option<String> {
+fn read_install_shas(root: &Path) -> Option<(String, String)> {
     let raw = fs::read_to_string(root.join(".grapheme-install.json")).ok()?;
     let val: JsonValue = serde_json::from_str(&raw).ok()?;
-    val.get("archive_sha256")
-        .and_then(JsonValue::as_str)
-        .map(str::to_string)
+    let arch = val
+        .get("archive_sha256")
+        .and_then(JsonValue::as_str)?
+        .to_string();
+    let dir = val
+        .get("dir_sha256")
+        .and_then(JsonValue::as_str)?
+        .to_string();
+    Some((arch, dir))
 }
 
 fn walk_files_sorted(root: &Path) -> Result<Vec<PathBuf>, CompilerError> {
@@ -1242,9 +1310,18 @@ fn collect_files_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CompilerE
         if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
             continue;
         }
-        if path.is_dir() {
+        let ft = entry
+            .file_type()
+            .map_err(|e| err(format!("stat '{}': {e}", path.display())))?;
+        if ft.is_symlink() {
+            return Err(err(format!(
+                "refusing symlink '{}' inside package directory",
+                path.display()
+            )));
+        }
+        if ft.is_dir() {
             collect_files_rec(&path, out)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             out.push(path);
         }
     }
@@ -1265,9 +1342,18 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), CompilerError> {
         }
         let from = entry.path();
         let to = dst.join(&name);
-        if from.is_dir() {
+        let ft = entry
+            .file_type()
+            .map_err(|e| err(format!("stat '{}': {e}", from.display())))?;
+        if ft.is_symlink() {
+            return Err(err(format!(
+                "refusing symlink '{}' while copying package",
+                from.display()
+            )));
+        }
+        if ft.is_dir() {
             copy_dir_filtered(&from, &to)?;
-        } else if from.is_file() {
+        } else if ft.is_file() {
             fs::copy(&from, &to).map_err(|e| {
                 err(format!(
                     "copy '{}' -> '{}': {e}",
@@ -1501,9 +1587,18 @@ fn copy_template_dir(src: &Path, dst: &Path, project_name: &str) -> Result<(), C
         let entry = entry.map_err(|e| err(format!("read template entry: {e}")))?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        if from.is_dir() {
+        let ft = entry
+            .file_type()
+            .map_err(|e| err(format!("stat template entry '{}': {e}", from.display())))?;
+        if ft.is_symlink() {
+            return Err(err(format!(
+                "refusing symlink '{}' in capability template",
+                from.display()
+            )));
+        }
+        if ft.is_dir() {
             copy_template_dir(&from, &to, project_name)?;
-        } else if from.is_file() {
+        } else if ft.is_file() {
             let bytes = fs::read(&from)
                 .map_err(|e| err(format!("read template file '{}': {e}", from.display())))?;
             if let Ok(text) = String::from_utf8(bytes.clone()) {

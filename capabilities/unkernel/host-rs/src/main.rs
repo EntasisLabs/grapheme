@@ -379,14 +379,14 @@ impl ManagedVm {
             .get("memory_mib")
             .or_else(|| overrides.get("memoryMiB"))
             .and_then(Value::as_u64)
-            .map(|n| n as u32)
-            .or(self.opts.memory_mib)
+            .map(|n| n.clamp(64, 2048) as u32)
+            .or(self.opts.memory_mib.map(|n| n.clamp(64, 2048)))
             .or_else(|| {
                 self.ctx
                     .config
                     .get("memory_mib")
                     .and_then(Value::as_u64)
-                    .map(|n| n as u32)
+                    .map(|n| n.clamp(64, 2048) as u32)
             })
             .unwrap_or(512);
 
@@ -415,6 +415,16 @@ impl ManagedVm {
 
         let mut disks = Vec::new();
         if !distro_name.is_empty() && distro_name != "none" {
+            let is_builtin_distro = distro_name == "alpine" || distro_name == "debian";
+            if !is_builtin_distro {
+                let candidate = resolve_within(&project_root, &distro_name);
+                self.policy.check_fs_read(&candidate).map_err(|_| {
+                    format!(
+                        "policy refused custom distro image '{}': add \"fs.read:{}\" under [capabilities.unkernel].allow",
+                        distro_name, distro_name
+                    )
+                })?;
+            }
             let distro_path = ensure_distro(&distro_name, &project_root)?;
             disks.push(BlockDisk::open(&distro_path, true)?);
         }
@@ -428,6 +438,12 @@ impl ManagedVm {
         });
         if let Some(disk_rel) = data_disk {
             let disk_abs = resolve_within(&project_root, &disk_rel);
+            self.policy.check_fs_write(&disk_abs).map_err(|_| {
+                format!(
+                    "policy refused writable data disk '{}': add \"fs.write:{}\" under [capabilities.unkernel].allow",
+                    disk_rel, disk_rel
+                )
+            })?;
             disks.push(BlockDisk::open(&disk_abs, false)?);
         }
 
@@ -582,7 +598,7 @@ impl ManagedVm {
         let vm = self.ensure_booted(&Map::new())?;
         let out = vm.exec(&ExecRequest {
             cmd: "cat".to_string(),
-            args: vec![guest_path.clone()],
+            args: vec!["--".to_string(), guest_path.clone()],
             cwd: None,
             env: BTreeMap::new(),
             input: None,
@@ -797,20 +813,14 @@ fn resolve_policy_exports(
         }
     }
 
-    // 2. CLI `--mount HOSTDIR:GUESTPATH[:ro|:rw]`
+    // 2. CLI `--mount HOSTDIR:GUESTPATH[:ro|:rw]` (parsed from right to support Windows drive paths)
     for raw in cli_mounts {
-        let parts: Vec<&str> = raw.split(':').collect();
-        if parts.len() < 2 {
+        let Some((host_str, guest_path, read_only)) = parse_mount_spec(raw) else {
             return Err(format!(
                 "invalid --mount '{raw}' (expected HOSTDIR:GUESTPATH[:ro|:rw])"
             ));
-        }
-        let host_abs = resolve_within(project_root, parts[0]);
-        let guest_path = parts[1].to_string();
-        let read_only = parts
-            .get(2)
-            .map(|m| !m.eq_ignore_ascii_case("rw"))
-            .unwrap_or(true);
+        };
+        let host_abs = resolve_within(project_root, host_str);
         let allowed = if read_only {
             policy.check_fs_read(&host_abs).is_ok()
         } else {
@@ -819,7 +829,7 @@ fn resolve_policy_exports(
         if !allowed {
             return Err(format!(
                 "policy refused CLI mount '{}' -> '{guest_path}' ({}): not covered by fs.{} grants",
-                parts[0],
+                host_str,
                 if read_only { "ro" } else { "rw" },
                 if read_only { "read" } else { "write" }
             ));
@@ -939,10 +949,80 @@ fn run_rpc_mode(manager: &mut ManagedVm) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_mount_spec(raw: &str) -> Option<(&str, String, bool)> {
+    let (rest, read_only) = if let Some(prefix) = raw.strip_suffix(":ro") {
+        (prefix, true)
+    } else if let Some(prefix) = raw.strip_suffix(":rw") {
+        (prefix, false)
+    } else if let Some(prefix) = raw.strip_suffix(":RO") {
+        (prefix, true)
+    } else if let Some(prefix) = raw.strip_suffix(":RW") {
+        (prefix, false)
+    } else {
+        (raw, true)
+    };
+    let (host, guest) = rest.rsplit_once(':')?;
+    if host.is_empty() || guest.is_empty() {
+        return None;
+    }
+    Some((host, guest.to_string(), read_only))
+}
+
+fn generate_daemon_token() -> String {
+    if let Ok(explicit) = env::var("GRAPHEME_UNKERNEL_TOKEN")
+        && !explicit.trim().is_empty()
+    {
+        return explicit.trim().to_string();
+    }
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    if let Ok(mut f) = fs::File::open("/dev/urandom")
+        && f.read_exact(&mut bytes).is_ok()
+    {
+        return hex::encode(bytes);
+    }
+    // Fallback entropy mixing on non-Unix
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+        ^ (std::process::id() as u64).rotate_left(23);
+    for chunk in bytes.chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        chunk.copy_from_slice(&x.to_le_bytes());
+    }
+    hex::encode(bytes)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    origin: Option<String>,
+    content_type: Option<String>,
+    authorization: Option<String>,
+    body: Vec<u8>,
+}
+
 fn run_daemon_mode(manager: &mut ManagedVm) -> Result<(), String> {
     let bind = manager.opts.bind.clone();
     let net_policy = NetPolicy::from_grants(&manager.ctx.grants, false);
     net_policy.check_listen_grant(&bind)?;
+
+    let token = generate_daemon_token();
+    let expected_auth = format!("Bearer {token}");
 
     let listener =
         TcpListener::bind(&bind).map_err(|e| format!("daemon bind '{bind}' failed: {e}"))?;
@@ -951,46 +1031,78 @@ fn run_daemon_mode(manager: &mut ManagedVm) -> Result<(), String> {
         .map(|a| a.to_string())
         .unwrap_or_else(|_| bind.clone());
     eprintln!("[grapheme-unkernel] daemon listening on http://{actual_addr}");
+    eprintln!("[grapheme-unkernel] daemon token: {token}");
 
     for stream_res in listener.incoming() {
         let Ok(mut stream) = stream_res else {
             continue;
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-        let Some((method, path, body)) = read_http_request(&mut stream) else {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let Some(req) = read_http_request(&mut stream, Duration::from_secs(10)) else {
             continue;
         };
 
-        let (status, resp_json) = if method == "GET" && path == "/health" {
+        // Block browser cross-origin CSRF attempts unconditionally.
+        if req.origin.is_some() {
+            write_http_json(
+                &mut stream,
+                "403 Forbidden",
+                &json!({ "ok": false, "error": "cross-origin browser requests are forbidden" }),
+            );
+            continue;
+        }
+
+        let (status, resp_json) = if req.method == "GET" && req.path == "/health" {
             (
                 "200 OK",
                 json!({ "ok": true, "status": manager.status_op() }),
             )
-        } else if method == "POST" && path == "/rpc" {
-            match serde_json::from_slice::<Value>(&body) {
-                Ok(parsed) => {
-                    let id = parsed.get("id").cloned().unwrap_or(json!(0));
-                    let op = parsed.get("op").and_then(Value::as_str).unwrap_or("");
-                    let empty = Map::new();
-                    let args = parsed
-                        .get("args")
-                        .and_then(Value::as_object)
-                        .unwrap_or(&empty);
-                    match manager.dispatch(op, args) {
-                        Ok(data) => (
-                            "200 OK",
-                            json!({ "id": id, "ok": true, "data": data, "error": null }),
-                        ),
-                        Err(err) => (
-                            "200 OK",
-                            json!({ "id": id, "ok": false, "data": null, "error": err }),
-                        ),
+        } else if req.method == "POST" && req.path == "/rpc" {
+            let auth_ok = req
+                .authorization
+                .as_deref()
+                .is_some_and(|h| constant_time_eq(h.as_bytes(), expected_auth.as_bytes()));
+            let ct_ok = req
+                .content_type
+                .as_deref()
+                .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+            if !auth_ok {
+                (
+                    "401 Unauthorized",
+                    json!({ "ok": false, "error": "missing or invalid Authorization: Bearer token" }),
+                )
+            } else if !ct_ok {
+                (
+                    "415 Unsupported Media Type",
+                    json!({ "ok": false, "error": "Content-Type must be application/json" }),
+                )
+            } else {
+                match serde_json::from_slice::<Value>(&req.body) {
+                    Ok(parsed) => {
+                        let id = parsed.get("id").cloned().unwrap_or(json!(0));
+                        let op = parsed.get("op").and_then(Value::as_str).unwrap_or("");
+                        let empty = Map::new();
+                        let args = parsed
+                            .get("args")
+                            .and_then(Value::as_object)
+                            .unwrap_or(&empty);
+                        match manager.dispatch(op, args) {
+                            Ok(data) => (
+                                "200 OK",
+                                json!({ "id": id, "ok": true, "data": data, "error": null }),
+                            ),
+                            Err(err) => (
+                                "200 OK",
+                                json!({ "id": id, "ok": false, "data": null, "error": err }),
+                            ),
+                        }
                     }
+                    Err(e) => (
+                        "400 Bad Request",
+                        json!({ "ok": false, "error": format!("invalid JSON: {e}") }),
+                    ),
                 }
-                Err(e) => (
-                    "400 Bad Request",
-                    json!({ "ok": false, "error": format!("invalid JSON: {e}") }),
-                ),
             }
         } else {
             (
@@ -999,21 +1111,31 @@ fn run_daemon_mode(manager: &mut ManagedVm) -> Result<(), String> {
             )
         };
 
-        let payload = resp_json.to_string();
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-            payload.len()
-        );
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
+        write_http_json(&mut stream, status, &resp_json);
     }
     Ok(())
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String, Vec<u8>)> {
+fn write_http_json(stream: &mut std::net::TcpStream, status: &str, body: &Value) {
+    let payload = body.to_string();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn read_http_request(
+    stream: &mut std::net::TcpStream,
+    max_total: Duration,
+) -> Option<ParsedHttpRequest> {
+    let deadline = Instant::now() + max_total;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
+        let rem = deadline.checked_duration_since(Instant::now())?;
+        let _ = stream.set_read_timeout(Some(rem));
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
             return None;
@@ -1033,15 +1155,31 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
     let mut content_len = 0usize;
+    let mut origin = None;
+    let mut content_type = None;
+    let mut authorization = None;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_len = val.parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("content-type") {
+                content_type = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                authorization = Some(val.to_string());
+            }
         }
     }
+    if content_len > 4 * 1024 * 1024 {
+        return None;
+    }
     let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < content_len && body.len() < 4 * 1024 * 1024 {
+    while body.len() < content_len {
+        let rem = deadline.checked_duration_since(Instant::now())?;
+        let _ = stream.set_read_timeout(Some(rem));
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
             break;
@@ -1049,7 +1187,75 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_len);
-    Some((method, path, body))
+    Some(ParsedHttpRequest {
+        method,
+        path,
+        origin,
+        content_type,
+        authorization,
+        body,
+    })
+}
+
+fn read_piped_stdin_if_any() -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        const MAX_PIPED_STDIN: usize = 4 * 1024 * 1024;
+        unsafe {
+            if libc::isatty(libc::STDIN_FILENO) == 1 {
+                return None;
+            }
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(libc::STDIN_FILENO, &mut st) != 0 {
+                return None;
+            }
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFREG {
+                let mut buf = Vec::new();
+                let mut limited = std::io::stdin().take(MAX_PIPED_STDIN as u64);
+                return if limited.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                    Some(buf)
+                } else {
+                    None
+                };
+            }
+            // For pipes/sockets/char devices, only read when data is actually ready
+            // so automation harnesses (CI, Python subprocess, etc.) that inherit an
+            // open idle stdin pipe never deadlock before booting the VM.
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let mut first = true;
+            while buf.len() < MAX_PIPED_STDIN {
+                let mut pfd = libc::pollfd {
+                    fd: libc::STDIN_FILENO,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let wait_ms = if first { 10 } else { 25 };
+                let ready = libc::poll(&mut pfd, 1, wait_ms);
+                if ready <= 0 {
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    let want = tmp.len().min(MAX_PIPED_STDIN - buf.len());
+                    let n = libc::read(libc::STDIN_FILENO, tmp.as_mut_ptr().cast(), want);
+                    if n <= 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n as usize]);
+                    first = false;
+                } else {
+                    // POLLHUP / POLLERR / POLLNVAL with no data ready.
+                    break;
+                }
+            }
+            return if buf.is_empty() { None } else { Some(buf) };
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 fn main() {
@@ -1105,13 +1311,14 @@ fn run_main() -> Result<i32, String> {
             let cwd = manager.opts.cwd.clone();
             let user = manager.default_user();
             let timeout_ms = manager.opts.timeout_ms.unwrap_or(30_000);
+            let piped_input = read_piped_stdin_if_any();
             let vm = manager.ensure_booted(&Map::new())?;
             let out = vm.exec(&ExecRequest {
                 cmd,
                 args: argv,
                 cwd,
                 env: BTreeMap::new(),
-                input: None,
+                input: piped_input,
                 user,
                 timeout_ms,
             })?;
@@ -1151,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_exports_refuse_ungranted_mounts_fail_closed() {
+    fn policy_exports_and_dangling_symlinks_fail_closed() {
         let tmp = env::temp_dir().join(format!("grapheme-unkernel-test-{}", std::process::id()));
         let ws = tmp.join("workspace");
         let secret = tmp.join("secret");
@@ -1161,7 +1368,6 @@ mod tests {
         let grants = vec!["fs.read:./workspace".to_string()];
         let policy = PolicyGuard::from_grants(&tmp, &grants);
 
-        // Allowed read-only mount succeeds
         let ok = resolve_policy_exports(
             &tmp,
             &Map::new(),
@@ -1172,7 +1378,6 @@ mod tests {
         assert!(ok.is_ok(), "granted read-only mount should succeed: {ok:?}");
         assert_eq!(ok.unwrap().len(), 1);
 
-        // Read-write mount without fs.write is refused
         let denied_rw = resolve_policy_exports(
             &tmp,
             &Map::new(),
@@ -1182,7 +1387,6 @@ mod tests {
         );
         assert!(denied_rw.is_err(), "ungranted rw mount must be refused");
 
-        // Read-only mount outside granted subtree is refused
         let denied_secret = resolve_policy_exports(
             &tmp,
             &Map::new(),
@@ -1195,14 +1399,39 @@ mod tests {
             "ungranted directory must be refused"
         );
 
+        // Regression test for dangling-symlink escape in PolicyGuard::check_fs_write!
+        #[cfg(unix)]
+        {
+            let wr_grants = vec!["fs.write:./workspace".to_string()];
+            let wr_policy = PolicyGuard::from_grants(&tmp, &wr_grants);
+            let outside_nonexistent = secret.join("pwned.txt");
+            let dangling = ws.join("escape_link");
+            let _ = fs::remove_file(&dangling);
+            std::os::unix::fs::symlink(&outside_nonexistent, &dangling).unwrap();
+            assert!(
+                wr_policy.check_fs_write(&dangling).is_err(),
+                "dangling symlink pointing outside workspace MUST be refused by PolicyGuard"
+            );
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn net_policy_enforces_http_tcp_and_listen_grants_fail_closed() {
+    fn net_policy_blocks_ssrf_cgnat_malformed_ports_and_dns_rebinding() {
         let empty = NetPolicy::from_grants(&[], false);
         assert!(!empty.is_guest_net_enabled());
         assert!(empty.check_listen_grant("127.0.0.1:4199").is_err());
+
+        // Malformed tcp: port MUST fail closed (dropped), never become wildcard!
+        let malformed = NetPolicy::from_grants(
+            &[
+                "tcp:127.0.0.1:notaport".to_string(),
+                "tcp:127.0.0.1:99999".to_string(),
+            ],
+            false,
+        );
+        assert!(!malformed.is_guest_net_enabled());
 
         let grants = vec![
             "http:*.alpinelinux.org".to_string(),
@@ -1220,6 +1449,19 @@ mod tests {
         assert!(pol.allows_http_host("example.com", 80));
         assert!(!pol.allows_http_host("example.com", 22));
         assert!(!pol.allows_http_host("evil.org", 443));
+        // Raw IPv4 in Host/SNI is rejected for http: grants.
+        assert!(!pol.allows_http_host("93.184.216.34", 80));
+
+        // Raw arbitrary public IP without DNS resolution MUST NOT enter http sniff (SSRF defense).
+        assert!(!pol.needs_http_sniff(Ipv4Addr::new(93, 184, 216, 34), None, 443));
+        let mut resolved = HashSet::new();
+        resolved.insert("example.com".to_string());
+        assert!(pol.needs_http_sniff(Ipv4Addr::new(93, 184, 216, 34), Some(&resolved), 443));
+        // Non-global IPs (CGNAT 100.64/10, 0.0.0.1, IMDS 169.254.169.254) MUST be blocked!
+        assert!(net::is_non_global_ipv4(Ipv4Addr::new(100, 100, 100, 200)));
+        assert!(net::is_non_global_ipv4(Ipv4Addr::new(0, 0, 0, 1)));
+        assert!(net::is_non_global_ipv4(Ipv4Addr::new(169, 254, 169, 254)));
+        assert!(!pol.needs_http_sniff(Ipv4Addr::new(100, 100, 100, 200), Some(&resolved), 80));
 
         // 10.0.2.2 maps to host loopback 127.0.0.1 only for explicitly granted ports.
         assert!(pol.allows_tcp_direct(Ipv4Addr::new(10, 0, 2, 2), None, 18080));
@@ -1228,18 +1470,23 @@ mod tests {
         assert!(pol.check_listen_grant("127.0.0.1:4199").is_ok());
         assert!(pol.check_listen_grant("0.0.0.0:4199").is_err());
 
-        // --no-net disables guest network even with grants present.
         let disabled = NetPolicy::from_grants(&grants, true);
         assert!(!disabled.is_guest_net_enabled());
     }
 
     #[test]
-    fn http_host_and_tls_sni_sniffers_extract_hostnames() {
+    fn http_host_and_tls_sni_sniffers_extract_and_block_smuggling() {
         let req = b"GET /index.html HTTP/1.1\r\nHost: Example.COM:8080\r\nUser-Agent: curl\r\n\r\n";
         assert_eq!(
             net::sniff_http_host(req),
             Ok(Some("example.com".to_string()))
         );
+        // Duplicate Host header (HTTP request smuggling) MUST be rejected!
+        let dup = b"GET / HTTP/1.1\r\nHost: example.com\r\nHost: evil.com\r\n\r\n";
+        assert_eq!(net::sniff_http_host(dup), Err(()));
+        // Mismatched absolute-form URI host MUST be rejected!
+        let abs = b"GET http://evil.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert_eq!(net::sniff_http_host(abs), Err(()));
         assert_eq!(net::sniff_http_host(b"SSH-2.0-OpenSSH\r\n\r\n"), Err(()));
 
         // Build minimal valid TLS ClientHello with SNI = "api.github.com".
@@ -1250,18 +1497,18 @@ mod tests {
         let ext_len = 2 + list_len;
         sni_ext.extend_from_slice(&ext_len.to_be_bytes());
         sni_ext.extend_from_slice(&list_len.to_be_bytes());
-        sni_ext.push(0); // host_name
+        sni_ext.push(0);
         sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
         sni_ext.extend_from_slice(host);
 
         let mut body = Vec::new();
-        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
-        body.extend_from_slice(&[0u8; 32]); // random
-        body.push(0); // session_id len
-        body.extend_from_slice(&2u16.to_be_bytes()); // cipher suites len
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
         body.extend_from_slice(&[0x13, 0x01]);
-        body.push(1); // compression methods len
-        body.push(0); // null compression
+        body.push(1);
+        body.push(0);
         body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
         body.extend_from_slice(&sni_ext);
 
@@ -1281,6 +1528,22 @@ mod tests {
             Ok(Some("api.github.com".to_string()))
         );
         assert_eq!(net::sniff_tls_sni(b"GET / HTTP/1.1\r\n\r\n"), Err(()));
+    }
+
+    #[test]
+    fn mount_spec_parser_handles_unix_and_windows_drive_paths() {
+        assert_eq!(
+            parse_mount_spec("./workspace:/work:ro"),
+            Some(("./workspace", "/work".to_string(), true))
+        );
+        assert_eq!(
+            parse_mount_spec(r"C:\Users\dev\proj:/work:rw"),
+            Some((r"C:\Users\dev\proj", "/work".to_string(), false))
+        );
+        assert_eq!(
+            parse_mount_spec(r"C:\Users\dev\proj:/work"),
+            Some((r"C:\Users\dev\proj", "/work".to_string(), true))
+        );
     }
 
     #[test]

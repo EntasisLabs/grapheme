@@ -357,6 +357,22 @@ pub fn load_capability_manifest(
             .and_then(|c| c.verifier_wasm.as_deref()),
     )?;
 
+    for tpl in &manifest.templates {
+        let resolved_tpl =
+            resolve_optional_asset(&manifest.id, manifest_path, &root_dir, Some(&tpl.dir))?;
+        if let Some(dir_path) = resolved_tpl
+            && !dir_path.is_dir()
+        {
+            return Err(CapabilityMountError::InvalidManifest {
+                path: manifest_path.display().to_string(),
+                reason: format!(
+                    "capability '{}' template '{}' dir '{}' is not a directory",
+                    manifest.id, tpl.id, tpl.dir
+                ),
+            });
+        }
+    }
+
     if let Some(expected_sha) = manifest.runtime.content_sha256.as_deref() {
         let target = wasm_path
             .as_ref()
@@ -1138,6 +1154,32 @@ mod tests {
         assert!(loaded.syntax_source_path.is_some());
         let root = fs::canonicalize(&dir).unwrap();
         assert!(loaded.verifier_wasm_path.unwrap().starts_with(&root));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_template_dir_traversal() {
+        let dir = unique_temp_dir("grapheme_cap_tpl_traversal");
+        fs::write(
+            dir.join("cap.gr"),
+            "query Run { core.echo(message: \"ok\") }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("capability.json"),
+            r#"{
+              "$schema": "grapheme.capability/v1",
+              "id": "tpl-bad",
+              "version": "0.1.0",
+              "runtime": { "kind": "gr", "entry_gr": "cap.gr" },
+              "templates": [{ "id": "escape", "dir": "../../etc" }]
+            }"#,
+        )
+        .unwrap();
+        let err = load_capability_manifest(&dir.join("capability.json"))
+            .expect_err("template dir with .. must fail")
+            .to_string();
+        assert!(err.contains(".."), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

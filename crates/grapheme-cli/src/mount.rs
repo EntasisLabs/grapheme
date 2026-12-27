@@ -192,6 +192,9 @@ pub(crate) fn load_project_mounted_catalogs(
 
         let loaded = load_capability_manifest(&manifest_path)
             .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+        if let Some(sha) = cfg.sha256.as_deref() {
+            crate::pkg::verify_pinned_sha256(&loaded.manifest.id, &loaded.root_dir, sha)?;
+        }
 
         let parsed_caps = CapabilityCatalog::parse(&loaded.raw_json)?;
         capability_catalog.merge(&parsed_caps)?;
@@ -1986,24 +1989,27 @@ impl NativeRpcTarget {
             .stdin
             .as_mut()
             .ok_or_else(|| HostCallError::Fatal("native capability worker stdin closed".into()))?;
-        writeln!(stdin, "{req_line}")
-            .and_then(|_| stdin.flush())
-            .map_err(|e| {
-                HostCallError::Fatal(format!(
-                    "write rpc request to '{}': {e}",
-                    self.loaded.manifest.id
-                ))
-            })?;
+        if let Err(e) = writeln!(stdin, "{req_line}").and_then(|_| stdin.flush()) {
+            *guard = None;
+            return Err(HostCallError::Fatal(format!(
+                "write rpc request to '{}': {e}",
+                self.loaded.manifest.id
+            )));
+        }
 
         let mut resp_line = String::new();
         loop {
             resp_line.clear();
-            let n = worker.stdout.read_line(&mut resp_line).map_err(|e| {
-                HostCallError::Fatal(format!(
-                    "read rpc response from '{}': {e}",
-                    self.loaded.manifest.id
-                ))
-            })?;
+            let n = match worker.stdout.read_line(&mut resp_line) {
+                Ok(n) => n,
+                Err(e) => {
+                    *guard = None;
+                    return Err(HostCallError::Fatal(format!(
+                        "read rpc response from '{}': {e}",
+                        self.loaded.manifest.id
+                    )));
+                }
+            };
             if n == 0 {
                 *guard = None;
                 return Err(HostCallError::Fatal(format!(
@@ -2016,12 +2022,25 @@ impl NativeRpcTarget {
             }
         }
 
-        let resp: JsonValue = serde_json::from_str(resp_line.trim()).map_err(|e| {
-            HostCallError::Fatal(format!(
-                "invalid json rpc response from '{}': {e}",
-                self.loaded.manifest.id
-            ))
-        })?;
+        let resp: JsonValue = match serde_json::from_str(resp_line.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                *guard = None;
+                return Err(HostCallError::Fatal(format!(
+                    "invalid json rpc response from '{}': {e}",
+                    self.loaded.manifest.id
+                )));
+            }
+        };
+
+        if resp.get("id").and_then(JsonValue::as_u64) != Some(id) {
+            *guard = None;
+            return Err(HostCallError::Fatal(format!(
+                "native capability worker '{}' returned mismatched rpc id (expected {id}, got {:?})",
+                self.loaded.manifest.id,
+                resp.get("id")
+            )));
+        }
 
         if resp.get("ok").and_then(JsonValue::as_bool) == Some(false) {
             let msg = resp
@@ -2129,6 +2148,9 @@ pub(crate) fn load_project_mounted_runtime(
         };
         let loaded = load_capability_manifest(&manifest_path)
             .map_err(|e| CompilerError::RuntimeError(e.to_string()))?;
+        if let Some(sha) = cfg.sha256.as_deref() {
+            crate::pkg::verify_pinned_sha256(&loaded.manifest.id, &loaded.root_dir, sha)?;
+        }
 
         let Some(compiler) = loaded.manifest.compiler.as_ref() else {
             continue;

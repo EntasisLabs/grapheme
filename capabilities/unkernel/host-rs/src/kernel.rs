@@ -1,12 +1,23 @@
 //! Pure-Rust Wasmtime 48 host for `unkernel.wasm`.
 //!
 //! Uses Wasmtime's native WebAssembly Stack Switching (`scheduler.rs`) to multiplex
-//! Linux kernel task stacks inside one `Store`, a minimal WASI preview 1 subset
-//! for boot/console/clock/entropy/initrd, and native Cranelift compilation for
-//! `kwemu`'s dynamic JIT tier.
+//! Linux kernel task stacks inside one `Store`, a bounds-checked WASI preview 1
+//! subset for boot/console/clock/entropy/initrd, and native Cranelift compilation
+//! for `kwemu`'s dynamic JIT tier.
+//!
+//! Security & reliability invariants:
+//! - Every guest linear-memory access is bounds-checked via `checked_add` and
+//!   `.get()`/`.get_mut()` (zero panics from guest pointers, negative i32s, or
+//!   integer overflows).
+//! - Wasmtime `epoch_interruption(true)` lets `VmHandle::stop()` interrupt even
+//!   a CPU-spinning guest cleanly without leaking the VM thread or guest RAM.
+//! - RAII `ExitGuard` guarantees `vsock`/`net` cleanup and `exited = true` even
+//!   if an unexpected panic occurs on the VM thread.
+//! - `.cwasm` AOT caching only runs inside a verified private `0700` user dir,
+//!   keyed by full SHA-256 + deterministic engine compatibility hash.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,7 +31,7 @@ use wasmtime::{
 };
 
 use crate::block::{BlockDisk, BlockHost};
-use crate::distro::compiled_kernel_cache_path;
+use crate::distro::{compiled_kernel_cache_path, is_safe_cwasm_file, write_atomic};
 use crate::net::{GUEST_MAC, IRQ_NET, NetHost, NetPolicy, NetStatsSnapshot};
 use crate::p9::{P9Export, start_p9_server};
 use crate::scheduler::compile_scheduler_wasm;
@@ -30,7 +41,9 @@ use crate::vsock::{IRQ_VSOCK, VsockHost};
 const ERRNO_SUCCESS: i32 = 0;
 const ERRNO_AGAIN: i32 = 6;
 const ERRNO_BADF: i32 = 8;
+const ERRNO_FAULT: i32 = 21;
 const ERRNO_INVAL: i32 = 28;
+const ERRNO_MFILE: i32 = 33;
 const ERRNO_NOENT: i32 = 44;
 const ERRNO_NOTDIR: i32 = 54;
 const ERRNO_ROFS: i32 = 69;
@@ -52,6 +65,12 @@ const OFLAGS_DIRECTORY: i32 = 2;
 const OFLAGS_TRUNC: i32 = 8;
 
 const MAX_CONT_SLOTS: usize = 4096;
+const MAX_WASI_IOVS: usize = 1024;
+const MAX_WASI_SUBS: usize = 1024;
+const MAX_WASI_FDS: usize = 64;
+const MAX_WASI_WRITE_BYTES: usize = 1024 * 1024;
+const MAX_JIT_MODULE_BYTES: usize = 256 * 1024;
+const MAX_JIT_INSTANCES: u64 = 2048;
 
 /// Extracted custom sections from a bundled `unkernel.wasm`.
 pub struct BundledSections {
@@ -142,6 +161,8 @@ impl ConsoleBridge {
     }
 
     pub fn request_stop(&self) {
+        // Lock `self.inner` before notifying so we never lose a wakeup racing `wait_until`.
+        let _guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.stop.store(true, Ordering::SeqCst);
         self.wake.notify_all();
     }
@@ -197,10 +218,10 @@ enum OpenFd {
     Stderr,
     Dir {
         name: Vec<u8>,
-        files: HashMap<String, Vec<u8>>,
+        files: HashMap<String, Arc<Vec<u8>>>,
     },
     File {
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
         pos: usize,
     },
 }
@@ -246,7 +267,7 @@ struct HostState {
     fds: HashMap<i32, OpenFd>,
     next_fd: i32,
     boot_instant: Instant,
-    stderr_tail: String,
+    stderr_tail: VecDeque<u8>,
     console: Arc<ConsoleBridge>,
     on_stdout: Arc<dyn Fn(&[u8]) + Send + Sync>,
     console_cols: u16,
@@ -273,7 +294,7 @@ impl HostState {
         fds.insert(2, OpenFd::Stderr);
         if let Some(bytes) = initrd {
             let mut files = HashMap::new();
-            files.insert("initrd".to_string(), bytes);
+            files.insert("initrd".to_string(), Arc::new(bytes));
             fds.insert(
                 3,
                 OpenFd::Dir {
@@ -309,7 +330,7 @@ impl HostState {
             fds,
             next_fd: 4,
             boot_instant: Instant::now(),
-            stderr_tail: String::new(),
+            stderr_tail: VecDeque::with_capacity(4096),
             console,
             on_stdout,
             console_cols: 80,
@@ -326,10 +347,9 @@ impl HostState {
             reused
         } else {
             let s = self.next_slot;
-            assert!(
-                (s as usize) < MAX_CONT_SLOTS,
-                "exceeded {MAX_CONT_SLOTS} concurrent Linux tasks"
-            );
+            if (s as usize) >= MAX_CONT_SLOTS {
+                return -1;
+            }
             self.next_slot += 1;
             s
         };
@@ -377,6 +397,7 @@ pub struct BootConfig {
     pub vsock: Arc<VsockHost>,
     pub net: Arc<NetHost>,
     pub telemetry: Arc<VmTelemetry>,
+    pub engine_slot: Arc<Mutex<Option<Engine>>>,
     pub on_stdout: Arc<dyn Fn(&[u8]) + Send + Sync>,
 }
 
@@ -397,11 +418,11 @@ fn flush_irqs(store: &mut wasmtime::Caller<'_, HostState>) -> u32 {
     };
     let data = mem.data_mut(store);
     let idx = addr as usize;
-    if idx + 4 <= data.len() {
-        let cur = u32::from_le_bytes(data[idx..idx + 4].try_into().unwrap());
+    if let Some(slot) = idx.checked_add(4).and_then(|e| data.get_mut(idx..e)) {
+        let cur = u32::from_le_bytes(slot.try_into().unwrap());
         let next = cur | bits;
         if bits != 0 {
-            data[idx..idx + 4].copy_from_slice(&next.to_le_bytes());
+            slot.copy_from_slice(&next.to_le_bytes());
         }
         next
     } else {
@@ -409,35 +430,66 @@ fn flush_irqs(store: &mut wasmtime::Caller<'_, HostState>) -> u32 {
     }
 }
 
-fn fill_random(dst: &mut [u8]) {
+fn fill_random(dst: &mut [u8]) -> bool {
     #[cfg(unix)]
     {
         use std::io::Read;
         if let Ok(mut f) = std::fs::File::open("/dev/urandom")
             && f.read_exact(dst).is_ok()
         {
-            return;
+            return true;
         }
+        false
     }
-    // Fallback deterministic PRNG seeded from clock.
-    let mut x = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e3779b97f4a7c15);
-    for chunk in dst.chunks_mut(8) {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        let bytes = x.to_le_bytes();
-        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    #[cfg(not(unix))]
+    {
+        // On non-Unix platforms, derive entropy from OS time + thread/address mixing.
+        let mut x = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e3779b97f4a7c15)
+            ^ (std::process::id() as u64).rotate_left(17)
+            ^ (dst.as_ptr() as u64);
+        for chunk in dst.chunks_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let bytes = x.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        true
     }
 }
 
+/// Deterministic 64-bit FNV-1a hasher (unlike `DefaultHasher`, stable across process restarts).
+struct Fnv64Hasher(u64);
+
+impl Hasher for Fnv64Hasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+}
+
+fn engine_compat_hash(engine: &Engine) -> u64 {
+    let mut h = Fnv64Hasher(0xcbf2_9ce4_8422_2325);
+    engine.precompile_compatibility_hash().hash(&mut h);
+    h.finish()
+}
+
 fn load_or_compile_kernel(engine: &Engine, wasm_bytes: &[u8]) -> Result<Module, String> {
-    if let Some(cache_path) = compiled_kernel_cache_path(wasm_bytes) {
-        if cache_path.is_file() {
-            // SAFETY: cache file is written atomically by this binary under the user's
-            // cache dir and keyed by the SHA-256 of unkernel.wasm, OS, arch, and Wasmtime 48.
+    let compat = engine_compat_hash(engine);
+    if let Some(cache_path) = compiled_kernel_cache_path(wasm_bytes, compat) {
+        if is_safe_cwasm_file(&cache_path) {
+            // SAFETY: `compiled_kernel_cache_path` guarantees a private `0700` user-owned
+            // directory (never `/tmp`), `is_safe_cwasm_file` verifies non-symlink regular file
+            // owned by current UID with non-group/world-writable mode, and the filename embeds
+            // the full 64-hex SHA-256 of `unkernel.wasm` + engine compatibility hash.
             if let Ok(module) = unsafe { Module::deserialize_file(engine, &cache_path) } {
                 return Ok(module);
             }
@@ -445,14 +497,25 @@ fn load_or_compile_kernel(engine: &Engine, wasm_bytes: &[u8]) -> Result<Module, 
         let module =
             Module::new(engine, wasm_bytes).map_err(|e| format!("compile unkernel.wasm: {e:#}"))?;
         if let Ok(serialized) = module.serialize() {
-            let tmp = cache_path.with_extension(format!("{}.cwasm.tmp", std::process::id()));
-            if fs::write(&tmp, &serialized).is_ok() {
-                let _ = fs::rename(&tmp, &cache_path);
-            }
+            let _ = write_atomic(&cache_path, &serialized);
         }
         return Ok(module);
     }
     Module::new(engine, wasm_bytes).map_err(|e| format!("compile unkernel.wasm: {e:#}"))
+}
+
+struct VmExitGuard {
+    exited: Arc<AtomicBool>,
+    vsock: Arc<VsockHost>,
+    net: Arc<NetHost>,
+}
+
+impl Drop for VmExitGuard {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::SeqCst);
+        self.vsock.close_all();
+        self.net.close_all();
+    }
 }
 
 /// Handle to a running pure-Rust Linux VM executing on a background OS thread.
@@ -461,6 +524,7 @@ pub struct VmHandle {
     pub vsock: Arc<VsockHost>,
     pub net: Arc<NetHost>,
     telemetry: Arc<VmTelemetry>,
+    engine_slot: Arc<Mutex<Option<Engine>>>,
     error: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
     join: Option<JoinHandle<Result<BootSummary, String>>>,
@@ -489,12 +553,13 @@ impl VmHandle {
             }),
         );
         let telemetry = Arc::new(VmTelemetry::default());
+        let engine_slot = Arc::new(Mutex::new(None));
         let error = Arc::new(Mutex::new(None));
         let exited = Arc::new(AtomicBool::new(false));
 
         let cfg = BootConfig {
             wasm_bytes,
-            memory_mib,
+            memory_mib: memory_mib.clamp(64, 2048),
             cmdline_extra,
             jit,
             disks,
@@ -502,6 +567,7 @@ impl VmHandle {
             vsock: Arc::clone(&vsock),
             net: Arc::clone(&net),
             telemetry: Arc::clone(&telemetry),
+            engine_slot: Arc::clone(&engine_slot),
             on_stdout,
         };
         let error_bg = Arc::clone(&error);
@@ -513,13 +579,15 @@ impl VmHandle {
             .name("grapheme-unkernel-vm".to_string())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
+                let _guard = VmExitGuard {
+                    exited: exited_bg,
+                    vsock: vsock_bg,
+                    net: net_bg,
+                };
                 let res = boot_unkernel(cfg);
                 if let Err(ref e) = res {
                     *error_bg.lock().unwrap_or_else(|x| x.into_inner()) = Some(e.clone());
                 }
-                exited_bg.store(true, Ordering::SeqCst);
-                vsock_bg.close_all();
-                net_bg.close_all();
                 res
             })
             .map_err(|e| format!("spawn VM thread: {e}"))?;
@@ -529,6 +597,7 @@ impl VmHandle {
             vsock,
             net,
             telemetry,
+            engine_slot,
             error,
             exited,
             join: Some(join),
@@ -557,7 +626,6 @@ impl VmHandle {
                 return Err("timed out waiting for unkernel vsock/kwtty".to_string());
             };
             if self.vsock.wait_ready(rem.min(Duration::from_millis(250))) {
-                // Probe kwtty readiness via a lightweight `true` call once vsock is initialized.
                 let probe = ExecRequest {
                     cmd: "true".to_string(),
                     args: Vec::new(),
@@ -639,11 +707,19 @@ impl VmHandle {
             });
         }
         self.console.request_stop();
+        // Bump Wasmtime epoch to immediately interrupt any CPU-bound or still-running guest.
+        if let Some(engine) = self
+            .engine_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            engine.increment_epoch();
+        }
         self.vsock.close_all();
         self.net.close_all();
         if let Some(handle) = self.join.take() {
-            // Wait briefly for clean kernel exit without hanging process shutdown.
-            let deadline = Instant::now() + Duration::from_millis(1500);
+            let deadline = Instant::now() + Duration::from_millis(2000);
             while !self.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(20));
             }
@@ -677,8 +753,10 @@ pub fn boot_unkernel(cfg: BootConfig) -> Result<BootSummary, String> {
     wasm_cfg.wasm_tail_call(true);
     wasm_cfg.wasm_multi_value(true);
     wasm_cfg.wasm_bulk_memory(true);
+    wasm_cfg.epoch_interruption(true);
 
     let engine = Engine::new(&wasm_cfg).map_err(|e| format!("create wasmtime engine: {e}"))?;
+    *cfg.engine_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(engine.clone());
 
     let sched_wasm = compile_scheduler_wasm()?;
     let sched_mod =
@@ -698,6 +776,7 @@ pub fn boot_unkernel(cfg: BootConfig) -> Result<BootSummary, String> {
         Arc::clone(&cfg.on_stdout),
     );
     let mut store = Store::new(&engine, state);
+    store.set_epoch_deadline(1);
 
     // 1. Instantiate scheduler.wasm first so it exports `wasm_switch_to` and `proc_exit`.
     let mut sched_linker: Linker<HostState> = Linker::new(&engine);
@@ -754,8 +833,8 @@ pub fn boot_unkernel(cfg: BootConfig) -> Result<BootSummary, String> {
         .get_typed_func::<(), i32>(&mut store, "run")
         .map_err(|e| format!("scheduler.wasm missing run: {e}"))?;
 
-    // 2. Allocate guest linear memory (64 KiB pages, fixed size = memory_mib MiB).
-    let pages = u64::from(cfg.memory_mib.max(64)) * 16;
+    // 2. Allocate guest linear memory (64 KiB pages, fixed size clamped 64..=2048 MiB).
+    let pages = u64::from(cfg.memory_mib.clamp(64, 2048)) * 16;
     let memory = Memory::new(
         &mut store,
         MemoryType::new(pages as u32, Some(pages as u32)),
@@ -798,8 +877,8 @@ pub fn boot_unkernel(cfg: BootConfig) -> Result<BootSummary, String> {
     }
     let banner = if let Some(g) = kernel_inst.get_global(&mut store, "linux_banner") {
         let addr = match g.get(&mut store) {
-            Val::I32(v) => v as usize,
-            Val::I64(v) => v as usize,
+            Val::I32(v) => (v as u32) as usize,
+            Val::I64(v) => usize::try_from(v).unwrap_or(usize::MAX),
             _ => 0,
         };
         read_cstr(memory.data(&store), addr, 512)
@@ -824,10 +903,17 @@ pub fn boot_unkernel(cfg: BootConfig) -> Result<BootSummary, String> {
         .set(&mut store, 1, Ref::Func(Some(fork_fn)))
         .map_err(|e| format!("set entries[1]=ret_from_fork: {e}"))?;
 
-    // 6. Boot Linux!
-    let exit_code = sched_run
-        .call(&mut store, ())
-        .map_err(|e| format!("unkernel trapped: {e:?}"))?;
+    // 6. Boot Linux! If stopped via epoch interruption, treat as clean exit code 0.
+    let exit_code = match sched_run.call(&mut store, ()) {
+        Ok(code) => code,
+        Err(e) => {
+            if store.data().console.is_stopped() {
+                0
+            } else {
+                return Err(format!("unkernel trapped: {e:?}"));
+            }
+        }
+    };
 
     let st = store.data();
     Ok(BootSummary {
@@ -844,9 +930,52 @@ fn read_cstr(mem: &[u8], offset: usize, max_len: usize) -> String {
     if offset >= mem.len() {
         return String::new();
     }
-    let slice = &mem[offset..mem.len().min(offset + max_len)];
+    let slice = &mem[offset..mem.len().min(offset.saturating_add(max_len))];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
     String::from_utf8_lossy(&slice[..end]).trim().to_string()
+}
+
+#[inline]
+fn wasi_addr(p: i32) -> usize {
+    (p as u32) as usize
+}
+
+#[inline]
+fn mem_slice(buf: &[u8], off: usize, len: usize) -> Option<&[u8]> {
+    let end = off.checked_add(len)?;
+    buf.get(off..end)
+}
+
+#[inline]
+fn mem_slice_mut(buf: &mut [u8], off: usize, len: usize) -> Option<&mut [u8]> {
+    let end = off.checked_add(len)?;
+    buf.get_mut(off..end)
+}
+
+#[inline]
+fn read_u32_checked(buf: &[u8], off: usize) -> Option<u32> {
+    let s = mem_slice(buf, off, 4)?;
+    Some(u32::from_le_bytes(s.try_into().unwrap()))
+}
+
+#[inline]
+fn write_u32_checked(buf: &mut [u8], off: usize, v: u32) -> bool {
+    if let Some(s) = mem_slice_mut(buf, off, 4) {
+        s.copy_from_slice(&v.to_le_bytes());
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn write_u64_checked(buf: &mut [u8], off: usize, v: u64) -> bool {
+    if let Some(s) = mem_slice_mut(buf, off, 8) {
+        s.copy_from_slice(&v.to_le_bytes());
+        true
+    } else {
+        false
+    }
 }
 
 fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
@@ -859,8 +988,11 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                 let total: u32 = caller.data().args.iter().map(|a| a.len() as u32).sum();
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
-                write_u32(data, argc_ptr as usize, argc);
-                write_u32(data, size_ptr as usize, total);
+                if !write_u32_checked(data, wasi_addr(argc_ptr), argc)
+                    || !write_u32_checked(data, wasi_addr(size_ptr), total)
+                {
+                    return ERRNO_FAULT;
+                }
                 ERRNO_SUCCESS
             },
         )
@@ -870,15 +1002,28 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
         .func_wrap(
             "wasi_snapshot_preview1",
             "args_get",
-            |mut caller: wasmtime::Caller<'_, HostState>, argv_ptr: i32, mut buf_ptr: i32| -> i32 {
+            |mut caller: wasmtime::Caller<'_, HostState>, argv_ptr: i32, buf_ptr: i32| -> i32 {
                 let args = caller.data().args.clone();
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
+                let argv_base = wasi_addr(argv_ptr);
+                let mut cur_buf = wasi_addr(buf_ptr);
                 for (i, arg) in args.iter().enumerate() {
-                    write_u32(data, argv_ptr as usize + 4 * i, buf_ptr as u32);
-                    let dst = buf_ptr as usize;
-                    data[dst..dst + arg.len()].copy_from_slice(arg);
-                    buf_ptr += arg.len() as i32;
+                    let Some(ptr_off) = i.checked_mul(4).and_then(|o| argv_base.checked_add(o))
+                    else {
+                        return ERRNO_FAULT;
+                    };
+                    if !write_u32_checked(data, ptr_off, cur_buf as u32) {
+                        return ERRNO_FAULT;
+                    }
+                    let Some(dst) = mem_slice_mut(data, cur_buf, arg.len()) else {
+                        return ERRNO_FAULT;
+                    };
+                    dst.copy_from_slice(arg);
+                    let Some(next) = cur_buf.checked_add(arg.len()) else {
+                        return ERRNO_FAULT;
+                    };
+                    cur_buf = next;
                 }
                 ERRNO_SUCCESS
             },
@@ -900,7 +1045,9 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                 flush_irqs(&mut caller);
                 let ns = caller.data().clock_ns(clock_id);
                 let mem = caller.data().memory.unwrap();
-                write_u64(mem.data_mut(&mut caller), out_ptr as usize, ns);
+                if !write_u64_checked(mem.data_mut(&mut caller), wasi_addr(out_ptr), ns) {
+                    return ERRNO_FAULT;
+                }
                 ERRNO_SUCCESS
             },
         )
@@ -911,11 +1058,17 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
             "wasi_snapshot_preview1",
             "random_get",
             |mut caller: wasmtime::Caller<'_, HostState>, buf_ptr: i32, len: i32| -> i32 {
+                if len < 0 {
+                    return ERRNO_INVAL;
+                }
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
-                let start = buf_ptr as usize;
-                let end = start + len as usize;
-                fill_random(&mut data[start..end]);
+                let Some(dst) = mem_slice_mut(data, wasi_addr(buf_ptr), len as usize) else {
+                    return ERRNO_FAULT;
+                };
+                if !fill_random(dst) {
+                    return ERRNO_FAULT;
+                }
                 ERRNO_SUCCESS
             },
         )
@@ -931,23 +1084,39 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
              iovs_len: i32,
              nwritten_ptr: i32|
              -> i32 {
+                if iovs_len < 0 || (iovs_len as usize) > MAX_WASI_IOVS {
+                    return ERRNO_INVAL;
+                }
                 let is_stdout = match caller.data().fds.get(&fd) {
                     Some(OpenFd::Stdout) => true,
                     Some(OpenFd::Stderr) => false,
                     _ => return ERRNO_BADF,
                 };
                 let mem = caller.data().memory.unwrap();
+                let iovs_base = wasi_addr(iovs_ptr);
                 let mut chunks = Vec::new();
                 let mut total: u32 = 0;
                 {
                     let data = mem.data(&caller);
                     for i in 0..(iovs_len as usize) {
-                        let base = iovs_ptr as usize + 8 * i;
-                        let ptr = read_u32(data, base) as usize;
-                        let len = read_u32(data, base + 4) as usize;
-                        if len > 0 && ptr + len <= data.len() {
-                            chunks.extend_from_slice(&data[ptr..ptr + len]);
-                            total += len as u32;
+                        let Some(base) = i.checked_mul(8).and_then(|o| iovs_base.checked_add(o))
+                        else {
+                            return ERRNO_FAULT;
+                        };
+                        let (Some(ptr), Some(len)) = (
+                            read_u32_checked(data, base),
+                            read_u32_checked(data, base + 4),
+                        ) else {
+                            return ERRNO_FAULT;
+                        };
+                        let len_u =
+                            (len as usize).min(MAX_WASI_WRITE_BYTES.saturating_sub(chunks.len()));
+                        if len_u > 0 {
+                            let Some(slice) = mem_slice(data, ptr as usize, len_u) else {
+                                return ERRNO_FAULT;
+                            };
+                            chunks.extend_from_slice(slice);
+                            total = total.saturating_add(len_u as u32);
                         }
                     }
                 }
@@ -955,16 +1124,18 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                     if is_stdout {
                         (caller.data().on_stdout)(&chunks);
                     } else {
-                        let text = String::from_utf8_lossy(&chunks);
                         let tail = &mut caller.data_mut().stderr_tail;
-                        tail.push_str(&text);
-                        if tail.len() > 4096 {
-                            let drain = tail.len() - 4096;
-                            tail.drain(..drain);
+                        for &b in &chunks {
+                            if tail.len() >= 4096 {
+                                tail.pop_front();
+                            }
+                            tail.push_back(b);
                         }
                     }
                 }
-                write_u32(mem.data_mut(&mut caller), nwritten_ptr as usize, total);
+                if !write_u32_checked(mem.data_mut(&mut caller), wasi_addr(nwritten_ptr), total) {
+                    return ERRNO_FAULT;
+                }
                 ERRNO_SUCCESS
             },
         )
@@ -980,16 +1151,31 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
              iovs_len: i32,
              nread_ptr: i32|
              -> i32 {
+                if iovs_len < 0 || (iovs_len as usize) > MAX_WASI_IOVS {
+                    return ERRNO_INVAL;
+                }
                 let mem = caller.data().memory.unwrap();
-                let iovs: Vec<(usize, usize)> = {
+                let iovs_base = wasi_addr(iovs_ptr);
+                let mut iovs = Vec::with_capacity(iovs_len as usize);
+                {
                     let data = mem.data(&caller);
-                    (0..(iovs_len as usize))
-                        .map(|i| {
-                            let b = iovs_ptr as usize + 8 * i;
-                            (read_u32(data, b) as usize, read_u32(data, b + 4) as usize)
-                        })
-                        .collect()
-                };
+                    for i in 0..(iovs_len as usize) {
+                        let Some(base) = i.checked_mul(8).and_then(|o| iovs_base.checked_add(o))
+                        else {
+                            return ERRNO_FAULT;
+                        };
+                        let (Some(ptr), Some(len)) = (
+                            read_u32_checked(data, base),
+                            read_u32_checked(data, base + 4),
+                        ) else {
+                            return ERRNO_FAULT;
+                        };
+                        if mem_slice(data, ptr as usize, len as usize).is_none() {
+                            return ERRNO_FAULT;
+                        }
+                        iovs.push((ptr as usize, len as usize));
+                    }
+                }
 
                 let is_stdin = matches!(caller.data().fds.get(&fd), Some(OpenFd::Stdin));
                 let is_file = matches!(caller.data().fds.get(&fd), Some(OpenFd::File { .. }));
@@ -1005,8 +1191,11 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                         if len == 0 {
                             continue;
                         }
-                        let got = console.read_stdin(&mut data[ptr..ptr + len]);
-                        total += got as u32;
+                        let Some(dst) = mem_slice_mut(data, ptr, len) else {
+                            return ERRNO_FAULT;
+                        };
+                        let got = console.read_stdin(dst);
+                        total = total.saturating_add(got as u32);
                         if got < len {
                             break;
                         }
@@ -1022,20 +1211,31 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                         for (ptr, len) in &iovs {
                             let avail = fdata.len().saturating_sub(*pos);
                             let take = (*len).min(avail);
-                            staged.push((*ptr, fdata[*pos..*pos + take].to_vec()));
-                            *pos += take;
-                            total += take as u32;
+                            if take > 0 {
+                                staged.push((*ptr, *pos, take));
+                                *pos += take;
+                                total = total.saturating_add(take as u32);
+                            }
                             if take < *len {
                                 break;
                             }
                         }
                     }
+                    let fdata_arc = match caller.data().fds.get(&fd) {
+                        Some(OpenFd::File { data, .. }) => Arc::clone(data),
+                        _ => return ERRNO_BADF,
+                    };
                     let data = mem.data_mut(&mut caller);
-                    for (ptr, bytes) in staged {
-                        data[ptr..ptr + bytes.len()].copy_from_slice(&bytes);
+                    for (ptr, src_off, take) in staged {
+                        let Some(dst) = mem_slice_mut(data, ptr, take) else {
+                            return ERRNO_FAULT;
+                        };
+                        dst.copy_from_slice(&fdata_arc[src_off..src_off + take]);
                     }
                 }
-                write_u32(mem.data_mut(&mut caller), nread_ptr as usize, total);
+                if !write_u32_checked(mem.data_mut(&mut caller), wasi_addr(nread_ptr), total) {
+                    return ERRNO_FAULT;
+                }
                 ERRNO_SUCCESS
             },
         )
@@ -1071,11 +1271,14 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                 };
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
-                let b = buf_ptr as usize;
-                data[b..b + 64].fill(0);
-                data[b + 16] = ft;
-                write_u64(data, b + 24, 1);
-                write_u64(data, b + 32, size);
+                let b = wasi_addr(buf_ptr);
+                let Some(slot) = mem_slice_mut(data, b, 64) else {
+                    return ERRNO_FAULT;
+                };
+                slot.fill(0);
+                slot[16] = ft;
+                slot[24..32].copy_from_slice(&1u64.to_le_bytes());
+                slot[32..40].copy_from_slice(&size.to_le_bytes());
                 ERRNO_SUCCESS
             },
         )
@@ -1092,8 +1295,10 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                 };
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
-                write_u32(data, buf_ptr as usize, 0);
-                write_u32(data, buf_ptr as usize + 4, name_len);
+                let b = wasi_addr(buf_ptr);
+                if !write_u32_checked(data, b, 0) || !write_u32_checked(data, b + 4, name_len) {
+                    return ERRNO_FAULT;
+                }
                 ERRNO_SUCCESS
             },
         )
@@ -1108,6 +1313,9 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
              path_ptr: i32,
              len: i32|
              -> i32 {
+                if len < 0 {
+                    return ERRNO_INVAL;
+                }
                 let name = match caller.data().fds.get(&fd) {
                     Some(OpenFd::Dir { name, .. }) => name.clone(),
                     _ => return ERRNO_BADF,
@@ -1115,8 +1323,10 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
                 let n = (len as usize).min(name.len());
-                let dst = path_ptr as usize;
-                data[dst..dst + n].copy_from_slice(&name[..n]);
+                let Some(dst) = mem_slice_mut(data, wasi_addr(path_ptr), n) else {
+                    return ERRNO_FAULT;
+                };
+                dst.copy_from_slice(&name[..n]);
                 ERRNO_SUCCESS
             },
         )
@@ -1137,20 +1347,28 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
              _fdflags: i32,
              opened_ptr: i32|
              -> i32 {
+                if path_len < 0 || (path_len as usize) > 4096 {
+                    return ERRNO_INVAL;
+                }
                 if (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) != 0 {
                     return ERRNO_ROFS;
+                }
+                if caller.data().fds.len() >= MAX_WASI_FDS {
+                    return ERRNO_MFILE;
                 }
                 let mem = caller.data().memory.unwrap();
                 let raw_name = {
                     let data = mem.data(&caller);
-                    let s = path_ptr as usize;
-                    String::from_utf8_lossy(&data[s..s + path_len as usize]).into_owned()
+                    let Some(s) = mem_slice(data, wasi_addr(path_ptr), path_len as usize) else {
+                        return ERRNO_FAULT;
+                    };
+                    String::from_utf8_lossy(s).into_owned()
                 };
                 let clean = raw_name.trim_start_matches("./").trim_start_matches('/');
                 let file_bytes = match caller.data().fds.get(&dirfd) {
                     None => return ERRNO_BADF,
                     Some(OpenFd::Dir { files, .. }) => match files.get(clean) {
-                        Some(bytes) => bytes.clone(),
+                        Some(bytes) => Arc::clone(bytes),
                         None => return ERRNO_NOENT,
                     },
                     _ => return ERRNO_NOTDIR,
@@ -1159,7 +1377,10 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                     return ERRNO_NOTDIR;
                 }
                 let fd = caller.data().next_fd;
-                caller.data_mut().next_fd += 1;
+                caller.data_mut().next_fd = fd.wrapping_add(1).max(4);
+                if !write_u32_checked(mem.data_mut(&mut caller), wasi_addr(opened_ptr), fd as u32) {
+                    return ERRNO_FAULT;
+                }
                 caller.data_mut().fds.insert(
                     fd,
                     OpenFd::File {
@@ -1167,7 +1388,6 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                         pos: 0,
                     },
                 );
-                write_u32(mem.data_mut(&mut caller), opened_ptr as usize, fd as u32);
                 ERRNO_SUCCESS
             },
         )
@@ -1183,11 +1403,13 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
              nsubs: i32,
              nevents_ptr: i32|
              -> i32 {
-                if nsubs <= 0 {
+                if nsubs <= 0 || (nsubs as usize) > MAX_WASI_SUBS {
                     return ERRNO_INVAL;
                 }
                 let pending_irqs = flush_irqs(&mut caller);
                 let mem = caller.data().memory.unwrap();
+                let in_base = wasi_addr(in_ptr);
+                let out_base = wasi_addr(out_ptr);
 
                 struct Sub {
                     userdata: u64,
@@ -1196,42 +1418,48 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
                     deadline: u64,
                     fd: i32,
                 }
-                let subs: Vec<Sub> = {
+                let mut subs = Vec::with_capacity(nsubs as usize);
+                {
                     let data = mem.data(&caller);
-                    (0..(nsubs as usize))
-                        .map(|i| {
-                            let b = in_ptr as usize + 48 * i;
-                            let userdata = read_u64(data, b);
-                            let tag = data[b + 8];
-                            if tag == EVENTTYPE_CLOCK {
-                                let clock = read_u32(data, b + 16) as i32;
-                                let timeout = read_u64(data, b + 24);
-                                let flags = read_u16(data, b + 40);
-                                let deadline = if (flags & SUBCLOCK_ABSTIME) != 0 {
-                                    timeout
-                                } else {
-                                    caller.data().clock_ns(clock).saturating_add(timeout)
-                                };
-                                Sub {
-                                    userdata,
-                                    tag,
-                                    clock,
-                                    deadline,
-                                    fd: 0,
-                                }
+                    for i in 0..(nsubs as usize) {
+                        let Some(b) = i.checked_mul(48).and_then(|o| in_base.checked_add(o)) else {
+                            return ERRNO_FAULT;
+                        };
+                        let Some(sub_slice) = mem_slice(data, b, 48) else {
+                            return ERRNO_FAULT;
+                        };
+                        let userdata = u64::from_le_bytes(sub_slice[0..8].try_into().unwrap());
+                        let tag = sub_slice[8];
+                        if tag == EVENTTYPE_CLOCK {
+                            let clock =
+                                u32::from_le_bytes(sub_slice[16..20].try_into().unwrap()) as i32;
+                            let timeout = u64::from_le_bytes(sub_slice[24..32].try_into().unwrap());
+                            let flags = u16::from_le_bytes(sub_slice[40..42].try_into().unwrap());
+                            let deadline = if (flags & SUBCLOCK_ABSTIME) != 0 {
+                                timeout
                             } else {
-                                let fd = read_u32(data, b + 16) as i32;
-                                Sub {
-                                    userdata,
-                                    tag,
-                                    clock: 0,
-                                    deadline: 0,
-                                    fd,
-                                }
-                            }
-                        })
-                        .collect()
-                };
+                                caller.data().clock_ns(clock).saturating_add(timeout)
+                            };
+                            subs.push(Sub {
+                                userdata,
+                                tag,
+                                clock,
+                                deadline,
+                                fd: 0,
+                            });
+                        } else {
+                            let fd =
+                                u32::from_le_bytes(sub_slice[16..20].try_into().unwrap()) as i32;
+                            subs.push(Sub {
+                                userdata,
+                                tag,
+                                clock: 0,
+                                deadline: 0,
+                                fd,
+                            });
+                        }
+                    }
+                }
 
                 let collect_ready = |st: &HostState| -> Vec<(u64, u16, u8, u64)> {
                     let mut events = Vec::new();
@@ -1295,14 +1523,21 @@ fn wire_wasi_imports(linker: &mut Linker<HostState>) -> Result<(), String> {
 
                 let data = mem.data_mut(&mut caller);
                 for (i, (userdata, error, ev_type, nbytes)) in events.iter().enumerate() {
-                    let b = out_ptr as usize + 32 * i;
-                    data[b..b + 32].fill(0);
-                    write_u64(data, b, *userdata);
-                    write_u16(data, b + 8, *error);
-                    data[b + 10] = *ev_type;
-                    write_u64(data, b + 16, *nbytes);
+                    let Some(b) = i.checked_mul(32).and_then(|o| out_base.checked_add(o)) else {
+                        return ERRNO_FAULT;
+                    };
+                    let Some(ev) = mem_slice_mut(data, b, 32) else {
+                        return ERRNO_FAULT;
+                    };
+                    ev.fill(0);
+                    ev[0..8].copy_from_slice(&userdata.to_le_bytes());
+                    ev[8..10].copy_from_slice(&error.to_le_bytes());
+                    ev[10] = *ev_type;
+                    ev[16..24].copy_from_slice(&nbytes.to_le_bytes());
                 }
-                write_u32(data, nevents_ptr as usize, events.len() as u32);
+                if !write_u32_checked(data, wasi_addr(nevents_ptr), events.len() as u32) {
+                    return ERRNO_FAULT;
+                }
                 ERRNO_SUCCESS
             },
         )
@@ -1347,7 +1582,7 @@ fn wire_unkernel_imports(
             |mut caller: wasmtime::Caller<'_, HostState>, dev: i32, info_ptr: i64| -> i32 {
                 let mem = caller.data().memory.unwrap();
                 let (mem_slice, st) = mem.data_and_store_mut(&mut caller);
-                st.block.info(dev as u32, mem_slice, info_ptr as usize)
+                st.block.info(dev as u32, mem_slice, info_ptr as u64)
             },
         )
         .map_err(|e| format!("link wasm_driver_block_info: {e}"))?;
@@ -1359,7 +1594,7 @@ fn wire_unkernel_imports(
             |mut caller: wasmtime::Caller<'_, HostState>, req_ptr: i64| -> i32 {
                 let mem = caller.data().memory.unwrap();
                 let (mem_slice, st) = mem.data_and_store_mut(&mut caller);
-                st.block.submit(mem_slice, req_ptr as usize)
+                st.block.submit(mem_slice, req_ptr as u64)
             },
         )
         .map_err(|e| format!("link wasm_driver_block_submit: {e}"))?;
@@ -1393,25 +1628,31 @@ fn wire_unkernel_imports(
              data_ptr: i64,
              len: i32|
              -> i32 {
+                if len < 0 || (len as usize) > 1024 * 1024 {
+                    return -22;
+                }
+                let Ok(h) = usize::try_from(hdr_ptr) else {
+                    return -22;
+                };
                 let mem = caller.data().memory.unwrap();
                 let (hdr_bytes, payload) = {
                     let data = mem.data(&caller);
-                    let h = hdr_ptr as usize;
-                    if h + 44 > data.len() {
+                    let Some(hdr_s) = mem_slice(data, h, 44) else {
                         return -22;
-                    }
-                    let hdr = data[h..h + 44].to_vec();
-                    let n = (len as u32) as usize;
+                    };
+                    let n = len as usize;
                     let pay = if n > 0 {
-                        let d = data_ptr as usize;
-                        if d + n > data.len() {
+                        let Ok(d) = usize::try_from(data_ptr) else {
                             return -22;
-                        }
-                        data[d..d + n].to_vec()
+                        };
+                        let Some(p_s) = mem_slice(data, d, n) else {
+                            return -22;
+                        };
+                        p_s.to_vec()
                     } else {
                         Vec::new()
                     };
-                    (hdr, pay)
+                    (hdr_s.to_vec(), pay)
                 };
                 let vsock = Arc::clone(&caller.data().vsock);
                 vsock.on_guest_packet(&hdr_bytes, &payload);
@@ -1440,12 +1681,18 @@ fn wire_unkernel_imports(
                 if buf_ptr == 0 {
                     return vsock.pop_to_guest(None);
                 }
+                if max < 0 {
+                    return -22;
+                }
+                let Ok(start) = usize::try_from(buf_ptr) else {
+                    return -22;
+                };
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
-                let start = buf_ptr as usize;
-                let max_u = (max as u32) as usize;
-                let end = start.saturating_add(max_u).min(data.len());
-                vsock.pop_to_guest(Some(&mut data[start..end]))
+                let Some(dst) = mem_slice_mut(data, start, max as usize) else {
+                    return -22;
+                };
+                vsock.pop_to_guest(Some(dst))
             },
         )
         .map_err(|e| format!("link wasm_driver_vsock_recv: {e}"))?;
@@ -1467,14 +1714,17 @@ fn wire_unkernel_imports(
             "wasm_driver_net_init",
             |mut caller: wasmtime::Caller<'_, HostState>, mac_ptr: i64| -> i64 {
                 if !caller.data().net.is_enabled() {
-                    return -19; // -ENODEV: stay completely offline
+                    return -19;
                 }
+                let Ok(start) = usize::try_from(mac_ptr) else {
+                    return -22;
+                };
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
-                let start = mac_ptr as usize;
-                if start + 6 <= data.len() {
-                    data[start..start + 6].copy_from_slice(&GUEST_MAC);
-                }
+                let Some(dst) = mem_slice_mut(data, start, 6) else {
+                    return -22;
+                };
+                dst.copy_from_slice(&GUEST_MAC);
                 0
             },
         )
@@ -1485,15 +1735,20 @@ fn wire_unkernel_imports(
             "unkernel",
             "wasm_driver_net_send",
             |mut caller: wasmtime::Caller<'_, HostState>, buf_ptr: i64, len: i64| -> i64 {
+                if len < 0 || len > 65_536 {
+                    return -22;
+                }
+                let Ok(start) = usize::try_from(buf_ptr) else {
+                    return -22;
+                };
+                let n = len as usize;
                 let mem = caller.data().memory.unwrap();
-                let n = (len.max(0)) as usize;
                 let frame = {
                     let data = mem.data(&caller);
-                    let start = buf_ptr as usize;
-                    if start.saturating_add(n) > data.len() {
+                    let Some(s) = mem_slice(data, start, n) else {
                         return -22;
-                    }
-                    data[start..start + n].to_vec()
+                    };
+                    s.to_vec()
                 };
                 let net = Arc::clone(&caller.data().net);
                 net.on_guest_frame(&frame);
@@ -1522,12 +1777,19 @@ fn wire_unkernel_imports(
                 if buf_ptr == 0 {
                     return net.pop_to_guest(None);
                 }
+                if max < 0 {
+                    return -22;
+                }
+                let (Ok(start), Ok(max_u)) = (usize::try_from(buf_ptr), usize::try_from(max))
+                else {
+                    return -22;
+                };
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
-                let start = buf_ptr as usize;
-                let max_u = (max.max(0)) as usize;
-                let end = start.saturating_add(max_u).min(data.len());
-                net.pop_to_guest(Some(&mut data[start..end]))
+                let Some(dst) = mem_slice_mut(data, start, max_u) else {
+                    return -22;
+                };
+                net.pop_to_guest(Some(dst))
             },
         )
         .map_err(|e| format!("link wasm_driver_net_recv: {e}"))?;
@@ -1537,20 +1799,25 @@ fn wire_unkernel_imports(
             "unkernel",
             "wasm_dump_stacktrace",
             |mut caller: wasmtime::Caller<'_, HostState>, buf: i64, max: i64| {
+                let (Ok(dst), Ok(max_u)) = (usize::try_from(buf), usize::try_from(max)) else {
+                    return;
+                };
+                if max_u == 0 {
+                    return;
+                }
                 let mem = caller.data().memory.unwrap();
                 let data = mem.data_mut(&mut caller);
                 let msg = b"(rust wasmtime host)\0";
-                let n = (max as usize).saturating_sub(1).min(msg.len() - 1);
-                let dst = buf as usize;
-                if dst + n < data.len() {
-                    data[dst..dst + n].copy_from_slice(&msg[..n]);
-                    data[dst + n] = 0;
+                let n = (max_u - 1).min(msg.len() - 1);
+                if let Some(slice) = mem_slice_mut(data, dst, n + 1) {
+                    slice[..n].copy_from_slice(&msg[..n]);
+                    slice[n] = 0;
                 }
             },
         )
         .map_err(|e| format!("link wasm_dump_stacktrace: {e}"))?;
 
-    // Native Cranelift JIT for kwemu!
+    // Native Cranelift JIT for kwemu (bounded per Store to prevent instance/RAM exhaustion).
     // CAP_AVAILABLE(1) | CAP_MEM32(2) | CAP_TABLE(16) | CAP_SIMD(32) = 51
     linker
         .func_wrap(
@@ -1579,6 +1846,32 @@ fn wire_unkernel_imports(
                 if !caller.data().jit_enabled {
                     return -1;
                 }
+                if caller.data().telemetry.jit_compiled.load(Ordering::Relaxed) >= MAX_JIT_INSTANCES
+                {
+                    caller
+                        .data()
+                        .telemetry
+                        .jit_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return -1;
+                }
+                let (Ok(start), Ok(len_u)) = (usize::try_from(buf_ptr), usize::try_from(buf_len))
+                else {
+                    caller
+                        .data()
+                        .telemetry
+                        .jit_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return -1;
+                };
+                if len_u == 0 || len_u > MAX_JIT_MODULE_BYTES {
+                    caller
+                        .data()
+                        .telemetry
+                        .jit_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return -1;
+                }
                 let Some(mem) = caller.data().memory else {
                     return -1;
                 };
@@ -1587,17 +1880,15 @@ fn wire_unkernel_imports(
                 };
                 let wasm_bytes = {
                     let data = mem.data(&caller);
-                    let start = buf_ptr as usize;
-                    let end = start.saturating_add(buf_len as usize);
-                    if end > data.len() {
+                    let Some(s) = mem_slice(data, start, len_u) else {
                         caller
                             .data()
                             .telemetry
                             .jit_failed
                             .fetch_add(1, Ordering::Relaxed);
                         return -1;
-                    }
-                    data[start..end].to_vec()
+                    };
+                    s.to_vec()
                 };
 
                 let engine = caller.data().engine.clone();
@@ -1677,9 +1968,10 @@ fn wire_unkernel_imports(
             "kw_host_jit_free",
             |mut caller: wasmtime::Caller<'_, HostState>, slot: i32| {
                 let slot_u = slot as u32;
-                let orig = caller.data().jit_stubs.get(&slot_u).cloned().flatten();
-                if let (Some(table), Some(orig_fn)) = (caller.data().indirect_table, orig) {
-                    let _ = table.set(&mut caller, u64::from(slot_u), Ref::Func(Some(orig_fn)));
+                if let Some(orig) = caller.data().jit_stubs.get(&slot_u).cloned()
+                    && let Some(table) = caller.data().indirect_table
+                {
+                    let _ = table.set(&mut caller, u64::from(slot_u), Ref::Func(orig));
                 }
             },
         )
@@ -1717,28 +2009,4 @@ fn wire_unkernel_imports(
     }
 
     Ok(())
-}
-
-fn read_u16(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes(buf[off..off + 2].try_into().unwrap())
-}
-
-fn read_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
-}
-
-fn read_u64(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
-}
-
-fn write_u16(buf: &mut [u8], off: usize, v: u16) {
-    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-}
-
-fn write_u32(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-fn write_u64(buf: &mut [u8], off: usize, v: u64) {
-    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }

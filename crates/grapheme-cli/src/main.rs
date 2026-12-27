@@ -522,11 +522,18 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
             }
 
             // Support positional project directory: `grapheme serve my-site [--dev]`.
+            // Only treat `cap_args[0]` as a positional project directory when it either
+            // explicitly looks like a path (`./dir`, `/abs`, `a/b`) or is an existing
+            // directory containing `grapheme.toml`, so subcommands like
+            // `grapheme unkernel status` or `grapheme unkernel exec ...` are not hijacked
+            // by unrelated files/dirs or rejected outside a project directory.
             let mut missing_positional: Option<&str> = None;
             let (search_dir, forwarded_args): (PathBuf, &[String]) = if let Some(first) =
                 cap_args.first()
                 && !first.starts_with('-')
             {
+                let looks_like_path =
+                    first.contains('/') || first.contains('\\') || first.starts_with('.');
                 let candidate = {
                     let p = Path::new(first);
                     if p.is_absolute() {
@@ -535,21 +542,25 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
                         cwd.join(p)
                     }
                 };
-                if candidate.is_dir() {
+                if candidate.is_dir()
+                    && (looks_like_path || candidate.join("grapheme.toml").is_file())
+                {
                     (candidate, &cap_args[1..])
-                } else if candidate.exists() {
+                } else if looks_like_path && candidate.exists() {
                     return Err(CompilerError::RuntimeError(format!(
                         "project path '{first}' is not a directory"
                     )));
                 } else {
-                    missing_positional = Some(first.as_str());
+                    if looks_like_path {
+                        missing_positional = Some(first.as_str());
+                    }
                     (cwd.clone(), cap_args)
                 }
             } else {
                 (cwd.clone(), cap_args)
             };
 
-            let (project_root, capabilities, found_config) =
+            let (project_root, capabilities, _found_config) =
                 match discover_project_config(&search_dir)? {
                     Some((cfg_path, cfg)) => (
                         cfg_path.parent().map(Path::to_path_buf),
@@ -562,13 +573,9 @@ fn run(args: Vec<String>) -> Result<(), CompilerError> {
                 mount::resolve_cli_capability(unknown, project_root.as_deref(), &capabilities)?
             {
                 if let Some(missing) = missing_positional {
-                    let looks_like_path =
-                        missing.contains('/') || missing.contains('\\') || missing.starts_with('.');
-                    if looks_like_path || !found_config {
-                        return Err(CompilerError::RuntimeError(format!(
-                            "project directory '{missing}' does not exist"
-                        )));
-                    }
+                    return Err(CompilerError::RuntimeError(format!(
+                        "project directory '{missing}' does not exist"
+                    )));
                 }
                 return mount::execute_mounted_capability_with_project(
                     resolved,

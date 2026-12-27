@@ -28,6 +28,17 @@ mkdir -p "$CAP_DIR/bin"
 cp "$TARGET_DIR/release/grapheme-unkernel" "$CAP_DIR/bin/grapheme-unkernel"
 chmod +x "$CAP_DIR/bin/grapheme-unkernel"
 
+sha256_file() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    echo "error: sha256sum or shasum is required" >&2
+    exit 1
+  fi
+}
+
 # Fetch & verify unkernel.wasm directly (no Node/npm/pnpm needed).
 mkdir -p "$CAP_DIR/assets/unkernel"
 WASM_OUT="$CAP_DIR/assets/unkernel/unkernel.wasm"
@@ -35,7 +46,7 @@ if [ ! -f "$WASM_OUT" ]; then
   echo "Fetching unkernel.wasm (${RELEASE_TAG})..."
   TMP_WASM="$WASM_OUT.tmp.$$"
   curl -fL --retry 3 -o "$TMP_WASM" "${RELEASE_URL}/unkernel.wasm"
-  ACTUAL_SHA="$(sha256sum "$TMP_WASM" | awk '{print $1}')"
+  ACTUAL_SHA="$(sha256_file "$TMP_WASM")"
   if [ "$ACTUAL_SHA" != "$WASM_SHA256" ]; then
     rm -f "$TMP_WASM"
     echo "error: SHA-256 mismatch for unkernel.wasm (expected $WASM_SHA256, got $ACTUAL_SHA)" >&2
@@ -57,7 +68,7 @@ if [ "$PACK" = "1" ]; then
   cp -R "$CAP_DIR/bin" "$CAP_DIR/assets" "$CAP_DIR/templates" "$STAGE/"
   ARCHIVE="$DIST/grapheme-unkernel-$VERSION.tar.gz"
   tar -czf "$ARCHIVE" -C "$DIST" "grapheme-unkernel-$VERSION"
-  (cd "$DIST" && sha256sum "grapheme-unkernel-$VERSION.tar.gz" > SHA256SUMS)
+  (cd "$DIST" && printf "%s  %s\n" "$(sha256_file "grapheme-unkernel-$VERSION.tar.gz")" "grapheme-unkernel-$VERSION.tar.gz" > SHA256SUMS)
   rm -rf "$STAGE"
   echo "Packed: $ARCHIVE"
   cat "$DIST/SHA256SUMS"

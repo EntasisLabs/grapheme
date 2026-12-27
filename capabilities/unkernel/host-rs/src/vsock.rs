@@ -1,8 +1,13 @@
 //! `kwvsock` host transport (net/vmw_vsock/kwvsock.c): virtio-vsock stream sockets
-//! between the Rust host (CID 2) and the Linux guest (CID 3).
+//! between the Rust host (CID 2) and the Linux guest (negotiated CID, default 3).
 //!
-//! Powers both `kwtty` (guest port 1022: `exec()` and interactive PTY shells)
-//! and 9P2000.L host directory mounts (host port 564).
+//! Hardened protocol invariants:
+//! - Handles `VSOCK_OP_CREDIT_REQUEST` (op 7) with immediate `CREDIT_UPDATE`.
+//! - Never zeros `peer_buf_alloc` on `SHUTDOWN` half-closes.
+//! - Serializes per-stream writes (`write_lock`) so concurrent `TTY_DATA` and
+//!   `TTY_RESIZE` frames cannot interleave or reorder.
+//! - Supports `write_all_deadline` and `read_with_deadline` for hard exec timeouts.
+//! - Caps `rx_buf` and `to_guest` queues and rejects duplicate active connection keys.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -19,12 +24,15 @@ const VSOCK_OP_RST: u16 = 3;
 const VSOCK_OP_SHUTDOWN: u16 = 4;
 const VSOCK_OP_RW: u16 = 5;
 const VSOCK_OP_CREDIT_UPDATE: u16 = 6;
+const VSOCK_OP_CREDIT_REQUEST: u16 = 7;
 
 const SHUTDOWN_RCV: u32 = 1;
 const SHUTDOWN_SEND: u32 = 2;
 
 const HOST_BUF_ALLOC: u32 = 256 * 1024;
+const MAX_RX_BUF: usize = (HOST_BUF_ALLOC as usize) * 2;
 const MAX_PAYLOAD_CHUNK: usize = 32 * 1024;
+const MAX_TO_GUEST_PACKETS: usize = 2048;
 
 pub const IRQ_VSOCK: u32 = 1 << 6;
 
@@ -89,6 +97,8 @@ enum ConnPhase {
 }
 
 struct ConnState {
+    guest_cid: u64,
+    max_chunk: usize,
     local_port: u32,
     remote_port: u32,
     phase: ConnPhase,
@@ -122,6 +132,7 @@ struct VsockInner {
 
 struct ConnHandle {
     state: Mutex<ConnState>,
+    write_lock: Mutex<()>,
     cv: Condvar,
 }
 
@@ -179,15 +190,21 @@ impl VsockHost {
 
     pub fn pop_to_guest(&self, dst: Option<&mut [u8]>) -> i32 {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pkt) = g.to_guest.pop_front() else {
+        let Some(pkt) = g.to_guest.front() else {
             return 0;
         };
-        let n = pkt.len();
         if let Some(buf) = dst {
-            let copy = n.min(buf.len());
-            buf[..copy].copy_from_slice(&pkt[..copy]);
+            if pkt.len() > buf.len() {
+                return -22; // -EINVAL: caller buffer too small; keep packet queued
+            }
+            let pkt = g.to_guest.pop_front().unwrap();
+            let n = pkt.len();
+            buf[..n].copy_from_slice(&pkt);
+            n as i32
+        } else {
+            let pkt = g.to_guest.pop_front().unwrap();
+            pkt.len() as i32
         }
-        n as i32
     }
 
     pub fn close_all(&self) {
@@ -209,6 +226,9 @@ impl VsockHost {
     fn enqueue_packet(&self, pkt: Vec<u8>) {
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.to_guest.len() >= MAX_TO_GUEST_PACKETS {
+                return;
+            }
             g.to_guest.push_back(pkt);
         }
         (self.raise_irq)();
@@ -233,8 +253,14 @@ impl VsockHost {
                 local_port = local_port.wrapping_add(1).max(40000);
             }
             g.next_ephemeral_port = local_port.wrapping_add(1).max(40000);
+            let max_chunk = g
+                .rx_max
+                .saturating_sub(VSOCK_HEADER_SIZE)
+                .clamp(1024, MAX_PAYLOAD_CHUNK);
             let handle = Arc::new(ConnHandle {
                 state: Mutex::new(ConnState {
+                    guest_cid: g.guest_cid,
+                    max_chunk,
                     local_port,
                     remote_port,
                     phase: ConnPhase::Connecting,
@@ -248,6 +274,7 @@ impl VsockHost {
                     peer_fwd_cnt: 0,
                     tx_cnt: 0,
                 }),
+                write_lock: Mutex::new(()),
                 cv: Condvar::new(),
             });
             g.conns
@@ -313,9 +340,18 @@ impl VsockHost {
         if h.op == VSOCK_OP_REQUEST {
             let accepted = {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(tx) = g.listeners.get(&h.dst_port).cloned() {
+                // Reject duplicate active key so existing connections are never orphaned.
+                if g.conns.contains_key(&key) {
+                    None
+                } else if let Some(tx) = g.listeners.get(&h.dst_port).cloned() {
+                    let max_chunk = g
+                        .rx_max
+                        .saturating_sub(VSOCK_HEADER_SIZE)
+                        .clamp(1024, MAX_PAYLOAD_CHUNK);
                     let handle = Arc::new(ConnHandle {
                         state: Mutex::new(ConnState {
+                            guest_cid: g.guest_cid,
+                            max_chunk,
                             local_port: h.dst_port,
                             remote_port: h.src_port,
                             phase: ConnPhase::Open,
@@ -329,6 +365,7 @@ impl VsockHost {
                             peer_fwd_cnt: h.fwd_cnt,
                             tx_cnt: 0,
                         }),
+                        write_lock: Mutex::new(()),
                         cv: Condvar::new(),
                     });
                     g.conns.insert(key, Arc::clone(&handle));
@@ -396,37 +433,94 @@ impl VsockHost {
             return;
         };
 
-        let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.peer_buf_alloc = h.buf_alloc;
-        st.peer_fwd_cnt = h.fwd_cnt;
-        match h.op {
-            VSOCK_OP_RESPONSE => {
-                if st.phase == ConnPhase::Connecting {
-                    st.phase = ConnPhase::Open;
-                }
+        let mut reply_pkt: Option<Vec<u8>> = None;
+        let mut remove_after = false;
+
+        {
+            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+            // Only update peer flow-control window on ops that carry valid credit fields.
+            if matches!(
+                h.op,
+                VSOCK_OP_RESPONSE | VSOCK_OP_RW | VSOCK_OP_CREDIT_UPDATE | VSOCK_OP_CREDIT_REQUEST
+            ) && h.buf_alloc > 0
+            {
+                st.peer_buf_alloc = h.buf_alloc;
+                st.peer_fwd_cnt = h.fwd_cnt;
             }
-            VSOCK_OP_RW => {
-                if !payload.is_empty() {
-                    st.rx_buf.extend(payload);
+            match h.op {
+                VSOCK_OP_RESPONSE => {
+                    if st.phase == ConnPhase::Connecting {
+                        st.phase = ConnPhase::Open;
+                    }
                 }
-            }
-            VSOCK_OP_CREDIT_UPDATE => {}
-            VSOCK_OP_SHUTDOWN => {
-                if (h.flags & SHUTDOWN_SEND) != 0 {
+                VSOCK_OP_RW => {
+                    if !payload.is_empty() {
+                        if st.rx_buf.len().saturating_add(payload.len()) > MAX_RX_BUF {
+                            // Peer violated flow-control buffer allocation: reset cleanly.
+                            st.phase = ConnPhase::Closed;
+                            st.reset = true;
+                            st.peer_eof = true;
+                            remove_after = true;
+                            let rst = VsockHdr {
+                                src_cid: VSOCK_HOST_CID,
+                                dst_cid: st.guest_cid,
+                                src_port: st.local_port,
+                                dst_port: st.remote_port,
+                                len: 0,
+                                sock_type: VSOCK_TYPE_STREAM,
+                                op: VSOCK_OP_RST,
+                                flags: 0,
+                                buf_alloc: 0,
+                                fwd_cnt: 0,
+                            };
+                            reply_pkt = Some(rst.encode_packet(&[]));
+                        } else {
+                            st.rx_buf.extend(payload);
+                        }
+                    }
+                }
+                VSOCK_OP_CREDIT_UPDATE => {}
+                VSOCK_OP_CREDIT_REQUEST => {
+                    st.sent_fwd = st.fwd_cnt;
+                    let upd = VsockHdr {
+                        src_cid: VSOCK_HOST_CID,
+                        dst_cid: st.guest_cid,
+                        src_port: st.local_port,
+                        dst_port: st.remote_port,
+                        len: 0,
+                        sock_type: VSOCK_TYPE_STREAM,
+                        op: VSOCK_OP_CREDIT_UPDATE,
+                        flags: 0,
+                        buf_alloc: HOST_BUF_ALLOC,
+                        fwd_cnt: st.fwd_cnt,
+                    };
+                    reply_pkt = Some(upd.encode_packet(&[]));
+                }
+                VSOCK_OP_SHUTDOWN => {
+                    if (h.flags & SHUTDOWN_SEND) != 0 {
+                        st.peer_eof = true;
+                    }
+                    if (h.flags & SHUTDOWN_RCV) != 0 {
+                        st.local_eof = true;
+                    }
+                }
+                VSOCK_OP_RST => {
+                    st.phase = ConnPhase::Closed;
+                    st.reset = true;
                     st.peer_eof = true;
+                    remove_after = true;
                 }
-                if (h.flags & SHUTDOWN_RCV) != 0 {
-                    st.local_eof = true;
-                }
+                _ => {}
             }
-            VSOCK_OP_RST => {
-                st.phase = ConnPhase::Closed;
-                st.reset = true;
-                st.peer_eof = true;
-            }
-            _ => {}
+            handle.cv.notify_all();
         }
-        handle.cv.notify_all();
+
+        if remove_after {
+            self.remove_conn(key.0, key.1);
+        }
+        if let Some(pkt) = reply_pkt {
+            self.enqueue_packet(pkt);
+        }
     }
 }
 
@@ -470,7 +564,7 @@ impl VsockStream {
             st.sent_fwd = st.fwd_cnt;
             Some(VsockHdr {
                 src_cid: VSOCK_HOST_CID,
-                dst_cid: VSOCK_GUEST_CID,
+                dst_cid: st.guest_cid,
                 src_port: st.local_port,
                 dst_port: st.remote_port,
                 len: 0,
@@ -509,23 +603,66 @@ impl VsockStream {
         Ok(true)
     }
 
-    pub fn write_all(&self, mut src: &[u8]) -> Result<(), String> {
+    pub fn write_all(&self, src: &[u8]) -> Result<(), String> {
+        self.write_all_deadline(src, None)
+    }
+
+    pub fn write_all_deadline(
+        &self,
+        mut src: &[u8],
+        deadline: Option<Instant>,
+    ) -> Result<(), String> {
+        // Serialize multi-chunk writes per stream so concurrent callers cannot interleave frames.
+        let _write_guard = self
+            .handle
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         while !src.is_empty() {
             let (hdr, chunk) = {
                 let mut st = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut asked_credit = false;
                 while st.credit() == 0 && st.phase == ConnPhase::Open && !st.local_eof {
-                    st = self.handle.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    if !asked_credit {
+                        asked_credit = true;
+                        let creq = VsockHdr {
+                            src_cid: VSOCK_HOST_CID,
+                            dst_cid: st.guest_cid,
+                            src_port: st.local_port,
+                            dst_port: st.remote_port,
+                            len: 0,
+                            sock_type: VSOCK_TYPE_STREAM,
+                            op: VSOCK_OP_CREDIT_REQUEST,
+                            flags: 0,
+                            buf_alloc: HOST_BUF_ALLOC,
+                            fwd_cnt: st.fwd_cnt,
+                        };
+                        self.host.enqueue_packet(creq.encode_packet(&[]));
+                    }
+                    if let Some(dl) = deadline {
+                        let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                            return Err("vsock write timed out".to_string());
+                        };
+                        let (nst, _) = self
+                            .handle
+                            .cv
+                            .wait_timeout(st, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = nst;
+                    } else {
+                        st = self.handle.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
                 if st.phase != ConnPhase::Open || st.local_eof {
                     return Err("vsock stream closed".to_string());
                 }
-                let take = src.len().min(st.credit() as usize).min(MAX_PAYLOAD_CHUNK);
+                let take = src.len().min(st.credit() as usize).min(st.max_chunk);
                 let chunk = src[..take].to_vec();
                 st.tx_cnt = st.tx_cnt.wrapping_add(take as u32);
                 st.sent_fwd = st.fwd_cnt;
                 let hdr = VsockHdr {
                     src_cid: VSOCK_HOST_CID,
-                    dst_cid: VSOCK_GUEST_CID,
+                    dst_cid: st.guest_cid,
                     src_port: st.local_port,
                     dst_port: st.remote_port,
                     len: take as u32,
@@ -544,19 +681,19 @@ impl VsockStream {
     }
 
     pub fn close(&self) {
-        let (local_port, remote_port, should_rst) = {
+        let (guest_cid, local_port, remote_port, should_rst) = {
             let mut st = self.handle.state.lock().unwrap_or_else(|e| e.into_inner());
             let was_open = st.phase != ConnPhase::Closed;
             st.phase = ConnPhase::Closed;
             st.peer_eof = true;
             st.local_eof = true;
             self.handle.cv.notify_all();
-            (st.local_port, st.remote_port, was_open)
+            (st.guest_cid, st.local_port, st.remote_port, was_open)
         };
         if should_rst {
             let rst = VsockHdr {
                 src_cid: VSOCK_HOST_CID,
-                dst_cid: VSOCK_GUEST_CID,
+                dst_cid: guest_cid,
                 src_port: local_port,
                 dst_port: remote_port,
                 len: 0,
