@@ -3,6 +3,8 @@ name: Deploy site to GitHub Pages
 # Builds https://grapheme-lang.org with EntasisLabs/grapheme-ui
 # `scripts/site-build.sh` (static pages plus one shared wasm hydration
 # bundle) and publishes it to GitHub Pages on every push to main.
+# The grapheme CLI comes from the latest GitHub Release
+# (`grapheme-linux-x64`), verified against that release's SHA256SUMS.
 #
 # The SvelteKit tree in `site/` stays in this repo so a rollback is a
 # revert of this workflow. DNS and the custom domain are documented in
@@ -68,13 +70,26 @@ jobs:
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            . -> target
-            grapheme-ui -> target
+          workspaces: grapheme-ui -> target
           key: pages-grapheme-ui
 
-      - name: Build grapheme CLI
-        run: cargo build --locked --release -p grapheme-cli --bin grapheme
+      - name: Download grapheme CLI
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/grapheme-bin"
+          mkdir -p "$bin_dir"
+          curl -fsSL -o "$bin_dir/grapheme-linux-x64" \
+            "https://github.com/EntasisLabs/grapheme/releases/latest/download/grapheme-linux-x64"
+          curl -fsSL -o "$bin_dir/SHA256SUMS" \
+            "https://github.com/EntasisLabs/grapheme/releases/latest/download/SHA256SUMS"
+          # v0.16.0 SHA256SUMS is `<hex><two spaces><filename>` with no path prefix.
+          (
+            cd "$bin_dir"
+            grep '  grapheme-linux-x64$' SHA256SUMS | sha256sum -c -
+          )
+          chmod +x "$bin_dir/grapheme-linux-x64"
+          GRAPHEME_BIN="$bin_dir/grapheme-linux-x64"
+          "$GRAPHEME_BIN" --version
 
       - name: Install wasm-bindgen-cli
         run: |
@@ -85,7 +100,7 @@ jobs:
 
       - name: Build site
         run: |
-          GRAPHEME_BIN="$GITHUB_WORKSPACE/target/release/grapheme" DOCS_DIR="$GITHUB_WORKSPACE/docs" OUT="$GITHUB_WORKSPACE/site-out" ./grapheme-ui/scripts/site-build.sh
+          GRAPHEME_BIN="$RUNNER_TEMP/grapheme-bin/grapheme-linux-x64" DOCS_DIR="$GITHUB_WORKSPACE/docs" OUT="$GITHUB_WORKSPACE/site-out" ./grapheme-ui/scripts/site-build.sh
 
       - name: Verify build output
         run: |
@@ -126,6 +141,13 @@ jobs:
           require_nonempty "$out/pkg/hydrate_web.js"
           require_nonempty "$out/pkg/hydrate_web_bg.wasm"
           echo "wasm: $(wc -c < "$out/pkg/hydrate_web_bg.wasm") bytes"
+
+          require_nonempty "$out/rndr/site.js"
+          require_nonempty "$out/rndr/pkg/site_rndr.js"
+          require_nonempty "$out/rndr/pkg/site_rndr_bg.wasm"
+          require_nonempty "$out/rndr/pkg/webgl/site_rndr.js"
+          require_nonempty "$out/rndr/pkg/webgl/site_rndr_bg.wasm"
+          echo "rndr wasm: $(wc -c < "$out/rndr/pkg/site_rndr_bg.wasm") bytes"
 
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request'
