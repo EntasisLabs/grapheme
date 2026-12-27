@@ -1,0 +1,94 @@
+// Minimal Linux x86_64 ISA used by the prototype encoder.
+// Enough registers and instructions to emit a static ELF that writes
+// "hello from grapheme isa\n" to stdout and exits with status 42.
+
+query IsaX86_64Target() -> String {
+    return "x86_64"
+}
+
+isa x86_64 {
+    arch: x86_64
+    endian: little
+    word_bits: 64
+
+    regs gpr {
+        rax => 0
+        rcx => 1
+        rdx => 2
+        rbx => 3
+        rsp => 4
+        rbp => 5
+        rsi => 6
+        rdi => 7
+        r8  => 8
+        r9  => 9
+        r10 => 10
+        r11 => 11
+        r12 => 12
+        r13 => 13
+        r14 => 14
+        r15 => 15
+    }
+
+    inst mov_imm32 {
+        opcode: 184
+        encoding: "b8+rd id"
+        operand dst: reg
+        operand imm: imm
+    }
+
+    inst mov_imm64 {
+        opcode: 184
+        encoding: "rex.w b8+rd iq"
+        operand dst: reg
+        operand imm: imm
+    }
+
+    inst lea_rip {
+        opcode: 141
+        encoding: "rex.w 8d rip.rd id"
+        operand dst: reg
+        operand disp: imm
+    }
+
+    inst add {
+        opcode: 1
+        encoding: "01 /r"
+        operand dst: reg
+        operand src: reg
+    }
+
+    inst syscall {
+        opcode: 3845
+        encoding: "0f 05"
+    }
+
+    inst ret {
+        opcode: 195
+        encoding: "c3"
+    }
+
+    abi sysv {
+        convention sysv
+        role arg0 : rdi
+        role arg1 : rsi
+        role arg2 : rdx
+        role arg3 : rcx
+        role arg4 : r8
+        role arg5 : r9
+        role ret  : rax
+        role sp   : rsp
+    }
+
+    abi linux {
+        convention linux
+        role nr   : rax
+        role arg0 : rdi
+        role arg1 : rsi
+        role arg2 : rdx
+        role arg3 : r10
+        role arg4 : r8
+        role arg5 : r9
+        role ret  : rax
+    }
+}

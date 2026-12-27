@@ -1,0 +1,258 @@
+// `isa` capability runtime: `check_isa` verifier (`grapheme-ext-verify/1`)
+// plus a version stub. The encoder lives in `encode.gr`.
+
+import { JsonValue } from "std::json"
+import {
+    JsonArray, JsonField, JsonInt, JsonIsNull, JsonIsObject,
+    JsonText, SlotText
+} from "./json_walk.gr"
+
+struct IsaDiagnostic {
+    severity: String
+    code: String
+    message: String
+}
+
+struct IsaVerifyOutput {
+    diagnostics: [IsaDiagnostic]
+}
+
+query IsaCapabilityVersion() -> String {
+    return "0.1.0"
+}
+
+query IsaError(code: String, message: String) -> IsaDiagnostic {
+    return IsaDiagnostic { severity: "error", code: code, message: message }
+}
+
+query PushDiag(diags: [IsaDiagnostic], code: String, message: String) -> [IsaDiagnostic] {
+    return diags.push(IsaError(code: code, message: message))
+}
+
+query ExtractIsaExtension(input: JsonValue) -> JsonValue {
+    if JsonIsObject(value: JsonField(value: input, key: "extension")) {
+        return JsonField(value: input, key: "extension")
+    }
+    let extensions = JsonArray(value: JsonField(value: input, key: "extensions"))
+    if extensions.len() > 0 {
+        return extensions.get(0) ?? JsonValue::Null
+    }
+    if JsonText(value: JsonField(value: input, key: "keyword")) == "isa" {
+        return input
+    }
+    return JsonValue::Null
+}
+
+query ItemKind(item: JsonValue) -> String {
+    return JsonText(value: JsonField(value: item, key: "kind"))
+}
+
+query ItemClause(item: JsonValue) -> String {
+    return JsonText(value: JsonField(value: item, key: "clause"))
+}
+
+query ItemName(item: JsonValue) -> String {
+    return JsonText(value: JsonField(value: item, key: "name"))
+}
+
+query SlotOf(item: JsonValue, name: String) -> JsonValue {
+    return JsonField(value: JsonField(value: item, key: "slots"), key: name)
+}
+
+query PropValue(items: [JsonValue], name: String) -> JsonValue {
+    for item in items {
+        if ItemKind(item: item) == "prop" && ItemName(item: item) == name {
+            return JsonField(value: item, key: "value")
+        }
+    }
+    return JsonValue::Null
+}
+
+query CollectRegs(items: [JsonValue]) -> Map<String, Int> {
+    let mut regs: Map<String, Int> = Map {}
+    for item in items {
+        if ItemKind(item: item) == "clause" && ItemClause(item: item) == "regs" {
+            let entries = JsonArray(value: JsonField(value: item, key: "entries"))
+            for entry in entries {
+                let name = SlotText(value: JsonField(value: entry, key: "key"))
+                let num = JsonInt(value: JsonField(value: entry, key: "value"))
+                if name != "" {
+                    regs = regs.set(name, num)
+                }
+            }
+        }
+    }
+    return regs
+}
+
+query MaxRegNum(word_bits: Int) -> Int {
+    if word_bits >= 64 {
+        return 15
+    }
+    if word_bits >= 32 {
+        return 7
+    }
+    return 255
+}
+
+query check_isa(input: JsonValue) -> IsaVerifyOutput {
+    let mut diags: [IsaDiagnostic] = []
+    let ext = ExtractIsaExtension(input: input)
+    if JsonIsNull(value: ext) || !JsonIsObject(value: ext) {
+        diags = PushDiag(diags: diags, code: "ISA001", message: "check_isa expected a grapheme-ext-verify/1 envelope or isa extension")
+        return IsaVerifyOutput { diagnostics: diags }
+    }
+
+    let keyword = JsonText(value: JsonField(value: ext, key: "keyword"))
+    if keyword != "" && keyword != "isa" {
+        diags = PushDiag(diags: diags, code: "ISA001", message: "extension keyword must be 'isa'")
+    }
+
+    let schema = JsonText(value: JsonField(value: input, key: "schema"))
+    if schema != "" && schema != "grapheme-ext-verify/1" && schema != "grapheme-ext/1" {
+        diags = PushDiag(diags: diags, code: "ISA001", message: "unsupported verifier schema '" + schema + "'")
+    }
+
+    let items = JsonArray(value: JsonField(value: ext, key: "items"))
+    let arch = SlotText(value: PropValue(items: items, name: "arch"))
+    let endian = SlotText(value: PropValue(items: items, name: "endian"))
+    let word_bits = JsonInt(value: PropValue(items: items, name: "word_bits"))
+
+    if arch == "" {
+        diags = PushDiag(diags: diags, code: "ISA002", message: "isa is missing required property 'arch'")
+    }
+    if endian != "little" && endian != "big" {
+        diags = PushDiag(diags: diags, code: "ISA002", message: "isa endian must be 'little' or 'big'")
+    }
+    if word_bits != 8 && word_bits != 16 && word_bits != 32 && word_bits != 64 {
+        diags = PushDiag(diags: diags, code: "ISA002", message: "isa word_bits must be 8, 16, 32, or 64")
+    }
+    if arch == "x86_64" {
+        if endian != "little" {
+            diags = PushDiag(diags: diags, code: "ISA011", message: "x86_64 requires little endian")
+        }
+        if word_bits != 64 {
+            diags = PushDiag(diags: diags, code: "ISA011", message: "x86_64 requires word_bits 64")
+        }
+    }
+
+    let mut saw_regs = false
+    let mut saw_inst = false
+    let max_reg = MaxRegNum(word_bits: word_bits)
+
+    for item in items {
+        if ItemKind(item: item) != "clause" {
+            continue
+        }
+        let clause = ItemClause(item: item)
+        if clause == "regs" {
+            saw_regs = true
+            let class_name = SlotText(value: SlotOf(item: item, name: "class"))
+            let entries = JsonArray(value: JsonField(value: item, key: "entries"))
+            if entries.len() == 0 {
+                diags = PushDiag(diags: diags, code: "ISA003", message: "register class '" + class_name + "' has no registers")
+            }
+            let mut seen_nums: Map<String, String> = Map {}
+            for entry in entries {
+                let reg = SlotText(value: JsonField(value: entry, key: "key"))
+                let num_val = JsonField(value: entry, key: "value")
+                let num = JsonInt(value: num_val)
+                if reg == "" {
+                    diags = PushDiag(diags: diags, code: "ISA003", message: "register class '" + class_name + "' has an empty register name")
+                }
+                if num < 0 || num > max_reg {
+                    diags = PushDiag(diags: diags, code: "ISA005", message: "register '" + reg + "' number " + num.to_string() + " is out of bounds for word_bits " + word_bits.to_string())
+                }
+                let key = num.to_string()
+                if seen_nums.has(key) {
+                    let prev = seen_nums.get(key) ?? ""
+                    diags = PushDiag(diags: diags, code: "ISA004", message: "duplicate register number " + key + " in class '" + class_name + "' (" + prev + " and " + reg + ")")
+                } else {
+                    seen_nums = seen_nums.set(key, reg)
+                }
+            }
+        }
+        if clause == "inst" {
+            saw_inst = true
+            let mnemonic = SlotText(value: SlotOf(item: item, name: "mnemonic"))
+            let children = JsonArray(value: JsonField(value: item, key: "children"))
+            let opcode_val = PropValue(items: children, name: "opcode")
+            let encoding = SlotText(value: PropValue(items: children, name: "encoding"))
+            if JsonIsNull(value: opcode_val) {
+                diags = PushDiag(diags: diags, code: "ISA006", message: "instruction '" + mnemonic + "' is missing opcode")
+            } else {
+                let opcode = JsonInt(value: opcode_val)
+                if opcode < 0 || opcode > 65535 {
+                    diags = PushDiag(diags: diags, code: "ISA007", message: "instruction '" + mnemonic + "' opcode " + opcode.to_string() + " is out of range 0..=65535")
+                }
+            }
+            if encoding == "" {
+                diags = PushDiag(diags: diags, code: "ISA006", message: "instruction '" + mnemonic + "' has an empty encoding pattern")
+            }
+            for child in children {
+                if ItemKind(item: child) == "clause" && ItemClause(item: child) == "operand" {
+                    let op_name = SlotText(value: SlotOf(item: child, name: "name"))
+                    let kind = SlotText(value: SlotOf(item: child, name: "kind"))
+                    if op_name == "" {
+                        diags = PushDiag(diags: diags, code: "ISA010", message: "instruction '" + mnemonic + "' has an operand with an empty name")
+                    }
+                    if kind != "reg" && kind != "imm" && kind != "mem" {
+                        diags = PushDiag(diags: diags, code: "ISA010", message: "instruction '" + mnemonic + "' operand '" + op_name + "' has invalid kind '" + kind + "'")
+                    }
+                }
+            }
+        }
+        if clause == "abi" {
+            let abi_name = SlotText(value: SlotOf(item: item, name: "name"))
+            let regs = CollectRegs(items: items)
+            let children = JsonArray(value: JsonField(value: item, key: "children"))
+            let mut saw_role = false
+            let mut saw_convention = false
+            for child in children {
+                if ItemKind(item: child) == "clause" && ItemClause(item: child) == "convention" {
+                    saw_convention = true
+                    let kind = SlotText(value: SlotOf(item: child, name: "kind"))
+                    if kind != "sysv" && kind != "linux" {
+                        diags = PushDiag(diags: diags, code: "ISA008", message: "abi '" + abi_name + "' has invalid convention '" + kind + "'")
+                    }
+                }
+                if ItemKind(item: child) == "clause" && ItemClause(item: child) == "role" {
+                    saw_role = true
+                    let role = SlotText(value: SlotOf(item: child, name: "role"))
+                    let reg = SlotText(value: SlotOf(item: child, name: "reg"))
+                    if role == "" || reg == "" {
+                        diags = PushDiag(diags: diags, code: "ISA008", message: "abi '" + abi_name + "' has an empty role or register")
+                    } else if !regs.has(reg) {
+                        diags = PushDiag(diags: diags, code: "ISA008", message: "abi '" + abi_name + "' role '" + role + "' references unknown register '" + reg + "'")
+                    }
+                }
+            }
+            if !saw_convention {
+                diags = PushDiag(diags: diags, code: "ISA008", message: "abi '" + abi_name + "' is missing convention")
+            }
+            if !saw_role {
+                diags = PushDiag(diags: diags, code: "ISA008", message: "abi '" + abi_name + "' has no register roles")
+            }
+        }
+    }
+
+    if !saw_regs {
+        diags = PushDiag(diags: diags, code: "ISA003", message: "isa declares no register classes")
+    }
+    if !saw_inst {
+        diags = PushDiag(diags: diags, code: "ISA006", message: "isa declares no instructions")
+    }
+
+    return IsaVerifyOutput { diagnostics: diags }
+}
+
+query IsaDiagnosticText(output: IsaVerifyOutput) -> String {
+    if output.diagnostics.len() == 0 {
+        return "ok"
+    }
+    let mut text = ""
+    for diag in output.diagnostics {
+        text = text + "[" + diag.code + "] " + diag.message + "\n"
+    }
+    return text
+}

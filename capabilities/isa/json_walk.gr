@@ -1,0 +1,64 @@
+// Shared JSON walkers for `grapheme-ext/1` and `grapheme-ext-verify/1`.
+// Native LLVM cannot match `Map.get` optionals of `JsonValue` directly, so
+// lookups coalesce with `?? JsonValue::Null`.
+
+import { JsonValue } from "std::json"
+
+query JsonField(value: JsonValue, key: String) -> JsonValue {
+    return match value {
+        JsonValue::Object(obj) => obj.get(key) ?? JsonValue::Null,
+        _ => JsonValue::Null
+    }
+}
+
+query JsonText(value: JsonValue) -> String {
+    return match value {
+        JsonValue::Text(s) => s,
+        _ => ""
+    }
+}
+
+query JsonInt(value: JsonValue) -> Int {
+    return match value {
+        JsonValue::Int(n) => n,
+        JsonValue::Float(n) => n as Int,
+        _ => 0
+    }
+}
+
+query JsonArray(value: JsonValue) -> [JsonValue] {
+    let empty: [JsonValue] = []
+    return match value {
+        JsonValue::Array(xs) => xs,
+        _ => empty
+    }
+}
+
+query JsonIsNull(value: JsonValue) -> Bool {
+    return match value {
+        JsonValue::Null => true,
+        _ => false
+    }
+}
+
+query JsonIsObject(value: JsonValue) -> Bool {
+    return match value {
+        JsonValue::Object(_) => true,
+        _ => false
+    }
+}
+
+query JsonIsArray(value: JsonValue) -> Bool {
+    return match value {
+        JsonValue::Array(_) => true,
+        _ => false
+    }
+}
+
+query SlotText(value: JsonValue) -> String {
+    let direct = JsonText(value: value)
+    if direct != "" {
+        return direct
+    }
+    return JsonText(value: JsonField(value: value, key: "variant"))
+}

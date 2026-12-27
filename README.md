@@ -266,6 +266,7 @@ Remote installs (`https://`, `github:`, named registry packages) fail closed unl
 | --- | --- |
 | [`capabilities/api/`](capabilities/api/) | Reference `api` web-framework syntax (`syntax api on Store`). Requires `net.http.serve`. `verify with check_api` enforces fail-closed route auth, path binds, and error maps. Runtime routing lives in `grapheme_runtime::ApiRouter`. |
 | [`capabilities/mcp/`](capabilities/mcp/) | Reference `mcp` projection (`syntax mcp on Store \| Database`) that exposes queries and mutations as MCP tools, resources, and prompts. |
+| [`capabilities/isa/`](capabilities/isa/) | Prototype `isa` machine-code syntax (`syntax isa`). `verify with check_isa` checks register maps, encodings, and ABI roles. A pure-Grapheme encoder emits a Linux x86_64 ELF64 hello binary from `grapheme-ext/1`. |
 
 Mount them from a checkout:
 
@@ -311,7 +312,7 @@ api BillingApi on Billing at "/v1" {
 }
 ```
 
-Normative schemas: [`capabilities/api/syntax.gr`](capabilities/api/syntax.gr), [`capabilities/mcp/syntax.gr`](capabilities/mcp/syntax.gr). Design: [`docs/internal/rfc/rfc-0021-syntax-extensions-v1.md`](docs/internal/rfc/rfc-0021-syntax-extensions-v1.md).
+Normative schemas: [`capabilities/api/syntax.gr`](capabilities/api/syntax.gr), [`capabilities/mcp/syntax.gr`](capabilities/mcp/syntax.gr), [`capabilities/isa/syntax.gr`](capabilities/isa/syntax.gr). Design: [`docs/internal/rfc/rfc-0021-syntax-extensions-v1.md`](docs/internal/rfc/rfc-0021-syntax-extensions-v1.md).
 
 ## How to extend Grapheme
 
@@ -416,6 +417,7 @@ Runtime tuning:
 | [`stdlib/`](stdlib/) | Canonical `std::` library sources |
 | [`capabilities/api/`](capabilities/api/) | Reference API syntax capability |
 | [`capabilities/mcp/`](capabilities/mcp/) | Reference MCP projection capability |
+| [`capabilities/isa/`](capabilities/isa/) | Prototype ISA / machine-code syntax capability |
 | [`crates/grapheme-compiler`](crates/grapheme-compiler) | Stage 0 parser, type checker, syntax/data/view lowering, embedded stdlib |
 | [`crates/grapheme-artifact`](crates/grapheme-artifact) | MIR artifact envelope, View IR, Data IR, Extension IR |
 | [`crates/grapheme-signatures`](crates/grapheme-signatures) | Typed module signature specs and effect metadata |
