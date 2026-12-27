@@ -1,49 +1,53 @@
-// Portable little-endian byte helpers. Native LLVM does not yet expose the
-// `Bytes` scalar, so machine-code images are `[Int]` values in 0..=255.
+// Portable little-endian byte helpers. Mutable images are `[u8]`; finished
+// ELF files are `Bytes`.
 
-query PushU8(buf: [Int], v: Int) -> [Int] {
-    return buf.push(v & 255)
+query ByteOf(v: Int) -> u8 {
+    return (v & 255) as u8
 }
 
-query PushU16(buf: [Int], v: Int) -> [Int] {
+query PushU8(buf: [u8], v: Int) -> [u8] {
+    return buf.push(ByteOf(v: v))
+}
+
+query PushU16(buf: [u8], v: Int) -> [u8] {
     let mut out = buf
     out = PushU8(buf: out, v: v)
     out = PushU8(buf: out, v: v >> 8)
     return out
 }
 
-query PushU32(buf: [Int], v: Int) -> [Int] {
+query PushU32(buf: [u8], v: Int) -> [u8] {
     let mut out = buf
     out = PushU16(buf: out, v: v)
     out = PushU16(buf: out, v: v >> 16)
     return out
 }
 
-query PushU64(buf: [Int], v: Int) -> [Int] {
+query PushU64(buf: [u8], v: Int) -> [u8] {
     let mut out = buf
     out = PushU32(buf: out, v: v)
     out = PushU32(buf: out, v: v >> 32)
     return out
 }
 
-query PatchU32(buf: [Int], offset: Int, v: Int) -> [Int] {
+query PatchU32(buf: [u8], offset: Int, v: Int) -> [u8] {
     let mut out = buf
-    out = out.set(offset, v & 255)
-    out = out.set(offset + 1, (v >> 8) & 255)
-    out = out.set(offset + 2, (v >> 16) & 255)
-    out = out.set(offset + 3, (v >> 24) & 255)
+    out = out.set(offset, ByteOf(v: v))
+    out = out.set(offset + 1, ByteOf(v: v >> 8))
+    out = out.set(offset + 2, ByteOf(v: v >> 16))
+    out = out.set(offset + 3, ByteOf(v: v >> 24))
     return out
 }
 
-query AppendBytes(buf: [Int], more: [Int]) -> [Int] {
+query AppendBytes(buf: [u8], more: [u8]) -> [u8] {
     let mut out = buf
     for b in more {
-        out = out.push(b & 255)
+        out = out.push(b)
     }
     return out
 }
 
-query AppendUtf8(buf: [Int], text: String) -> [Int] {
+query AppendUtf8(buf: [u8], text: String) -> [u8] {
     let mut out = buf
     let n = text.len_bytes()
     let mut i = 0
@@ -54,7 +58,7 @@ query AppendUtf8(buf: [Int], text: String) -> [Int] {
     return out
 }
 
-query PadTo(buf: [Int], align: Int) -> [Int] {
+query PadTo(buf: [u8], align: Int) -> [u8] {
     let mut out = buf
     if align <= 1 {
         return out
@@ -81,10 +85,31 @@ query HexDigit(n: Int) -> String {
     return "0123456789abcdef".slice_bytes(i, i + 1) ?? "0"
 }
 
-query BytesToHex(bytes: [Int]) -> String {
+query BytesToHex(buf: [u8]) -> String {
     let mut out = ""
-    for b in bytes {
+    for b in buf {
+        let n = b as Int
+        out = out + HexDigit(n: n >> 4) + HexDigit(n: n)
+    }
+    return out
+}
+
+query ListU8ToBytes(buf: [u8]) -> Bytes {
+    let mut ints: [Int] = []
+    for b in buf {
+        ints = ints.push(b as Int)
+    }
+    return bytes.from_list(xs: ints) ?? bytes.empty()
+}
+
+query ImageToHex(image: Bytes) -> String {
+    let mut out = ""
+    let n = image.len()
+    let mut i = 0
+    while i < n {
+        let b = image.get(i) ?? 0
         out = out + HexDigit(n: b >> 4) + HexDigit(n: b)
+        i = i + 1
     }
     return out
 }

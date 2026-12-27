@@ -10,7 +10,7 @@ import {
 } from "./ir.gr"
 import { AssembleProgram } from "./asm.gr"
 import { EmitStaticElf64 } from "./format/elf64.gr"
-import { BytesToHex } from "./bytes.gr"
+import { ImageToHex } from "./bytes.gr"
 
 query IsaHelloMessage() -> String {
     return "hello from grapheme isa\n"
@@ -96,15 +96,14 @@ query CallProgram() -> Program {
     return p
 }
 
-query EmitProgramElf(ir: JsonValue, prog: Program) -> [Int] {
-    let empty: [Int] = []
+query EmitProgramElf(ir: JsonValue, prog: Program) -> Bytes {
     let spec = LoadIsaSpec(ir: ir)
     if spec.arch != "x86_64" {
-        return empty
+        return bytes.empty()
     }
     let assembled = AssembleProgram(spec: spec, prog: prog)
     if !assembled.ok {
-        return empty
+        return bytes.empty()
     }
     return EmitStaticElf64(
         text: assembled.text,
@@ -114,28 +113,28 @@ query EmitProgramElf(ir: JsonValue, prog: Program) -> [Int] {
     )
 }
 
-query EmitHelloElf(ir: JsonValue) -> [Int] {
+query EmitHelloElf(ir: JsonValue) -> Bytes {
     return EmitProgramElf(ir: ir, prog: HelloProgram())
 }
 
 query EmitHelloElfHex(ir: JsonValue) -> String {
-    return BytesToHex(bytes: EmitHelloElf(ir: ir))
+    return ImageToHex(image: EmitHelloElf(ir: ir))
 }
 
-query EmitSumElf(ir: JsonValue) -> [Int] {
+query EmitSumElf(ir: JsonValue) -> Bytes {
     return EmitProgramElf(ir: ir, prog: SumProgram())
 }
 
 query EmitSumElfHex(ir: JsonValue) -> String {
-    return BytesToHex(bytes: EmitSumElf(ir: ir))
+    return ImageToHex(image: EmitSumElf(ir: ir))
 }
 
-query EmitCallElf(ir: JsonValue) -> [Int] {
+query EmitCallElf(ir: JsonValue) -> Bytes {
     return EmitProgramElf(ir: ir, prog: CallProgram())
 }
 
 query EmitCallElfHex(ir: JsonValue) -> String {
-    return BytesToHex(bytes: EmitCallElf(ir: ir))
+    return ImageToHex(image: EmitCallElf(ir: ir))
 }
 
 query EmitProgramError(ir: JsonValue, which: String) -> String {

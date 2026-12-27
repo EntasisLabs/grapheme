@@ -3,6 +3,10 @@
 // `isa <Name> { ... }` describes a target machine: architecture properties,
 // register classes, instruction encodings, and ABI register roles.
 // Domain checks run in `verify with check_isa`.
+//
+// Single-form instructions keep `opcode` / `encoding` / `operand` on `inst`.
+// Multi-form instructions declare `form <name> { ... }` blocks instead.
+// Encoding strings are space-separated tokens validated by `check_isa`.
 
 syntax isa {
     prop arch: Ident
@@ -28,9 +32,17 @@ block RegClass {
 }
 
 block Inst {
+    prop opcode: Int?
+    prop encoding: String?
+    clause operand <name: Ident> : <kind: reg | imm | mem | label>
+    clause form <name: Ident> block InstForm
+    unique (name)
+}
+
+block InstForm {
     prop opcode: Int
     prop encoding: String
-    clause operand <name: Ident> : <kind: reg | imm | mem>
+    clause operand <name: Ident> : <kind: reg | imm | mem | label>
     required opcode
     required encoding
     unique (name)

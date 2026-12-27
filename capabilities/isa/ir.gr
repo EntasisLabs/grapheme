@@ -11,7 +11,7 @@ enum Operand {
 enum Item {
     Label(String),
     Insn { mnemonic: String, operands: [Operand] },
-    Bytes([Int]),
+    Bytes([u8]),
     Ascii(String),
     Quad(Int),
     Align(Int),
@@ -51,7 +51,7 @@ query ItemInsn(mnemonic: String, operands: [Operand]) -> Item {
     return Item::Insn { mnemonic: mnemonic, operands: operands }
 }
 
-query ItemBytes(bytes: [Int]) -> Item {
+query ItemBytes(bytes: [u8]) -> Item {
     return Item::Bytes(bytes)
 }
 

@@ -1484,16 +1484,38 @@ on TypeChecker {
             Expr::MethodCall { receiver, method, args } => {
                 match receiver {
                     Expr::Ident(ns) => {
-                        if ns == "char" {
-                            let mut arg_tys: [Ty] = []
-                            for a in args {
-                                arg_tys = arg_tys.push(self.CheckExpr(expr: a.value, span: span))
+                        let local = self.LookupVar(name: ns)
+                        if local is None {
+                            if ns == "bytes" {
+                                let mut arg_tys: [Ty] = []
+                                for a in args {
+                                    arg_tys = arg_tys.push(self.CheckExpr(expr: a.value, span: span))
+                                }
+                                match method {
+                                    "empty" => { return Ty::Bytes },
+                                    "from_utf8" => { return Ty::Bytes },
+                                    "from_list" => { return Ty::Optional(Ty::Bytes) },
+                                    "len" => { return Ty::Int },
+                                    "is_empty" => { return Ty::Bool },
+                                    "get" => { return Ty::Optional(Ty::Int) },
+                                    "slice" | "concat" => { return Ty::Bytes },
+                                    "to_utf8" => { return Ty::Optional(Ty::String) },
+                                    _ => { return Ty::Unknown }
+                                }
                             }
-                            match method {
-                                "from_int" => { return Ty::Optional(Ty::Char) },
-                                "to_int" => { return Ty::Int },
-                                "to_string" => { return Ty::String },
-                                _ => { return Ty::Bool }
+                        }
+                        if local is None {
+                            if ns == "char" {
+                                let mut arg_tys: [Ty] = []
+                                for a in args {
+                                    arg_tys = arg_tys.push(self.CheckExpr(expr: a.value, span: span))
+                                }
+                                match method {
+                                    "from_int" => { return Ty::Optional(Ty::Char) },
+                                    "to_int" => { return Ty::Int },
+                                    "to_string" => { return Ty::String },
+                                    _ => { return Ty::Bool }
+                                }
                             }
                         }
                     },

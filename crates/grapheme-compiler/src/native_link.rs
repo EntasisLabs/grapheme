@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::ast::{Definition, ImportKind, Program};
 use crate::error::GraphemeError;
-use crate::modules::{ModuleResolver, StdlibFirstResolver, is_file_import_path};
+use crate::modules::{is_file_import_path, ModuleResolver, StdlibFirstResolver};
 use crate::parser;
 use crate::stdlib::{is_stdlib_import_path, resolve_stdlib_module};
 
@@ -124,8 +124,10 @@ pub fn flatten_sources_for_self_hosted(graph: &ModuleGraph) -> Result<Vec<String
     }
 
     let mut exports_by_id: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut types_by_id: HashMap<String, HashSet<String>> = HashMap::new();
     for (module, program) in &parsed {
         exports_by_id.insert(module.canonical_id.clone(), top_level_names(program));
+        types_by_id.insert(module.canonical_id.clone(), top_level_type_names(program));
     }
 
     let mut owners: HashMap<String, String> = HashMap::new();
@@ -149,6 +151,7 @@ pub fn flatten_sources_for_self_hosted(graph: &ModuleGraph) -> Result<Vec<String
             &program,
             &graph.edges,
             &exports_by_id,
+            &types_by_id,
             &prefixes,
         )?);
     }
@@ -275,6 +278,28 @@ fn top_level_names(program: &Program) -> HashSet<String> {
     names
 }
 
+fn top_level_type_names(program: &Program) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for def in &program.definitions {
+        match def {
+            Definition::Struct(d) => {
+                names.insert(d.name.clone());
+            }
+            Definition::Enum(d) => {
+                names.insert(d.name.clone());
+            }
+            Definition::Error(d) => {
+                names.insert(d.name.clone());
+            }
+            Definition::Contract(d) => {
+                names.insert(d.name.clone());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 fn definition_name(def: &Definition) -> Option<&str> {
     match def {
         Definition::Query(d) => Some(&d.name),
@@ -311,6 +336,7 @@ fn rewrite_module_source(
     program: &Program,
     resolved_ids: &HashMap<(String, String), String>,
     exports_by_id: &HashMap<String, HashSet<String>>,
+    types_by_id: &HashMap<String, HashSet<String>>,
     prefixes: &HashMap<String, Option<String>>,
 ) -> Result<String, GraphemeError> {
     let mut named_rewrites: HashMap<String, String> = HashMap::new();
@@ -365,6 +391,30 @@ fn rewrite_module_source(
                     );
                 }
                 namespaces.insert(imp.alias.clone(), members);
+            }
+        }
+
+        // Imported modules mangle their own type names. A consumer that writes
+        // `Program` after importing constructors from that module must resolve
+        // to the same flattened type, even when the type itself was not named
+        // in the import list. Local definitions win; two imported modules that
+        // export the same type name fail closed.
+        let local_names = top_level_names(program);
+        if let Some(type_names) = types_by_id.get(target_id) {
+            for type_name in type_names {
+                if local_names.contains(type_name) {
+                    continue;
+                }
+                let mangled = flatten_symbol_name(prefixes, target_id, type_name);
+                if let Some(existing) = named_rewrites.get(type_name) {
+                    if existing != &mangled {
+                        return Err(GraphemeError::type_error(format!(
+                            "native emit type collision: '{type_name}' is exported by more than one imported module; import the type explicitly or rename one definition"
+                        )));
+                    }
+                    continue;
+                }
+                named_rewrites.insert(type_name.clone(), mangled);
             }
         }
     }
@@ -594,6 +644,14 @@ pub fn prepare_bootstrap_sources(
         exports_by_id.insert(module.canonical_id.clone(), top_level_names(program));
     }
 
+    let mut types_by_id: HashMap<String, HashSet<String>> = HashMap::new();
+    for (id, program) in &stdlib_parsed {
+        types_by_id.insert(id.clone(), top_level_type_names(program));
+    }
+    for (module, program) in &parsed_compiler {
+        types_by_id.insert(module.canonical_id.clone(), top_level_type_names(program));
+    }
+
     let mut owners: HashMap<String, String> = HashMap::new();
     let mut check_owner = |module_id: &str, name: &str| -> Result<(), GraphemeError> {
         let flat = flatten_symbol_name(&prefixes, module_id, name);
@@ -631,13 +689,27 @@ pub fn prepare_bootstrap_sources(
             .expect("parsed stdlib module");
         prepared.push(LoadedSource {
             canonical_id: module.canonical_id.clone(),
-            source: rewrite_module_source(module, program, &edges, &exports_by_id, &prefixes)?,
+            source: rewrite_module_source(
+                module,
+                program,
+                &edges,
+                &exports_by_id,
+                &types_by_id,
+                &prefixes,
+            )?,
         });
     }
     for (module, program) in parsed_compiler {
         prepared.push(LoadedSource {
             canonical_id: module.canonical_id.clone(),
-            source: rewrite_module_source(&module, &program, &edges, &exports_by_id, &prefixes)?,
+            source: rewrite_module_source(
+                &module,
+                &program,
+                &edges,
+                &exports_by_id,
+                &types_by_id,
+                &prefixes,
+            )?,
         });
     }
     Ok(prepared)
@@ -731,12 +803,10 @@ query Main() -> Bool {
 }
 "#;
         let graph = load_module_graph(root, Some("main.gr"), None).expect("load graph");
-        assert!(
-            graph
-                .modules
-                .iter()
-                .any(|m| m.canonical_id == "stdlib/strings.gr")
-        );
+        assert!(graph
+            .modules
+            .iter()
+            .any(|m| m.canonical_id == "stdlib/strings.gr"));
         let flat = flatten_sources_for_self_hosted(&graph).expect("flatten");
         let joined = flat.join("\n");
         assert!(joined.contains("StartsWith(s: \"grapheme\""));
@@ -789,6 +859,42 @@ query Main() -> Bool {
         let joined = flat.join("\n");
         assert!(!joined.contains("LibStartsWith("));
         assert!(joined.contains("StartsWith(s: \"a\""));
+    }
+
+    #[test]
+    fn flatten_rewrites_imported_struct_types_without_explicit_type_import() {
+        let mut resolver = MemoryModuleResolver::new();
+        resolver.insert(
+            "/proj/ir.gr",
+            "struct Program { entry: String }\nquery NewProgram(entry: String) -> Program { return Program { entry: entry } }\n",
+        );
+        let root = r#"
+import { NewProgram } from "./ir.gr"
+
+query UseProgram(prog: Program) -> String {
+    return prog.entry
+}
+
+query Main() -> String {
+    return UseProgram(prog: NewProgram(entry: "start"))
+}
+"#;
+        let graph = load_module_graph(root, Some("/proj/main.gr"), Some(Arc::new(resolver)))
+            .expect("load graph");
+        let flat = flatten_sources_for_self_hosted(&graph).expect("flatten imported struct");
+        let joined = flat.join("\n");
+        assert!(
+            joined.contains("struct __m") && joined.contains("Program"),
+            "imported struct should be mangled, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("prog: __m") && joined.contains("Program"),
+            "consumer signature should use the mangled imported struct, got:\n{joined}"
+        );
+        assert!(
+            !joined.contains("prog: Program"),
+            "unmangled Program in the consumer would collide with the imported struct, got:\n{joined}"
+        );
     }
 
     #[test]

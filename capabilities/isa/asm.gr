@@ -26,7 +26,7 @@ struct SectionReloc {
 }
 
 struct SectionPass {
-    bytes: [Int]
+    bytes: [u8]
     labels: [LabelLoc]
     relocs: [SectionReloc]
     ok: Bool
@@ -34,16 +34,16 @@ struct SectionPass {
 }
 
 struct Assembled {
-    text: [Int]
-    rodata: [Int]
-    data: [Int]
+    text: [u8]
+    rodata: [u8]
+    data: [u8]
     entry_off: Int
     ok: Bool
     err: String
 }
 
-query EmptyBytes() -> [Int] {
-    let bytes: [Int] = []
+query EmptyBytes() -> [u8] {
+    let bytes: [u8] = []
     return bytes
 }
 
@@ -107,7 +107,7 @@ query LabelVa(labels: [LabelLoc], name: String, text_len: Int, rodata_len: Int) 
 }
 
 query AssembleSection(spec: IsaSpec, section: String, items: [Item], labels: [LabelLoc], relocs: [SectionReloc]) -> SectionPass {
-    let mut bytes: [Int] = []
+    let mut bytes: [u8] = []
     let mut labs = labels
     let mut rels = relocs
     for item in items {
@@ -147,7 +147,7 @@ query AssembleSection(spec: IsaSpec, section: String, items: [Item], labels: [La
     return SectionPass { bytes: bytes, labels: labs, relocs: rels, ok: true, err: "" }
 }
 
-query PatchRelocs(text: [Int], rodata: [Int], data: [Int], labels: [LabelLoc], relocs: [SectionReloc]) -> Assembled {
+query PatchRelocs(text: [u8], rodata: [u8], data: [u8], labels: [LabelLoc], relocs: [SectionReloc]) -> Assembled {
     let mut text_bytes = text
     let mut rodata_bytes = rodata
     let mut data_bytes = data

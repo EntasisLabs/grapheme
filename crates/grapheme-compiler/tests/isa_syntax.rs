@@ -42,6 +42,15 @@ fn isa_syntax_gr_loads_and_passes_precheck() {
     let inst = output.catalog.block("Inst").expect("Inst block present");
     assert!(inst.props.iter().any(|p| p.name == "opcode"));
     assert!(inst.props.iter().any(|p| p.name == "encoding"));
+    assert!(inst.clauses.iter().any(|c| c.keyword == "form"));
+    assert!(inst.clauses.iter().any(|c| c.keyword == "operand"));
+
+    let form = output
+        .catalog
+        .block("InstForm")
+        .expect("InstForm block present");
+    assert!(form.props.iter().any(|p| p.name == "opcode"));
+    assert!(form.props.iter().any(|p| p.name == "encoding"));
 
     let abi = output.catalog.block("Abi").expect("Abi block present");
     assert!(abi.clauses.iter().any(|c| c.keyword == "convention"));

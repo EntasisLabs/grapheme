@@ -1,10 +1,9 @@
 // Table-driven x86_64 encoder. Register numbers, opcodes, and encoding
 // patterns come from a lowered `isa x86_64` `IsaSpec`. Generic IR mnemonics
-// (`mov`, `add`, …) are mapped onto form-specific ISA entries because
-// `syntax isa` currently allows only one opcode/encoding per mnemonic.
+// (`mov`, `add`, …) select a `form` declared on that instruction.
 
 import { Split } from "std::strings"
-import { IsaSpec, IsaInst, FindInst, RegNum } from "./isa_spec.gr"
+import { IsaSpec, IsaInst, IsaForm, FindInst, FindForm, RegNum } from "./isa_spec.gr"
 import { Operand } from "./ir.gr"
 import { ParseHexByte, PushU8, PushU32, PushU64 } from "./bytes.gr"
 
@@ -15,19 +14,19 @@ struct Reloc {
 }
 
 struct Encoded {
-    bytes: [Int]
+    bytes: [u8]
     relocs: [Reloc]
     ok: Bool
     err: String
 }
 
 query EncodedFail(err: String) -> Encoded {
-    let empty: [Int] = []
+    let empty: [u8] = []
     let relocs: [Reloc] = []
     return Encoded { bytes: empty, relocs: relocs, ok: false, err: err }
 }
 
-query EncodedOk(bytes: [Int], relocs: [Reloc]) -> Encoded {
+query EncodedOk(bytes: [u8], relocs: [Reloc]) -> Encoded {
     return Encoded { bytes: bytes, relocs: relocs, ok: true, err: "" }
 }
 
@@ -119,19 +118,19 @@ query SelectForm(mnemonic: String, operands: [Operand]) -> String {
         let a = OperandAt(operands: operands, i: 0)
         let b = OperandAt(operands: operands, i: 1)
         if IsReg(op: a) && IsReg(op: b) {
-            return "mov_rr"
+            return "rr"
         }
         if IsReg(op: a) && IsImm(op: b) {
             if FitsU32(v: OperandImm(op: b)) {
-                return "mov_ri32"
+                return "ri32"
             }
-            return "mov_ri64"
+            return "ri64"
         }
         if IsReg(op: a) && IsMem(op: b) {
-            return "mov_rm"
+            return "rm"
         }
         if IsMem(op: a) && IsReg(op: b) {
-            return "mov_mr"
+            return "mr"
         }
         return ""
     }
@@ -141,10 +140,10 @@ query SelectForm(mnemonic: String, operands: [Operand]) -> String {
         }
         let b = OperandAt(operands: operands, i: 1)
         if IsReg(op: b) {
-            return mnemonic + "_rr"
+            return "rr"
         }
         if IsImm(op: b) {
-            return mnemonic + "_ri"
+            return "ri"
         }
         return ""
     }
@@ -154,15 +153,15 @@ query SelectForm(mnemonic: String, operands: [Operand]) -> String {
         }
         let b = OperandAt(operands: operands, i: 1)
         if IsReg(op: b) {
-            return "test_rr"
+            return "rr"
         }
         if IsImm(op: b) {
-            return "test_ri"
+            return "ri"
         }
         return ""
     }
     if mnemonic == "imul" {
-        return "imul_rr"
+        return ""
     }
     if mnemonic == "shl" || mnemonic == "shr" {
         if n != 2 {
@@ -170,23 +169,14 @@ query SelectForm(mnemonic: String, operands: [Operand]) -> String {
         }
         let b = OperandAt(operands: operands, i: 1)
         if IsImm(op: b) {
-            return mnemonic + "_ri"
+            return "ri"
         }
         if IsReg(op: b) {
-            return mnemonic + "_cl"
+            return "cl"
         }
         return ""
     }
-    if mnemonic == "lea_rip" || mnemonic == "push" || mnemonic == "pop" {
-        return mnemonic
-    }
-    if mnemonic == "jmp" || mnemonic == "je" || mnemonic == "jne" || mnemonic == "jl" || mnemonic == "jle" || mnemonic == "jg" || mnemonic == "jge" || mnemonic == "call" {
-        return mnemonic
-    }
-    if mnemonic == "ret" || mnemonic == "syscall" {
-        return mnemonic
-    }
-    return mnemonic
+    return ""
 }
 
 query RexByte(w: Bool, r: Int, x: Int, b: Int) -> Int {
@@ -300,20 +290,21 @@ query TokenEndsWith(tok: String, suffix: String) -> Bool {
 }
 
 query EncodeX86(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> Encoded {
-    let form = SelectForm(mnemonic: mnemonic, operands: operands)
-    if form == "" {
+    let inst = FindInst(spec: spec, mnemonic: mnemonic)
+    if inst.mnemonic == "" {
+        return EncodedFail(err: "isa is missing instruction '" + mnemonic + "'")
+    }
+    let form_name = SelectForm(mnemonic: mnemonic, operands: operands)
+    if inst.forms.len() > 1 && form_name == "" {
         return EncodedFail(err: "unsupported operand form for '" + mnemonic + "'")
     }
-    let inst = FindInst(spec: spec, mnemonic: form)
-    if inst.mnemonic == "" {
-        return EncodedFail(err: "isa is missing instruction '" + form + "'")
-    }
-    if inst.encoding == "" {
-        return EncodedFail(err: "instruction '" + form + "' has an empty encoding")
+    let form = FindForm(inst: inst, name: form_name)
+    if form.encoding == "" {
+        return EncodedFail(err: "instruction '" + mnemonic + "' has an empty encoding")
     }
 
-    let tokens = Split(s: inst.encoding, sep: " ")
-    let mut buf: [Int] = []
+    let tokens = Split(s: form.encoding, sep: " ")
+    let mut buf: [u8] = []
     let mut relocs: [Reloc] = []
     let mut need_w = false
     let mut rex_r = 0
@@ -372,7 +363,7 @@ query EncodeX86(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> Encoded
                 rm = src
             }
             if dst < 0 || src < 0 {
-                return EncodedFail(err: "instruction '" + form + "' is missing a register operand")
+                return EncodedFail(err: "instruction '" + mnemonic + "' is missing a register operand")
             }
             if mem {
                 buf = PushU8(buf: buf, v: ModRm(modv: 2, reg: reg, rm: rm))
@@ -388,7 +379,7 @@ query EncodeX86(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> Encoded
         if TokenStartsWith(tok: tok, prefix: "/") && tok.len() == 2 {
             let digit = ParseHexByte(tok: tok.slice_chars(1, 2))
             if digit < 0 || dst < 0 {
-                return EncodedFail(err: "instruction '" + form + "' has an invalid /digit encoding")
+                return EncodedFail(err: "instruction '" + mnemonic + "' has an invalid /digit encoding")
             }
             buf = PushU8(buf: buf, v: ModRm(modv: 3, reg: digit, rm: dst))
             continue
@@ -404,10 +395,10 @@ query EncodeX86(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> Encoded
             let head = tok.slice_chars(0, tok.len() - 3)
             let mut base = ParseHexByte(tok: head)
             if base < 0 {
-                base = inst.opcode & 255
+                base = form.opcode & 255
             }
             if dst < 0 {
-                return EncodedFail(err: "instruction '" + form + "' is missing a destination register")
+                return EncodedFail(err: "instruction '" + mnemonic + "' is missing a destination register")
             }
             buf = PushU8(buf: buf, v: base + Low3(reg: dst))
             continue
@@ -432,14 +423,14 @@ query EncodeX86(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> Encoded
 
         let byte = ParseHexByte(tok: tok)
         if byte < 0 {
-            return EncodedFail(err: "instruction '" + form + "' has unknown encoding token '" + tok + "'")
+            return EncodedFail(err: "instruction '" + mnemonic + "' has unknown encoding token '" + tok + "'")
         }
         buf = PushU8(buf: buf, v: byte)
     }
 
     if label != "" && relocs.len() == 0 {
         // RIP-relative encodings use `id` after `rip.rd`; mark those as riprel.
-        return EncodedFail(err: "instruction '" + form + "' has a label operand but no displacement slot")
+        return EncodedFail(err: "instruction '" + mnemonic + "' has a label operand but no displacement slot")
     }
     if label != "" && mnemonic == "lea_rip" {
         let mut patched: [Reloc] = []

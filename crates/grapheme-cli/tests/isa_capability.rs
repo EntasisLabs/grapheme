@@ -224,6 +224,11 @@ fn check_isa_accepts_x86_64_and_rejects_malformed_definitions() {
     });
     let enc_ir = compile_ext_ir(&enc_src);
 
+    let tok_src = write_target_variant(&dir, "tok.gr", |src| {
+        src.replace("encoding: \"c3\"", "encoding: \"not-a-token\"")
+    });
+    let tok_ir = compile_ext_ir(&tok_src);
+
     let abi_src = write_target_variant(&dir, "abi.gr", |src| {
         src.replace("role nr   : rax", "role nr   : raxx")
     });
@@ -255,15 +260,17 @@ query Main() -> String {{
     let dup = CheckText(text: "{dup}")
     let bound = CheckText(text: "{bound}")
     let enc = CheckText(text: "{enc}")
+    let tok = CheckText(text: "{tok}")
     let abi = CheckText(text: "{abi}")
     let endian = CheckText(text: "{endian}")
-    return "valid=" + valid + "\ndup=" + dup + "bound=" + bound + "enc=" + enc + "abi=" + abi + "endian=" + endian
+    return "valid=" + valid + "\ndup=" + dup + "bound=" + bound + "enc=" + enc + "tok=" + tok + "abi=" + abi + "endian=" + endian
 }}
 "#,
             valid = escape_gr_string(&valid_ir.to_string()),
             dup = escape_gr_string(&dup_ir.to_string()),
             bound = escape_gr_string(&bound_ir.to_string()),
             enc = escape_gr_string(&enc_ir.to_string()),
+            tok = escape_gr_string(&tok_ir.to_string()),
             abi = escape_gr_string(&abi_ir.to_string()),
             endian = escape_gr_string(&endian_ir.to_string()),
         ),
@@ -289,6 +296,10 @@ query Main() -> String {{
     assert!(
         stdout.contains("[ISA006]") && stdout.contains("empty encoding"),
         "empty encoding must fail check_isa, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("[ISA012]") && stdout.contains("unknown encoding token"),
+        "unknown encoding tokens must fail check_isa, got:\n{stdout}"
     );
     assert!(
         stdout.contains("[ISA008]") && stdout.contains("unknown register"),

@@ -298,6 +298,7 @@ query MangleTyPart(ty: Ty) -> String {
         Ty::Bool => { return "Bool" },
         Ty::Char => { return "Char" },
         Ty::String => { return "String" },
+        Ty::Bytes => { return "Bytes" },
         Ty::Void => { return "Void" },
         Ty::Named(n) => { return n },
         Ty::List(e) => { return "List_" + MangleTyPart(ty: e) },
@@ -349,6 +350,7 @@ query MangleArcTy(ty: Ty) -> String {
         Ty::Bool => { return "Bool" },
         Ty::Char => { return "Char" },
         Ty::String => { return "String" },
+        Ty::Bytes => { return "Bytes" },
         Ty::Void => { return "Void" },
         Ty::Named(n) => { return n },
         Ty::List(e) => { return "L_" + MangleArcTy(ty: e) + "_E" },
@@ -1050,7 +1052,7 @@ query InferTypeParamBindings(param_ty: Ty, actual_ty: Ty, param_names: Set<Strin
 
 query TyNeedsArcWithSet(ty: Ty, arc_set: Set<String>) -> Bool {
     match StripRef(ty: ty) {
-        Ty::String | Ty::List(_) | Ty::Map { key: _, val: _ } | Ty::Set(_) => { return true },
+        Ty::String | Ty::Bytes | Ty::List(_) | Ty::Map { key: _, val: _ } | Ty::Set(_) => { return true },
         Ty::Optional(inner) => { return TyNeedsArcWithSet(ty: inner, arc_set: arc_set) },
         Ty::Tuple(elems) => {
             for e in elems {
@@ -1416,7 +1418,7 @@ on LlvmCodegen {
         let t = StripRef(ty: self.MaterializeConcreteTy(ty: ty))
         match t {
             Ty::String => { return ("@gr_rt_str_elem_retain", "@gr_rt_str_elem_drop") },
-            Ty::List(_) => { return ("@gr_rt_list_elem_retain", "@gr_rt_list_elem_drop") },
+            Ty::Bytes | Ty::List(_) => { return ("@gr_rt_list_elem_retain", "@gr_rt_list_elem_drop") },
             Ty::Map { key: _, val: _ } => { return ("@gr_rt_map_elem_retain", "@gr_rt_map_elem_drop") },
             Ty::Set(_) => { return ("@gr_rt_map_elem_retain", "@gr_rt_map_elem_drop") },
             _ => {
@@ -1453,7 +1455,7 @@ on LlvmCodegen {
                 let _r = self.FreshReg()
                 self.EmitInst(s: _r + " = call ptr @gr_rt_str_retain(ptr " + val.reg + ")")
             },
-            Ty::List(_) => {
+            Ty::Bytes | Ty::List(_) => {
                 let _r = self.FreshReg()
                 self.EmitInst(s: _r + " = call ptr @gr_rt_list_retain(ptr " + val.reg + ")")
             },
@@ -1490,7 +1492,7 @@ on LlvmCodegen {
             Ty::String => {
                 self.EmitInst(s: "call void @gr_rt_str_release(ptr " + val.reg + ")")
             },
-            Ty::List(_) => {
+            Ty::Bytes | Ty::List(_) => {
                 self.EmitInst(s: "call void @gr_rt_list_release(ptr " + val.reg + ")")
             },
             Ty::Map { key: _, val: _ } => {
@@ -2251,6 +2253,15 @@ on LlvmCodegen {
         self.EmitHeader(s: "declare ptr @gr_rt_list_last_ptr(ptr)")
         self.EmitHeader(s: "declare ptr @gr_rt_list_push(ptr, ptr)")
         self.EmitHeader(s: "declare ptr @gr_rt_list_set(ptr, i64, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_bytes_empty()")
+        self.EmitHeader(s: "declare ptr @gr_rt_bytes_from_utf8(ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_bytes_from_list(ptr, ptr)")
+        self.EmitHeader(s: "declare i64 @gr_rt_bytes_len(ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_bytes_is_empty(ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_bytes_get(ptr, i64, ptr)")
+        self.EmitHeader(s: "declare ptr @gr_rt_bytes_slice(ptr, i64, i64)")
+        self.EmitHeader(s: "declare ptr @gr_rt_bytes_concat(ptr, ptr)")
+        self.EmitHeader(s: "declare i1 @gr_rt_bytes_to_utf8(ptr, ptr)")
         self.EmitHeader(s: "declare ptr @gr_rt_map_new(i64, i64, i32)")
         self.EmitHeader(s: "declare ptr @gr_rt_map_set_hooks(ptr, ptr, ptr, ptr, ptr)")
         self.EmitHeader(s: "declare ptr @gr_rt_map_retain(ptr)")
@@ -2852,6 +2863,10 @@ on LlvmCodegen {
                                 self.DefineOwnedTemp(ptr_reg: chs_slot, ty: Ty::List(Ty::Char))
                                 list_reg = chs
                             },
+                            Ty::Bytes => {
+                                elem_ty = Ty::Int
+                                list_reg = cv.reg
+                            },
                             _ => {}
                         }
                         let len_reg = self.FreshReg()
@@ -2877,7 +2892,13 @@ on LlvmCodegen {
                         let ep = self.FreshReg()
                         let ev = self.FreshReg()
                         self.EmitInst(s: ep + " = call ptr @gr_rt_list_get_ptr(ptr " + list_reg + ", i64 " + cur + ")")
-                        self.EmitInst(s: ev + " = load " + ell + ", ptr " + ep)
+                        if TyEquals(a: StripRef(ty: col_ty), b: Ty::Bytes) {
+                            let rawb = self.FreshReg()
+                            self.EmitInst(s: rawb + " = load i8, ptr " + ep)
+                            self.EmitInst(s: ev + " = zext i8 " + rawb + " to i64")
+                        } else {
+                            self.EmitInst(s: ev + " = load " + ell + ", ptr " + ep)
+                        }
                         self.PushScope()
                         let loop_depth = self.scopes.len() - 1
                         self.BindForVar(binding: binding, elem_val: LlvmVal { reg: ev, ty: elem_ty }, idx_reg: cur)
@@ -5001,8 +5022,14 @@ on LlvmCodegen {
     query EmitMethodCallExpr(receiver: Expr, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
         match receiver {
             Expr::Ident(ns) => {
-                if ns == "char" {
-                    return self.EmitCharNamespaceCall(method: method, call_args: call_args)
+                let local = self.LookupVar(name: ns)
+                if local is None {
+                    if ns == "char" {
+                        return self.EmitCharNamespaceCall(method: method, call_args: call_args)
+                    }
+                    if ns == "bytes" {
+                        return self.EmitBytesNamespaceCall(method: method, call_args: call_args)
+                    }
                 }
             },
             _ => {}
@@ -5099,6 +5126,8 @@ on LlvmCodegen {
 
         if TyEquals(a: ty, b: Ty::String) {
             res = self.EmitStringMethod(recv: rv, method: method, call_args: call_args)
+        } else if TyEquals(a: ty, b: Ty::Bytes) {
+            res = self.EmitBytesMethod(recv: rv, method: method, call_args: call_args)
         } else if TyEquals(a: ty, b: Ty::Char) {
             res = self.EmitCharMethod(recv: rv, method: method)
         } else {
@@ -5491,6 +5520,196 @@ on LlvmCodegen {
                 return LlvmVal { reg: r, ty: Ty::List(elem_ty) }
             },
             _ => { return recv }
+        }
+    }
+
+    query EmitBytesGet(recv: LlvmVal, idx: LlvmVal) on mut Self -> LlvmVal {
+        let out_slot = self.FreshReg()
+        self.EmitAlloca(s: out_slot + " = alloca i64")
+        self.EmitInst(s: "store i64 0, ptr " + out_slot)
+        let ok = self.FreshReg()
+        self.EmitInst(s: ok + " = call i1 @gr_rt_bytes_get(ptr " + recv.reg + ", i64 " + idx.reg + ", ptr " + out_slot + ")")
+        let val = self.FreshReg()
+        self.EmitInst(s: val + " = load i64, ptr " + out_slot)
+        let o1 = self.FreshReg()
+        let o2 = self.FreshReg()
+        self.EmitInst(s: o1 + " = insertvalue { i1, i64 } zeroinitializer, i1 " + ok + ", 0")
+        self.EmitInst(s: o2 + " = insertvalue { i1, i64 } " + o1 + ", i64 " + val + ", 1")
+        return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Int) }
+    }
+
+    query EmitBytesToUtf8(recv: LlvmVal) on mut Self -> LlvmVal {
+        let out_slot = self.FreshReg()
+        self.EmitAlloca(s: out_slot + " = alloca ptr")
+        self.EmitInst(s: "store ptr null, ptr " + out_slot)
+        let ok = self.FreshReg()
+        self.EmitInst(s: ok + " = call i1 @gr_rt_bytes_to_utf8(ptr " + recv.reg + ", ptr " + out_slot + ")")
+        let val = self.FreshReg()
+        self.EmitInst(s: val + " = load ptr, ptr " + out_slot)
+        let o1 = self.FreshReg()
+        let o2 = self.FreshReg()
+        self.EmitInst(s: o1 + " = insertvalue { i1, ptr } zeroinitializer, i1 " + ok + ", 0")
+        self.EmitInst(s: o2 + " = insertvalue { i1, ptr } " + o1 + ", ptr " + val + ", 1")
+        return LlvmVal { reg: o2, ty: Ty::Optional(Ty::String) }
+    }
+
+    query EmitBytesMethod(recv: LlvmVal, method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+        match method {
+            "len" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i64 @gr_rt_bytes_len(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Int }
+            },
+            "is_empty" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 @gr_rt_bytes_is_empty(ptr " + recv.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            },
+            "to_utf8" => {
+                return self.EmitBytesToUtf8(recv: recv)
+            },
+            _ => {}
+        }
+        let a0_opt = call_args.get(0)
+        if a0_opt is None {
+            return recv
+        }
+        match method {
+            "get" => {
+                let idx = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                return self.EmitBytesGet(recv: recv, idx: idx)
+            },
+            "slice" => {
+                let a1_opt = call_args.get(1)
+                if a1_opt is None {
+                    return recv
+                }
+                let st = self.EmitExpr(expr: a0_opt.value, expected: Ty::Int)
+                let en = self.EmitExpr(expr: a1_opt.value, expected: Ty::Int)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_bytes_slice(ptr " + recv.reg + ", i64 " + st.reg + ", i64 " + en.reg + ")")
+                return LlvmVal { reg: r, ty: Ty::Bytes }
+            },
+            "concat" => {
+                let other = self.EmitExpr(expr: a0_opt.value, expected: Ty::Bytes)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_bytes_concat(ptr " + recv.reg + ", ptr " + other.reg + ")")
+                self.EmitDropVal(val: other)
+                return LlvmVal { reg: r, ty: Ty::Bytes }
+            },
+            _ => { return recv }
+        }
+    }
+
+    query EmitBytesNamespaceCall(method: String, call_args: [NamedArg]) on mut Self -> LlvmVal {
+        match method {
+            "empty" => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_bytes_empty()")
+                return LlvmVal { reg: r, ty: Ty::Bytes }
+            },
+            _ => {}
+        }
+        let a0_opt = call_args.get(0)
+        if a0_opt is None {
+            let r = self.FreshReg()
+            self.EmitInst(s: r + " = call ptr @gr_rt_bytes_empty()")
+            return LlvmVal { reg: r, ty: Ty::Bytes }
+        }
+        match method {
+            "from_utf8" => {
+                let s = self.EmitExpr(expr: a0_opt.value, expected: Ty::String)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_bytes_from_utf8(ptr " + s.reg + ")")
+                self.EmitDropVal(val: s)
+                return LlvmVal { reg: r, ty: Ty::Bytes }
+            },
+            "from_list" => {
+                let xs = self.EmitExpr(expr: a0_opt.value, expected: Ty::List(Ty::Int))
+                let out_slot = self.FreshReg()
+                self.EmitAlloca(s: out_slot + " = alloca ptr")
+                self.EmitInst(s: "store ptr null, ptr " + out_slot)
+                let ok = self.FreshReg()
+                self.EmitInst(s: ok + " = call i1 @gr_rt_bytes_from_list(ptr " + xs.reg + ", ptr " + out_slot + ")")
+                let val = self.FreshReg()
+                self.EmitInst(s: val + " = load ptr, ptr " + out_slot)
+                self.EmitDropVal(val: xs)
+                let o1 = self.FreshReg()
+                let o2 = self.FreshReg()
+                self.EmitInst(s: o1 + " = insertvalue { i1, ptr } zeroinitializer, i1 " + ok + ", 0")
+                self.EmitInst(s: o2 + " = insertvalue { i1, ptr } " + o1 + ", ptr " + val + ", 1")
+                return LlvmVal { reg: o2, ty: Ty::Optional(Ty::Bytes) }
+            },
+            "len" => {
+                let b = self.EmitExpr(expr: a0_opt.value, expected: Ty::Bytes)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i64 @gr_rt_bytes_len(ptr " + b.reg + ")")
+                self.EmitDropVal(val: b)
+                return LlvmVal { reg: r, ty: Ty::Int }
+            },
+            "is_empty" => {
+                let b = self.EmitExpr(expr: a0_opt.value, expected: Ty::Bytes)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call i1 @gr_rt_bytes_is_empty(ptr " + b.reg + ")")
+                self.EmitDropVal(val: b)
+                return LlvmVal { reg: r, ty: Ty::Bool }
+            },
+            "to_utf8" => {
+                let b = self.EmitExpr(expr: a0_opt.value, expected: Ty::Bytes)
+                let r = self.EmitBytesToUtf8(recv: b)
+                self.EmitDropVal(val: b)
+                return r
+            },
+            "get" => {
+                let a1_opt = call_args.get(1)
+                if a1_opt is None {
+                    return LlvmVal { reg: "zeroinitializer", ty: Ty::Optional(Ty::Int) }
+                }
+                let b = self.EmitExpr(expr: a0_opt.value, expected: Ty::Bytes)
+                let idx = self.EmitExpr(expr: a1_opt.value, expected: Ty::Int)
+                let r = self.EmitBytesGet(recv: b, idx: idx)
+                self.EmitDropVal(val: b)
+                return r
+            },
+            "slice" => {
+                let a1_opt = call_args.get(1)
+                let a2_opt = call_args.get(2)
+                if a1_opt is None {
+                    let r = self.FreshReg()
+                    self.EmitInst(s: r + " = call ptr @gr_rt_bytes_empty()")
+                    return LlvmVal { reg: r, ty: Ty::Bytes }
+                }
+                if a2_opt is None {
+                    let r = self.FreshReg()
+                    self.EmitInst(s: r + " = call ptr @gr_rt_bytes_empty()")
+                    return LlvmVal { reg: r, ty: Ty::Bytes }
+                }
+                let b = self.EmitExpr(expr: a0_opt.value, expected: Ty::Bytes)
+                let st = self.EmitExpr(expr: a1_opt.value, expected: Ty::Int)
+                let en = self.EmitExpr(expr: a2_opt.value, expected: Ty::Int)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_bytes_slice(ptr " + b.reg + ", i64 " + st.reg + ", i64 " + en.reg + ")")
+                self.EmitDropVal(val: b)
+                return LlvmVal { reg: r, ty: Ty::Bytes }
+            },
+            "concat" => {
+                let a1_opt = call_args.get(1)
+                if a1_opt is None {
+                    return self.EmitExpr(expr: a0_opt.value, expected: Ty::Bytes)
+                }
+                let a = self.EmitExpr(expr: a0_opt.value, expected: Ty::Bytes)
+                let b = self.EmitExpr(expr: a1_opt.value, expected: Ty::Bytes)
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_bytes_concat(ptr " + a.reg + ", ptr " + b.reg + ")")
+                self.EmitDropVal(val: a)
+                self.EmitDropVal(val: b)
+                return LlvmVal { reg: r, ty: Ty::Bytes }
+            },
+            _ => {
+                let r = self.FreshReg()
+                self.EmitInst(s: r + " = call ptr @gr_rt_bytes_empty()")
+                return LlvmVal { reg: r, ty: Ty::Bytes }
+            }
         }
     }
 

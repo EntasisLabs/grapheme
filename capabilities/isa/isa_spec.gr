@@ -7,10 +7,21 @@ import {
     JsonText, SlotText
 } from "./json_walk.gr"
 
-struct IsaInst {
-    mnemonic: String
+struct IsaOperand {
+    name: String
+    kind: String
+}
+
+struct IsaForm {
+    name: String
     opcode: Int
     encoding: String
+    operands: [IsaOperand]
+}
+
+struct IsaInst {
+    mnemonic: String
+    forms: [IsaForm]
 }
 
 struct IsaSpec {
@@ -103,6 +114,44 @@ query InstEncoding(inst: JsonValue) -> String {
     return SlotText(value: PropValue(items: children, name: "encoding"))
 }
 
+query CollectOperands(children: [JsonValue]) -> [IsaOperand] {
+    let mut operands: [IsaOperand] = []
+    for child in children {
+        if ItemKind(item: child) == "clause" && ItemClause(item: child) == "operand" {
+            operands = operands.push(IsaOperand {
+                name: SlotText(value: SlotOf(item: child, name: "name")),
+                kind: SlotText(value: SlotOf(item: child, name: "kind"))
+            })
+        }
+    }
+    return operands
+}
+
+query CollectForms(inst: JsonValue) -> [IsaForm] {
+    let children = JsonArray(value: JsonField(value: inst, key: "children"))
+    let mut forms: [IsaForm] = []
+    for child in children {
+        if ItemKind(item: child) == "clause" && ItemClause(item: child) == "form" {
+            let form_children = JsonArray(value: JsonField(value: child, key: "children"))
+            forms = forms.push(IsaForm {
+                name: SlotText(value: SlotOf(item: child, name: "name")),
+                opcode: JsonInt(value: PropValue(items: form_children, name: "opcode")),
+                encoding: SlotText(value: PropValue(items: form_children, name: "encoding")),
+                operands: CollectOperands(children: form_children)
+            })
+        }
+    }
+    if forms.len() == 0 {
+        forms = forms.push(IsaForm {
+            name: "",
+            opcode: InstOpcode(inst: inst),
+            encoding: InstEncoding(inst: inst),
+            operands: CollectOperands(children: children)
+        })
+    }
+    return forms
+}
+
 query CollectInsts(items: [JsonValue]) -> [IsaInst] {
     let mut insts: [IsaInst] = []
     for item in items {
@@ -111,8 +160,7 @@ query CollectInsts(items: [JsonValue]) -> [IsaInst] {
             if mnemonic != "" {
                 insts = insts.push(IsaInst {
                     mnemonic: mnemonic,
-                    opcode: InstOpcode(inst: item),
-                    encoding: InstEncoding(inst: item)
+                    forms: CollectForms(inst: item)
                 })
             }
         }
@@ -121,12 +169,26 @@ query CollectInsts(items: [JsonValue]) -> [IsaInst] {
 }
 
 query FindInst(spec: IsaSpec, mnemonic: String) -> IsaInst {
+    let empty_forms: [IsaForm] = []
     for inst in spec.insts {
         if inst.mnemonic == mnemonic {
             return inst
         }
     }
-    return IsaInst { mnemonic: "", opcode: 0, encoding: "" }
+    return IsaInst { mnemonic: "", forms: empty_forms }
+}
+
+query FindForm(inst: IsaInst, name: String) -> IsaForm {
+    let empty_ops: [IsaOperand] = []
+    for form in inst.forms {
+        if form.name == name {
+            return form
+        }
+    }
+    if name == "" && inst.forms.len() == 1 {
+        return inst.forms.get(0) ?? IsaForm { name: "", opcode: 0, encoding: "", operands: empty_ops }
+    }
+    return IsaForm { name: "", opcode: 0, encoding: "", operands: empty_ops }
 }
 
 query FindAbiReg(items: [JsonValue], abi_name: String, role: String) -> String {

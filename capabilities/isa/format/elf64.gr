@@ -2,10 +2,10 @@
 //
 // Layout: ELF header, one RWX PT_LOAD, then `.text`, `.rodata`, and `.data`
 // concatenated with the same alignment the assembler uses for RIP-relative
-// relocations. Returns a `[Int]` byte image.
+// relocations. Returns a `Bytes` image.
 
 import {
-    AppendBytes, PadTo, PushU8, PushU16, PushU32, PushU64
+    AppendBytes, ListU8ToBytes, PadTo, PushU8, PushU16, PushU32, PushU64
 } from "../bytes.gr"
 
 query Elf64Base() -> Int {
@@ -16,7 +16,7 @@ query Elf64LoadOff() -> Int {
     return 120
 }
 
-query EmitElf64Header(buf: [Int], entry: Int, phoff: Int) -> [Int] {
+query EmitElf64Header(buf: [u8], entry: Int, phoff: Int) -> [u8] {
     let mut out = buf
     out = PushU8(buf: out, v: 127)
     out = PushU8(buf: out, v: 69)
@@ -47,7 +47,7 @@ query EmitElf64Header(buf: [Int], entry: Int, phoff: Int) -> [Int] {
     return out
 }
 
-query EmitElf64Phdr(buf: [Int], file_size: Int) -> [Int] {
+query EmitElf64Phdr(buf: [u8], file_size: Int) -> [u8] {
     let mut out = buf
     let base = Elf64Base()
     out = PushU32(buf: out, v: 1)
@@ -61,8 +61,8 @@ query EmitElf64Phdr(buf: [Int], file_size: Int) -> [Int] {
     return out
 }
 
-query ConcatSections(text: [Int], rodata: [Int], data: [Int]) -> [Int] {
-    let mut payload: [Int] = []
+query ConcatSections(text: [u8], rodata: [u8], data: [u8]) -> [u8] {
+    let mut payload: [u8] = []
     payload = AppendBytes(buf: payload, more: text)
     payload = PadTo(buf: payload, align: 16)
     payload = AppendBytes(buf: payload, more: rodata)
@@ -71,19 +71,18 @@ query ConcatSections(text: [Int], rodata: [Int], data: [Int]) -> [Int] {
     return payload
 }
 
-query EmitStaticElf64(text: [Int], rodata: [Int], data: [Int], entry_off: Int) -> [Int] {
-    let empty: [Int] = []
+query EmitStaticElf64(text: [u8], rodata: [u8], data: [u8], entry_off: Int) -> Bytes {
     if text.len() == 0 {
-        return empty
+        return bytes.empty()
     }
     let payload = ConcatSections(text: text, rodata: rodata, data: data)
     let load_off = Elf64LoadOff()
     let file_size = load_off + payload.len()
     let entry = Elf64Base() + load_off + entry_off
 
-    let mut out: [Int] = []
+    let mut out: [u8] = []
     out = EmitElf64Header(buf: out, entry: entry, phoff: 64)
     out = EmitElf64Phdr(buf: out, file_size: file_size)
     out = AppendBytes(buf: out, more: payload)
-    return out
+    return ListU8ToBytes(buf: out)
 }
