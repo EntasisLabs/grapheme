@@ -266,7 +266,7 @@ Remote installs (`https://`, `github:`, named registry packages) fail closed unl
 | --- | --- |
 | [`capabilities/api/`](capabilities/api/) | Reference `api` web-framework syntax (`syntax api on Store`). Requires `net.http.serve`. `verify with check_api` enforces fail-closed route auth, path binds, and error maps. Runtime routing lives in `grapheme_runtime::ApiRouter`. |
 | [`capabilities/mcp/`](capabilities/mcp/) | Reference `mcp` projection (`syntax mcp on Store \| Database`) that exposes queries and mutations as MCP tools, resources, and prompts. |
-| [`capabilities/isa/`](capabilities/isa/) | `isa` machine-code syntax (`syntax isa`). `verify with check_isa` checks register maps, encodings, and ABI roles. A pure-Grapheme IR, two-pass assembler, table-driven x86_64 encoder, and static ELF64 emitter build Linux binaries from `grapheme-ext/1`. |
+| [`capabilities/isa/`](capabilities/isa/) | `isa` machine-code syntax (`syntax isa`). `verify with check_isa` checks register maps, encodings, and ABI roles. A pure-Grapheme IR, two-pass assembler, table-driven x86_64 and aarch64 encoders, and a machine-parameterized static ELF64 emitter build Linux binaries from `grapheme-ext/1`. |
 
 Mount them from a checkout:
 

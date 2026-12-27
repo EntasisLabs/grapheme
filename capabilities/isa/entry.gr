@@ -65,7 +65,163 @@ query CountOperandKind(children: [JsonValue], kind: String) -> Int {
     return n
 }
 
-query CheckEncodingForm(diags: [IsaDiagnostic], label: String, opcode_val: JsonValue, encoding: String, children: [JsonValue]) -> [IsaDiagnostic] {
+query IsBitString(tok: String) -> Bool {
+    if tok.len() == 0 {
+        return false
+    }
+    let mut i = 0
+    while i < tok.len() {
+        let ch = tok.slice_chars(i, i + 1)
+        if ch != "0" && ch != "1" {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+query FieldWidth(tok: String) -> Int {
+    let mut colon = -1
+    let mut i = 0
+    while i < tok.len() {
+        if tok.slice_chars(i, i + 1) == ":" {
+            colon = i
+        }
+        i = i + 1
+    }
+    if colon <= 0 || colon == tok.len() - 1 {
+        return -1
+    }
+    let width_text = tok.slice_chars(colon + 1, tok.len())
+    let mut width = 0
+    let mut j = 0
+    while j < width_text.len() {
+        let ch = width_text.slice_chars(j, j + 1)
+        if ch < "0" || ch > "9" {
+            return -1
+        }
+        width = width * 10 + (ParseHexByte(tok: ch))
+        j = j + 1
+    }
+    if width <= 0 || width > 32 {
+        return -1
+    }
+    return width
+}
+
+query KnownA64Field(name: String) -> Bool {
+    return name == "rd" || name == "rn" || name == "rm" || name == "rt" || name == "imm16" || name == "imm12" || name == "imm19" || name == "imm26" || name == "immlo" || name == "immhi" || name == "hw" || name == "immr" || name == "imms" || name == "cond" || name == "sh"
+}
+
+query FieldName(tok: String) -> String {
+    let mut colon = -1
+    let mut i = 0
+    while i < tok.len() {
+        if tok.slice_chars(i, i + 1) == ":" {
+            colon = i
+        }
+        i = i + 1
+    }
+    if colon <= 0 {
+        return ""
+    }
+    return tok.slice_chars(0, colon)
+}
+
+query CheckA64EncodingForm(diags: [IsaDiagnostic], label: String, opcode_val: JsonValue, encoding: String, children: [JsonValue]) -> [IsaDiagnostic] {
+    let mut out = diags
+    if JsonIsNull(value: opcode_val) {
+        out = PushDiag(diags: out, code: "ISA006", message: label + " is missing opcode")
+    } else {
+        let opcode = JsonInt(value: opcode_val)
+        if opcode < 0 || opcode > 4294967295 {
+            out = PushDiag(diags: out, code: "ISA007", message: label + " opcode " + opcode.to_string() + " is out of range 0..=4294967295")
+        }
+    }
+    if encoding == "" {
+        out = PushDiag(diags: out, code: "ISA006", message: label + " has an empty encoding pattern")
+        return out
+    }
+
+    let tokens = Split(s: encoding, sep: " ")
+    let mut bits = 0
+    let mut saw_rd = false
+    let mut saw_rn = false
+    let mut saw_rm = false
+    let mut saw_imm = false
+    let mut saw_label_field = false
+    for tok in tokens {
+        if tok == "" {
+            continue
+        }
+        if IsBitString(tok: tok) {
+            bits = bits + tok.len()
+            continue
+        }
+        let width = FieldWidth(tok: tok)
+        let name = FieldName(tok: tok)
+        if width < 0 || !KnownA64Field(name: name) {
+            out = PushDiag(diags: out, code: "ISA012", message: label + " has unknown encoding token '" + tok + "'")
+            continue
+        }
+        bits = bits + width
+        if name == "rd" || name == "rt" {
+            saw_rd = true
+        }
+        if name == "rn" {
+            saw_rn = true
+        }
+        if name == "rm" {
+            saw_rm = true
+        }
+        if name == "imm16" || name == "imm12" || name == "hw" || name == "immr" || name == "imms" || name == "sh" || name == "cond" {
+            saw_imm = true
+        }
+        if name == "imm19" || name == "imm26" || name == "immlo" || name == "immhi" {
+            saw_label_field = true
+            saw_imm = true
+        }
+    }
+    if bits != 32 {
+        out = PushDiag(diags: out, code: "ISA013", message: label + " encoding width is " + bits.to_string() + " bits, expected 32")
+    }
+
+    for child in children {
+        if ItemKind(item: child) == "clause" && ItemClause(item: child) == "operand" {
+            let op_name = SlotText(value: SlotOf(item: child, name: "name"))
+            let kind = SlotText(value: SlotOf(item: child, name: "kind"))
+            if op_name == "" {
+                out = PushDiag(diags: out, code: "ISA010", message: label + " has an operand with an empty name")
+            }
+            if !ValidOperandKind(kind: kind) {
+                out = PushDiag(diags: out, code: "ISA010", message: label + " operand '" + op_name + "' has invalid kind '" + kind + "'")
+            }
+        }
+    }
+
+    let regs = CountOperandKind(children: children, kind: "reg")
+    let imms = CountOperandKind(children: children, kind: "imm")
+    let mems = CountOperandKind(children: children, kind: "mem")
+    let labels = CountOperandKind(children: children, kind: "label")
+    if (saw_rd || saw_rn || saw_rm) && regs + mems < 1 {
+        out = PushDiag(diags: out, code: "ISA013", message: label + " encoding uses a register field but declares no reg or mem operand")
+    }
+    if labels > 0 && !saw_label_field {
+        out = PushDiag(diags: out, code: "ISA013", message: label + " declares a label operand but encoding has no PC-relative field")
+    }
+    return out
+}
+
+query CheckEncodingForm(diags: [IsaDiagnostic], arch: String, label: String, opcode_val: JsonValue, encoding: String, children: [JsonValue]) -> [IsaDiagnostic] {
+    if arch == "aarch64" {
+        return CheckA64EncodingForm(
+            diags: diags,
+            label: label,
+            opcode_val: opcode_val,
+            encoding: encoding,
+            children: children
+        )
+    }
     let mut out = diags
     if JsonIsNull(value: opcode_val) {
         out = PushDiag(diags: out, code: "ISA006", message: label + " is missing opcode")
@@ -168,14 +324,27 @@ query CheckEncodingForm(diags: [IsaDiagnostic], label: String, opcode_val: JsonV
     return out
 }
 
-query MaxRegNum(word_bits: Int) -> Int {
-    if word_bits >= 64 {
+query MaxRegNum(arch: String) -> Int {
+    if arch == "x86_64" {
         return 15
     }
-    if word_bits >= 32 {
-        return 7
+    if arch == "aarch64" {
+        return 31
     }
     return 255
+}
+
+query ValidConvention(arch: String, kind: String) -> Bool {
+    if kind != "sysv" && kind != "linux" && kind != "aapcs64" {
+        return false
+    }
+    if arch == "x86_64" {
+        return kind == "sysv" || kind == "linux"
+    }
+    if arch == "aarch64" {
+        return kind == "aapcs64" || kind == "linux"
+    }
+    return true
 }
 
 query check_isa(input: JsonValue) -> IsaVerifyOutput {
@@ -218,10 +387,18 @@ query check_isa(input: JsonValue) -> IsaVerifyOutput {
             diags = PushDiag(diags: diags, code: "ISA011", message: "x86_64 requires word_bits 64")
         }
     }
+    if arch == "aarch64" {
+        if endian != "little" {
+            diags = PushDiag(diags: diags, code: "ISA011", message: "aarch64 requires little endian")
+        }
+        if word_bits != 64 {
+            diags = PushDiag(diags: diags, code: "ISA011", message: "aarch64 requires word_bits 64")
+        }
+    }
 
     let mut saw_regs = false
     let mut saw_inst = false
-    let max_reg = MaxRegNum(word_bits: word_bits)
+    let max_reg = MaxRegNum(arch: arch)
 
     for item in items {
         if ItemKind(item: item) != "clause" {
@@ -244,7 +421,7 @@ query check_isa(input: JsonValue) -> IsaVerifyOutput {
                     diags = PushDiag(diags: diags, code: "ISA003", message: "register class '" + class_name + "' has an empty register name")
                 }
                 if num < 0 || num > max_reg {
-                    diags = PushDiag(diags: diags, code: "ISA005", message: "register '" + reg + "' number " + num.to_string() + " is out of bounds for word_bits " + word_bits.to_string())
+                    diags = PushDiag(diags: diags, code: "ISA005", message: "register '" + reg + "' number " + num.to_string() + " is out of bounds for arch " + arch)
                 }
                 let key = num.to_string()
                 if seen_nums.has(key) {
@@ -269,6 +446,7 @@ query check_isa(input: JsonValue) -> IsaVerifyOutput {
                     let form_children = JsonArray(value: JsonField(value: child, key: "children"))
                     diags = CheckEncodingForm(
                         diags: diags,
+                        arch: arch,
                         label: "instruction '" + mnemonic + "' form '" + form_name + "'",
                         opcode_val: PropValue(items: form_children, name: "opcode"),
                         encoding: SlotText(value: PropValue(items: form_children, name: "encoding")),
@@ -286,6 +464,7 @@ query check_isa(input: JsonValue) -> IsaVerifyOutput {
             } else {
                 diags = CheckEncodingForm(
                     diags: diags,
+                    arch: arch,
                     label: "instruction '" + mnemonic + "'",
                     opcode_val: PropValue(items: children, name: "opcode"),
                     encoding: SlotText(value: PropValue(items: children, name: "encoding")),
@@ -303,7 +482,7 @@ query check_isa(input: JsonValue) -> IsaVerifyOutput {
                 if ItemKind(item: child) == "clause" && ItemClause(item: child) == "convention" {
                     saw_convention = true
                     let kind = SlotText(value: SlotOf(item: child, name: "kind"))
-                    if kind != "sysv" && kind != "linux" {
+                    if !ValidConvention(arch: arch, kind: kind) {
                         diags = PushDiag(diags: diags, code: "ISA008", message: "abi '" + abi_name + "' has invalid convention '" + kind + "'")
                     }
                 }

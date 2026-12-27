@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **ISA aarch64 target.** `capabilities/isa` now describes Linux aarch64 (`targets/aarch64.gr`), encodes a compiler subset through a table-driven 32-bit bitfield encoder, patches branch and PC-relative relocations, and emits `EM_AARCH64` static ELF64 images alongside the existing x86_64 path.
+
+### Changed
+
+- **ISA builder programs use `|>`.** Straight-line IR builder chains in `capabilities/isa` are written as expression pipes. `check_isa` is architecture-generic: register bounds follow `arch`, ABI conventions include `aapcs64`, and aarch64 encodings are validated as 32-bit bitfields.
+
 ## [0.16.0] - 2026-12-26
 
 Every publishable workspace crate is **0.16.0**. Intra-workspace dependency requirements match. The VS Code extension is **0.16.0** (not published to a marketplace).

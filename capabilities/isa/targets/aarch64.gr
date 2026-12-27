@@ -1,0 +1,297 @@
+// Linux aarch64 ISA used by the table-driven encoder.
+// Encoding strings are 32-bit bitfield patterns validated by `check_isa`.
+
+query IsaAArch64Target() -> String {
+    return "aarch64"
+}
+
+isa aarch64 {
+    arch: aarch64
+    endian: little
+    word_bits: 64
+
+    regs gpr {
+        x0  => 0
+        x1  => 1
+        x2  => 2
+        x3  => 3
+        x4  => 4
+        x5  => 5
+        x6  => 6
+        x7  => 7
+        x8  => 8
+        x9  => 9
+        x10 => 10
+        x11 => 11
+        x12 => 12
+        x13 => 13
+        x14 => 14
+        x15 => 15
+        x16 => 16
+        x17 => 17
+        x18 => 18
+        x19 => 19
+        x20 => 20
+        x21 => 21
+        x22 => 22
+        x23 => 23
+        x24 => 24
+        x25 => 25
+        x26 => 26
+        x27 => 27
+        x28 => 28
+        x29 => 29
+        x30 => 30
+        sp  => 31
+        xzr => 31
+    }
+
+    inst mov {
+        form rr {
+            opcode: 2852127712
+            encoding: "1 01 01010 00 0 rm:5 000000 11111 rd:5"
+            operand dst: reg
+            operand src: reg
+        }
+        form rz {
+            opcode: 3531603968
+            encoding: "1 10 100101 hw:2 imm16:16 rd:5"
+            operand dst: reg
+            operand imm: imm
+        }
+        form rk {
+            opcode: 4068474880
+            encoding: "1 11 100101 hw:2 imm16:16 rd:5"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst movz {
+        opcode: 3531603968
+        encoding: "1 10 100101 hw:2 imm16:16 rd:5"
+        operand dst: reg
+        operand imm: imm
+    }
+
+    inst movk {
+        opcode: 4068474880
+        encoding: "1 11 100101 hw:2 imm16:16 rd:5"
+        operand dst: reg
+        operand imm: imm
+    }
+
+    inst add {
+        form rr {
+            opcode: 2332033024
+            encoding: "1 00 01011 00 0 rm:5 000000 rn:5 rd:5"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 2432696320
+            encoding: "1 00 100010 0 imm12:12 rn:5 rd:5"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst sub {
+        form rr {
+            opcode: 3405774848
+            encoding: "1 10 01011 00 0 rm:5 000000 rn:5 rd:5"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 3506438144
+            encoding: "1 10 100010 0 imm12:12 rn:5 rd:5"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst mul {
+        opcode: 2600468480
+        encoding: "1 00 11011 000 rm:5 0 11111 rn:5 rd:5"
+        operand dst: reg
+        operand src: reg
+    }
+
+    inst and {
+        opcode: 2315255808
+        encoding: "1 00 01010 00 0 rm:5 000000 rn:5 rd:5"
+        operand dst: reg
+        operand src: reg
+    }
+
+    inst orr {
+        opcode: 2852126720
+        encoding: "1 01 01010 00 0 rm:5 000000 rn:5 rd:5"
+        operand dst: reg
+        operand src: reg
+    }
+
+    inst eor {
+        opcode: 3388997632
+        encoding: "1 10 01010 00 0 rm:5 000000 rn:5 rd:5"
+        operand dst: reg
+        operand src: reg
+    }
+
+    inst lsl {
+        form rr {
+            opcode: 2596282368
+            encoding: "1 00 11010110 rm:5 0010 00 rn:5 rd:5"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 3548381184
+            encoding: "1 10 100110 1 immr:6 imms:6 rn:5 rd:5"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst lsr {
+        form rr {
+            opcode: 2596283392
+            encoding: "1 00 11010110 rm:5 0010 01 rn:5 rd:5"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 3548381184
+            encoding: "1 10 100110 1 immr:6 imms:6 rn:5 rd:5"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst cmp {
+        form rr {
+            opcode: 3942645760
+            encoding: "1 11 01011 00 0 rm:5 000000 rn:5 11111"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 4043309056
+            encoding: "1 11 100010 0 imm12:12 rn:5 11111"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst b {
+        opcode: 335544320
+        encoding: "000101 imm26:26"
+        operand target: label
+    }
+
+    inst bcond {
+        form eq {
+            opcode: 1409286144
+            encoding: "01010100 imm19:19 0 0000"
+            operand target: label
+        }
+        form ne {
+            opcode: 1409286145
+            encoding: "01010100 imm19:19 0 0001"
+            operand target: label
+        }
+        form lt {
+            opcode: 1409286155
+            encoding: "01010100 imm19:19 0 1011"
+            operand target: label
+        }
+        form le {
+            opcode: 1409286157
+            encoding: "01010100 imm19:19 0 1101"
+            operand target: label
+        }
+        form gt {
+            opcode: 1409286156
+            encoding: "01010100 imm19:19 0 1100"
+            operand target: label
+        }
+        form ge {
+            opcode: 1409286154
+            encoding: "01010100 imm19:19 0 1010"
+            operand target: label
+        }
+    }
+
+    inst bl {
+        opcode: 2483027968
+        encoding: "100101 imm26:26"
+        operand target: label
+    }
+
+    inst ret {
+        opcode: 3596551104
+        encoding: "1101011 0 0 10 11111 000000 11110 00000"
+    }
+
+    inst ldr {
+        opcode: 4181721088
+        encoding: "11 111 0 01 01 imm12:12 rn:5 rd:5"
+        operand dst: reg
+        operand mem: mem
+    }
+
+    inst str {
+        opcode: 4177526784
+        encoding: "11 111 0 01 00 imm12:12 rn:5 rd:5"
+        operand src: reg
+        operand mem: mem
+    }
+
+    inst adr {
+        opcode: 268435456
+        encoding: "0 immlo:2 10000 immhi:19 rd:5"
+        operand dst: reg
+        operand target: label
+    }
+
+    inst adrp {
+        opcode: 2415919104
+        encoding: "1 immlo:2 10000 immhi:19 rd:5"
+        operand dst: reg
+        operand target: label
+    }
+
+    inst svc {
+        opcode: 3556769793
+        encoding: "11010100 000 imm16:16 000 01"
+    }
+
+    abi aapcs64 {
+        convention aapcs64
+        role arg0 : x0
+        role arg1 : x1
+        role arg2 : x2
+        role arg3 : x3
+        role arg4 : x4
+        role arg5 : x5
+        role arg6 : x6
+        role arg7 : x7
+        role ret  : x0
+        role sp   : sp
+        role fp   : x29
+        role lr   : x30
+    }
+
+    abi linux {
+        convention linux
+        role nr   : x8
+        role arg0 : x0
+        role arg1 : x1
+        role arg2 : x2
+        role arg3 : x3
+        role arg4 : x4
+        role arg5 : x5
+        role ret  : x0
+    }
+}

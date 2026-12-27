@@ -1934,8 +1934,18 @@ query DesugarStmtPipes(stmt: Stmt, sigs: Map<String, String>) -> Stmt {
     }
 }
 
-query DesugarProgramPipes(program: Program) -> Program {
-    let sigs = CollectPipeSigs(program: program)
+query CollectPipeSigsModules(programs: [Program]) -> Map<String, String> {
+    let mut sigs: Map<String, String> = Map {}
+    for program in programs {
+        let part = CollectPipeSigs(program: program)
+        for (name, first) in part {
+            sigs = sigs.set(name, first)
+        }
+    }
+    return sigs
+}
+
+query DesugarProgramPipesWithSigs(program: Program, sigs: Map<String, String>) -> Program {
     let mut decls: [TopDecl] = []
     for decl in program.decls {
         match decl {
@@ -1963,6 +1973,19 @@ query DesugarProgramPipes(program: Program) -> Program {
         }
     }
     return Program { imports: program.imports, decls: decls }
+}
+
+query DesugarProgramPipes(program: Program) -> Program {
+    return DesugarProgramPipesWithSigs(program: program, sigs: CollectPipeSigs(program: program))
+}
+
+query DesugarModulesPipes(programs: [Program]) -> [Program] {
+    let sigs = CollectPipeSigsModules(programs: programs)
+    let mut out: [Program] = []
+    for program in programs {
+        out = out.push(DesugarProgramPipesWithSigs(program: program, sigs: sigs))
+    }
+    return out
 }
 
 query Parse(source: String) -> ParseOutput {

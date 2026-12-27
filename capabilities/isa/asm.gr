@@ -1,15 +1,16 @@
 // Two-pass assembler over the generic Program IR.
 //
 // Pass 1 encodes every instruction with dummy displacements, records label
-// offsets, and collects reloc slots. Pass 2 patches `rel32` branch/call
-// targets and RIP-relative `.rodata` / `.data` references using the same
-// section alignment as the ELF emitter.
+// offsets, and collects reloc slots. Pass 2 patches x86_64 `rel32` /
+// RIP-relative slots and aarch64 branch / ADR / ADRP PC-relative fields
+// using the same section alignment as the ELF emitter.
 
 import { IsaSpec } from "./isa_spec.gr"
-import { Item, Program, Section, FindSection } from "./ir.gr"
-import { EncodeX86 } from "./x86.gr"
+import { Item, Operand, Program, Section, FindSection } from "./ir.gr"
+import { EncodeX86, Encoded } from "./x86.gr"
+import { EncodeAArch64 } from "./aarch64.gr"
 import {
-    AlignUp, AppendBytes, AppendUtf8, PadTo, PatchU32, PushU64
+    AlignUp, AppendBytes, AppendUtf8, PadTo, PatchU32, PushU64, ReadU32
 } from "./bytes.gr"
 
 struct LabelLoc {
@@ -106,6 +107,13 @@ query LabelVa(labels: [LabelLoc], name: String, text_len: Int, rodata_len: Int) 
     return SectionBase(name: lab.section, text_len: text_len, rodata_len: rodata_len) + lab.offset
 }
 
+query EncodeInsn(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> Encoded {
+    if spec.arch == "aarch64" {
+        return EncodeAArch64(spec: spec, mnemonic: mnemonic, operands: operands)
+    }
+    return EncodeX86(spec: spec, mnemonic: mnemonic, operands: operands)
+}
+
 query AssembleSection(spec: IsaSpec, section: String, items: [Item], labels: [LabelLoc], relocs: [SectionReloc]) -> SectionPass {
     let mut bytes: [u8] = []
     let mut labs = labels
@@ -116,7 +124,7 @@ query AssembleSection(spec: IsaSpec, section: String, items: [Item], labels: [La
                 labs = labs.push(LabelLoc { name: name, section: section, offset: bytes.len() })
             },
             Item::Insn { mnemonic, operands } => {
-                let enc = EncodeX86(spec: spec, mnemonic: mnemonic, operands: operands)
+                let enc = EncodeInsn(spec: spec, mnemonic: mnemonic, operands: operands)
                 if !enc.ok {
                     return SectionPassFail(err: enc.err)
                 }
@@ -147,6 +155,40 @@ query AssembleSection(spec: IsaSpec, section: String, items: [Item], labels: [La
     return SectionPass { bytes: bytes, labels: labs, relocs: rels, ok: true, err: "" }
 }
 
+query ElfImageVa(off: Int) -> Int {
+    return 4194304 + 120 + off
+}
+
+query InsertBits(word: Int, lsb: Int, width: Int, value: Int) -> Int {
+    let mask = ((1 << width) - 1) << lsb
+    let cleared = word & ~mask
+    return cleared | ((value & ((1 << width) - 1)) << lsb)
+}
+
+query PatchA64Reloc(buf: [u8], offset: Int, kind: String, at: Int, target: Int) -> [u8] {
+    let word = ReadU32(buf: buf, offset: offset)
+    let pc = ElfImageVa(off: at)
+    let dest = ElfImageVa(off: target)
+    let mut next = word
+    if kind == "b26" || kind == "b19" {
+        let imm = (target - at) / 4
+        if kind == "b26" {
+            next = InsertBits(word: word, lsb: 0, width: 26, value: imm)
+        } else {
+            next = InsertBits(word: word, lsb: 5, width: 19, value: imm)
+        }
+    } else if kind == "adr" {
+        let imm = dest - pc
+        next = InsertBits(word: word, lsb: 29, width: 2, value: imm)
+        next = InsertBits(word: next, lsb: 5, width: 19, value: imm >> 2)
+    } else if kind == "adrp" {
+        let imm = ((dest & ~4095) - (pc & ~4095)) >> 12
+        next = InsertBits(word: word, lsb: 29, width: 2, value: imm)
+        next = InsertBits(word: next, lsb: 5, width: 19, value: imm >> 2)
+    }
+    return PatchU32(buf: buf, offset: offset, v: next)
+}
+
 query PatchRelocs(text: [u8], rodata: [u8], data: [u8], labels: [LabelLoc], relocs: [SectionReloc]) -> Assembled {
     let mut text_bytes = text
     let mut rodata_bytes = rodata
@@ -157,13 +199,19 @@ query PatchRelocs(text: [u8], rodata: [u8], data: [u8], labels: [LabelLoc], relo
             return AssembledFail(err: "undefined label '" + reloc.target + "'")
         }
         let at = SectionBase(name: reloc.section, text_len: text.len(), rodata_len: rodata.len()) + reloc.offset
-        let disp = target - (at + 4)
-        if reloc.section == ".text" {
-            text_bytes = PatchU32(buf: text_bytes, offset: reloc.offset, v: disp)
-        } else if reloc.section == ".rodata" {
-            rodata_bytes = PatchU32(buf: rodata_bytes, offset: reloc.offset, v: disp)
+        if reloc.kind == "rel32" || reloc.kind == "riprel" {
+            let disp = target - (at + 4)
+            if reloc.section == ".text" {
+                text_bytes = PatchU32(buf: text_bytes, offset: reloc.offset, v: disp)
+            } else if reloc.section == ".rodata" {
+                rodata_bytes = PatchU32(buf: rodata_bytes, offset: reloc.offset, v: disp)
+            } else {
+                data_bytes = PatchU32(buf: data_bytes, offset: reloc.offset, v: disp)
+            }
+        } else if reloc.section == ".text" {
+            text_bytes = PatchA64Reloc(buf: text_bytes, offset: reloc.offset, kind: reloc.kind, at: at, target: target)
         } else {
-            data_bytes = PatchU32(buf: data_bytes, offset: reloc.offset, v: disp)
+            return AssembledFail(err: "aarch64 relocation '" + reloc.kind + "' must live in .text")
         }
     }
     return Assembled {
@@ -177,8 +225,8 @@ query PatchRelocs(text: [u8], rodata: [u8], data: [u8], labels: [LabelLoc], relo
 }
 
 query AssembleProgram(spec: IsaSpec, prog: Program) -> Assembled {
-    if spec.arch != "x86_64" {
-        return AssembledFail(err: "assembler currently encodes x86_64 only")
+    if spec.arch != "x86_64" && spec.arch != "aarch64" {
+        return AssembledFail(err: "assembler currently encodes x86_64 and aarch64 only")
     }
 
     let mut labels = EmptyLabels()

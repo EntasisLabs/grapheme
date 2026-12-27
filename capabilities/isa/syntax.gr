@@ -49,7 +49,7 @@ block InstForm {
 }
 
 block Abi {
-    clause convention <kind: sysv | linux>
+    clause convention <kind: sysv | linux | aapcs64>
     clause role <role: Ident> : <reg: Ident>
     unique (role)
     at_most_one convention
