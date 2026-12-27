@@ -6,7 +6,7 @@ import {
     MatchArm, ForBinding, ForIterable, IfCond, Stmt, ReceiverMode, FnDef,
     StructDef, EnumDef, SignDef, OnBlockDef, ConstDef, TopDecl, Program
 } from "./ast.gr"
-import { Parse, DesugarModulesPipes } from "./parser.gr"
+import { Parse, DesugarModulesPipesReport } from "./parser.gr"
 import {
     Diagnostic, Ty, FieldSym, StructSym, EnumVariantSym, VariantPayloadSym,
     FnSym, ProgramSymbols, EmptySymbols, LowerTypeExpr, StripRef, TyBaseName,
@@ -1836,7 +1836,8 @@ on Codegen {
             },
             Expr::Pipe { left, right } => {
                 let _lv = self.EmitExpr(expr: left)
-                return self.EmitExpr(expr: right)
+                let _rv = self.EmitExpr(expr: right)
+                return "gr_int(0)"
             }
         }
     }
@@ -2430,18 +2431,27 @@ query CompileModulesToC(sources: [String], main_mode: String) -> CodegenOutput {
         }
         parsed_programs = parsed_programs.push(parsed.program)
     }
-    let programs = DesugarModulesPipes(programs: parsed_programs)
+    let desugared = DesugarModulesPipesReport(programs: parsed_programs)
+    let programs = desugared.programs
 
     let checked = CheckModules(programs: programs)
     let own = CheckOwnershipModules(programs: programs, symbols: checked.symbols)
     let _mir = LowerModulesToMir(programs: programs, symbols: checked.symbols)
     let emitted = EmitCForModules(programs: programs, symbols: checked.symbols, main_mode: main_mode)
 
+    let mut type_errors = checked.diagnostics
+    if desugared.errors.len() > 0 {
+        type_errors = []
+        for err in desugared.errors {
+            type_errors = type_errors.push(Diagnostic { code: err.code, message: err.message, span: err.span })
+        }
+    }
+
     return CodegenOutput {
         c_source: emitted.c_source,
         function_count: emitted.function_count,
         parse_errors: parse_errors,
-        type_errors: checked.diagnostics,
+        type_errors: type_errors,
         ownership_errors: own.diagnostics
     }
 }

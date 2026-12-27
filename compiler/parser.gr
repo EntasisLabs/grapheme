@@ -1738,254 +1738,729 @@ on Parser {
     }
 }
 
-query CollectPipeSigs(program: Program) -> Map<String, String> {
-    let mut sigs: Map<String, String> = Map {}
+struct PipeError {
+    code: String
+    message: String
+    span: Span
+}
+
+struct PipeProgramOutput {
+    program: Program
+    errors: [PipeError]
+}
+
+struct PipeModulesOutput {
+    programs: [Program]
+    errors: [PipeError]
+}
+
+struct PipeSigTable {
+    fn_known: Map<String, Bool>
+    fn_first: Map<String, String>
+    method_known: Map<String, Bool>
+    method_first: Map<String, String>
+    method_names: Map<String, MethodNameSig>
+    method_ambiguous: Map<String, Bool>
+}
+
+struct MethodNameSig {
+    first: String
+    has_params: Bool
+}
+
+struct PipeDesugarer {
+    sigs: PipeSigTable
+    errors: [PipeError]
+    span: Span
+}
+
+query EmptyPipeSigTable() -> PipeSigTable {
+    return PipeSigTable {
+        fn_known: Map {},
+        fn_first: Map {},
+        method_known: Map {},
+        method_first: Map {},
+        method_names: Map {},
+        method_ambiguous: Map {}
+    }
+}
+
+query FirstParamName(params: [Param]) -> String? {
+    let first = params.get(0)
+    if first is None {
+        return None
+    }
+    return first.name
+}
+
+query RecordFreeFn(sigs: PipeSigTable, name: String, params: [Param]) -> PipeSigTable {
+    let mut next = sigs
+    next.fn_known = next.fn_known.set(name, true)
+    let first = FirstParamName(params: params)
+    if first is None {
+        // recorded as a known zero-parameter function
+    } else {
+        next.fn_first = next.fn_first.set(name, first)
+    }
+    return next
+}
+
+query RecordMethodSig(sigs: PipeSigTable, owner: String, name: String, params: [Param]) -> PipeSigTable {
+    let mut next = sigs
+    let first = FirstParamName(params: params)
+    if owner != "" {
+        let key = owner + "::" + name
+        next.method_known = next.method_known.set(key, true)
+        if first is None {
+            // qualified method with no parameters
+        } else {
+            next.method_first = next.method_first.set(key, first)
+        }
+    }
+    let already_ambiguous = next.method_ambiguous.get(name) ?? false
+    if already_ambiguous {
+        return next
+    }
+    let seen = next.method_names.get(name)
+    if seen is None {
+        if first is None {
+            next.method_names = next.method_names.set(name, MethodNameSig { first: "", has_params: false })
+        } else {
+            next.method_names = next.method_names.set(name, MethodNameSig { first: first, has_params: true })
+        }
+        return next
+    }
+    let prev = next.method_names.get(name) ?? MethodNameSig { first: "", has_params: false }
+    if first is None {
+        if prev.has_params {
+            next.method_ambiguous = next.method_ambiguous.set(name, true)
+        }
+        return next
+    }
+    if !prev.has_params {
+        next.method_ambiguous = next.method_ambiguous.set(name, true)
+        return next
+    }
+    if prev.first != first {
+        next.method_ambiguous = next.method_ambiguous.set(name, true)
+    }
+    return next
+}
+
+query CollectPipeSigs(program: Program) -> PipeSigTable {
+    let mut sigs = EmptyPipeSigTable()
     for decl in program.decls {
         match decl {
             TopDecl::FnDecl(f) => {
-                let first = f.params.get(0)
-                if first is None {
-                    // no params
-                } else {
-                    sigs = sigs.set(f.name, first.name)
-                }
+                sigs = RecordFreeFn(sigs: sigs, name: f.name, params: f.params)
             },
             TopDecl::OnBlockDecl(o) => {
                 for m in o.methods {
-                    let first = m.params.get(0)
-                    if first is None {
-                        // no params
-                    } else {
-                        let pname = first.name
-                        sigs = sigs.set(m.name, pname)
-                        sigs = sigs.set(o.target_name + "::" + m.name, pname)
-                    }
+                    sigs = RecordMethodSig(sigs: sigs, owner: o.target_name, name: m.name, params: m.params)
                 }
             },
             TopDecl::SignDecl(s) => {
                 for m in s.methods {
-                    let first = m.params.get(0)
-                    if first is None {
-                        // no params
-                    } else {
-                        sigs = sigs.set(m.name, first.name)
-                        sigs = sigs.set(s.target_name + "::" + m.name, first.name)
-                    }
+                    sigs = RecordMethodSig(sigs: sigs, owner: s.target_name, name: m.name, params: m.params)
                 }
             },
             TopDecl::ContractDecl(c) => {
                 for m in c.methods {
-                    let first = m.params.get(0)
-                    if first is None {
-                        // no params
-                    } else {
-                        sigs = sigs.set(m.name, first.name)
-                    }
+                    sigs = RecordMethodSig(sigs: sigs, owner: c.name, name: m.name, params: m.params)
                 }
             },
-            _ => {}
+            TopDecl::StructDecl(_) => {},
+            TopDecl::EnumDecl(_) => {},
+            TopDecl::ErrorDecl(_) => {},
+            TopDecl::ProofDecl(_) => {},
+            TopDecl::TestDecl(_) => {},
+            TopDecl::ConstDecl(_) => {}
         }
     }
     return sigs
 }
 
-query DesugarPipeExpr(expr: Expr, sigs: Map<String, String>) -> Expr {
-    match expr {
-        Expr::Pipe { left, right } => {
-            let lhs = DesugarPipeExpr(expr: left, sigs: sigs)
-            let rhs = DesugarPipeExpr(expr: right, sigs: sigs)
-            match rhs {
-                Expr::Call { callee, type_args, args } => {
-                    let first_opt = sigs.get(callee)
-                    if first_opt is None {
-                        return Expr::Pipe { left: lhs, right: rhs }
-                    }
-                    let first_name = first_opt
-                    let mut already = false
-                    for a in args {
-                        let arg_name = a.name ?? ""
-                        if arg_name == first_name {
-                            already = true
-                        }
-                    }
-                    if already {
-                        return Expr::Pipe { left: lhs, right: rhs }
-                    }
-                    let mut next: [NamedArg] = [NamedArg { name: first_name, value: lhs }]
-                    for a in args {
-                        next = next.push(a)
-                    }
-                    return Expr::Call { callee: callee, type_args: type_args, args: next }
-                },
-                _ => { return Expr::Pipe { left: lhs, right: rhs } }
-            }
-        },
-        Expr::Unary { op, expr: inner } => {
-            return Expr::Unary { op: op, expr: DesugarPipeExpr(expr: inner, sigs: sigs) }
-        },
-        Expr::Binary { op, left, right } => {
-            return Expr::Binary {
-                op: op,
-                left: DesugarPipeExpr(expr: left, sigs: sigs),
-                right: DesugarPipeExpr(expr: right, sigs: sigs)
-            }
-        },
-        Expr::Cast { expr: inner, ty } => {
-            return Expr::Cast { expr: DesugarPipeExpr(expr: inner, sigs: sigs), ty: ty }
-        },
-        Expr::Move(inner) => { return Expr::Move(DesugarPipeExpr(expr: inner, sigs: sigs)) },
-        Expr::Ref(inner) => { return Expr::Ref(DesugarPipeExpr(expr: inner, sigs: sigs)) },
-        Expr::MutArg(inner) => { return Expr::MutArg(DesugarPipeExpr(expr: inner, sigs: sigs)) },
-        Expr::Field { base, field } => {
-            return Expr::Field { base: DesugarPipeExpr(expr: base, sigs: sigs), field: field }
-        },
-        Expr::TupleIndex { base, index } => {
-            return Expr::TupleIndex { base: DesugarPipeExpr(expr: base, sigs: sigs), index: index }
-        },
-        Expr::Question(inner) => { return Expr::Question(DesugarPipeExpr(expr: inner, sigs: sigs)) },
-        Expr::Call { callee, type_args, args } => {
-            let mut next: [NamedArg] = []
-            for a in args {
-                next = next.push(NamedArg { name: a.name, value: DesugarPipeExpr(expr: a.value, sigs: sigs) })
-            }
-            return Expr::Call { callee: callee, type_args: type_args, args: next }
-        },
-        Expr::MethodCall { receiver, method, args } => {
-            let mut next: [NamedArg] = []
-            for a in args {
-                next = next.push(NamedArg { name: a.name, value: DesugarPipeExpr(expr: a.value, sigs: sigs) })
-            }
-            return Expr::MethodCall {
-                receiver: DesugarPipeExpr(expr: receiver, sigs: sigs),
-                method: method,
-                args: next
-            }
-        },
-        Expr::IfExpr { cond, then_expr, else_expr } => {
-            return Expr::IfExpr {
-                cond: DesugarPipeExpr(expr: cond, sigs: sigs),
-                then_expr: DesugarPipeExpr(expr: then_expr, sigs: sigs),
-                else_expr: DesugarPipeExpr(expr: else_expr, sigs: sigs)
-            }
-        },
-        _ => { return expr }
+query MergePipeSigs(into: PipeSigTable, part: PipeSigTable) -> PipeSigTable {
+    let mut sigs = into
+    for (name, known) in part.fn_known {
+        if known {
+            sigs.fn_known = sigs.fn_known.set(name, true)
+        }
     }
+    for (name, first) in part.fn_first {
+        sigs.fn_first = sigs.fn_first.set(name, first)
+    }
+    for (name, known) in part.method_known {
+        if known {
+            sigs.method_known = sigs.method_known.set(name, true)
+        }
+    }
+    for (name, first) in part.method_first {
+        sigs.method_first = sigs.method_first.set(name, first)
+    }
+    for (name, incoming) in part.method_names {
+        let incoming_params: [Param] = []
+        if !incoming.has_params {
+            sigs = RecordMethodSig(sigs: sigs, owner: "", name: name, params: incoming_params)
+        } else {
+            let rebuilt: [Param] = [Param { name: incoming.first, is_mut: false, ty: None }]
+            sigs = RecordMethodSig(sigs: sigs, owner: "", name: name, params: rebuilt)
+        }
+    }
+    for (name, amb) in part.method_ambiguous {
+        if amb {
+            sigs.method_ambiguous = sigs.method_ambiguous.set(name, true)
+        }
+    }
+    return sigs
 }
 
-query DesugarStmtPipes(stmt: Stmt, sigs: Map<String, String>) -> Stmt {
-    match stmt {
-        Stmt::Let { name, is_mut, ty, value, span } => {
-            return Stmt::Let { name: name, is_mut: is_mut, ty: ty, value: DesugarPipeExpr(expr: value, sigs: sigs), span: span }
-        },
-        Stmt::LetTuple { names, ty, value, span } => {
-            return Stmt::LetTuple { names: names, ty: ty, value: DesugarPipeExpr(expr: value, sigs: sigs), span: span }
-        },
-        Stmt::Assign { target, fields, op, value, span } => {
-            return Stmt::Assign { target: target, fields: fields, op: op, value: DesugarPipeExpr(expr: value, sigs: sigs), span: span }
-        },
-        Stmt::Return { value, span } => {
-            if value is None {
-                return stmt
-            }
-            return Stmt::Return { value: DesugarPipeExpr(expr: value, sigs: sigs), span: span }
-        },
-        Stmt::ExprStmt { expr, span } => {
-            return Stmt::ExprStmt { expr: DesugarPipeExpr(expr: expr, sigs: sigs), span: span }
-        },
-        Stmt::Assert { cond, message, span } => {
-            return Stmt::Assert { cond: DesugarPipeExpr(expr: cond, sigs: sigs), message: message, span: span }
-        },
-        Stmt::If { cond, then_body, else_body, has_else, span } => {
-            let mut next_then: [Stmt] = []
-            for st in then_body {
-                next_then = next_then.push(DesugarStmtPipes(stmt: st, sigs: sigs))
-            }
-            let mut next_else: [Stmt] = []
-            for st in else_body {
-                next_else = next_else.push(DesugarStmtPipes(stmt: st, sigs: sigs))
-            }
-            return Stmt::If { cond: cond, then_body: next_then, else_body: next_else, has_else: has_else, span: span }
-        },
-        Stmt::While { cond, max, body, span } => {
-            let mut next: [Stmt] = []
-            for st in body {
-                next = next.push(DesugarStmtPipes(stmt: st, sigs: sigs))
-            }
-            return Stmt::While { cond: DesugarPipeExpr(expr: cond, sigs: sigs), max: max, body: next, span: span }
-        },
-        Stmt::Loop { max, body, span } => {
-            let mut next: [Stmt] = []
-            for st in body {
-                next = next.push(DesugarStmtPipes(stmt: st, sigs: sigs))
-            }
-            return Stmt::Loop { max: max, body: next, span: span }
-        },
-        Stmt::For { binding, iterable, body, span } => {
-            let mut next: [Stmt] = []
-            for st in body {
-                next = next.push(DesugarStmtPipes(stmt: st, sigs: sigs))
-            }
-            return Stmt::For { binding: binding, iterable: iterable, body: next, span: span }
-        },
-        Stmt::Match { scrutinee, arms, span } => {
-            return Stmt::Match { scrutinee: DesugarPipeExpr(expr: scrutinee, sigs: sigs), arms: arms, span: span }
-        },
-        _ => { return stmt }
-    }
-}
-
-query CollectPipeSigsModules(programs: [Program]) -> Map<String, String> {
-    let mut sigs: Map<String, String> = Map {}
+query CollectPipeSigsModules(programs: [Program]) -> PipeSigTable {
+    let mut sigs = EmptyPipeSigTable()
     for program in programs {
-        let part = CollectPipeSigs(program: program)
-        for (name, first) in part {
-            sigs = sigs.set(name, first)
-        }
+        sigs = MergePipeSigs(into: sigs, part: CollectPipeSigs(program: program))
     }
     return sigs
 }
 
-query DesugarProgramPipesWithSigs(program: Program, sigs: Map<String, String>) -> Program {
-    let mut decls: [TopDecl] = []
-    for decl in program.decls {
-        match decl {
-            TopDecl::FnDecl(f) => {
-                let mut body: [Stmt] = []
-                for st in f.body {
-                    body = body.push(DesugarStmtPipes(stmt: st, sigs: sigs))
-                }
-                decls = decls.push(TopDecl::FnDecl(FnDef {
-                    kind: f.kind,
-                    name: f.name,
-                    type_params: f.type_params,
-                    params: f.params,
-                    receiver_mode: f.receiver_mode,
-                    receiver_ty: f.receiver_ty,
-                    throws: f.throws,
-                    return_ty: f.return_ty,
-                    return_on: f.return_on,
-                    body: body,
-                    has_body: f.has_body,
-                    span: f.span
-                }))
-            },
-            _ => { decls = decls.push(decl) }
+query CopyFnDef(f: FnDef, body: [Stmt]) -> FnDef {
+    return FnDef {
+        kind: f.kind,
+        name: f.name,
+        type_params: f.type_params,
+        params: f.params,
+        receiver_mode: f.receiver_mode,
+        receiver_ty: f.receiver_ty,
+        throws: f.throws,
+        return_ty: f.return_ty,
+        return_on: f.return_on,
+        body: body,
+        has_body: f.has_body,
+        span: f.span
+    }
+}
+
+on PipeDesugarer {
+    query New(sigs: PipeSigTable) -> Self {
+        return PipeDesugarer {
+            sigs: sigs,
+            errors: [],
+            span: Span { start: 0, end: 0, line: 1, col: 1 }
         }
     }
-    return Program { imports: program.imports, decls: decls }
+
+    query Emit(code: String, message: String) on mut Self -> Int {
+        self.errors = self.errors.push(PipeError { code: code, message: message, span: self.span })
+        return self.errors.len()
+    }
+
+    query FirstParamAlreadySupplied(call_args: [NamedArg], first_name: String) on ref Self -> Bool {
+        for a in call_args {
+            if a.name is None {
+                return true
+            }
+            let arg_name = a.name ?? ""
+            if arg_name == first_name {
+                return true
+            }
+        }
+        return false
+    }
+
+    query InsertFirstArg(call_args: [NamedArg], first_name: String, lhs: Expr) on ref Self -> [NamedArg] {
+        let mut next: [NamedArg] = [NamedArg { name: first_name, value: lhs }]
+        for a in call_args {
+            next = next.push(a)
+        }
+        return next
+    }
+
+    query ApplyPipe(lhs: Expr, rhs: Expr) on mut Self -> Expr {
+        match rhs {
+            Expr::Question(inner) => {
+                return Expr::Question(self.ApplyPipe(lhs: lhs, rhs: inner))
+            },
+            Expr::Call { callee, type_args, args } => {
+                let known = self.sigs.fn_known.get(callee) ?? false
+                if !known {
+                    self.Emit(code: "unknown_op", message: "error[unknown_op]: '" + callee + "' is not an op")
+                    return Expr::ErrorExpr
+                }
+                let first_opt = self.sigs.fn_first.get(callee)
+                if first_opt is None {
+                    self.Emit(
+                        code: "invalid_pipe",
+                        message: "error[invalid_pipe]: '" + callee + "' has no parameters; '|>' supplies the first parameter"
+                    )
+                    return Expr::ErrorExpr
+                }
+                let first_name = first_opt
+                if self.FirstParamAlreadySupplied(call_args: args, first_name: first_name) {
+                    self.Emit(
+                        code: "duplicate_pipe_arg",
+                        message: "error[duplicate_pipe_arg]: '" + callee + "' already specifies first parameter '" + first_name + "'; '|>' supplies that argument"
+                    )
+                    return Expr::ErrorExpr
+                }
+                return Expr::Call {
+                    callee: callee,
+                    type_args: type_args,
+                    args: self.InsertFirstArg(call_args: args, first_name: first_name, lhs: lhs)
+                }
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                let ambiguous = self.sigs.method_ambiguous.get(method) ?? false
+                if ambiguous {
+                    self.Emit(
+                        code: "invalid_pipe",
+                        message: "error[invalid_pipe]: method '" + method + "' has conflicting first-parameter names; '|>' cannot choose a signature"
+                    )
+                    return Expr::ErrorExpr
+                }
+                let known_sig = self.sigs.method_names.get(method)
+                if known_sig is None {
+                    self.Emit(
+                        code: "invalid_pipe",
+                        message: "error[invalid_pipe]: '|>' into method '" + method + "' is not supported without a known method signature"
+                    )
+                    return Expr::ErrorExpr
+                }
+                let method_sig = known_sig
+                if !method_sig.has_params {
+                    self.Emit(
+                        code: "invalid_pipe",
+                        message: "error[invalid_pipe]: method '" + method + "' has no parameters; '|>' supplies the first parameter"
+                    )
+                    return Expr::ErrorExpr
+                }
+                let first_name = method_sig.first
+                if self.FirstParamAlreadySupplied(call_args: args, first_name: first_name) {
+                    self.Emit(
+                        code: "duplicate_pipe_arg",
+                        message: "error[duplicate_pipe_arg]: '" + method + "' already specifies first parameter '" + first_name + "'; '|>' supplies that argument"
+                    )
+                    return Expr::ErrorExpr
+                }
+                return Expr::MethodCall {
+                    receiver: receiver,
+                    method: method,
+                    args: self.InsertFirstArg(call_args: args, first_name: first_name, lhs: lhs)
+                }
+            },
+            Expr::IntLit(_) | Expr::FloatLit(_) | Expr::StringLit(_) | Expr::CharLit(_)
+            | Expr::BoolLit(_) | Expr::NoneLit | Expr::Ident(_) | Expr::DollarVar(_)
+            | Expr::Unary { op: _, expr: _ } | Expr::Binary { op: _, left: _, right: _ }
+            | Expr::Cast { expr: _, ty: _ } | Expr::Move(_) | Expr::Ref(_) | Expr::MutArg(_)
+            | Expr::Field { base: _, field: _ } | Expr::TupleIndex { base: _, index: _ }
+            | Expr::StructLit { name: _, type_args: _, fields: _ }
+            | Expr::VariantUnit { enum_name: _, variant: _ }
+            | Expr::VariantTuple { enum_name: _, type_args: _, variant: _, args: _ }
+            | Expr::VariantRecord { enum_name: _, type_args: _, variant: _, fields: _ }
+            | Expr::ListLit(_) | Expr::TupleLit(_) | Expr::MapLit(_) | Expr::SetLit(_)
+            | Expr::MatchExpr { scrutinee: _, arms: _ }
+            | Expr::IfExpr { cond: _, then_expr: _, else_expr: _ }
+            | Expr::Pipe { left: _, right: _ } | Expr::ErrorExpr => {
+                self.Emit(
+                    code: "invalid_pipe",
+                    message: "error[invalid_pipe]: right-hand side of '|>' must be a function call"
+                )
+                return Expr::ErrorExpr
+            }
+        }
+    }
+
+    query DesugarExpr(expr: Expr) on mut Self -> Expr {
+        match expr {
+            Expr::Pipe { left, right } => {
+                let lhs = self.DesugarExpr(expr: left)
+                let rhs = self.DesugarExpr(expr: right)
+                return self.ApplyPipe(lhs: lhs, rhs: rhs)
+            },
+            Expr::Unary { op, expr: inner } => {
+                return Expr::Unary { op: op, expr: self.DesugarExpr(expr: inner) }
+            },
+            Expr::Binary { op, left, right } => {
+                return Expr::Binary {
+                    op: op,
+                    left: self.DesugarExpr(expr: left),
+                    right: self.DesugarExpr(expr: right)
+                }
+            },
+            Expr::Cast { expr: inner, ty } => {
+                return Expr::Cast { expr: self.DesugarExpr(expr: inner), ty: ty }
+            },
+            Expr::Move(inner) => { return Expr::Move(self.DesugarExpr(expr: inner)) },
+            Expr::Ref(inner) => { return Expr::Ref(self.DesugarExpr(expr: inner)) },
+            Expr::MutArg(inner) => { return Expr::MutArg(self.DesugarExpr(expr: inner)) },
+            Expr::Field { base, field } => {
+                return Expr::Field { base: self.DesugarExpr(expr: base), field: field }
+            },
+            Expr::TupleIndex { base, index } => {
+                return Expr::TupleIndex { base: self.DesugarExpr(expr: base), index: index }
+            },
+            Expr::Question(inner) => { return Expr::Question(self.DesugarExpr(expr: inner)) },
+            Expr::Call { callee, type_args, args } => {
+                let mut next: [NamedArg] = []
+                for a in args {
+                    next = next.push(NamedArg { name: a.name, value: self.DesugarExpr(expr: a.value) })
+                }
+                return Expr::Call { callee: callee, type_args: type_args, args: next }
+            },
+            Expr::MethodCall { receiver, method, args } => {
+                let mut next: [NamedArg] = []
+                for a in args {
+                    next = next.push(NamedArg { name: a.name, value: self.DesugarExpr(expr: a.value) })
+                }
+                return Expr::MethodCall {
+                    receiver: self.DesugarExpr(expr: receiver),
+                    method: method,
+                    args: next
+                }
+            },
+            Expr::StructLit { name, type_args, fields } => {
+                return Expr::StructLit { name: name, type_args: type_args, fields: self.DesugarFields(fields: fields) }
+            },
+            Expr::VariantTuple { enum_name, type_args, variant, args } => {
+                let mut next: [Expr] = []
+                for a in args {
+                    next = next.push(self.DesugarExpr(expr: a))
+                }
+                return Expr::VariantTuple { enum_name: enum_name, type_args: type_args, variant: variant, args: next }
+            },
+            Expr::VariantRecord { enum_name, type_args, variant, fields } => {
+                return Expr::VariantRecord {
+                    enum_name: enum_name,
+                    type_args: type_args,
+                    variant: variant,
+                    fields: self.DesugarFields(fields: fields)
+                }
+            },
+            Expr::ListLit(items) => {
+                return Expr::ListLit(self.DesugarExprList(items: items))
+            },
+            Expr::TupleLit(items) => {
+                return Expr::TupleLit(self.DesugarExprList(items: items))
+            },
+            Expr::MapLit(entries) => {
+                let mut next: [MapEntry] = []
+                for e in entries {
+                    next = next.push(MapEntry { key: self.DesugarExpr(expr: e.key), value: self.DesugarExpr(expr: e.value) })
+                }
+                return Expr::MapLit(next)
+            },
+            Expr::SetLit(items) => {
+                return Expr::SetLit(self.DesugarExprList(items: items))
+            },
+            Expr::MatchExpr { scrutinee, arms } => {
+                return Expr::MatchExpr { scrutinee: self.DesugarExpr(expr: scrutinee), arms: self.DesugarArms(arms: arms) }
+            },
+            Expr::IfExpr { cond, then_expr, else_expr } => {
+                return Expr::IfExpr {
+                    cond: self.DesugarExpr(expr: cond),
+                    then_expr: self.DesugarExpr(expr: then_expr),
+                    else_expr: self.DesugarExpr(expr: else_expr)
+                }
+            },
+            Expr::IntLit(v) => { return Expr::IntLit(v) },
+            Expr::FloatLit(v) => { return Expr::FloatLit(v) },
+            Expr::StringLit(v) => { return Expr::StringLit(v) },
+            Expr::CharLit(v) => { return Expr::CharLit(v) },
+            Expr::BoolLit(v) => { return Expr::BoolLit(v) },
+            Expr::NoneLit => { return Expr::NoneLit },
+            Expr::Ident(v) => { return Expr::Ident(v) },
+            Expr::DollarVar(v) => { return Expr::DollarVar(v) },
+            Expr::VariantUnit { enum_name, variant } => {
+                return Expr::VariantUnit { enum_name: enum_name, variant: variant }
+            },
+            Expr::ErrorExpr => { return Expr::ErrorExpr }
+        }
+    }
+
+    query DesugarExprList(items: [Expr]) on mut Self -> [Expr] {
+        let mut next: [Expr] = []
+        for item in items {
+            next = next.push(self.DesugarExpr(expr: item))
+        }
+        return next
+    }
+
+    query DesugarFields(fields: [FieldInit]) on mut Self -> [FieldInit] {
+        let mut next: [FieldInit] = []
+        for f in fields {
+            next = next.push(FieldInit { name: f.name, value: self.DesugarExpr(expr: f.value) })
+        }
+        return next
+    }
+
+    query DesugarArgs(call_args: [NamedArg]) on mut Self -> [NamedArg] {
+        let mut next: [NamedArg] = []
+        for a in call_args {
+            next = next.push(NamedArg { name: a.name, value: self.DesugarExpr(expr: a.value) })
+        }
+        return next
+    }
+
+    query DesugarArms(arms: [MatchArm]) on mut Self -> [MatchArm] {
+        let mut next: [MatchArm] = []
+        for arm in arms {
+            let mut arm_expr: Expr? = None
+            let ae = arm.expr
+            if ae is None {
+                arm_expr = None
+            } else {
+                arm_expr = self.DesugarExpr(expr: ae)
+            }
+            next = next.push(MatchArm {
+                pattern: arm.pattern,
+                expr: arm_expr,
+                block: self.DesugarStmts(stmts: arm.block),
+                is_block: arm.is_block
+            })
+        }
+        return next
+    }
+
+    query DesugarIfCond(cond: IfCond) on mut Self -> IfCond {
+        match cond {
+            IfCond::BoolCond(e) => { return IfCond::BoolCond(self.DesugarExpr(expr: e)) },
+            IfCond::IsNone(e) => { return IfCond::IsNone(self.DesugarExpr(expr: e)) },
+            IfCond::IsType { expr, ty_name, binding } => {
+                return IfCond::IsType { expr: self.DesugarExpr(expr: expr), ty_name: ty_name, binding: binding }
+            }
+        }
+    }
+
+    query DesugarIterable(iterable: ForIterable) on mut Self -> ForIterable {
+        match iterable {
+            ForIterable::Collection(e) => { return ForIterable::Collection(self.DesugarExpr(expr: e)) },
+            ForIterable::Range { start, end, inclusive } => {
+                return ForIterable::Range {
+                    start: self.DesugarExpr(expr: start),
+                    end: self.DesugarExpr(expr: end),
+                    inclusive: inclusive
+                }
+            }
+        }
+    }
+
+    query DesugarStmt(stmt: Stmt) on mut Self -> Stmt {
+        match stmt {
+            Stmt::Let { name, is_mut, ty, value, span } => {
+                self.span = span
+                return Stmt::Let { name: name, is_mut: is_mut, ty: ty, value: self.DesugarExpr(expr: value), span: span }
+            },
+            Stmt::LetTuple { names, ty, value, span } => {
+                self.span = span
+                return Stmt::LetTuple { names: names, ty: ty, value: self.DesugarExpr(expr: value), span: span }
+            },
+            Stmt::Assign { target, fields, op, value, span } => {
+                self.span = span
+                return Stmt::Assign { target: target, fields: fields, op: op, value: self.DesugarExpr(expr: value), span: span }
+            },
+            Stmt::While { cond, max, body, span } => {
+                self.span = span
+                let mut next_max: Expr? = None
+                let max_opt = max
+                if max_opt is None {
+                    next_max = None
+                } else {
+                    next_max = self.DesugarExpr(expr: max_opt)
+                }
+                return Stmt::While {
+                    cond: self.DesugarExpr(expr: cond),
+                    max: next_max,
+                    body: self.DesugarStmts(stmts: body),
+                    span: span
+                }
+            },
+            Stmt::Loop { max, body, span } => {
+                self.span = span
+                let mut next_max: Expr? = None
+                let max_opt = max
+                if max_opt is None {
+                    next_max = None
+                } else {
+                    next_max = self.DesugarExpr(expr: max_opt)
+                }
+                return Stmt::Loop { max: next_max, body: self.DesugarStmts(stmts: body), span: span }
+            },
+            Stmt::For { binding, iterable, body, span } => {
+                self.span = span
+                return Stmt::For {
+                    binding: binding,
+                    iterable: self.DesugarIterable(iterable: iterable),
+                    body: self.DesugarStmts(stmts: body),
+                    span: span
+                }
+            },
+            Stmt::Break(span) => { return Stmt::Break(span) },
+            Stmt::Continue(span) => { return Stmt::Continue(span) },
+            Stmt::If { cond, then_body, else_body, has_else, span } => {
+                self.span = span
+                return Stmt::If {
+                    cond: self.DesugarIfCond(cond: cond),
+                    then_body: self.DesugarStmts(stmts: then_body),
+                    else_body: self.DesugarStmts(stmts: else_body),
+                    has_else: has_else,
+                    span: span
+                }
+            },
+            Stmt::Match { scrutinee, arms, span } => {
+                self.span = span
+                return Stmt::Match {
+                    scrutinee: self.DesugarExpr(expr: scrutinee),
+                    arms: self.DesugarArms(arms: arms),
+                    span: span
+                }
+            },
+            Stmt::Return { value, span } => {
+                self.span = span
+                let ret_opt = value
+                if ret_opt is None {
+                    return Stmt::Return { value: None, span: span }
+                }
+                return Stmt::Return { value: self.DesugarExpr(expr: ret_opt), span: span }
+            },
+            Stmt::Fail { name, fields, span } => {
+                self.span = span
+                return Stmt::Fail { name: name, fields: self.DesugarFields(fields: fields), span: span }
+            },
+            Stmt::Assert { cond, message, span } => {
+                self.span = span
+                return Stmt::Assert { cond: self.DesugarExpr(expr: cond), message: message, span: span }
+            },
+            Stmt::ExprStmt { expr, span } => {
+                self.span = span
+                return Stmt::ExprStmt { expr: self.DesugarExpr(expr: expr), span: span }
+            }
+        }
+    }
+
+    query DesugarStmts(stmts: [Stmt]) on mut Self -> [Stmt] {
+        let mut next: [Stmt] = []
+        for st in stmts {
+            next = next.push(self.DesugarStmt(stmt: st))
+        }
+        return next
+    }
+
+    query DesugarFn(f: FnDef) on mut Self -> FnDef {
+        self.span = f.span
+        return CopyFnDef(f: f, body: self.DesugarStmts(stmts: f.body))
+    }
+
+    query DesugarMethods(methods: [FnDef]) on mut Self -> [FnDef] {
+        let mut next: [FnDef] = []
+        for m in methods {
+            next = next.push(self.DesugarFn(f: m))
+        }
+        return next
+    }
+
+    query DesugarTestStmt(stmt: TestStmt) on mut Self -> TestStmt {
+        match stmt {
+            TestStmt::TestLet { name, value } => {
+                return TestStmt::TestLet { name: name, value: self.DesugarExpr(expr: value) }
+            },
+            TestStmt::TestRun { name, target, args } => {
+                return TestStmt::TestRun { name: name, target: target, args: self.DesugarArgs(call_args: args) }
+            },
+            TestStmt::TestAssert { cond } => {
+                return TestStmt::TestAssert { cond: self.DesugarExpr(expr: cond) }
+            },
+            TestStmt::TestOther(text) => { return TestStmt::TestOther(text) }
+        }
+    }
+
+    query DesugarProgram(program: Program) on mut Self -> Program {
+        let mut decls: [TopDecl] = []
+        for decl in program.decls {
+            match decl {
+                TopDecl::FnDecl(f) => {
+                    decls = decls.push(TopDecl::FnDecl(self.DesugarFn(f: f)))
+                },
+                TopDecl::OnBlockDecl(o) => {
+                    decls = decls.push(TopDecl::OnBlockDecl(OnBlockDef {
+                        target_name: o.target_name,
+                        target_args: o.target_args,
+                        signed_contracts: o.signed_contracts,
+                        methods: self.DesugarMethods(methods: o.methods),
+                        span: o.span
+                    }))
+                },
+                TopDecl::SignDecl(s) => {
+                    decls = decls.push(TopDecl::SignDecl(SignDef {
+                        contract_name: s.contract_name,
+                        contract_args: s.contract_args,
+                        target_name: s.target_name,
+                        target_args: s.target_args,
+                        methods: self.DesugarMethods(methods: s.methods),
+                        span: s.span
+                    }))
+                },
+                TopDecl::ContractDecl(c) => {
+                    decls = decls.push(TopDecl::ContractDecl(ContractDef {
+                        name: c.name,
+                        type_params: c.type_params,
+                        super_contracts: c.super_contracts,
+                        methods: self.DesugarMethods(methods: c.methods),
+                        proof_clauses: c.proof_clauses,
+                        span: c.span
+                    }))
+                },
+                TopDecl::TestDecl(t) => {
+                    self.span = t.span
+                    let mut stmts: [TestStmt] = []
+                    for st in t.stmts {
+                        stmts = stmts.push(self.DesugarTestStmt(stmt: st))
+                    }
+                    decls = decls.push(TopDecl::TestDecl(TestDef {
+                        name: t.name,
+                        target: t.target,
+                        stmts: stmts,
+                        span: t.span
+                    }))
+                },
+                TopDecl::ConstDecl(c) => {
+                    self.span = c.span
+                    decls = decls.push(TopDecl::ConstDecl(ConstDef {
+                        name: c.name,
+                        value: self.DesugarExpr(expr: c.value),
+                        span: c.span
+                    }))
+                },
+                TopDecl::StructDecl(s) => { decls = decls.push(TopDecl::StructDecl(s)) },
+                TopDecl::EnumDecl(e) => { decls = decls.push(TopDecl::EnumDecl(e)) },
+                TopDecl::ErrorDecl(e) => { decls = decls.push(TopDecl::ErrorDecl(e)) },
+                TopDecl::ProofDecl(p) => { decls = decls.push(TopDecl::ProofDecl(p)) }
+            }
+        }
+        return Program { imports: program.imports, decls: decls }
+    }
+}
+
+query DesugarProgramPipesReport(program: Program) -> PipeProgramOutput {
+    let mut desugarer = PipeDesugarer::New(sigs: CollectPipeSigs(program: program))
+    let next = desugarer.DesugarProgram(program: program)
+    return PipeProgramOutput { program: next, errors: desugarer.errors }
 }
 
 query DesugarProgramPipes(program: Program) -> Program {
-    return DesugarProgramPipesWithSigs(program: program, sigs: CollectPipeSigs(program: program))
+    return DesugarProgramPipesReport(program: program).program
+}
+
+query DesugarModulesPipesReport(programs: [Program]) -> PipeModulesOutput {
+    let sigs = CollectPipeSigsModules(programs: programs)
+    let mut desugarer = PipeDesugarer::New(sigs: sigs)
+    let mut out: [Program] = []
+    for program in programs {
+        out = out.push(desugarer.DesugarProgram(program: program))
+    }
+    return PipeModulesOutput { programs: out, errors: desugarer.errors }
 }
 
 query DesugarModulesPipes(programs: [Program]) -> [Program] {
-    let sigs = CollectPipeSigsModules(programs: programs)
-    let mut out: [Program] = []
-    for program in programs {
-        out = out.push(DesugarProgramPipesWithSigs(program: program, sigs: sigs))
-    }
-    return out
+    return DesugarModulesPipesReport(programs: programs).programs
 }
 
 query Parse(source: String) -> ParseOutput {

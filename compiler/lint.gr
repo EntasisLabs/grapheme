@@ -15,7 +15,7 @@ import {
     ReceiverMode, FnDef, StructDef, EnumDef, OnBlockDef, SignDef,
     TopDecl, Program, ParseError, ParseOutput
 } from "./ast.gr"
-import { Parse, DesugarProgramPipes } from "./parser.gr"
+import { Parse, DesugarProgramPipesReport } from "./parser.gr"
 import { Join, StartsWith, Trim } from "std::strings"
 
 // ── Public Data Types ─────────────────────────────────────────
@@ -2497,7 +2497,8 @@ query FormatLintReportJson(report: LintReport) -> String {
 query LintSource(file: String, source: String) -> LintOutput {
     let parsed = Parse(source: source)
     let mut linter = FileLinter::New(file: file, source: source)
-    linter.LintProgram(program: DesugarProgramPipes(program: parsed.program))
+    let desugared = DesugarProgramPipesReport(program: parsed.program)
+    linter.LintProgram(program: desugared.program)
     return LintOutput {
         file: file,
         findings: linter.findings,
