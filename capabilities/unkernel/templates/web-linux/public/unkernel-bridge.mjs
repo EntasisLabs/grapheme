@@ -10,7 +10,12 @@ let bootMeta = null;
 let booting = null;
 
 async function getSdk() {
-  if (!sdkPromise) sdkPromise = import(UNKERNEL_CDN);
+  if (!sdkPromise) {
+    sdkPromise = import(UNKERNEL_CDN).catch((err) => {
+      sdkPromise = null;
+      throw err;
+    });
+  }
   return sdkPromise;
 }
 
@@ -44,8 +49,10 @@ async function ensureBooted(overrides = {}) {
   }
 }
 
-globalThis.__graphemeCapabilities = globalThis.__graphemeCapabilities || {};
-globalThis.__graphemeCapabilities.unkernel = {
+if (!globalThis.__graphemeCapabilities || typeof globalThis.__graphemeCapabilities !== "object") {
+  globalThis.__graphemeCapabilities = Object.create(null);
+}
+globalThis.__graphemeCapabilities.unkernel = Object.assign(Object.create(null), {
   async boot(args = {}) {
     await ensureBooted(args);
     return bootMeta;

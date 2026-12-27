@@ -130,6 +130,11 @@ pub const SCHEDULER_WAT: &str = r#"
           (if (i32.eqz (local.get $prev_dead))
             (then
               (local.set $slot (call $alloc_slot (local.get $prev)))
+              (if (i32.lt_s (local.get $slot) (i32.const 0))
+                (then
+                  (br $done (i32.const -6))
+                )
+              )
               (table.set $conts (local.get $slot) (local.get $parked))
             )
           )

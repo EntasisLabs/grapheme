@@ -151,8 +151,7 @@ impl PolicyGuard {
 
     pub fn check(&self, call: &ResolvedModuleCall, args: &JsonValue) -> Result<(), RuntimeError> {
         if self.mocked_ops.iter().any(|(m, op)| {
-            m == call.module_id.as_str()
-                && op.as_deref().is_none_or(|o| o == call.op.as_str())
+            m == call.module_id.as_str() && op.as_deref().is_none_or(|o| o == call.op.as_str())
         }) {
             return Ok(());
         }
@@ -633,6 +632,10 @@ fn resolve_grant_root(project_root: &Path, raw: &str) -> PathBuf {
 }
 
 fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    canonicalize_or_normalize_depth(path, 0)
+}
+
+fn canonicalize_or_normalize_depth(path: &Path, depth: u8) -> PathBuf {
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
@@ -646,32 +649,45 @@ fn canonicalize_or_normalize(path: &Path) -> PathBuf {
         let cwd = PathBuf::from("/");
         cwd.join(path)
     };
-    let mut normalized = PathBuf::new();
+    let mut resolved = PathBuf::new();
     for component in abs.components() {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                resolved.pop();
             }
-            other => normalized.push(other.as_os_str()),
+            other => {
+                resolved.push(other.as_os_str());
+                #[cfg(not(target_arch = "wasm32"))]
+                if depth < 32
+                    && let Ok(meta) = std::fs::symlink_metadata(&resolved)
+                    && meta.file_type().is_symlink()
+                    && let Ok(link_target) = std::fs::read_link(&resolved)
+                {
+                    let base = resolved.parent().unwrap_or_else(|| Path::new("/"));
+                    let next = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        base.join(link_target)
+                    };
+                    resolved = canonicalize_or_normalize_depth(&next, depth + 1);
+                }
+            }
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // Canonicalize the deepest existing ancestor so non-existent write targets
-        // resolve symlinks (e.g. macOS /var -> /private/var or symlinked parent dirs)
-        // consistently with allowed roots.
-        let mut anc = normalized.as_path();
+        let mut anc = resolved.as_path();
         while let Some(parent) = anc.parent() {
             if let Ok(canon_parent) = std::fs::canonicalize(parent)
-                && let Ok(tail) = normalized.strip_prefix(parent)
+                && let Ok(tail) = resolved.strip_prefix(parent)
             {
                 return canon_parent.join(tail);
             }
             anc = parent;
         }
     }
-    normalized
+    resolved
 }
 
 fn check_path_under_roots(
