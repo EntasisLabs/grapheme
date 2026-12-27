@@ -5,7 +5,7 @@ import {
     TypeExpr, NamedArg, FieldInit, Expr, MatchPattern, MatchArm, ForBinding,
     ForIterable, IfCond, Stmt, ReceiverMode, FnDef, TopDecl, Program
 } from "./ast.gr"
-import { Parse, DesugarModulesPipes } from "./parser.gr"
+import { Parse, DesugarModulesPipesReport } from "./parser.gr"
 import {
     Diagnostic, Ty, ProgramSymbols, EmptySymbols, LowerTypeExpr,
     TyToString, TyIsBorrowed
@@ -1758,7 +1758,8 @@ query CompileModulesToMirJson(sources: [String]) -> CompileMirOutput {
         }
         parsed_programs = parsed_programs.push(parsed.program)
     }
-    let programs = DesugarModulesPipes(programs: parsed_programs)
+    let desugared = DesugarModulesPipesReport(programs: parsed_programs)
+    let programs = desugared.programs
 
     let checked = CheckModules(programs: programs)
     let own = CheckOwnershipModules(programs: programs, symbols: checked.symbols)
@@ -1770,12 +1771,20 @@ query CompileModulesToMirJson(sources: [String]) -> CompileMirOutput {
     }
     let json_str = MirProgramToArtifactJson(prog: mir)
 
+    let mut type_errors = checked.diagnostics
+    if desugared.errors.len() > 0 {
+        type_errors = []
+        for err in desugared.errors {
+            type_errors = type_errors.push(Diagnostic { code: err.code, message: err.message, span: err.span })
+        }
+    }
+
     return CompileMirOutput {
         mir_json: json_str,
         function_count: mir.functions.len(),
         block_count: total_blocks,
         parse_errors: parse_errors,
-        type_errors: checked.diagnostics,
+        type_errors: type_errors,
         ownership_errors: own.diagnostics
     }
 }

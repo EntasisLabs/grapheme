@@ -5,7 +5,7 @@ import {
     TypeExpr, NamedArg, FieldInit, Expr, MatchPattern, MatchArm, ForBinding, ForIterable,
     IfCond, Stmt, ReceiverMode, FnDef, TopDecl, Program
 } from "./ast.gr"
-import { Parse } from "./parser.gr"
+import { Parse, DesugarProgramPipesReport } from "./parser.gr"
 import {
     Diagnostic, Ty, ProgramSymbols, EmptySymbols, LowerTypeExpr,
     TyIsBorrowed
@@ -1174,8 +1174,16 @@ query CheckOwnershipSource(source: String) -> OwnershipOutput {
         }
         return OwnershipOutput { diagnostics: diags }
     }
-    let checked = CheckModules(programs: [parsed.program])
-    return CheckOwnershipModules(programs: [parsed.program], symbols: checked.symbols)
+    let desugared = DesugarProgramPipesReport(program: parsed.program)
+    if desugared.errors.len() > 0 {
+        let mut diagnostics: [Diagnostic] = []
+        for err in desugared.errors {
+            diagnostics = diagnostics.push(Diagnostic { code: err.code, message: err.message, span: err.span })
+        }
+        return OwnershipOutput { diagnostics: diagnostics }
+    }
+    let checked = CheckModules(programs: [desugared.program])
+    return CheckOwnershipModules(programs: [desugared.program], symbols: checked.symbols)
 }
 
 test SelfHostedOwnershipSmoke {

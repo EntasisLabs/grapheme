@@ -8,7 +8,7 @@ import {
     ContractDef, SignDef, OnBlockDef, ConstDef, ImportKind, ImportDecl,
     TopDecl, Program
 } from "./ast.gr"
-import { Parse, DesugarProgramPipes } from "./parser.gr"
+import { Parse, DesugarProgramPipesReport } from "./parser.gr"
 import {
     Diagnostic, Ty, FieldSym, StructSym, VariantPayloadSym, EnumVariantSym,
     EnumSym, ErrorSym, ParamSym, FnSym, ContractSym, ProgramSymbols,
@@ -1739,6 +1739,11 @@ on TypeChecker {
                 return res_ty
             },
             Expr::Pipe { left, right } => {
+                self.Emit(
+                    code: "invalid_pipe",
+                    message: "error[invalid_pipe]: expression pipe was not desugared",
+                    span: span
+                )
                 let _lt = self.CheckExpr(expr: left, span: span)
                 return self.CheckExpr(expr: right, span: span)
             },
@@ -1912,7 +1917,16 @@ query CheckSource(source: String) -> CheckOutput {
         }
         return CheckOutput { symbols: EmptySymbols(), diagnostics: diags }
     }
-    return CheckProgram(program: DesugarProgramPipes(program: parsed.program))
+    let desugared = DesugarProgramPipesReport(program: parsed.program)
+    let checked = CheckProgram(program: desugared.program)
+    if desugared.errors.len() == 0 {
+        return checked
+    }
+    let mut diagnostics: [Diagnostic] = []
+    for err in desugared.errors {
+        diagnostics = diagnostics.push(Diagnostic { code: err.code, message: err.message, span: err.span })
+    }
+    return CheckOutput { symbols: checked.symbols, diagnostics: diagnostics }
 }
 
 test SelfHostedCheckSmoke {
