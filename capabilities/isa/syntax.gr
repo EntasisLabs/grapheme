@@ -1,0 +1,45 @@
+// Declarative ISA syntax (RFC-0021).
+//
+// `isa <Name> { ... }` describes a target machine: architecture properties,
+// register classes, instruction encodings, and ABI register roles.
+// Domain checks run in `verify with check_isa`.
+
+syntax isa {
+    prop arch: Ident
+    prop endian: little | big
+    prop word_bits: Int(8..=64)
+
+    clause regs <class: Ident> block RegClass
+    clause inst <mnemonic: Ident> block Inst
+    clause abi <name: Ident> block Abi
+
+    required arch
+    required endian
+    required word_bits
+    unique (class)
+    unique (mnemonic)
+    unique (name)
+
+    verify with check_isa
+}
+
+block RegClass {
+    map <reg: Ident> => <num: Int(0..=255)>
+}
+
+block Inst {
+    prop opcode: Int
+    prop encoding: String
+    clause operand <name: Ident> : <kind: reg | imm | mem>
+    required opcode
+    required encoding
+    unique (name)
+}
+
+block Abi {
+    clause convention <kind: sysv | linux>
+    clause role <role: Ident> : <reg: Ident>
+    unique (role)
+    at_most_one convention
+    required convention
+}
