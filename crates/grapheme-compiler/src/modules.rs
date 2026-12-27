@@ -2930,6 +2930,10 @@ fn rewrite_sexpr(
         SExpr::MutArg(inner) => {
             SExpr::MutArg(Box::new(rewrite_sexpr(*inner, scope, shadowed, module_id)?))
         }
+        SExpr::Pipe { left, right } => SExpr::Pipe {
+            left: Box::new(rewrite_sexpr(*left, scope, shadowed, module_id)?),
+            right: Box::new(rewrite_sexpr(*right, scope, shadowed, module_id)?),
+        },
         SExpr::Object(fields) => SExpr::Object(
             fields
                 .into_iter()

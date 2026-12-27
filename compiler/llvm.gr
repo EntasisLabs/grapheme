@@ -14,7 +14,7 @@ import {
     ForBinding, ForIterable, IfCond, Stmt, ReceiverMode, FnDef, StructDef,
     EnumDef, SignDef, OnBlockDef, ConstDef, TopDecl, Program
 } from "./ast.gr"
-import { Parse } from "./parser.gr"
+import { Parse, DesugarProgramPipes } from "./parser.gr"
 import {
     Diagnostic, Ty, FieldSym, StructSym, VariantPayloadSym, EnumVariantSym, EnumSym,
     ParamSym, FnSym, ProgramSymbols, EmptySymbols, LowerTypeExpr, StripRef, TyBaseName,
@@ -6890,7 +6890,7 @@ query CompileModulesToLlvm(sources: [String], main_mode: String) -> LlvmOutput {
                 span: pe.span
             })
         }
-        programs = programs.push(parsed.program)
+        programs = programs.push(DesugarProgramPipes(program: parsed.program))
     }
 
     let checked = CheckModules(programs: programs)

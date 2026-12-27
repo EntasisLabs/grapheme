@@ -8,7 +8,7 @@ import {
     ContractDef, SignDef, OnBlockDef, ConstDef, ImportKind, ImportDecl,
     TopDecl, Program
 } from "./ast.gr"
-import { Parse } from "./parser.gr"
+import { Parse, DesugarProgramPipes } from "./parser.gr"
 import {
     Diagnostic, Ty, FieldSym, StructSym, VariantPayloadSym, EnumVariantSym,
     EnumSym, ErrorSym, ParamSym, FnSym, ContractSym, ProgramSymbols,
@@ -1738,6 +1738,10 @@ on TypeChecker {
                 }
                 return res_ty
             },
+            Expr::Pipe { left, right } => {
+                let _lt = self.CheckExpr(expr: left, span: span)
+                return self.CheckExpr(expr: right, span: span)
+            },
             Expr::IfExpr { cond, then_expr, else_expr } => {
                 let cty = self.CheckExpr(expr: cond, span: span)
                 if !self.CheckTypeAssignable(expected: Ty::Bool, actual: cty) {
@@ -1908,7 +1912,7 @@ query CheckSource(source: String) -> CheckOutput {
         }
         return CheckOutput { symbols: EmptySymbols(), diagnostics: diags }
     }
-    return CheckProgram(program: parsed.program)
+    return CheckProgram(program: DesugarProgramPipes(program: parsed.program))
 }
 
 test SelfHostedCheckSmoke {

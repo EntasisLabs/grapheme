@@ -23,6 +23,7 @@ pub mod modules;
 pub mod native_link;
 pub mod ownership;
 pub mod parser;
+pub mod pipe_desugar;
 pub mod pipeline;
 pub mod proofs;
 mod statements;

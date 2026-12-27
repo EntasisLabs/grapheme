@@ -1919,6 +1919,10 @@ impl FnCheck<'_> {
                 let ty = self.eval(scrutinee, Use::Scrutinee)?;
                 self.check_match(scrutinee, &ty, arms, true)
             }
+            SExpr::Pipe { left, right } => {
+                self.eval(left, Use::Value)?;
+                self.eval(right, Use::Value)
+            }
         }
     }
 

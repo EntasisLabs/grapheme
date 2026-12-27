@@ -695,6 +695,10 @@ fn collect_sexpr_calls<'a>(
                 });
             }
         }
+        SExpr::Pipe { left, right } => {
+            collect_sexpr_calls(left, hir_by_name, chain, stack, out);
+            collect_sexpr_calls(right, hir_by_name, chain, stack, out);
+        }
         SExpr::Value(_) | SExpr::Name(_) | SExpr::VariantUnit { .. } => {}
     }
 }
@@ -1340,6 +1344,10 @@ fn collect_sexpr_internal_callees<'a>(
             for (_, a) in args {
                 collect_sexpr_internal_callees(a, hir_by_name, out);
             }
+        }
+        SExpr::Pipe { left, right } => {
+            collect_sexpr_internal_callees(left, hir_by_name, out);
+            collect_sexpr_internal_callees(right, hir_by_name, out);
         }
         SExpr::Value(_) | SExpr::Name(_) | SExpr::VariantUnit { .. } => {}
     }

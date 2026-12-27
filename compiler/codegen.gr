@@ -6,7 +6,7 @@ import {
     MatchArm, ForBinding, ForIterable, IfCond, Stmt, ReceiverMode, FnDef,
     StructDef, EnumDef, SignDef, OnBlockDef, ConstDef, TopDecl, Program
 } from "./ast.gr"
-import { Parse } from "./parser.gr"
+import { Parse, DesugarProgramPipes } from "./parser.gr"
 import {
     Diagnostic, Ty, FieldSym, StructSym, EnumVariantSym, VariantPayloadSym,
     FnSym, ProgramSymbols, EmptySymbols, LowerTypeExpr, StripRef, TyBaseName,
@@ -1833,6 +1833,10 @@ on Codegen {
                 self.EmitLine(s: "    GrVal " + res + " = gr_none();")
                 self.EmitMatchStmt(scrutinee: scrutinee, arms: arms, out_tmp: res)
                 return res
+            },
+            Expr::Pipe { left, right } => {
+                let _lv = self.EmitExpr(expr: left)
+                return self.EmitExpr(expr: right)
             }
         }
     }
@@ -2424,7 +2428,7 @@ query CompileModulesToC(sources: [String], main_mode: String) -> CodegenOutput {
                 span: pe.span
             })
         }
-        programs = programs.push(parsed.program)
+        programs = programs.push(DesugarProgramPipes(program: parsed.program))
     }
 
     let checked = CheckModules(programs: programs)

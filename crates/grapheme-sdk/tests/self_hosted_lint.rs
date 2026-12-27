@@ -73,7 +73,7 @@ fn compiler_lint_gr_compiles_verifies_mir_and_passes_smoke_test() {
 }
 
 #[test]
-fn self_hosted_linter_covers_all_10_rules_and_suppressions() {
+fn self_hosted_linter_covers_all_11_rules_and_suppressions() {
     std::thread::Builder::new()
         .name("lint-all-rules".to_string())
         .stack_size(32 * 1024 * 1024)
@@ -466,6 +466,79 @@ on Ctx {
 "#,
             );
             assert!(rule_names(&r10_good).is_empty());
+
+            // 11. prefer-pipe-chain (3+ consecutive first-arg reassignments)
+            let r11_bad = lint_source_via_stage0(
+                &engine,
+                &comp,
+                "r11_bad.gr",
+                r#"
+query Step(x: Int, n: Int) -> Int { return x + n }
+query Main() -> Int {
+    let mut x = 1
+    x = Step(x: x, n: 1)
+    x = Step(x: x, n: 2)
+    x = Step(x: x, n: 3)
+    return x
+}
+"#,
+            );
+            assert_eq!(rule_names(&r11_bad), vec!["prefer-pipe-chain"]);
+            let suggestion = r11_bad["findings"][0]["suggestion"].as_str().unwrap_or("");
+            assert!(
+                suggestion.contains("|>"),
+                "prefer-pipe-chain should suggest a |> rewrite, got {suggestion}"
+            );
+
+            let r11_two = lint_source_via_stage0(
+                &engine,
+                &comp,
+                "r11_two.gr",
+                r#"
+query Step(x: Int, n: Int) -> Int { return x + n }
+query Main() -> Int {
+    let mut x = 1
+    x = Step(x: x, n: 1)
+    x = Step(x: x, n: 2)
+    return x
+}
+"#,
+            );
+            assert!(rule_names(&r11_two).is_empty());
+
+            let r11_loop = lint_source_via_stage0(
+                &engine,
+                &comp,
+                "r11_loop.gr",
+                r#"
+query Step(x: Int, n: Int) -> Int { return x + n }
+query Main() -> Int {
+    let mut x = 1
+    for i in 0..3 {
+        x = Step(x: x, n: i)
+    }
+    return x
+}
+"#,
+            );
+            assert!(rule_names(&r11_loop).is_empty());
+
+            let r11_not_first = lint_source_via_stage0(
+                &engine,
+                &comp,
+                "r11_not_first.gr",
+                r#"
+query Step(n: Int, x: Int) -> Int { return x + n }
+query Main() -> Int {
+    let mut x = 1
+    x = Step(n: 1, x: x)
+    x = Step(n: 2, x: x)
+    x = Step(n: 3, x: x)
+    return x
+}
+"#,
+            );
+            assert!(rule_names(&r11_not_first).is_empty());
 
             // Suppressions: line-level and file-level
             let sup_line = lint_source_via_stage0(

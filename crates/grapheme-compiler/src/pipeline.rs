@@ -67,6 +67,7 @@ pub fn compile_program(
     options: CompileOptions,
 ) -> Result<CompilationArtifact, GraphemeError> {
     let mut ast = modules::link_program(ast, &options)?;
+    crate::pipe_desugar::desugar_program(&mut ast)?;
     let mut hir = hir::lower_from_ast_with_catalog(&ast, &options.element_catalog)?;
     let mut contracts = crate::contracts::lower_and_validate(&mut ast, &mut hir)?;
     let had_generics = crate::generics::check_and_monomorphize(&mut ast, &mut hir, &mut contracts)?;

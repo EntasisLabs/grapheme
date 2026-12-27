@@ -1084,6 +1084,12 @@ pub enum SExpr {
     Ref(Box<SExpr>),
     /// Explicit call-site exclusive mutable borrow argument: `mut place` (RFC-0009).
     MutArg(Box<SExpr>),
+    /// Value-threading pipe: `lhs |> Fn(...)`. Lowered to a call that supplies
+    /// `lhs` as the callee's first parameter.
+    Pipe {
+        left: Box<SExpr>,
+        right: Box<SExpr>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

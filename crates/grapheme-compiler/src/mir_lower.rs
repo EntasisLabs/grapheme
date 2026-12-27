@@ -1721,6 +1721,10 @@ impl<'a> StmtCfgBuilder<'a> {
                     }
                 }
             }
+            SExpr::Pipe { left, right } => {
+                self.lower_expr_effects(left);
+                self.lower_expr_effects(right);
+            }
         }
     }
 
