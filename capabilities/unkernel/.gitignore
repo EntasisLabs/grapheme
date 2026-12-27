@@ -1,6 +1,4 @@
-host/node_modules/
-host/vendor/
-host/pnpm-lock.yaml
-host/package-lock.json
+bin/grapheme-unkernel
+host-rs/target/
 assets/unkernel/
 dist/
