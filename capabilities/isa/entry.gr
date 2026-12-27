@@ -6,6 +6,10 @@ import {
     JsonArray, JsonField, JsonInt, JsonIsNull, JsonIsObject,
     JsonText, SlotText
 } from "./json_walk.gr"
+import {
+    CollectRegs, ExtractIsaExtension, ItemClause, ItemKind,
+    PropValue, SlotOf
+} from "./isa_spec.gr"
 
 struct IsaDiagnostic {
     severity: String
@@ -27,62 +31,6 @@ query IsaError(code: String, message: String) -> IsaDiagnostic {
 
 query PushDiag(diags: [IsaDiagnostic], code: String, message: String) -> [IsaDiagnostic] {
     return diags.push(IsaError(code: code, message: message))
-}
-
-query ExtractIsaExtension(input: JsonValue) -> JsonValue {
-    if JsonIsObject(value: JsonField(value: input, key: "extension")) {
-        return JsonField(value: input, key: "extension")
-    }
-    let extensions = JsonArray(value: JsonField(value: input, key: "extensions"))
-    if extensions.len() > 0 {
-        return extensions.get(0) ?? JsonValue::Null
-    }
-    if JsonText(value: JsonField(value: input, key: "keyword")) == "isa" {
-        return input
-    }
-    return JsonValue::Null
-}
-
-query ItemKind(item: JsonValue) -> String {
-    return JsonText(value: JsonField(value: item, key: "kind"))
-}
-
-query ItemClause(item: JsonValue) -> String {
-    return JsonText(value: JsonField(value: item, key: "clause"))
-}
-
-query ItemName(item: JsonValue) -> String {
-    return JsonText(value: JsonField(value: item, key: "name"))
-}
-
-query SlotOf(item: JsonValue, name: String) -> JsonValue {
-    return JsonField(value: JsonField(value: item, key: "slots"), key: name)
-}
-
-query PropValue(items: [JsonValue], name: String) -> JsonValue {
-    for item in items {
-        if ItemKind(item: item) == "prop" && ItemName(item: item) == name {
-            return JsonField(value: item, key: "value")
-        }
-    }
-    return JsonValue::Null
-}
-
-query CollectRegs(items: [JsonValue]) -> Map<String, Int> {
-    let mut regs: Map<String, Int> = Map {}
-    for item in items {
-        if ItemKind(item: item) == "clause" && ItemClause(item: item) == "regs" {
-            let entries = JsonArray(value: JsonField(value: item, key: "entries"))
-            for entry in entries {
-                let name = SlotText(value: JsonField(value: entry, key: "key"))
-                let num = JsonInt(value: JsonField(value: entry, key: "value"))
-                if name != "" {
-                    regs = regs.set(name, num)
-                }
-            }
-        }
-    }
-    return regs
 }
 
 query MaxRegNum(word_bits: Int) -> Int {

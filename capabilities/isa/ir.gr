@@ -1,0 +1,140 @@
+// Generic machine-code IR: programs, sections, labels, and structured
+// instructions with register, immediate, memory, and label operands.
+
+enum Operand {
+    Reg(String),
+    Imm(Int),
+    Mem { base: String, disp: Int },
+    Label(String),
+}
+
+enum Item {
+    Label(String),
+    Insn { mnemonic: String, operands: [Operand] },
+    Bytes([Int]),
+    Ascii(String),
+    Quad(Int),
+    Align(Int),
+}
+
+struct Section {
+    name: String
+    items: [Item]
+}
+
+struct Program {
+    entry: String
+    sections: [Section]
+}
+
+query OpReg(name: String) -> Operand {
+    return Operand::Reg(name)
+}
+
+query OpImm(v: Int) -> Operand {
+    return Operand::Imm(v)
+}
+
+query OpMem(base: String, disp: Int) -> Operand {
+    return Operand::Mem { base: base, disp: disp }
+}
+
+query OpLabel(name: String) -> Operand {
+    return Operand::Label(name)
+}
+
+query ItemLabel(name: String) -> Item {
+    return Item::Label(name)
+}
+
+query ItemInsn(mnemonic: String, operands: [Operand]) -> Item {
+    return Item::Insn { mnemonic: mnemonic, operands: operands }
+}
+
+query ItemBytes(bytes: [Int]) -> Item {
+    return Item::Bytes(bytes)
+}
+
+query ItemAscii(text: String) -> Item {
+    return Item::Ascii(text)
+}
+
+query ItemQuad(v: Int) -> Item {
+    return Item::Quad(v)
+}
+
+query ItemAlign(align: Int) -> Item {
+    return Item::Align(align)
+}
+
+query EmptyItems() -> [Item] {
+    let items: [Item] = []
+    return items
+}
+
+query EmptyOperands() -> [Operand] {
+    let ops: [Operand] = []
+    return ops
+}
+
+query Ops1(a: Operand) -> [Operand] {
+    return [a]
+}
+
+query Ops2(a: Operand, b: Operand) -> [Operand] {
+    return [a, b]
+}
+
+query NewProgram(entry: String) -> Program {
+    let sections: [Section] = [
+        Section { name: ".text", items: EmptyItems() },
+        Section { name: ".rodata", items: EmptyItems() },
+        Section { name: ".data", items: EmptyItems() }
+    ]
+    return Program { entry: entry, sections: sections }
+}
+
+query ProgramAdd(prog: Program, section: String, item: Item) -> Program {
+    let mut sections: [Section] = []
+    for sec in prog.sections {
+        if sec.name == section {
+            sections = sections.push(Section { name: sec.name, items: sec.items.push(item) })
+        } else {
+            sections = sections.push(sec)
+        }
+    }
+    return Program { entry: prog.entry, sections: sections }
+}
+
+query TextLabel(prog: Program, name: String) -> Program {
+    return ProgramAdd(prog: prog, section: ".text", item: ItemLabel(name: name))
+}
+
+query TextInsn(prog: Program, mnemonic: String, operands: [Operand]) -> Program {
+    return ProgramAdd(prog: prog, section: ".text", item: ItemInsn(mnemonic: mnemonic, operands: operands))
+}
+
+query RodataLabel(prog: Program, name: String) -> Program {
+    return ProgramAdd(prog: prog, section: ".rodata", item: ItemLabel(name: name))
+}
+
+query RodataAscii(prog: Program, text: String) -> Program {
+    return ProgramAdd(prog: prog, section: ".rodata", item: ItemAscii(text: text))
+}
+
+query DataLabel(prog: Program, name: String) -> Program {
+    return ProgramAdd(prog: prog, section: ".data", item: ItemLabel(name: name))
+}
+
+query DataQuad(prog: Program, v: Int) -> Program {
+    return ProgramAdd(prog: prog, section: ".data", item: ItemQuad(v: v))
+}
+
+query FindSection(prog: Program, name: String) -> Section {
+    for sec in prog.sections {
+        if sec.name == name {
+            return sec
+        }
+    }
+    return Section { name: name, items: EmptyItems() }
+}

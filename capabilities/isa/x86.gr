@@ -1,0 +1,453 @@
+// Table-driven x86_64 encoder. Register numbers, opcodes, and encoding
+// patterns come from a lowered `isa x86_64` `IsaSpec`. Generic IR mnemonics
+// (`mov`, `add`, …) are mapped onto form-specific ISA entries because
+// `syntax isa` currently allows only one opcode/encoding per mnemonic.
+
+import { Split } from "std::strings"
+import { IsaSpec, IsaInst, FindInst, RegNum } from "./isa_spec.gr"
+import { Operand } from "./ir.gr"
+import { ParseHexByte, PushU8, PushU32, PushU64 } from "./bytes.gr"
+
+struct Reloc {
+    offset: Int
+    kind: String
+    target: String
+}
+
+struct Encoded {
+    bytes: [Int]
+    relocs: [Reloc]
+    ok: Bool
+    err: String
+}
+
+query EncodedFail(err: String) -> Encoded {
+    let empty: [Int] = []
+    let relocs: [Reloc] = []
+    return Encoded { bytes: empty, relocs: relocs, ok: false, err: err }
+}
+
+query EncodedOk(bytes: [Int], relocs: [Reloc]) -> Encoded {
+    return Encoded { bytes: bytes, relocs: relocs, ok: true, err: "" }
+}
+
+query OperandCount(operands: [Operand]) -> Int {
+    return operands.len()
+}
+
+query OperandAt(operands: [Operand], i: Int) -> Operand {
+    return operands.get(i) ?? Operand::Imm(0)
+}
+
+query OperandRegName(op: Operand) -> String {
+    return match op {
+        Operand::Reg(name) => name,
+        _ => ""
+    }
+}
+
+query OperandImm(op: Operand) -> Int {
+    return match op {
+        Operand::Imm(v) => v,
+        _ => 0
+    }
+}
+
+query OperandLabel(op: Operand) -> String {
+    return match op {
+        Operand::Label(name) => name,
+        _ => ""
+    }
+}
+
+query OperandMemBase(op: Operand) -> String {
+    return match op {
+        Operand::Mem { base, disp } => base,
+        _ => ""
+    }
+}
+
+query OperandMemDisp(op: Operand) -> Int {
+    return match op {
+        Operand::Mem { base, disp } => disp,
+        _ => 0
+    }
+}
+
+query IsReg(op: Operand) -> Bool {
+    return match op {
+        Operand::Reg(_) => true,
+        _ => false
+    }
+}
+
+query IsImm(op: Operand) -> Bool {
+    return match op {
+        Operand::Imm(_) => true,
+        _ => false
+    }
+}
+
+query IsMem(op: Operand) -> Bool {
+    return match op {
+        Operand::Mem { base, disp } => true,
+        _ => false
+    }
+}
+
+query IsLabel(op: Operand) -> Bool {
+    return match op {
+        Operand::Label(_) => true,
+        _ => false
+    }
+}
+
+query FitsU32(v: Int) -> Bool {
+    return v >= 0 && v <= 4294967295
+}
+
+query FitsI32(v: Int) -> Bool {
+    return v >= -2147483648 && v <= 2147483647
+}
+
+query SelectForm(mnemonic: String, operands: [Operand]) -> String {
+    let n = OperandCount(operands: operands)
+    if mnemonic == "mov" {
+        if n != 2 {
+            return ""
+        }
+        let a = OperandAt(operands: operands, i: 0)
+        let b = OperandAt(operands: operands, i: 1)
+        if IsReg(op: a) && IsReg(op: b) {
+            return "mov_rr"
+        }
+        if IsReg(op: a) && IsImm(op: b) {
+            if FitsU32(v: OperandImm(op: b)) {
+                return "mov_ri32"
+            }
+            return "mov_ri64"
+        }
+        if IsReg(op: a) && IsMem(op: b) {
+            return "mov_rm"
+        }
+        if IsMem(op: a) && IsReg(op: b) {
+            return "mov_mr"
+        }
+        return ""
+    }
+    if mnemonic == "add" || mnemonic == "sub" || mnemonic == "and" || mnemonic == "or" || mnemonic == "xor" || mnemonic == "cmp" {
+        if n != 2 {
+            return ""
+        }
+        let b = OperandAt(operands: operands, i: 1)
+        if IsReg(op: b) {
+            return mnemonic + "_rr"
+        }
+        if IsImm(op: b) {
+            return mnemonic + "_ri"
+        }
+        return ""
+    }
+    if mnemonic == "test" {
+        if n != 2 {
+            return ""
+        }
+        let b = OperandAt(operands: operands, i: 1)
+        if IsReg(op: b) {
+            return "test_rr"
+        }
+        if IsImm(op: b) {
+            return "test_ri"
+        }
+        return ""
+    }
+    if mnemonic == "imul" {
+        return "imul_rr"
+    }
+    if mnemonic == "shl" || mnemonic == "shr" {
+        if n != 2 {
+            return ""
+        }
+        let b = OperandAt(operands: operands, i: 1)
+        if IsImm(op: b) {
+            return mnemonic + "_ri"
+        }
+        if IsReg(op: b) {
+            return mnemonic + "_cl"
+        }
+        return ""
+    }
+    if mnemonic == "lea_rip" || mnemonic == "push" || mnemonic == "pop" {
+        return mnemonic
+    }
+    if mnemonic == "jmp" || mnemonic == "je" || mnemonic == "jne" || mnemonic == "jl" || mnemonic == "jle" || mnemonic == "jg" || mnemonic == "jge" || mnemonic == "call" {
+        return mnemonic
+    }
+    if mnemonic == "ret" || mnemonic == "syscall" {
+        return mnemonic
+    }
+    return mnemonic
+}
+
+query RexByte(w: Bool, r: Int, x: Int, b: Int) -> Int {
+    let mut rex = 64
+    if w {
+        rex = rex | 8
+    }
+    if r >= 8 {
+        rex = rex | 4
+    }
+    if x >= 8 {
+        rex = rex | 2
+    }
+    if b >= 8 {
+        rex = rex | 1
+    }
+    return rex
+}
+
+query NeedRex(w: Bool, r: Int, x: Int, b: Int) -> Bool {
+    return w || r >= 8 || x >= 8 || b >= 8
+}
+
+query ModRm(modv: Int, reg: Int, rm: Int) -> Int {
+    return ((modv & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
+}
+
+query Low3(reg: Int) -> Int {
+    return reg & 7
+}
+
+query FirstRegNum(spec: IsaSpec, operands: [Operand]) -> Int {
+    if operands.len() == 0 {
+        return -1
+    }
+    let name = OperandRegName(op: OperandAt(operands: operands, i: 0))
+    if name == "" {
+        let base = OperandMemBase(op: OperandAt(operands: operands, i: 0))
+        if base != "" {
+            return RegNum(spec: spec, name: base)
+        }
+        return -1
+    }
+    return RegNum(spec: spec, name: name)
+}
+
+query SecondRegNum(spec: IsaSpec, operands: [Operand]) -> Int {
+    if operands.len() < 2 {
+        return -1
+    }
+    let name = OperandRegName(op: OperandAt(operands: operands, i: 1))
+    if name == "" {
+        let base = OperandMemBase(op: OperandAt(operands: operands, i: 1))
+        if base != "" {
+            return RegNum(spec: spec, name: base)
+        }
+        return -1
+    }
+    return RegNum(spec: spec, name: name)
+}
+
+query LabelTarget(operands: [Operand]) -> String {
+    for op in operands {
+        let name = OperandLabel(op: op)
+        if name != "" {
+            return name
+        }
+    }
+    return ""
+}
+
+query ImmValue(operands: [Operand]) -> Int {
+    for op in operands {
+        if IsImm(op: op) {
+            return OperandImm(op: op)
+        }
+    }
+    return 0
+}
+
+query MemDisp(operands: [Operand]) -> Int {
+    for op in operands {
+        if IsMem(op: op) {
+            return OperandMemDisp(op: op)
+        }
+    }
+    return 0
+}
+
+query HasMem(operands: [Operand]) -> Bool {
+    for op in operands {
+        if IsMem(op: op) {
+            return true
+        }
+    }
+    return false
+}
+
+query TokenStartsWith(tok: String, prefix: String) -> Bool {
+    if prefix.len() > tok.len() {
+        return false
+    }
+    return tok.slice_chars(0, prefix.len()) == prefix
+}
+
+query TokenEndsWith(tok: String, suffix: String) -> Bool {
+    if suffix.len() > tok.len() {
+        return false
+    }
+    return tok.slice_chars(tok.len() - suffix.len(), tok.len()) == suffix
+}
+
+query EncodeX86(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> Encoded {
+    let form = SelectForm(mnemonic: mnemonic, operands: operands)
+    if form == "" {
+        return EncodedFail(err: "unsupported operand form for '" + mnemonic + "'")
+    }
+    let inst = FindInst(spec: spec, mnemonic: form)
+    if inst.mnemonic == "" {
+        return EncodedFail(err: "isa is missing instruction '" + form + "'")
+    }
+    if inst.encoding == "" {
+        return EncodedFail(err: "instruction '" + form + "' has an empty encoding")
+    }
+
+    let tokens = Split(s: inst.encoding, sep: " ")
+    let mut buf: [Int] = []
+    let mut relocs: [Reloc] = []
+    let mut need_w = false
+    let mut rex_r = 0
+    let mut rex_b = 0
+    let dst = FirstRegNum(spec: spec, operands: operands)
+    let src = SecondRegNum(spec: spec, operands: operands)
+    let label = LabelTarget(operands: operands)
+    let imm = ImmValue(operands: operands)
+    let mem = HasMem(operands: operands)
+    let disp = MemDisp(operands: operands)
+
+    // Pre-scan so REX.W/R/B is emitted once, before any opcode byte.
+    for tok in tokens {
+        if tok == "rex.w" {
+            need_w = true
+        }
+        if tok == "/r" || tok == "/r.d" {
+            let mut rm = dst
+            let mut reg = src
+            if tok == "/r.d" {
+                reg = dst
+                rm = src
+            }
+            if reg >= 8 {
+                rex_r = reg
+            }
+            if rm >= 8 {
+                rex_b = rm
+            }
+        }
+        if TokenStartsWith(tok: tok, prefix: "/") && tok.len() == 2 && tok != "/r" {
+            if dst >= 8 {
+                rex_b = dst
+            }
+        }
+        if tok == "rip.rd" && dst >= 8 {
+            rex_r = dst
+        }
+        if TokenEndsWith(tok: tok, suffix: "+rd") && dst >= 8 {
+            rex_b = dst
+        }
+    }
+    if NeedRex(w: need_w, r: rex_r, x: 0, b: rex_b) {
+        buf = PushU8(buf: buf, v: RexByte(w: need_w, r: rex_r, x: 0, b: rex_b))
+    }
+
+    for tok in tokens {
+        if tok == "" || tok == "rex.w" {
+            continue
+        }
+        if tok == "/r" || tok == "/r.d" {
+            let mut rm = dst
+            let mut reg = src
+            if tok == "/r.d" {
+                reg = dst
+                rm = src
+            }
+            if dst < 0 || src < 0 {
+                return EncodedFail(err: "instruction '" + form + "' is missing a register operand")
+            }
+            if mem {
+                buf = PushU8(buf: buf, v: ModRm(modv: 2, reg: reg, rm: rm))
+                if Low3(reg: rm) == 4 {
+                    buf = PushU8(buf: buf, v: 36)
+                }
+                buf = PushU32(buf: buf, v: disp)
+            } else {
+                buf = PushU8(buf: buf, v: ModRm(modv: 3, reg: reg, rm: rm))
+            }
+            continue
+        }
+        if TokenStartsWith(tok: tok, prefix: "/") && tok.len() == 2 {
+            let digit = ParseHexByte(tok: tok.slice_chars(1, 2))
+            if digit < 0 || dst < 0 {
+                return EncodedFail(err: "instruction '" + form + "' has an invalid /digit encoding")
+            }
+            buf = PushU8(buf: buf, v: ModRm(modv: 3, reg: digit, rm: dst))
+            continue
+        }
+        if tok == "rip.rd" {
+            if dst < 0 {
+                return EncodedFail(err: "lea_rip is missing a destination register")
+            }
+            buf = PushU8(buf: buf, v: ModRm(modv: 0, reg: dst, rm: 5))
+            continue
+        }
+        if TokenEndsWith(tok: tok, suffix: "+rd") {
+            let head = tok.slice_chars(0, tok.len() - 3)
+            let mut base = ParseHexByte(tok: head)
+            if base < 0 {
+                base = inst.opcode & 255
+            }
+            if dst < 0 {
+                return EncodedFail(err: "instruction '" + form + "' is missing a destination register")
+            }
+            buf = PushU8(buf: buf, v: base + Low3(reg: dst))
+            continue
+        }
+        if tok == "id" {
+            if label != "" {
+                relocs = relocs.push(Reloc { offset: buf.len(), kind: "rel32", target: label })
+                buf = PushU32(buf: buf, v: 0)
+            } else {
+                buf = PushU32(buf: buf, v: imm)
+            }
+            continue
+        }
+        if tok == "iq" {
+            buf = PushU64(buf: buf, v: imm)
+            continue
+        }
+        if tok == "ib" {
+            buf = PushU8(buf: buf, v: imm)
+            continue
+        }
+
+        let byte = ParseHexByte(tok: tok)
+        if byte < 0 {
+            return EncodedFail(err: "instruction '" + form + "' has unknown encoding token '" + tok + "'")
+        }
+        buf = PushU8(buf: buf, v: byte)
+    }
+
+    if label != "" && relocs.len() == 0 {
+        // RIP-relative encodings use `id` after `rip.rd`; mark those as riprel.
+        return EncodedFail(err: "instruction '" + form + "' has a label operand but no displacement slot")
+    }
+    if label != "" && mnemonic == "lea_rip" {
+        let mut patched: [Reloc] = []
+        for reloc in relocs {
+            patched = patched.push(Reloc { offset: reloc.offset, kind: "riprel", target: reloc.target })
+        }
+        relocs = patched
+    }
+
+    return EncodedOk(bytes: buf, relocs: relocs)
+}

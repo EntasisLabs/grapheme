@@ -1,13 +1,16 @@
-// Pure-Grapheme x86_64 encoder and Linux ELF64 emitter.
-//
-// Reads a lowered `isa` ExtensionIr (`grapheme-ext/1`) and emits the sample
-// program as a byte list (`[Int]` in 0..=255). Native LLVM does not yet expose
-// the `Bytes` scalar, so `[Int]` is the portable machine-code image.
+// Pure-Grapheme x86_64 programs built through the generic IR, two-pass
+// assembler, and static ELF64 emitter.
 
 import { JsonValue } from "std::json"
+import { LoadIsaSpec } from "./isa_spec.gr"
 import {
-    JsonArray, JsonField, JsonInt, JsonText, SlotText
-} from "./json_walk.gr"
+    Program, NewProgram, TextLabel, TextInsn, RodataLabel, RodataAscii,
+    DataLabel, DataQuad, OpReg, OpImm, OpMem, OpLabel, Ops1, Ops2,
+    EmptyOperands
+} from "./ir.gr"
+import { AssembleProgram } from "./asm.gr"
+import { EmitStaticElf64 } from "./format/elf64.gr"
+import { BytesToHex } from "./bytes.gr"
 
 query IsaHelloMessage() -> String {
     return "hello from grapheme isa\n"
@@ -17,318 +20,136 @@ query IsaHelloExitCode() -> Int {
     return 42
 }
 
-query ExtractIsaExtension(input: JsonValue) -> JsonValue {
-    let extensions = JsonArray(value: JsonField(value: input, key: "extensions"))
-    if extensions.len() > 0 {
-        return extensions.get(0) ?? JsonValue::Null
-    }
-    if JsonText(value: JsonField(value: input, key: "keyword")) == "isa" {
-        return input
-    }
-    let nested = JsonField(value: input, key: "extension")
-    if JsonText(value: JsonField(value: nested, key: "keyword")) == "isa" {
-        return nested
-    }
-    return JsonValue::Null
+query LinuxWriteExit(prog: Program, msg_label: String, msg_len: Int, exit_reg: String) -> Program {
+    let mut p = prog
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 1)))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: 1)))
+    p = TextInsn(prog: p, mnemonic: "lea_rip", operands: Ops2(a: OpReg(name: "rsi"), b: OpLabel(name: msg_label)))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdx"), b: OpImm(v: msg_len)))
+    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpReg(name: exit_reg)))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 60)))
+    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
+    return p
 }
 
-query ItemKind(item: JsonValue) -> String {
-    return JsonText(value: JsonField(value: item, key: "kind"))
-}
-
-query ItemClause(item: JsonValue) -> String {
-    return JsonText(value: JsonField(value: item, key: "clause"))
-}
-
-query SlotOf(item: JsonValue, name: String) -> JsonValue {
-    return JsonField(value: JsonField(value: item, key: "slots"), key: name)
-}
-
-query PropValue(items: [JsonValue], name: String) -> JsonValue {
-    for item in items {
-        if ItemKind(item: item) == "prop" && JsonText(value: JsonField(value: item, key: "name")) == name {
-            return JsonField(value: item, key: "value")
-        }
-    }
-    return JsonValue::Null
-}
-
-query CollectRegs(items: [JsonValue]) -> Map<String, Int> {
-    let mut regs: Map<String, Int> = Map {}
-    for item in items {
-        if ItemKind(item: item) == "clause" && ItemClause(item: item) == "regs" {
-            let entries = JsonArray(value: JsonField(value: item, key: "entries"))
-            for entry in entries {
-                let name = SlotText(value: JsonField(value: entry, key: "key"))
-                let num = JsonInt(value: JsonField(value: entry, key: "value"))
-                if name != "" {
-                    regs = regs.set(name, num)
-                }
-            }
-        }
-    }
-    return regs
-}
-
-query FindInst(items: [JsonValue], mnemonic: String) -> JsonValue {
-    for item in items {
-        if ItemKind(item: item) == "clause" && ItemClause(item: item) == "inst" {
-            if SlotText(value: SlotOf(item: item, name: "mnemonic")) == mnemonic {
-                return item
-            }
-        }
-    }
-    return JsonValue::Null
-}
-
-query InstOpcode(inst: JsonValue) -> Int {
-    let children = JsonArray(value: JsonField(value: inst, key: "children"))
-    return JsonInt(value: PropValue(items: children, name: "opcode"))
-}
-
-query InstEncoding(inst: JsonValue) -> String {
-    let children = JsonArray(value: JsonField(value: inst, key: "children"))
-    return SlotText(value: PropValue(items: children, name: "encoding"))
-}
-
-query FindAbiReg(items: [JsonValue], abi_name: String, role: String) -> String {
-    for item in items {
-        if ItemKind(item: item) == "clause" && ItemClause(item: item) == "abi" {
-            if SlotText(value: SlotOf(item: item, name: "name")) == abi_name {
-                let children = JsonArray(value: JsonField(value: item, key: "children"))
-                for child in children {
-                    if ItemKind(item: child) == "clause" && ItemClause(item: child) == "role" {
-                        if SlotText(value: SlotOf(item: child, name: "role")) == role {
-                            return SlotText(value: SlotOf(item: child, name: "reg"))
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return ""
-}
-
-query PushU8(buf: [Int], v: Int) -> [Int] {
-    return buf.push(v & 255)
-}
-
-query PushU16(buf: [Int], v: Int) -> [Int] {
-    let mut out = buf
-    out = PushU8(buf: out, v: v)
-    out = PushU8(buf: out, v: v >> 8)
-    return out
-}
-
-query PushU32(buf: [Int], v: Int) -> [Int] {
-    let mut out = buf
-    out = PushU16(buf: out, v: v)
-    out = PushU16(buf: out, v: v >> 16)
-    return out
-}
-
-query PushU64(buf: [Int], v: Int) -> [Int] {
-    let mut out = buf
-    out = PushU32(buf: out, v: v)
-    out = PushU32(buf: out, v: v >> 32)
-    return out
-}
-
-query RexW(reg: Int) -> Int {
-    if reg >= 8 {
-        return 73
-    }
-    return 72
-}
-
-query LowReg(reg: Int) -> Int {
-    return reg & 7
-}
-
-query EncodeMovImm64(buf: [Int], opcode: Int, reg: Int, imm: Int) -> [Int] {
-    let mut out = buf
-    out = PushU8(buf: out, v: RexW(reg: reg))
-    out = PushU8(buf: out, v: opcode + LowReg(reg: reg))
-    out = PushU64(buf: out, v: imm)
-    return out
-}
-
-query EncodeLeaRip(buf: [Int], opcode: Int, reg: Int, disp: Int) -> [Int] {
-    let mut out = buf
-    let modrm = (LowReg(reg: reg) << 3) | 5
-    out = PushU8(buf: out, v: RexW(reg: reg))
-    out = PushU8(buf: out, v: opcode)
-    out = PushU8(buf: out, v: modrm)
-    out = PushU32(buf: out, v: disp)
-    return out
-}
-
-query EncodeSyscall(buf: [Int], opcode: Int) -> [Int] {
-    let mut out = buf
-    if opcode > 255 {
-        out = PushU8(buf: out, v: opcode >> 8)
-        out = PushU8(buf: out, v: opcode)
-        return out
-    }
-    out = PushU8(buf: out, v: 15)
-    out = PushU8(buf: out, v: 5)
-    return out
-}
-
-query AppendUtf8(buf: [Int], text: String) -> [Int] {
-    let mut out = buf
-    let n = text.len_bytes()
-    let mut i = 0
-    while i < n {
-        out = PushU8(buf: out, v: text.byte_at(i) ?? 0)
-        i = i + 1
-    }
-    return out
-}
-
-query PatchU32(buf: [Int], offset: Int, v: Int) -> [Int] {
-    let mut out = buf
-    out = out.set(offset, v & 255)
-    out = out.set(offset + 1, (v >> 8) & 255)
-    out = out.set(offset + 2, (v >> 16) & 255)
-    out = out.set(offset + 3, (v >> 24) & 255)
-    return out
-}
-
-query HexDigit(n: Int) -> String {
-    let i = n & 15
-    return "0123456789abcdef".slice_bytes(i, i + 1) ?? "0"
-}
-
-query BytesToHex(bytes: [Int]) -> String {
-    let mut out = ""
-    for b in bytes {
-        out = out + HexDigit(n: b >> 4) + HexDigit(n: b)
-    }
-    return out
-}
-
-query EmitHelloCode(items: [JsonValue]) -> [Int] {
-    let empty: [Int] = []
-    let regs = CollectRegs(items: items)
-    let mov = FindInst(items: items, mnemonic: "mov_imm64")
-    let lea = FindInst(items: items, mnemonic: "lea_rip")
-    let sys = FindInst(items: items, mnemonic: "syscall")
-    if JsonText(value: JsonField(value: mov, key: "clause")) == "" {
-        return empty
-    }
-    if JsonText(value: JsonField(value: lea, key: "clause")) == "" {
-        return empty
-    }
-    if JsonText(value: JsonField(value: sys, key: "clause")) == "" {
-        return empty
-    }
-
-    let nr_name = FindAbiReg(items: items, abi_name: "linux", role: "nr")
-    let arg0_name = FindAbiReg(items: items, abi_name: "linux", role: "arg0")
-    let arg1_name = FindAbiReg(items: items, abi_name: "linux", role: "arg1")
-    let arg2_name = FindAbiReg(items: items, abi_name: "linux", role: "arg2")
-    let nr = regs.get(nr_name) ?? -1
-    let arg0 = regs.get(arg0_name) ?? -1
-    let arg1 = regs.get(arg1_name) ?? -1
-    let arg2 = regs.get(arg2_name) ?? -1
-    if nr < 0 || arg0 < 0 || arg1 < 0 || arg2 < 0 {
-        return empty
-    }
-
-    let mov_op = InstOpcode(inst: mov)
-    let lea_op = InstOpcode(inst: lea)
-    let sys_op = InstOpcode(inst: sys)
+query HelloProgram() -> Program {
     let msg = IsaHelloMessage()
-    let msg_len = msg.len_bytes()
-
-    let mut code: [Int] = []
-    code = EncodeMovImm64(buf: code, opcode: mov_op, reg: nr, imm: 1)
-    code = EncodeMovImm64(buf: code, opcode: mov_op, reg: arg0, imm: 1)
-    let lea_at = code.len()
-    code = EncodeLeaRip(buf: code, opcode: lea_op, reg: arg1, disp: 0)
-    code = EncodeMovImm64(buf: code, opcode: mov_op, reg: arg2, imm: msg_len)
-    code = EncodeSyscall(buf: code, opcode: sys_op)
-    code = EncodeMovImm64(buf: code, opcode: mov_op, reg: nr, imm: 60)
-    code = EncodeMovImm64(buf: code, opcode: mov_op, reg: arg0, imm: IsaHelloExitCode())
-    code = EncodeSyscall(buf: code, opcode: sys_op)
-
-    // RIP-relative displacement is measured from the end of the lea instruction.
-    let disp = code.len() - (lea_at + 7)
-    code = PatchU32(buf: code, offset: lea_at + 3, v: disp)
-    return code
+    let mut p = NewProgram(entry: "_start")
+    p = RodataLabel(prog: p, name: "msg")
+    p = RodataAscii(prog: p, text: msg)
+    p = TextLabel(prog: p, name: "_start")
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 1)))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: 1)))
+    p = TextInsn(prog: p, mnemonic: "lea_rip", operands: Ops2(a: OpReg(name: "rsi"), b: OpLabel(name: "msg")))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdx"), b: OpImm(v: msg.len_bytes())))
+    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 60)))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: IsaHelloExitCode())))
+    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
+    return p
 }
 
-query EmitElf64(code: [Int], message: String) -> [Int] {
+query SumProgram() -> Program {
+    // Sum 1..10 in a loop, then exit with the total (55).
+    let mut p = NewProgram(entry: "_start")
+    p = TextLabel(prog: p, name: "_start")
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 0)))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rcx"), b: OpImm(v: 1)))
+    p = TextLabel(prog: p, name: "loop")
+    p = TextInsn(prog: p, mnemonic: "add", operands: Ops2(a: OpReg(name: "rax"), b: OpReg(name: "rcx")))
+    p = TextInsn(prog: p, mnemonic: "add", operands: Ops2(a: OpReg(name: "rcx"), b: OpImm(v: 1)))
+    p = TextInsn(prog: p, mnemonic: "cmp", operands: Ops2(a: OpReg(name: "rcx"), b: OpImm(v: 10)))
+    p = TextInsn(prog: p, mnemonic: "jle", operands: Ops1(a: OpLabel(name: "loop")))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpReg(name: "rax")))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 60)))
+    p = TextInsn(prog: p, mnemonic: "syscall", operands: EmptyOperands())
+    return p
+}
+
+query CallProgram() -> Program {
+    // call/ret, stack frame, memory store/load, .rodata string, .data slot.
+    let msg = "call-ok\n"
+    let mut p = NewProgram(entry: "_start")
+    p = RodataLabel(prog: p, name: "msg")
+    p = RodataAscii(prog: p, text: msg)
+    p = DataLabel(prog: p, name: "slot")
+    p = DataQuad(prog: p, v: 0)
+
+    p = TextLabel(prog: p, name: "_start")
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rdi"), b: OpImm(v: 41)))
+    p = TextInsn(prog: p, mnemonic: "call", operands: Ops1(a: OpLabel(name: "add1")))
+    p = TextInsn(prog: p, mnemonic: "lea_rip", operands: Ops2(a: OpReg(name: "rbx"), b: OpLabel(name: "slot")))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpMem(base: "rbx", disp: 0), b: OpReg(name: "rax")))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rcx"), b: OpMem(base: "rbx", disp: 0)))
+    // Linux syscalls clobber rcx/r11, so keep the loaded value in rbx across write.
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rbx"), b: OpReg(name: "rcx")))
+    p = LinuxWriteExit(prog: p, msg_label: "msg", msg_len: msg.len_bytes(), exit_reg: "rbx")
+
+    p = TextLabel(prog: p, name: "add1")
+    p = TextInsn(prog: p, mnemonic: "push", operands: Ops1(a: OpReg(name: "rbp")))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rbp"), b: OpReg(name: "rsp")))
+    p = TextInsn(prog: p, mnemonic: "mov", operands: Ops2(a: OpReg(name: "rax"), b: OpReg(name: "rdi")))
+    p = TextInsn(prog: p, mnemonic: "add", operands: Ops2(a: OpReg(name: "rax"), b: OpImm(v: 1)))
+    p = TextInsn(prog: p, mnemonic: "pop", operands: Ops1(a: OpReg(name: "rbp")))
+    p = TextInsn(prog: p, mnemonic: "ret", operands: EmptyOperands())
+    return p
+}
+
+query EmitProgramElf(ir: JsonValue, prog: Program) -> [Int] {
     let empty: [Int] = []
-    if code.len() == 0 {
+    let spec = LoadIsaSpec(ir: ir)
+    if spec.arch != "x86_64" {
         return empty
     }
-    let header_len = 64
-    let phdr_len = 56
-    let load_off = header_len + phdr_len
-    let payload = AppendUtf8(buf: code, text: message)
-    let file_size = load_off + payload.len()
-    let base = 4194304
-    let entry = base + load_off
-
-    let mut out: [Int] = []
-    // e_ident
-    out = PushU8(buf: out, v: 127)
-    out = PushU8(buf: out, v: 69)
-    out = PushU8(buf: out, v: 76)
-    out = PushU8(buf: out, v: 70)
-    out = PushU8(buf: out, v: 2)
-    out = PushU8(buf: out, v: 1)
-    out = PushU8(buf: out, v: 1)
-    out = PushU8(buf: out, v: 0)
-    let mut pad = 0
-    while pad < 8 {
-        out = PushU8(buf: out, v: 0)
-        pad = pad + 1
+    let assembled = AssembleProgram(spec: spec, prog: prog)
+    if !assembled.ok {
+        return empty
     }
-    out = PushU16(buf: out, v: 2)
-    out = PushU16(buf: out, v: 62)
-    out = PushU32(buf: out, v: 1)
-    out = PushU64(buf: out, v: entry)
-    out = PushU64(buf: out, v: 64)
-    out = PushU64(buf: out, v: 0)
-    out = PushU32(buf: out, v: 0)
-    out = PushU16(buf: out, v: 64)
-    out = PushU16(buf: out, v: 56)
-    out = PushU16(buf: out, v: 1)
-    out = PushU16(buf: out, v: 0)
-    out = PushU16(buf: out, v: 0)
-    out = PushU16(buf: out, v: 0)
-
-    // PT_LOAD
-    out = PushU32(buf: out, v: 1)
-    out = PushU32(buf: out, v: 5)
-    out = PushU64(buf: out, v: 0)
-    out = PushU64(buf: out, v: base)
-    out = PushU64(buf: out, v: base)
-    out = PushU64(buf: out, v: file_size)
-    out = PushU64(buf: out, v: file_size)
-    out = PushU64(buf: out, v: 4096)
-
-    for b in payload {
-        out = out.push(b)
-    }
-    return out
+    return EmitStaticElf64(
+        text: assembled.text,
+        rodata: assembled.rodata,
+        data: assembled.data,
+        entry_off: assembled.entry_off
+    )
 }
 
 query EmitHelloElf(ir: JsonValue) -> [Int] {
-    let empty: [Int] = []
-    let ext = ExtractIsaExtension(input: ir)
-    let items = JsonArray(value: JsonField(value: ext, key: "items"))
-    let arch = SlotText(value: PropValue(items: items, name: "arch"))
-    if arch != "x86_64" {
-        return empty
-    }
-    let code = EmitHelloCode(items: items)
-    return EmitElf64(code: code, message: IsaHelloMessage())
+    return EmitProgramElf(ir: ir, prog: HelloProgram())
 }
 
 query EmitHelloElfHex(ir: JsonValue) -> String {
     return BytesToHex(bytes: EmitHelloElf(ir: ir))
+}
+
+query EmitSumElf(ir: JsonValue) -> [Int] {
+    return EmitProgramElf(ir: ir, prog: SumProgram())
+}
+
+query EmitSumElfHex(ir: JsonValue) -> String {
+    return BytesToHex(bytes: EmitSumElf(ir: ir))
+}
+
+query EmitCallElf(ir: JsonValue) -> [Int] {
+    return EmitProgramElf(ir: ir, prog: CallProgram())
+}
+
+query EmitCallElfHex(ir: JsonValue) -> String {
+    return BytesToHex(bytes: EmitCallElf(ir: ir))
+}
+
+query EmitProgramError(ir: JsonValue, which: String) -> String {
+    let spec = LoadIsaSpec(ir: ir)
+    let mut prog = HelloProgram()
+    if which == "sum" {
+        prog = SumProgram()
+    }
+    if which == "call" {
+        prog = CallProgram()
+    }
+    let assembled = AssembleProgram(spec: spec, prog: prog)
+    if assembled.ok {
+        return "ok"
+    }
+    return assembled.err
 }
