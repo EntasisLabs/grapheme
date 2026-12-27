@@ -1981,6 +1981,33 @@ on PipeDesugarer {
                 return Expr::Question(self.ApplyPipe(lhs: lhs, rhs: inner))
             },
             Expr::Call { callee, type_args, args } => {
+                // Associated calls parse as `Type::Assoc(...)`. Resolve those
+                // through the exact `Owner::Method` entry, matching check.gr.
+                // A bare method name must not satisfy a free-function call.
+                let method_known = self.sigs.method_known.get(callee) ?? false
+                if method_known {
+                    let method_first = self.sigs.method_first.get(callee)
+                    if method_first is None {
+                        self.Emit(
+                            code: "invalid_pipe",
+                            message: "error[invalid_pipe]: '" + callee + "' has no parameters; '|>' supplies the first parameter"
+                        )
+                        return Expr::ErrorExpr
+                    }
+                    let first_name = method_first
+                    if self.FirstParamAlreadySupplied(call_args: args, first_name: first_name) {
+                        self.Emit(
+                            code: "duplicate_pipe_arg",
+                            message: "error[duplicate_pipe_arg]: '" + callee + "' already specifies first parameter '" + first_name + "'; '|>' supplies that argument"
+                        )
+                        return Expr::ErrorExpr
+                    }
+                    return Expr::Call {
+                        callee: callee,
+                        type_args: type_args,
+                        args: self.InsertFirstArg(call_args: args, first_name: first_name, lhs: lhs)
+                    }
+                }
                 let known = self.sigs.fn_known.get(callee) ?? false
                 if !known {
                     self.Emit(code: "unknown_op", message: "error[unknown_op]: '" + callee + "' is not an op")

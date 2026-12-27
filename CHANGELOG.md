@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Expression-level `|>` on the self-hosted native path.** The self-hosted desugarer now walks every expression, statement, and declaration position, reports invalid pipes as compile errors, and keeps free-function signatures separate from method signatures so a method cannot overwrite a free function of the same name. Native LLVM/C/MIR builds therefore match VM value-threading for `lhs |> Fn(...)`.
+- **Expression-level `|>` on the self-hosted native path.** The self-hosted desugarer now walks every expression, statement, and declaration position, reports invalid pipes as compile errors, and keeps free-function signatures separate from method signatures so a method cannot overwrite a free function of the same name. Native LLVM/C/MIR builds therefore match VM value-threading for `lhs |> Fn(...)`. Associated calls such as `lhs |> Type::Assoc(...)` resolve through the exact `Owner::Method` signature.
 
 ### Changed
 

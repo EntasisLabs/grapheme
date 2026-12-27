@@ -418,6 +418,107 @@ query Main() -> Int {
 }
 
 #[test]
+fn associated_call_pipe_runs_on_vm_and_native() {
+    assert_vm_and_native(
+        "assoc",
+        r#"
+struct Counter { value: Int }
+on Counter {
+    query AddTo(n: Int, extra: Int) -> Int {
+        return n + extra
+    }
+}
+query Main() -> Int {
+    return 4 |> Counter::AddTo(extra: 3)
+}
+"#,
+        7,
+    );
+}
+
+#[test]
+fn associated_call_pipe_uses_qualified_owner_not_bare_method_name() {
+    assert_vm_and_native(
+        "assoc_owner",
+        r#"
+struct Left { v: Int }
+struct Right { v: Int }
+on Left {
+    query Mix(n: Int, extra: Int) -> Int {
+        return n + extra
+    }
+}
+on Right {
+    query Mix(b: Int, extra: Int) -> Int {
+        return b * extra
+    }
+}
+query Main() -> Int {
+    return 4 |> Left::Mix(extra: 3)
+}
+"#,
+        7,
+    );
+}
+
+#[test]
+fn imported_associated_call_pipe_runs_on_vm_and_native() {
+    let dir = tmp_dir("assoc_import");
+    std::fs::write(
+        dir.join("counter.gr"),
+        r#"
+struct Counter { value: Int }
+on Counter {
+    query AddTo(n: Int, extra: Int) -> Int {
+        return n + extra
+    }
+}
+"#,
+    )
+    .expect("write counter.gr");
+    let src_path = dir.join("main.gr");
+    std::fs::write(
+        &src_path,
+        r#"
+import { Counter } from "./counter.gr"
+
+query Main() -> Int {
+    return 4 |> Counter::AddTo(extra: 3)
+}
+"#,
+    )
+    .expect("write main.gr");
+
+    let engine = GraphemeEngine::builder().build();
+    let compilation = engine
+        .compile_file_for_eval(&src_path)
+        .expect("VM should compile imported associated pipe");
+    let vm = engine
+        .eval_statement_op(&compilation, "Main", &json!({}))
+        .expect("VM should evaluate imported associated pipe");
+    assert_eq!(vm, json!(7));
+
+    let native_path = dir.join("assoc_import_bin");
+    let build = build_native(&src_path, &native_path);
+    assert!(
+        build.status.success(),
+        "native imported associated pipe build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(&native_path)
+        .output()
+        .expect("run native imported associated pipe binary");
+    assert!(
+        run.status.success(),
+        "native imported associated pipe binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "7");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn invalid_pipes_fail_native_compilation() {
     assert_native_fails(
         "unknown",

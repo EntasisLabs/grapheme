@@ -419,10 +419,15 @@ fn first_fn_param(
     module: Option<&str>,
     sigs: &PipeSigs,
 ) -> Result<String, GraphemeError> {
-    let params = sigs
-        .fns
-        .get(name)
-        .or_else(|| module.and_then(|module| sigs.fns.get(&format!("{module}.{name}"))));
+    // Associated calls parse as `Type::Assoc(...)`. Resolve those through the
+    // exact `Owner::Method` entry. A bare method name must not satisfy a
+    // free-function call.
+    let params = if name.contains("::") {
+        sigs.methods.get(name).or_else(|| sigs.fns.get(name))
+    } else {
+        sigs.fns.get(name)
+    }
+    .or_else(|| module.and_then(|module| sigs.fns.get(&format!("{module}.{name}"))));
     let Some(params) = params else {
         return Err(GraphemeError::type_error(format!(
             "error[unknown_op]: '{name}' is not an op"
