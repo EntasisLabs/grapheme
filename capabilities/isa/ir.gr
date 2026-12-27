@@ -85,6 +85,10 @@ query Ops2(a: Operand, b: Operand) -> [Operand] {
     return [a, b]
 }
 
+query Ops3(a: Operand, b: Operand, c: Operand) -> [Operand] {
+    return [a, b, c]
+}
+
 query NewProgram(entry: String) -> Program {
     let sections: [Section] = [
         Section { name: ".text", items: EmptyItems() },

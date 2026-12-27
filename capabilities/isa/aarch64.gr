@@ -1,14 +1,18 @@
 // Table-driven aarch64 encoder. Register numbers, opcodes, and 32-bit
 // bitfield encodings come from a lowered `isa aarch64` `IsaSpec`.
+// Forms are selected by matching declared operand kinds. Unknown registers,
+// illegal sp/xzr slots, and out-of-range immediates fail closed.
 
 import { Split } from "std::strings"
-import { IsaSpec, IsaInst, IsaForm, FindInst, FindForm, RegNum } from "./isa_spec.gr"
+import { IsaSpec, IsaInst, IsaForm, IsaOperand, FindInst, FindForm, RegNum } from "./isa_spec.gr"
 import { Operand } from "./ir.gr"
 import { Encoded, Reloc, EncodedFail, EncodedOk } from "./x86.gr"
 import { PushU8 } from "./bytes.gr"
 
-query OperandCount(operands: [Operand]) -> Int {
-    return operands.len()
+struct RegRef {
+    n: Int
+    name: String
+    err: String
 }
 
 query OperandAt(operands: [Operand], i: Int) -> Operand {
@@ -50,133 +54,13 @@ query OperandMemDisp(op: Operand) -> Int {
     }
 }
 
-query IsReg(op: Operand) -> Bool {
+query OperandKind(op: Operand) -> String {
     return match op {
-        Operand::Reg(_) => true,
-        _ => false
+        Operand::Reg(_) => "reg",
+        Operand::Imm(_) => "imm",
+        Operand::Mem { base, disp } => "mem",
+        Operand::Label(_) => "label"
     }
-}
-
-query IsImm(op: Operand) -> Bool {
-    return match op {
-        Operand::Imm(_) => true,
-        _ => false
-    }
-}
-
-query IsMem(op: Operand) -> Bool {
-    return match op {
-        Operand::Mem { base, disp } => true,
-        _ => false
-    }
-}
-
-query IsLabel(op: Operand) -> Bool {
-    return match op {
-        Operand::Label(_) => true,
-        _ => false
-    }
-}
-
-query FirstRegName(operands: [Operand]) -> String {
-    for op in operands {
-        let name = OperandRegName(op: op)
-        if name != "" {
-            return name
-        }
-        let base = OperandMemBase(op: op)
-        if base != "" {
-            return base
-        }
-    }
-    return ""
-}
-
-query SecondRegName(operands: [Operand]) -> String {
-    let mut seen = 0
-    for op in operands {
-        let name = OperandRegName(op: op)
-        if name != "" {
-            if seen == 1 {
-                return name
-            }
-            seen = seen + 1
-        }
-    }
-    return ""
-}
-
-query MemBaseName(operands: [Operand]) -> String {
-    for op in operands {
-        let base = OperandMemBase(op: op)
-        if base != "" {
-            return base
-        }
-    }
-    return ""
-}
-
-query LabelTarget(operands: [Operand]) -> String {
-    for op in operands {
-        let name = OperandLabel(op: op)
-        if name != "" {
-            return name
-        }
-    }
-    return ""
-}
-
-query ImmValue(operands: [Operand]) -> Int {
-    for op in operands {
-        if IsImm(op: op) {
-            return OperandImm(op: op)
-        }
-    }
-    return 0
-}
-
-query MemDisp(operands: [Operand]) -> Int {
-    for op in operands {
-        if IsMem(op: op) {
-            return OperandMemDisp(op: op)
-        }
-    }
-    return 0
-}
-
-query SelectForm(mnemonic: String, operands: [Operand]) -> String {
-    let n = OperandCount(operands: operands)
-    if mnemonic == "mov" {
-        if n != 2 {
-            return ""
-        }
-        let a = OperandAt(operands: operands, i: 0)
-        let b = OperandAt(operands: operands, i: 1)
-        if IsReg(op: a) && IsReg(op: b) {
-            return "rr"
-        }
-        if IsReg(op: a) && IsImm(op: b) {
-            return "rz"
-        }
-        return ""
-    }
-    if mnemonic == "add" || mnemonic == "sub" || mnemonic == "cmp" || mnemonic == "lsl" || mnemonic == "lsr" {
-        if n != 2 {
-            return ""
-        }
-        let b = OperandAt(operands: operands, i: 1)
-        if IsReg(op: b) {
-            return "rr"
-        }
-        if IsImm(op: b) {
-            return "ri"
-        }
-        return ""
-    }
-    if mnemonic == "bcond" {
-        return ""
-    }
-    return ""
 }
 
 query IsBitString(tok: String) -> Bool {
@@ -236,6 +120,10 @@ query ParseWidth(text: String) -> Int {
     return n
 }
 
+query KnownField(name: String) -> Bool {
+    return name == "rd" || name == "rn" || name == "rm" || name == "rt" || name == "imm16" || name == "imm12" || name == "imm19" || name == "imm26" || name == "immlo" || name == "immhi" || name == "hw" || name == "immr" || name == "imms" || name == "cond" || name == "sh"
+}
+
 query Mask(width: Int) -> Int {
     if width <= 0 {
         return 0
@@ -262,16 +150,16 @@ query FieldValue(name: String, rd: Int, rn: Int, rm: Int, imm: Int, hw: Int, imm
         return rm
     }
     if name == "imm16" {
-        return imm & 65535
+        return imm
     }
     if name == "imm12" {
-        return imm & 4095
+        return imm
     }
     if name == "imm19" {
-        return pcrel & 524287
+        return pcrel
     }
     if name == "imm26" {
-        return pcrel & 67108863
+        return pcrel
     }
     if name == "hw" {
         return hw
@@ -294,7 +182,7 @@ query FieldValue(name: String, rd: Int, rn: Int, rm: Int, imm: Int, hw: Int, imm
     if name == "immhi" {
         return (pcrel >> 2) & 524287
     }
-    return 0
+    return -1
 }
 
 query EncodePattern(encoding: String, rd: Int, rn: Int, rm: Int, imm: Int, hw: Int, immr: Int, imms: Int, cond: Int, sh: Int, pcrel: Int) -> Int {
@@ -324,11 +212,10 @@ query EncodePattern(encoding: String, rd: Int, rn: Int, rm: Int, imm: Int, hw: I
         }
         let name = tok.slice_chars(0, colon)
         let width = ParseWidth(text: tok.slice_chars(colon + 1, tok.len()))
-        if width <= 0 {
+        if width <= 0 || !KnownField(name: name) {
             return -1
         }
-        parts_bits = parts_bits.push(width)
-        parts_val = parts_val.push(FieldValue(
+        let value = FieldValue(
             name: name,
             rd: rd,
             rn: rn,
@@ -340,7 +227,12 @@ query EncodePattern(encoding: String, rd: Int, rn: Int, rm: Int, imm: Int, hw: I
             cond: cond,
             sh: sh,
             pcrel: pcrel
-        ))
+        )
+        if value < 0 {
+            return -1
+        }
+        parts_bits = parts_bits.push(width)
+        parts_val = parts_val.push(value)
         total = total + width
     }
     if total != 32 {
@@ -352,6 +244,9 @@ query EncodePattern(encoding: String, rd: Int, rn: Int, rm: Int, imm: Int, hw: I
     while i < parts_bits.len() {
         let width = parts_bits.get(i) ?? 0
         let value = parts_val.get(i) ?? 0
+        if value > Mask(width: width) {
+            return -1
+        }
         let lsb = 32 - consumed - width
         word = InsertField(word: word, lsb: lsb, width: width, value: value)
         consumed = consumed + width
@@ -376,6 +271,10 @@ query FitsImm16(v: Int) -> Bool {
     return v >= 0 && v <= 65535
 }
 
+query FitsShift(v: Int) -> Bool {
+    return v >= 0 && v <= 63
+}
+
 query LslImmr(shift: Int) -> Int {
     return (64 - shift) & 63
 }
@@ -391,44 +290,52 @@ query CondOf(form: String) -> Int {
     if form == "le" { return 13 }
     if form == "gt" { return 12 }
     if form == "ge" { return 10 }
-    return 0
-}
-
-query RdNum(spec: IsaSpec, operands: [Operand], mnemonic: String) -> Int {
-    if mnemonic == "cmp" {
-        return 31
-    }
-    if mnemonic == "str" {
-        return RegNum(spec: spec, name: FirstRegName(operands: operands))
-    }
-    let first = FirstRegName(operands: operands)
-    if first != "" {
-        return RegNum(spec: spec, name: first)
-    }
     return -1
 }
 
-query RnNum(spec: IsaSpec, operands: [Operand], mnemonic: String) -> Int {
-    if mnemonic == "ldr" || mnemonic == "str" {
-        return RegNum(spec: spec, name: MemBaseName(operands: operands))
+query FormMatches(form: IsaForm, operands: [Operand]) -> Bool {
+    if form.operands.len() != operands.len() {
+        return false
     }
-    if mnemonic == "cmp" {
-        return RegNum(spec: spec, name: FirstRegName(operands: operands))
+    let mut i = 0
+    while i < operands.len() {
+        let declared = form.operands.get(i) ?? IsaOperand { name: "", kind: "" }
+        if declared.kind != OperandKind(op: OperandAt(operands: operands, i: i)) {
+            return false
+        }
+        i = i + 1
     }
-    if mnemonic == "add" || mnemonic == "sub" || mnemonic == "and" || mnemonic == "orr" || mnemonic == "eor" || mnemonic == "lsl" || mnemonic == "lsr" || mnemonic == "mul" {
-        return RegNum(spec: spec, name: FirstRegName(operands: operands))
-    }
-    return 0
+    return true
 }
 
-query RmNum(spec: IsaSpec, operands: [Operand], mnemonic: String) -> Int {
-    if mnemonic == "mov" {
-        return RegNum(spec: spec, name: SecondRegName(operands: operands))
+query SelectDeclaredForm(inst: IsaInst, operands: [Operand]) -> IsaForm {
+    let empty_ops: [IsaOperand] = []
+    for form in inst.forms {
+        if FormMatches(form: form, operands: operands) {
+            return form
+        }
     }
-    if mnemonic == "cmp" {
-        return RegNum(spec: spec, name: SecondRegName(operands: operands))
+    return IsaForm { name: "", opcode: 0, encoding: "", operands: empty_ops }
+}
+
+query LookupReg(spec: IsaSpec, name: String, slot: String, allow_sp: Bool, allow_xzr: Bool) -> RegRef {
+    if name == "" {
+        return RegRef { n: -1, name: name, err: "missing register in " + slot }
     }
-    return RegNum(spec: spec, name: SecondRegName(operands: operands))
+    let n = RegNum(spec: spec, name: name)
+    if n < 0 {
+        return RegRef { n: -1, name: name, err: "unknown register '" + name + "' in " + slot }
+    }
+    if n > 31 {
+        return RegRef { n: -1, name: name, err: "register '" + name + "' does not fit a 5-bit field" }
+    }
+    if name == "sp" && !allow_sp {
+        return RegRef { n: -1, name: name, err: "sp cannot be used in " + slot }
+    }
+    if name == "xzr" && !allow_xzr {
+        return RegRef { n: -1, name: name, err: "xzr cannot be used in " + slot }
+    }
+    return RegRef { n: n, name: name, err: "" }
 }
 
 query RelocKind(mnemonic: String) -> String {
@@ -447,63 +354,235 @@ query RelocKind(mnemonic: String) -> String {
     return ""
 }
 
-query EncodeOne(spec: IsaSpec, mnemonic: String, form_name: String, operands: [Operand], hw: Int, imm_override: Int, use_imm_override: Bool) -> Encoded {
-    let inst = FindInst(spec: spec, mnemonic: mnemonic)
-    if inst.mnemonic == "" {
-        return EncodedFail(err: "isa is missing instruction '" + mnemonic + "'")
+query NeedsLabel(mnemonic: String) -> Bool {
+    return mnemonic == "b" || mnemonic == "bl" || mnemonic == "bcond" || mnemonic == "adr" || mnemonic == "adrp"
+}
+
+query EncodeWord(encoding: String, rd: Int, rn: Int, rm: Int, imm: Int, hw: Int, immr: Int, imms: Int, cond: Int) -> Encoded {
+    let word = EncodePattern(
+        encoding: encoding,
+        rd: rd,
+        rn: rn,
+        rm: rm,
+        imm: imm,
+        hw: hw,
+        immr: immr,
+        imms: imms,
+        cond: cond,
+        sh: 0,
+        pcrel: 0
+    )
+    if word < 0 {
+        return EncodedFail(err: "invalid 32-bit encoding pattern")
     }
-    let form = FindForm(inst: inst, name: form_name)
+    let mut buf: [u8] = []
+    buf = PushWord(buf: buf, word: word)
+    let relocs: [Reloc] = []
+    return EncodedOk(bytes: buf, relocs: relocs)
+}
+
+query FinishReloc(enc: Encoded, mnemonic: String, operands: [Operand]) -> Encoded {
+    if !enc.ok {
+        return enc
+    }
+    if !NeedsLabel(mnemonic: mnemonic) {
+        return enc
+    }
+    let mut label = ""
+    for op in operands {
+        let name = OperandLabel(op: op)
+        if name != "" {
+            label = name
+        } else if OperandKind(op: op) == "label" {
+            return EncodedFail(err: "instruction '" + mnemonic + "' has an empty label")
+        }
+    }
+    if label == "" {
+        return EncodedFail(err: "instruction '" + mnemonic + "' is missing a label operand")
+    }
+    let kind = RelocKind(mnemonic: mnemonic)
+    if kind == "" {
+        return EncodedFail(err: "instruction '" + mnemonic + "' has a label operand but no PC-relative reloc")
+    }
+    let mut relocs = enc.relocs
+    relocs = relocs.push(Reloc { offset: 0, kind: kind, target: label })
+    return EncodedOk(bytes: enc.bytes, relocs: relocs)
+}
+
+query EncodeAddSubSp(spec: IsaSpec, mnemonic: String, operands: [Operand], form_name: String) -> Encoded {
+    let dst = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 0)), slot: mnemonic + " dst", allow_sp: true, allow_xzr: form_name == "rr")
+    if dst.err != "" {
+        return EncodedFail(err: dst.err)
+    }
+    let src = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 1)), slot: mnemonic + " src", allow_sp: true, allow_xzr: form_name == "rr")
+    if src.err != "" {
+        return EncodedFail(err: src.err)
+    }
+    if form_name == "ri" {
+        if dst.name == "xzr" || src.name == "xzr" {
+            return EncodedFail(err: mnemonic + " immediate cannot use xzr")
+        }
+        let imm = OperandImm(op: OperandAt(operands: operands, i: 2))
+        if !FitsImm12(v: imm) {
+            return EncodedFail(err: mnemonic + " immediate does not fit imm12")
+        }
+        let encoding = if mnemonic == "add" then "1 00 100010 0 imm12:12 rn:5 rd:5" else "1 10 100010 0 imm12:12 rn:5 rd:5"
+        return EncodeWord(encoding: encoding, rd: dst.n, rn: src.n, rm: 0, imm: imm, hw: 0, immr: 0, imms: 0, cond: 0)
+    }
+    let src2 = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 2)), slot: mnemonic + " src2", allow_sp: false, allow_xzr: true)
+    if src2.err != "" {
+        return EncodedFail(err: src2.err)
+    }
+    if dst.name == "sp" || src.name == "sp" {
+        let encoding = if mnemonic == "add" then "1 00 01011 00 1 rm:5 011 000 rn:5 rd:5" else "1 10 01011 00 1 rm:5 011 000 rn:5 rd:5"
+        return EncodeWord(encoding: encoding, rd: dst.n, rn: src.n, rm: src2.n, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
+    }
+    let encoding = if mnemonic == "add" then "1 00 01011 00 0 rm:5 000000 rn:5 rd:5" else "1 10 01011 00 0 rm:5 000000 rn:5 rd:5"
+    return EncodeWord(encoding: encoding, rd: dst.n, rn: src.n, rm: src2.n, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
+}
+
+query EncodeOne(spec: IsaSpec, mnemonic: String, form: IsaForm, operands: [Operand], hw: Int, imm_override: Int, use_imm_override: Bool) -> Encoded {
     if form.encoding == "" {
         return EncodedFail(err: "instruction '" + mnemonic + "' has an empty encoding")
     }
-
-    let mut rd = RdNum(spec: spec, operands: operands, mnemonic: mnemonic)
-    let mut rn = RnNum(spec: spec, operands: operands, mnemonic: mnemonic)
-    let mut rm = RmNum(spec: spec, operands: operands, mnemonic: mnemonic)
-    if mnemonic == "mov" && form_name == "rr" {
-        rd = RegNum(spec: spec, name: FirstRegName(operands: operands))
-        rn = 31
-        rm = RegNum(spec: spec, name: SecondRegName(operands: operands))
-    }
-    if rd < 0 {
-        rd = 0
-    }
-    if rn < 0 {
-        rn = 0
-    }
-    if rm < 0 {
-        rm = 0
+    if !FormMatches(form: form, operands: operands) {
+        return EncodedFail(err: "instruction '" + mnemonic + "' operands do not match form '" + form.name + "'")
     }
 
-    let mut imm = ImmValue(operands: operands)
-    if use_imm_override {
-        imm = imm_override
+    if mnemonic == "add" || mnemonic == "sub" {
+        return EncodeAddSubSp(spec: spec, mnemonic: mnemonic, operands: operands, form_name: form.name)
     }
+
+    let mut rd = 0
+    let mut rn = 0
+    let mut rm = 0
+    let mut imm = 0
     let mut immr = 0
     let mut imms = 0
-    if (mnemonic == "lsl" || mnemonic == "lsr") && form_name == "ri" {
-        if mnemonic == "lsl" {
-            immr = LslImmr(shift: imm)
-            imms = LslImms(shift: imm)
-        } else {
-            immr = imm
-            imms = 63
+
+    if mnemonic == "mov" && form.name == "rr" {
+        let dst_name = OperandRegName(op: OperandAt(operands: operands, i: 0))
+        let src_name = OperandRegName(op: OperandAt(operands: operands, i: 1))
+        if dst_name == "sp" || src_name == "sp" {
+            let dst = LookupReg(spec: spec, name: dst_name, slot: "mov dst", allow_sp: true, allow_xzr: false)
+            if dst.err != "" {
+                return EncodedFail(err: dst.err)
+            }
+            let src = LookupReg(spec: spec, name: src_name, slot: "mov src", allow_sp: true, allow_xzr: false)
+            if src.err != "" {
+                return EncodedFail(err: src.err)
+            }
+            return EncodeWord(encoding: "1 00 100010 0 imm12:12 rn:5 rd:5", rd: dst.n, rn: src.n, rm: 0, imm: 0, hw: 0, immr: 0, imms: 0, cond: 0)
         }
-    }
-    if mnemonic == "ldr" || mnemonic == "str" {
-        let disp = MemDisp(operands: operands)
+        let dst = LookupReg(spec: spec, name: dst_name, slot: "mov dst", allow_sp: false, allow_xzr: true)
+        if dst.err != "" {
+            return EncodedFail(err: dst.err)
+        }
+        let src = LookupReg(spec: spec, name: src_name, slot: "mov src", allow_sp: false, allow_xzr: true)
+        if src.err != "" {
+            return EncodedFail(err: src.err)
+        }
+        rd = dst.n
+        rn = 31
+        rm = src.n
+    } else if mnemonic == "mov" || mnemonic == "movz" || mnemonic == "movk" {
+        let dst = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 0)), slot: mnemonic + " dst", allow_sp: false, allow_xzr: true)
+        if dst.err != "" {
+            return EncodedFail(err: dst.err)
+        }
+        rd = dst.n
+        imm = OperandImm(op: OperandAt(operands: operands, i: 1))
+        if use_imm_override {
+            imm = imm_override
+        }
+        if !FitsImm16(v: imm) {
+            return EncodedFail(err: mnemonic + " immediate does not fit imm16")
+        }
+    } else if mnemonic == "cmp" {
+        let dst = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 0)), slot: "cmp dst", allow_sp: form.name == "ri", allow_xzr: form.name == "rr")
+        if dst.err != "" {
+            return EncodedFail(err: dst.err)
+        }
+        rn = dst.n
+        rd = 31
+        if form.name == "rr" {
+            let src = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 1)), slot: "cmp src", allow_sp: false, allow_xzr: true)
+            if src.err != "" {
+                return EncodedFail(err: src.err)
+            }
+            rm = src.n
+        } else {
+            imm = OperandImm(op: OperandAt(operands: operands, i: 1))
+            if !FitsImm12(v: imm) {
+                return EncodedFail(err: "cmp immediate does not fit imm12")
+            }
+        }
+    } else if mnemonic == "mul" || mnemonic == "and" || mnemonic == "orr" || mnemonic == "eor" || mnemonic == "lsl" || mnemonic == "lsr" {
+        let dst = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 0)), slot: mnemonic + " dst", allow_sp: false, allow_xzr: true)
+        if dst.err != "" {
+            return EncodedFail(err: dst.err)
+        }
+        let src = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 1)), slot: mnemonic + " src", allow_sp: false, allow_xzr: true)
+        if src.err != "" {
+            return EncodedFail(err: src.err)
+        }
+        rd = dst.n
+        rn = src.n
+        if form.name == "ri" {
+            imm = OperandImm(op: OperandAt(operands: operands, i: 2))
+            if !FitsShift(v: imm) {
+                return EncodedFail(err: mnemonic + " shift amount must be in 0..63")
+            }
+            if mnemonic == "lsl" {
+                immr = LslImmr(shift: imm)
+                imms = LslImms(shift: imm)
+            } else {
+                immr = imm
+                imms = 63
+            }
+        } else {
+            let src2 = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 2)), slot: mnemonic + " src2", allow_sp: false, allow_xzr: true)
+            if src2.err != "" {
+                return EncodedFail(err: src2.err)
+            }
+            rm = src2.n
+        }
+    } else if mnemonic == "ldr" || mnemonic == "str" {
+        let rt = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 0)), slot: mnemonic + " rt", allow_sp: false, allow_xzr: true)
+        if rt.err != "" {
+            return EncodedFail(err: rt.err)
+        }
+        let base = LookupReg(spec: spec, name: OperandMemBase(op: OperandAt(operands: operands, i: 1)), slot: mnemonic + " base", allow_sp: true, allow_xzr: false)
+        if base.err != "" {
+            return EncodedFail(err: base.err)
+        }
+        let disp = OperandMemDisp(op: OperandAt(operands: operands, i: 1))
         if disp < 0 || (disp % 8) != 0 {
-            return EncodedFail(err: "instruction '" + mnemonic + "' needs a non-negative 8-byte-aligned displacement")
+            return EncodedFail(err: mnemonic + " needs a non-negative 8-byte-aligned displacement")
         }
         imm = disp / 8
-    }
-    if (mnemonic == "add" || mnemonic == "sub" || mnemonic == "cmp") && form_name == "ri" {
         if !FitsImm12(v: imm) {
-            return EncodedFail(err: "instruction '" + mnemonic + "' immediate does not fit imm12")
+            return EncodedFail(err: mnemonic + " scaled displacement does not fit imm12")
         }
+        rd = rt.n
+        rn = base.n
+    } else if mnemonic == "adr" || mnemonic == "adrp" {
+        let dst = LookupReg(spec: spec, name: OperandRegName(op: OperandAt(operands: operands, i: 0)), slot: mnemonic + " dst", allow_sp: false, allow_xzr: true)
+        if dst.err != "" {
+            return EncodedFail(err: dst.err)
+        }
+        rd = dst.n
+    } else if mnemonic == "b" || mnemonic == "bl" || mnemonic == "bcond" || mnemonic == "ret" || mnemonic == "svc" {
+        // no register slots
+    } else {
+        return EncodedFail(err: "unsupported aarch64 instruction '" + mnemonic + "'")
     }
 
-    let word = EncodePattern(
+    let cond = CondOf(form: form.name)
+    if mnemonic == "bcond" && cond < 0 {
+        return EncodedFail(err: "unknown bcond form '" + form.name + "'")
+    }
+    let enc = EncodeWord(
         encoding: form.encoding,
         rd: rd,
         rn: rn,
@@ -512,26 +591,12 @@ query EncodeOne(spec: IsaSpec, mnemonic: String, form_name: String, operands: [O
         hw: hw,
         immr: immr,
         imms: imms,
-        cond: CondOf(form: form_name),
-        sh: 0,
-        pcrel: 0
+        cond: if cond < 0 then 0 else cond
     )
-    if word < 0 {
+    if !enc.ok {
         return EncodedFail(err: "instruction '" + mnemonic + "' has an invalid 32-bit encoding pattern")
     }
-
-    let mut buf: [u8] = []
-    buf = PushWord(buf: buf, word: word)
-    let mut relocs: [Reloc] = []
-    let label = LabelTarget(operands: operands)
-    let kind = RelocKind(mnemonic: mnemonic)
-    if label != "" {
-        if kind == "" {
-            return EncodedFail(err: "instruction '" + mnemonic + "' has a label operand but no PC-relative reloc")
-        }
-        relocs = relocs.push(Reloc { offset: 0, kind: kind, target: label })
-    }
-    return EncodedOk(bytes: buf, relocs: relocs)
+    return FinishReloc(enc: enc, mnemonic: mnemonic, operands: operands)
 }
 
 query AppendEncoded(dst: Encoded, more: Encoded) -> Encoded {
@@ -553,8 +618,8 @@ query AppendEncoded(dst: Encoded, more: Encoded) -> Encoded {
     return EncodedOk(bytes: bytes, relocs: relocs)
 }
 
-query EncodeMovImm(spec: IsaSpec, operands: [Operand]) -> Encoded {
-    let imm = ImmValue(operands: operands)
+query EncodeMovImm(spec: IsaSpec, form: IsaForm, operands: [Operand]) -> Encoded {
+    let imm = OperandImm(op: OperandAt(operands: operands, i: 1))
     if imm < 0 {
         return EncodedFail(err: "mov immediate must be non-negative")
     }
@@ -563,13 +628,15 @@ query EncodeMovImm(spec: IsaSpec, operands: [Operand]) -> Encoded {
     let mut out = EncodedOk(bytes: empty, relocs: relocs)
     let mut hw = 0
     let mut started = false
+    let inst = FindInst(spec: spec, mnemonic: "mov")
     while hw < 4 {
         let chunk = (imm >> (hw * 16)) & 65535
         if !started {
+            let rz = FindForm(inst: inst, name: "rz")
             out = AppendEncoded(dst: out, more: EncodeOne(
                 spec: spec,
                 mnemonic: "mov",
-                form_name: "rz",
+                form: rz,
                 operands: operands,
                 hw: hw,
                 imm_override: chunk,
@@ -577,10 +644,11 @@ query EncodeMovImm(spec: IsaSpec, operands: [Operand]) -> Encoded {
             ))
             started = true
         } else if chunk != 0 {
+            let rk = FindForm(inst: inst, name: "rk")
             out = AppendEncoded(dst: out, more: EncodeOne(
                 spec: spec,
                 mnemonic: "mov",
-                form_name: "rk",
+                form: rk,
                 operands: operands,
                 hw: hw,
                 imm_override: chunk,
@@ -592,36 +660,24 @@ query EncodeMovImm(spec: IsaSpec, operands: [Operand]) -> Encoded {
     return out
 }
 
+query EncodeAArch64Form(spec: IsaSpec, mnemonic: String, form_name: String, operands: [Operand]) -> Encoded {
+    let inst = FindInst(spec: spec, mnemonic: mnemonic)
+    if inst.mnemonic == "" {
+        return EncodedFail(err: "isa is missing instruction '" + mnemonic + "'")
+    }
+    let form = FindForm(inst: inst, name: form_name)
+    return EncodeOne(
+        spec: spec,
+        mnemonic: mnemonic,
+        form: form,
+        operands: operands,
+        hw: 0,
+        imm_override: 0,
+        use_imm_override: false
+    )
+}
+
 query EncodeAArch64(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> Encoded {
-    if mnemonic == "mov" {
-        let form_name = SelectForm(mnemonic: mnemonic, operands: operands)
-        if form_name == "rz" {
-            return EncodeMovImm(spec: spec, operands: operands)
-        }
-        if form_name == "" {
-            return EncodedFail(err: "unsupported operand form for 'mov'")
-        }
-        return EncodeOne(
-            spec: spec,
-            mnemonic: mnemonic,
-            form_name: form_name,
-            operands: operands,
-            hw: 0,
-            imm_override: 0,
-            use_imm_override: false
-        )
-    }
-    if mnemonic == "movz" || mnemonic == "movk" {
-        return EncodeOne(
-            spec: spec,
-            mnemonic: mnemonic,
-            form_name: "",
-            operands: operands,
-            hw: 0,
-            imm_override: 0,
-            use_imm_override: false
-        )
-    }
     if mnemonic == "beq" || mnemonic == "bne" || mnemonic == "blt" || mnemonic == "ble" || mnemonic == "bgt" || mnemonic == "bge" {
         let mut form_name = "eq"
         if mnemonic == "bne" { form_name = "ne" }
@@ -639,29 +695,23 @@ query EncodeAArch64(spec: IsaSpec, mnemonic: String, operands: [Operand]) -> Enc
     if inst.mnemonic == "" {
         return EncodedFail(err: "isa is missing instruction '" + mnemonic + "'")
     }
-    let mut form_name = SelectForm(mnemonic: mnemonic, operands: operands)
-    if inst.forms.len() > 1 && form_name == "" {
+    let form = SelectDeclaredForm(inst: inst, operands: operands)
+    if form.encoding == "" {
         return EncodedFail(err: "unsupported operand form for '" + mnemonic + "'")
     }
-    if inst.forms.len() == 1 {
-        form_name = ""
+    if mnemonic == "mov" && form.name == "rz" {
+        return EncodeMovImm(spec: spec, form: form, operands: operands)
+    }
+    if mnemonic == "movz" || mnemonic == "movk" {
+        let imm = OperandImm(op: OperandAt(operands: operands, i: 1))
+        if operands.len() == 2 && !FitsImm16(v: imm) {
+            return EncodedFail(err: mnemonic + " immediate does not fit imm16")
+        }
     }
     return EncodeOne(
         spec: spec,
         mnemonic: mnemonic,
-        form_name: form_name,
-        operands: operands,
-        hw: 0,
-        imm_override: 0,
-        use_imm_override: false
-    )
-}
-
-query EncodeAArch64Form(spec: IsaSpec, mnemonic: String, form_name: String, operands: [Operand]) -> Encoded {
-    return EncodeOne(
-        spec: spec,
-        mnemonic: mnemonic,
-        form_name: form_name,
+        form: form,
         operands: operands,
         hw: 0,
         imm_override: 0,

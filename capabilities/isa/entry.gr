@@ -128,6 +128,42 @@ query FieldName(tok: String) -> String {
     return tok.slice_chars(0, colon)
 }
 
+query A64FixedBits(encoding: String) -> Int {
+    let tokens = Split(s: encoding, sep: " ")
+    let mut bits = ""
+    for tok in tokens {
+        if tok == "" {
+            continue
+        }
+        if IsBitString(tok: tok) {
+            bits = bits + tok
+            continue
+        }
+        let width = FieldWidth(tok: tok)
+        let name = FieldName(tok: tok)
+        if width < 0 || !KnownA64Field(name: name) {
+            return -1
+        }
+        let mut i = 0
+        while i < width {
+            bits = bits + "0"
+            i = i + 1
+        }
+    }
+    if bits.len() != 32 {
+        return -1
+    }
+    let mut word = 0
+    let mut i = 0
+    while i < bits.len() {
+        let ch = bits.slice_chars(i, i + 1)
+        let bit = if ch == "1" then 1 else 0
+        word = (word << 1) | bit
+        i = i + 1
+    }
+    return word
+}
+
 query CheckA64EncodingForm(diags: [IsaDiagnostic], label: String, opcode_val: JsonValue, encoding: String, children: [JsonValue]) -> [IsaDiagnostic] {
     let mut out = diags
     if JsonIsNull(value: opcode_val) {
@@ -184,6 +220,12 @@ query CheckA64EncodingForm(diags: [IsaDiagnostic], label: String, opcode_val: Js
     }
     if bits != 32 {
         out = PushDiag(diags: out, code: "ISA013", message: label + " encoding width is " + bits.to_string() + " bits, expected 32")
+    } else if !JsonIsNull(value: opcode_val) {
+        let opcode = JsonInt(value: opcode_val)
+        let fixed = A64FixedBits(encoding: encoding)
+        if fixed >= 0 && opcode != fixed {
+            out = PushDiag(diags: out, code: "ISA015", message: label + " opcode " + opcode.to_string() + " does not match encoding fixed bits " + fixed.to_string())
+        }
     }
 
     for child in children {

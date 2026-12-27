@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **ISA builder programs use `|>`.** Straight-line IR builder chains in `capabilities/isa` are written as expression pipes. `check_isa` is architecture-generic: register bounds follow `arch`, ABI conventions include `aapcs64`, and aarch64 encodings are validated as 32-bit bitfields.
+- **aarch64 encoder hardening.** The aarch64 encoder now fails on unknown registers, mismatched operands, out-of-range immediates, illegal `sp`/`xzr` slots, and out-of-range relocations. `add`/`sub`/`mul`/`and`/`orr`/`eor`/`lsl`/`lsr` use the real three-operand forms, and `check_isa` requires each aarch64 opcode to equal the encoding with variable fields zeroed.
 
 ## [0.16.0] - 2026-12-26
 

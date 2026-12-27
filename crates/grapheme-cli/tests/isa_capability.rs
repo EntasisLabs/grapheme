@@ -515,6 +515,11 @@ fn check_isa_accepts_aarch64_and_rejects_malformed_definitions() {
     });
     let endian_ir = compile_ext_ir(&endian_src);
 
+    let opcode_src = write_named_target_variant(&dir, "targets/aarch64.gr", "opcode.gr", |src| {
+        src.replace("opcode: 3596551104", "opcode: 3596551105")
+    });
+    let opcode_ir = compile_ext_ir(&opcode_src);
+
     let driver = dir.join("check_driver.gr");
     fs::write(
         &driver,
@@ -540,7 +545,8 @@ query Main() -> String {{
     let abi = CheckText(text: "{abi}")
     let conv = CheckText(text: "{conv}")
     let endian = CheckText(text: "{endian}")
-    return "valid=" + valid + "\ndup=" + dup + "bound=" + bound + "enc=" + enc + "tok=" + tok + "abi=" + abi + "conv=" + conv + "endian=" + endian
+    let opcode = CheckText(text: "{opcode}")
+    return "valid=" + valid + "\ndup=" + dup + "bound=" + bound + "enc=" + enc + "tok=" + tok + "abi=" + abi + "conv=" + conv + "endian=" + endian + "opcode=" + opcode
 }}
 "#,
             valid = escape_gr_string(&valid_ir.to_string()),
@@ -551,6 +557,7 @@ query Main() -> String {{
             abi = escape_gr_string(&abi_ir.to_string()),
             conv = escape_gr_string(&conv_ir.to_string()),
             endian = escape_gr_string(&endian_ir.to_string()),
+            opcode = escape_gr_string(&opcode_ir.to_string()),
         ),
     )
     .unwrap();
@@ -591,30 +598,20 @@ query Main() -> String {{
         stdout.contains("[ISA011]") && stdout.contains("little endian"),
         "aarch64 big-endian must fail check_isa, got:\n{stdout}"
     );
+    assert!(
+        stdout.contains("[ISA015]") && stdout.contains("does not match encoding"),
+        "aarch64 opcode/encoding mismatch must fail check_isa, got:\n{stdout}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn text_bytes(elf: &[u8]) -> &[u8] {
-    &elf[120..]
+fn text_prefix(elf: &[u8], nbytes: usize) -> &[u8] {
+    &elf[120..120 + nbytes]
 }
 
-fn assert_text_prefix(elf: &[u8], words: &[&str]) {
-    let text = text_bytes(elf);
-    let mut off = 0;
-    for word in words {
-        let bytes = decode_hex(word);
-        assert!(
-            off + bytes.len() <= text.len(),
-            "ELF text too short for expected word {word}"
-        );
-        assert_eq!(
-            &text[off..off + bytes.len()],
-            bytes.as_slice(),
-            "instruction word mismatch at text+{off}, expected {word}"
-        );
-        off += bytes.len();
-    }
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[test]
@@ -627,8 +624,11 @@ fn encode_aarch64_hello_elf64_and_maybe_execute() {
 
     let elf = emit_elf_hex(&dir, &ir, "EmitHelloA64ElfHex");
     assert_elf64_header(&elf, 183);
-    // movz x8,#64; movz x0,#1
-    assert_text_prefix(&elf, &["080880d2", "200080d2"]);
+    assert_eq!(
+        hex_bytes(text_prefix(&elf, 32)),
+        "080880d2200080d2c1000010020380d2010000d4a80b80d2400580d2010000d4",
+        "hello .text must match the GNU as encodings"
+    );
 
     #[cfg(target_os = "linux")]
     if let Some(output) = execute_aarch64_elf(&dir, "hello.elf", &elf) {
@@ -657,7 +657,11 @@ fn encode_aarch64_sum_loop_elf64_and_maybe_execute() {
 
     let elf = emit_elf_hex(&dir, &ir, "EmitSumA64ElfHex");
     assert_elf64_header(&elf, 183);
-    assert_text_prefix(&elf, &["000080d2", "210080d2"]);
+    assert_eq!(
+        hex_bytes(text_prefix(&elf, 32)),
+        "000080d2210080d20000018b210400913f2800f1adffff54a80b80d2010000d4",
+        "sum .text must match the GNU as encodings"
+    );
 
     #[cfg(target_os = "linux")]
     if let Some(output) = execute_aarch64_elf(&dir, "sum.elf", &elf) {
@@ -682,7 +686,11 @@ fn encode_aarch64_call_mem_elf64_and_maybe_execute() {
 
     let elf = emit_elf_hex(&dir, &ir, "EmitCallA64ElfHex");
     assert_elf64_header(&elf, 183);
-    assert_text_prefix(&elf, &["200580d2"]); // movz x0, #41
+    assert_eq!(
+        hex_bytes(text_prefix(&elf, 80)),
+        "200580d20d00009493020010600200f9620240f9f30302aa080880d2200080d281010010020180d2010000d4e00313aaa80b80d2010000d4ff4300d1fe0300f900040091fe0340f9ff430091c0035fd6",
+        "call .text must match the GNU as encodings"
+    );
 
     #[cfg(target_os = "linux")]
     if let Some(output) = execute_aarch64_elf(&dir, "call.elf", &elf) {
@@ -712,7 +720,7 @@ fn encode_aarch64_instruction_words_match_gnu_as() {
         format!(
             r#"
 import {{ Parse, JsonValue }} from "std::json"
-import {{ EncodeA64WordHex }} from "./encode.gr"
+import {{ EncodeA64Catalog, EmitBranchProbeHex, EmitAdrpProbeHex, EncodeA64Error }} from "./encode.gr"
 
 query Main() -> String {{
     let parsed = Parse(text: "{ir}")
@@ -720,11 +728,20 @@ query Main() -> String {{
         return "parse:" + parsed.error
     }}
     let irv = parsed.value
-    return EncodeA64WordHex(ir: irv, mnemonic: "movz", a: "x0", b: "", imm: 42)
-        + " " + EncodeA64WordHex(ir: irv, mnemonic: "mov", a: "x2", b: "x3", imm: 0)
-        + " " + EncodeA64WordHex(ir: irv, mnemonic: "add", a: "x0", b: "x1", imm: 0)
-        + " " + EncodeA64WordHex(ir: irv, mnemonic: "ret", a: "", b: "", imm: 0)
-        + " " + EncodeA64WordHex(ir: irv, mnemonic: "svc", a: "", b: "", imm: 0)
+    return "catalog=" + EncodeA64Catalog(ir: irv)
+        + "\nbranch=" + EmitBranchProbeHex(ir: irv)
+        + "\nadrp=" + EmitAdrpProbeHex(ir: irv)
+        + "\nunknown_reg=" + EncodeA64Error(ir: irv, which: "unknown_reg")
+        + "\nmissing_label=" + EncodeA64Error(ir: irv, which: "missing_label")
+        + "\nempty_label=" + EncodeA64Error(ir: irv, which: "empty_label")
+        + "\nsp_and=" + EncodeA64Error(ir: irv, which: "sp_and")
+        + "\nxzr_base=" + EncodeA64Error(ir: irv, which: "xzr_base")
+        + "\nxzr_add_imm=" + EncodeA64Error(ir: irv, which: "xzr_add_imm")
+        + "\nmovz_range=" + EncodeA64Error(ir: irv, which: "movz_range")
+        + "\nshift_range=" + EncodeA64Error(ir: irv, which: "shift_range")
+        + "\nldr_range=" + EncodeA64Error(ir: irv, which: "ldr_range")
+        + "\ntwo_op_add=" + EncodeA64Error(ir: irv, which: "two_op_add")
+        + "\nsp_movz=" + EncodeA64Error(ir: irv, which: "sp_movz")
 }}
 "#,
             ir = escape_gr_string(&ir.to_string()),
@@ -735,10 +752,33 @@ query Main() -> String {{
     let bin = dir.join("words_bin");
     build_native(&driver, &bin);
     let stdout = run_native(&bin);
-    assert_eq!(
-        stdout, "400580d2 e20303aa 0000018b c0035fd6 010000d4",
-        "encoded aarch64 words must match GNU as, got {stdout}"
+    assert!(
+        stdout.contains("catalog=e20303aa 1f000091 e0030091 400580d2 a07995f2 2000028b 201c0091 e063218b 1f60218b ff430091 e0230091 200002cb 201c00d1 ff4300d1 e06321cb 207c029b 2000028a 200002aa 200002ca 2020c29a 2024c29a 20f07dd3 20fc43d3 3f0002eb 3f2800f1 ff0300f1 c0035fd6 200040f9 200840f9 e00340f9 200000f9 e00b00f9 010000d4"),
+        "encoded aarch64 catalog must match GNU as, got {stdout}"
     );
+    assert!(
+        stdout.contains("branch=0a0000140900001400010054c1ffff54cb000054ad0000548c0000546a0000540200009400ffff10c0035fd6"),
+        "forward/backward branches and adr must match assembled GNU encodings, got {stdout}"
+    );
+    assert!(
+        stdout.contains("adrp=000000b0c0035fd6"),
+        "adrp across a page boundary must encode a +1 page offset, got {stdout}"
+    );
+    for needle in [
+        "unknown_reg=err:unknown register",
+        "missing_label=err:",
+        "empty_label=err:instruction 'b' has an empty label",
+        "sp_and=err:sp cannot be used",
+        "xzr_base=err:xzr cannot be used",
+        "xzr_add_imm=err:xzr cannot be used",
+        "movz_range=err:movz immediate does not fit imm16",
+        "shift_range=err:lsl shift amount must be in 0..63",
+        "ldr_range=err:ldr scaled displacement does not fit imm12",
+        "two_op_add=err:unsupported operand form",
+        "sp_movz=err:sp cannot be used",
+    ] {
+        assert!(stdout.contains(needle), "missing negative case {needle} in:\n{stdout}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

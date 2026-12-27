@@ -87,11 +87,13 @@ isa aarch64 {
             encoding: "1 00 01011 00 0 rm:5 000000 rn:5 rd:5"
             operand dst: reg
             operand src: reg
+            operand src2: reg
         }
         form ri {
             opcode: 2432696320
             encoding: "1 00 100010 0 imm12:12 rn:5 rd:5"
             operand dst: reg
+            operand src: reg
             operand imm: imm
         }
     }
@@ -102,20 +104,23 @@ isa aarch64 {
             encoding: "1 10 01011 00 0 rm:5 000000 rn:5 rd:5"
             operand dst: reg
             operand src: reg
+            operand src2: reg
         }
         form ri {
             opcode: 3506438144
             encoding: "1 10 100010 0 imm12:12 rn:5 rd:5"
             operand dst: reg
+            operand src: reg
             operand imm: imm
         }
     }
 
     inst mul {
-        opcode: 2600468480
+        opcode: 2600500224
         encoding: "1 00 11011 000 rm:5 0 11111 rn:5 rd:5"
         operand dst: reg
         operand src: reg
+        operand src2: reg
     }
 
     inst and {
@@ -123,6 +128,7 @@ isa aarch64 {
         encoding: "1 00 01010 00 0 rm:5 000000 rn:5 rd:5"
         operand dst: reg
         operand src: reg
+        operand src2: reg
     }
 
     inst orr {
@@ -130,6 +136,7 @@ isa aarch64 {
         encoding: "1 01 01010 00 0 rm:5 000000 rn:5 rd:5"
         operand dst: reg
         operand src: reg
+        operand src2: reg
     }
 
     inst eor {
@@ -137,6 +144,7 @@ isa aarch64 {
         encoding: "1 10 01010 00 0 rm:5 000000 rn:5 rd:5"
         operand dst: reg
         operand src: reg
+        operand src2: reg
     }
 
     inst lsl {
@@ -145,11 +153,13 @@ isa aarch64 {
             encoding: "1 00 11010110 rm:5 0010 00 rn:5 rd:5"
             operand dst: reg
             operand src: reg
+            operand src2: reg
         }
         form ri {
-            opcode: 3548381184
+            opcode: 3544186880
             encoding: "1 10 100110 1 immr:6 imms:6 rn:5 rd:5"
             operand dst: reg
+            operand src: reg
             operand imm: imm
         }
     }
@@ -160,24 +170,26 @@ isa aarch64 {
             encoding: "1 00 11010110 rm:5 0010 01 rn:5 rd:5"
             operand dst: reg
             operand src: reg
+            operand src2: reg
         }
         form ri {
-            opcode: 3548381184
+            opcode: 3544186880
             encoding: "1 10 100110 1 immr:6 imms:6 rn:5 rd:5"
             operand dst: reg
+            operand src: reg
             operand imm: imm
         }
     }
 
     inst cmp {
         form rr {
-            opcode: 3942645760
+            opcode: 3942645791
             encoding: "1 11 01011 00 0 rm:5 000000 rn:5 11111"
             operand dst: reg
             operand src: reg
         }
         form ri {
-            opcode: 4043309056
+            opcode: 4043309087
             encoding: "1 11 100010 0 imm12:12 rn:5 11111"
             operand dst: reg
             operand imm: imm

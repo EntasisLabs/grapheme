@@ -165,28 +165,62 @@ query InsertBits(word: Int, lsb: Int, width: Int, value: Int) -> Int {
     return cleared | ((value & ((1 << width) - 1)) << lsb)
 }
 
-query PatchA64Reloc(buf: [u8], offset: Int, kind: String, at: Int, target: Int) -> [u8] {
+struct PatchResult {
+    bytes: [u8]
+    ok: Bool
+    err: String
+}
+
+query FitsSigned(v: Int, bits: Int) -> Bool {
+    let min = 0 - (1 << (bits - 1))
+    let max = (1 << (bits - 1)) - 1
+    return v >= min && v <= max
+}
+
+query PatchFail(buf: [u8], err: String) -> PatchResult {
+    return PatchResult { bytes: buf, ok: false, err: err }
+}
+
+query PatchA64Reloc(buf: [u8], offset: Int, kind: String, at: Int, target: Int) -> PatchResult {
     let word = ReadU32(buf: buf, offset: offset)
     let pc = ElfImageVa(off: at)
     let dest = ElfImageVa(off: target)
     let mut next = word
     if kind == "b26" || kind == "b19" {
-        let imm = (target - at) / 4
+        let delta = target - at
+        if (delta % 4) != 0 {
+            return PatchFail(buf: buf, err: "aarch64 branch target is not 4-byte aligned")
+        }
+        let imm = delta / 4
         if kind == "b26" {
+            if !FitsSigned(v: imm, bits: 26) {
+                return PatchFail(buf: buf, err: "aarch64 b26 offset is out of range")
+            }
             next = InsertBits(word: word, lsb: 0, width: 26, value: imm)
         } else {
+            if !FitsSigned(v: imm, bits: 19) {
+                return PatchFail(buf: buf, err: "aarch64 b19 offset is out of range")
+            }
             next = InsertBits(word: word, lsb: 5, width: 19, value: imm)
         }
     } else if kind == "adr" {
         let imm = dest - pc
+        if !FitsSigned(v: imm, bits: 21) {
+            return PatchFail(buf: buf, err: "aarch64 adr offset is out of range")
+        }
         next = InsertBits(word: word, lsb: 29, width: 2, value: imm)
         next = InsertBits(word: next, lsb: 5, width: 19, value: imm >> 2)
     } else if kind == "adrp" {
         let imm = ((dest & ~4095) - (pc & ~4095)) >> 12
+        if !FitsSigned(v: imm, bits: 21) {
+            return PatchFail(buf: buf, err: "aarch64 adrp offset is out of range")
+        }
         next = InsertBits(word: word, lsb: 29, width: 2, value: imm)
         next = InsertBits(word: next, lsb: 5, width: 19, value: imm >> 2)
+    } else {
+        return PatchFail(buf: buf, err: "unknown aarch64 relocation kind '" + kind + "'")
     }
-    return PatchU32(buf: buf, offset: offset, v: next)
+    return PatchResult { bytes: PatchU32(buf: buf, offset: offset, v: next), ok: true, err: "" }
 }
 
 query PatchRelocs(text: [u8], rodata: [u8], data: [u8], labels: [LabelLoc], relocs: [SectionReloc]) -> Assembled {
@@ -209,7 +243,11 @@ query PatchRelocs(text: [u8], rodata: [u8], data: [u8], labels: [LabelLoc], relo
                 data_bytes = PatchU32(buf: data_bytes, offset: reloc.offset, v: disp)
             }
         } else if reloc.section == ".text" {
-            text_bytes = PatchA64Reloc(buf: text_bytes, offset: reloc.offset, kind: reloc.kind, at: at, target: target)
+            let patched_text = PatchA64Reloc(buf: text_bytes, offset: reloc.offset, kind: reloc.kind, at: at, target: target)
+            if !patched_text.ok {
+                return AssembledFail(err: patched_text.err)
+            }
+            text_bytes = patched_text.bytes
         } else {
             return AssembledFail(err: "aarch64 relocation '" + reloc.kind + "' must live in .text")
         }
