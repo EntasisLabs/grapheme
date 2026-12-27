@@ -34,10 +34,22 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn copy_isa_runtime(dir: &Path) {
-    for name in ["json_walk.gr", "entry.gr", "encode.gr"] {
-        fs::copy(isa_dir().join(name), dir.join(name)).expect("copy isa runtime");
+fn copy_dir_filtered(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create dest dir");
+    for entry in fs::read_dir(src).expect("read isa dir") {
+        let entry = entry.expect("isa dir entry");
+        let path = entry.path();
+        let dest = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_filtered(&path, &dest);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("gr") {
+            fs::copy(&path, &dest).expect("copy isa runtime");
+        }
     }
+}
+
+fn copy_isa_runtime(dir: &Path) {
+    copy_dir_filtered(&isa_dir(), dir);
 }
 
 fn compile_ext_ir(source: &Path) -> JsonValue {
@@ -96,6 +108,59 @@ fn run_native(bin: &Path) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn emit_elf_hex(dir: &Path, ir: &JsonValue, query: &str) -> Vec<u8> {
+    let driver = dir.join(format!("{query}_driver.gr"));
+    fs::write(
+        &driver,
+        format!(
+            r#"
+import {{ Parse, JsonValue }} from "std::json"
+import {{ {query} }} from "./encode.gr"
+
+query Main() -> String {{
+    let parsed = Parse(text: "{ir}")
+    if !parsed.ok {{
+        return "parse:" + parsed.error
+    }}
+    return {query}(ir: parsed.value)
+}}
+"#,
+            ir = escape_gr_string(&ir.to_string()),
+            query = query,
+        ),
+    )
+    .unwrap();
+
+    let bin = dir.join(format!("{query}_bin"));
+    build_native(&driver, &bin);
+    let hex = run_native(&bin);
+    assert!(
+        !hex.starts_with("parse:"),
+        "encoder driver failed to parse IR: {hex}"
+    );
+    decode_hex(&hex)
+}
+
+fn assert_elf64_header(elf: &[u8]) {
+    assert!(elf.len() > 120, "ELF image too small: {}", elf.len());
+    assert_eq!(&elf[0..4], b"\x7fELF", "ELF magic");
+    assert_eq!(elf[4], 2, "ELFCLASS64");
+    assert_eq!(elf[5], 1, "ELFDATA2LSB");
+    assert_eq!(u16::from_le_bytes([elf[16], elf[17]]), 2, "ET_EXEC");
+    assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 62, "EM_X86_64");
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn execute_elf(dir: &Path, name: &str, elf: &[u8]) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+    let elf_path = dir.join(name);
+    fs::write(&elf_path, elf).expect("write elf");
+    let mut perms = fs::metadata(&elf_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&elf_path, perms).unwrap();
+    Command::new(&elf_path).output().expect("execute elf")
 }
 
 fn decode_hex(hex: &str) -> Vec<u8> {
@@ -159,6 +224,11 @@ fn check_isa_accepts_x86_64_and_rejects_malformed_definitions() {
     });
     let enc_ir = compile_ext_ir(&enc_src);
 
+    let tok_src = write_target_variant(&dir, "tok.gr", |src| {
+        src.replace("encoding: \"c3\"", "encoding: \"not-a-token\"")
+    });
+    let tok_ir = compile_ext_ir(&tok_src);
+
     let abi_src = write_target_variant(&dir, "abi.gr", |src| {
         src.replace("role nr   : rax", "role nr   : raxx")
     });
@@ -190,15 +260,17 @@ query Main() -> String {{
     let dup = CheckText(text: "{dup}")
     let bound = CheckText(text: "{bound}")
     let enc = CheckText(text: "{enc}")
+    let tok = CheckText(text: "{tok}")
     let abi = CheckText(text: "{abi}")
     let endian = CheckText(text: "{endian}")
-    return "valid=" + valid + "\ndup=" + dup + "bound=" + bound + "enc=" + enc + "abi=" + abi + "endian=" + endian
+    return "valid=" + valid + "\ndup=" + dup + "bound=" + bound + "enc=" + enc + "tok=" + tok + "abi=" + abi + "endian=" + endian
 }}
 "#,
             valid = escape_gr_string(&valid_ir.to_string()),
             dup = escape_gr_string(&dup_ir.to_string()),
             bound = escape_gr_string(&bound_ir.to_string()),
             enc = escape_gr_string(&enc_ir.to_string()),
+            tok = escape_gr_string(&tok_ir.to_string()),
             abi = escape_gr_string(&abi_ir.to_string()),
             endian = escape_gr_string(&endian_ir.to_string()),
         ),
@@ -226,6 +298,10 @@ query Main() -> String {{
         "empty encoding must fail check_isa, got:\n{stdout}"
     );
     assert!(
+        stdout.contains("[ISA012]") && stdout.contains("unknown encoding token"),
+        "unknown encoding tokens must fail check_isa, got:\n{stdout}"
+    );
+    assert!(
         stdout.contains("[ISA008]") && stdout.contains("unknown register"),
         "abi unknown register must fail check_isa, got:\n{stdout}"
     );
@@ -245,48 +321,12 @@ fn encode_x86_64_hello_elf64_and_maybe_execute() {
     fs::copy(isa_dir().join("targets/x86_64.gr"), &target).unwrap();
     let ir = compile_ext_ir(&target);
 
-    let driver = dir.join("encode_driver.gr");
-    fs::write(
-        &driver,
-        format!(
-            r#"
-import {{ Parse, JsonValue }} from "std::json"
-import {{ EmitHelloElfHex }} from "./encode.gr"
-
-query Main() -> String {{
-    let parsed = Parse(text: "{ir}")
-    if !parsed.ok {{
-        return "parse:" + parsed.error
-    }}
-    return EmitHelloElfHex(ir: parsed.value)
-}}
-"#,
-            ir = escape_gr_string(&ir.to_string()),
-        ),
-    )
-    .unwrap();
-
-    let bin = dir.join("encode_bin");
-    build_native(&driver, &bin);
-    let hex = run_native(&bin);
-    let elf = decode_hex(&hex);
-
-    assert!(elf.len() > 120, "ELF image too small: {}", elf.len());
-    assert_eq!(&elf[0..4], b"\x7fELF", "ELF magic");
-    assert_eq!(elf[4], 2, "ELFCLASS64");
-    assert_eq!(elf[5], 1, "ELFDATA2LSB");
-    assert_eq!(u16::from_le_bytes([elf[16], elf[17]]), 2, "ET_EXEC");
-    assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 62, "EM_X86_64");
+    let elf = emit_elf_hex(&dir, &ir, "EmitHelloElfHex");
+    assert_elf64_header(&elf);
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let elf_path = dir.join("hello.elf");
-        fs::write(&elf_path, &elf).expect("write elf");
-        let mut perms = fs::metadata(&elf_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&elf_path, perms).unwrap();
-        let output = Command::new(&elf_path).output().expect("execute hello.elf");
+        let output = execute_elf(&dir, "hello.elf", &elf);
         assert_eq!(
             output.status.code(),
             Some(42),
@@ -297,6 +337,57 @@ query Main() -> String {{
             String::from_utf8_lossy(&output.stdout),
             "hello from grapheme isa\n"
         );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encode_x86_64_sum_loop_elf64_and_maybe_execute() {
+    let dir = temp_dir("sum");
+    copy_isa_runtime(&dir);
+    let target = dir.join("x86_64.gr");
+    fs::copy(isa_dir().join("targets/x86_64.gr"), &target).unwrap();
+    let ir = compile_ext_ir(&target);
+
+    let elf = emit_elf_hex(&dir, &ir, "EmitSumElfHex");
+    assert_elf64_header(&elf);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let output = execute_elf(&dir, "sum.elf", &elf);
+        assert_eq!(
+            output.status.code(),
+            Some(55),
+            "sum 1..10 should exit 55, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encode_x86_64_call_mem_elf64_and_maybe_execute() {
+    let dir = temp_dir("call");
+    copy_isa_runtime(&dir);
+    let target = dir.join("x86_64.gr");
+    fs::copy(isa_dir().join("targets/x86_64.gr"), &target).unwrap();
+    let ir = compile_ext_ir(&target);
+
+    let elf = emit_elf_hex(&dir, &ir, "EmitCallElfHex");
+    assert_elf64_header(&elf);
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let output = execute_elf(&dir, "call.elf", &elf);
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "call/ret + load/store should exit 42, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "call-ok\n");
     }
 
     let _ = fs::remove_dir_all(&dir);

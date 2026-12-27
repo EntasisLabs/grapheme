@@ -1,6 +1,6 @@
-// Minimal Linux x86_64 ISA used by the prototype encoder.
-// Enough registers and instructions to emit a static ELF that writes
-// "hello from grapheme isa\n" to stdout and exits with status 42.
+// Linux x86_64 ISA used by the table-driven encoder.
+// Multi-form instructions use `form` blocks. Encoding strings are the
+// token language validated by `check_isa`.
 
 query IsaX86_64Target() -> String {
     return "x86_64"
@@ -30,42 +30,256 @@ isa x86_64 {
         r15 => 15
     }
 
-    inst mov_imm32 {
-        opcode: 184
-        encoding: "b8+rd id"
-        operand dst: reg
-        operand imm: imm
-    }
-
-    inst mov_imm64 {
-        opcode: 184
-        encoding: "rex.w b8+rd iq"
-        operand dst: reg
-        operand imm: imm
+    inst mov {
+        form rr {
+            opcode: 137
+            encoding: "rex.w 89 /r"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri32 {
+            opcode: 184
+            encoding: "b8+rd id"
+            operand dst: reg
+            operand imm: imm
+        }
+        form ri64 {
+            opcode: 184
+            encoding: "rex.w b8+rd iq"
+            operand dst: reg
+            operand imm: imm
+        }
+        form rm {
+            opcode: 139
+            encoding: "rex.w 8b /r.d"
+            operand dst: reg
+            operand mem: mem
+        }
+        form mr {
+            opcode: 137
+            encoding: "rex.w 89 /r"
+            operand mem: mem
+            operand src: reg
+        }
     }
 
     inst lea_rip {
         opcode: 141
         encoding: "rex.w 8d rip.rd id"
         operand dst: reg
-        operand disp: imm
+        operand target: label
+    }
+
+    inst push {
+        opcode: 80
+        encoding: "50+rd"
+        operand src: reg
+    }
+
+    inst pop {
+        opcode: 88
+        encoding: "58+rd"
+        operand dst: reg
     }
 
     inst add {
-        opcode: 1
-        encoding: "01 /r"
+        form rr {
+            opcode: 1
+            encoding: "rex.w 01 /r"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 129
+            encoding: "rex.w 81 /0 id"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst sub {
+        form rr {
+            opcode: 41
+            encoding: "rex.w 29 /r"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 129
+            encoding: "rex.w 81 /5 id"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst imul {
+        opcode: 4015
+        encoding: "rex.w 0f af /r.d"
         operand dst: reg
         operand src: reg
     }
 
-    inst syscall {
-        opcode: 3845
-        encoding: "0f 05"
+    inst and {
+        form rr {
+            opcode: 33
+            encoding: "rex.w 21 /r"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 129
+            encoding: "rex.w 81 /4 id"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst or {
+        form rr {
+            opcode: 9
+            encoding: "rex.w 09 /r"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 129
+            encoding: "rex.w 81 /1 id"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst xor {
+        form rr {
+            opcode: 49
+            encoding: "rex.w 31 /r"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 129
+            encoding: "rex.w 81 /6 id"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst shl {
+        form ri {
+            opcode: 193
+            encoding: "rex.w c1 /4 ib"
+            operand dst: reg
+            operand imm: imm
+        }
+        form cl {
+            opcode: 211
+            encoding: "rex.w d3 /4"
+            operand dst: reg
+            operand src: reg
+        }
+    }
+
+    inst shr {
+        form ri {
+            opcode: 193
+            encoding: "rex.w c1 /5 ib"
+            operand dst: reg
+            operand imm: imm
+        }
+        form cl {
+            opcode: 211
+            encoding: "rex.w d3 /5"
+            operand dst: reg
+            operand src: reg
+        }
+    }
+
+    inst cmp {
+        form rr {
+            opcode: 57
+            encoding: "rex.w 39 /r"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 129
+            encoding: "rex.w 81 /7 id"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst test {
+        form rr {
+            opcode: 133
+            encoding: "rex.w 85 /r"
+            operand dst: reg
+            operand src: reg
+        }
+        form ri {
+            opcode: 247
+            encoding: "rex.w f7 /0 id"
+            operand dst: reg
+            operand imm: imm
+        }
+    }
+
+    inst jmp {
+        opcode: 233
+        encoding: "e9 id"
+        operand target: label
+    }
+
+    inst je {
+        opcode: 3972
+        encoding: "0f 84 id"
+        operand target: label
+    }
+
+    inst jne {
+        opcode: 3973
+        encoding: "0f 85 id"
+        operand target: label
+    }
+
+    inst jl {
+        opcode: 3980
+        encoding: "0f 8c id"
+        operand target: label
+    }
+
+    inst jle {
+        opcode: 3982
+        encoding: "0f 8e id"
+        operand target: label
+    }
+
+    inst jg {
+        opcode: 3983
+        encoding: "0f 8f id"
+        operand target: label
+    }
+
+    inst jge {
+        opcode: 3981
+        encoding: "0f 8d id"
+        operand target: label
+    }
+
+    inst call {
+        opcode: 232
+        encoding: "e8 id"
+        operand target: label
     }
 
     inst ret {
         opcode: 195
         encoding: "c3"
+    }
+
+    inst syscall {
+        opcode: 3845
+        encoding: "0f 05"
     }
 
     abi sysv {

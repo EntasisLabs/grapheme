@@ -1,0 +1,240 @@
+// Load a lowered `isa` ExtensionIr (`grapheme-ext/1`) into maps the encoder
+// and `check_isa` can share.
+
+import { JsonValue } from "std::json"
+import {
+    JsonArray, JsonField, JsonInt, JsonIsNull, JsonIsObject,
+    JsonText, SlotText
+} from "./json_walk.gr"
+
+struct IsaOperand {
+    name: String
+    kind: String
+}
+
+struct IsaForm {
+    name: String
+    opcode: Int
+    encoding: String
+    operands: [IsaOperand]
+}
+
+struct IsaInst {
+    mnemonic: String
+    forms: [IsaForm]
+}
+
+struct IsaSpec {
+    arch: String
+    endian: String
+    word_bits: Int
+    regs: Map<String, Int>
+    insts: [IsaInst]
+    items: [JsonValue]
+}
+
+query ExtractIsaExtension(input: JsonValue) -> JsonValue {
+    if JsonIsObject(value: JsonField(value: input, key: "extension")) {
+        return JsonField(value: input, key: "extension")
+    }
+    let extensions = JsonArray(value: JsonField(value: input, key: "extensions"))
+    if extensions.len() > 0 {
+        return extensions.get(0) ?? JsonValue::Null
+    }
+    if JsonText(value: JsonField(value: input, key: "keyword")) == "isa" {
+        return input
+    }
+    let nested = JsonField(value: input, key: "extension")
+    if JsonText(value: JsonField(value: nested, key: "keyword")) == "isa" {
+        return nested
+    }
+    return JsonValue::Null
+}
+
+query ItemKind(item: JsonValue) -> String {
+    return JsonText(value: JsonField(value: item, key: "kind"))
+}
+
+query ItemClause(item: JsonValue) -> String {
+    return JsonText(value: JsonField(value: item, key: "clause"))
+}
+
+query ItemName(item: JsonValue) -> String {
+    return JsonText(value: JsonField(value: item, key: "name"))
+}
+
+query SlotOf(item: JsonValue, name: String) -> JsonValue {
+    return JsonField(value: JsonField(value: item, key: "slots"), key: name)
+}
+
+query PropValue(items: [JsonValue], name: String) -> JsonValue {
+    for item in items {
+        if ItemKind(item: item) == "prop" && ItemName(item: item) == name {
+            return JsonField(value: item, key: "value")
+        }
+    }
+    return JsonValue::Null
+}
+
+query CollectRegs(items: [JsonValue]) -> Map<String, Int> {
+    let mut regs: Map<String, Int> = Map {}
+    for item in items {
+        if ItemKind(item: item) == "clause" && ItemClause(item: item) == "regs" {
+            let entries = JsonArray(value: JsonField(value: item, key: "entries"))
+            for entry in entries {
+                let name = SlotText(value: JsonField(value: entry, key: "key"))
+                let num = JsonInt(value: JsonField(value: entry, key: "value"))
+                if name != "" {
+                    regs = regs.set(name, num)
+                }
+            }
+        }
+    }
+    return regs
+}
+
+query FindInstItem(items: [JsonValue], mnemonic: String) -> JsonValue {
+    for item in items {
+        if ItemKind(item: item) == "clause" && ItemClause(item: item) == "inst" {
+            if SlotText(value: SlotOf(item: item, name: "mnemonic")) == mnemonic {
+                return item
+            }
+        }
+    }
+    return JsonValue::Null
+}
+
+query InstOpcode(inst: JsonValue) -> Int {
+    let children = JsonArray(value: JsonField(value: inst, key: "children"))
+    return JsonInt(value: PropValue(items: children, name: "opcode"))
+}
+
+query InstEncoding(inst: JsonValue) -> String {
+    let children = JsonArray(value: JsonField(value: inst, key: "children"))
+    return SlotText(value: PropValue(items: children, name: "encoding"))
+}
+
+query CollectOperands(children: [JsonValue]) -> [IsaOperand] {
+    let mut operands: [IsaOperand] = []
+    for child in children {
+        if ItemKind(item: child) == "clause" && ItemClause(item: child) == "operand" {
+            operands = operands.push(IsaOperand {
+                name: SlotText(value: SlotOf(item: child, name: "name")),
+                kind: SlotText(value: SlotOf(item: child, name: "kind"))
+            })
+        }
+    }
+    return operands
+}
+
+query CollectForms(inst: JsonValue) -> [IsaForm] {
+    let children = JsonArray(value: JsonField(value: inst, key: "children"))
+    let mut forms: [IsaForm] = []
+    for child in children {
+        if ItemKind(item: child) == "clause" && ItemClause(item: child) == "form" {
+            let form_children = JsonArray(value: JsonField(value: child, key: "children"))
+            forms = forms.push(IsaForm {
+                name: SlotText(value: SlotOf(item: child, name: "name")),
+                opcode: JsonInt(value: PropValue(items: form_children, name: "opcode")),
+                encoding: SlotText(value: PropValue(items: form_children, name: "encoding")),
+                operands: CollectOperands(children: form_children)
+            })
+        }
+    }
+    if forms.len() == 0 {
+        forms = forms.push(IsaForm {
+            name: "",
+            opcode: InstOpcode(inst: inst),
+            encoding: InstEncoding(inst: inst),
+            operands: CollectOperands(children: children)
+        })
+    }
+    return forms
+}
+
+query CollectInsts(items: [JsonValue]) -> [IsaInst] {
+    let mut insts: [IsaInst] = []
+    for item in items {
+        if ItemKind(item: item) == "clause" && ItemClause(item: item) == "inst" {
+            let mnemonic = SlotText(value: SlotOf(item: item, name: "mnemonic"))
+            if mnemonic != "" {
+                insts = insts.push(IsaInst {
+                    mnemonic: mnemonic,
+                    forms: CollectForms(inst: item)
+                })
+            }
+        }
+    }
+    return insts
+}
+
+query FindInst(spec: IsaSpec, mnemonic: String) -> IsaInst {
+    let empty_forms: [IsaForm] = []
+    for inst in spec.insts {
+        if inst.mnemonic == mnemonic {
+            return inst
+        }
+    }
+    return IsaInst { mnemonic: "", forms: empty_forms }
+}
+
+query FindForm(inst: IsaInst, name: String) -> IsaForm {
+    let empty_ops: [IsaOperand] = []
+    for form in inst.forms {
+        if form.name == name {
+            return form
+        }
+    }
+    if name == "" && inst.forms.len() == 1 {
+        return inst.forms.get(0) ?? IsaForm { name: "", opcode: 0, encoding: "", operands: empty_ops }
+    }
+    return IsaForm { name: "", opcode: 0, encoding: "", operands: empty_ops }
+}
+
+query FindAbiReg(items: [JsonValue], abi_name: String, role: String) -> String {
+    for item in items {
+        if ItemKind(item: item) == "clause" && ItemClause(item: item) == "abi" {
+            if SlotText(value: SlotOf(item: item, name: "name")) == abi_name {
+                let children = JsonArray(value: JsonField(value: item, key: "children"))
+                for child in children {
+                    if ItemKind(item: child) == "clause" && ItemClause(item: child) == "role" {
+                        if SlotText(value: SlotOf(item: child, name: "role")) == role {
+                            return SlotText(value: SlotOf(item: child, name: "reg"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return ""
+}
+
+query LoadIsaSpec(ir: JsonValue) -> IsaSpec {
+    let empty_items: [JsonValue] = []
+    let empty_insts: [IsaInst] = []
+    let empty_regs: Map<String, Int> = Map {}
+    let ext = ExtractIsaExtension(input: ir)
+    if JsonIsNull(value: ext) || !JsonIsObject(value: ext) {
+        return IsaSpec {
+            arch: "",
+            endian: "",
+            word_bits: 0,
+            regs: empty_regs,
+            insts: empty_insts,
+            items: empty_items
+        }
+    }
+    let items = JsonArray(value: JsonField(value: ext, key: "items"))
+    return IsaSpec {
+        arch: SlotText(value: PropValue(items: items, name: "arch")),
+        endian: SlotText(value: PropValue(items: items, name: "endian")),
+        word_bits: JsonInt(value: PropValue(items: items, name: "word_bits")),
+        regs: CollectRegs(items: items),
+        insts: CollectInsts(items: items),
+        items: items
+    }
+}
+
+query RegNum(spec: IsaSpec, name: String) -> Int {
+    return spec.regs.get(name) ?? -1
+}

@@ -637,7 +637,9 @@ query LookupBuiltinMethod(recv_ty: Ty, method: String) -> Ty? {
                 "len" => { return Ty::Int },
                 "is_empty" => { return Ty::Bool },
                 "get" => { return Ty::Optional(Ty::Int) },
+                "slice" | "concat" => { return Ty::Bytes },
                 "slice_ref" => { return Ty::Ref(Ty::Bytes) },
+                "to_utf8" => { return Ty::Optional(Ty::String) },
                 "to_string" => { return Ty::String },
                 _ => { return None }
             }

@@ -1,0 +1,238 @@
+// Two-pass assembler over the generic Program IR.
+//
+// Pass 1 encodes every instruction with dummy displacements, records label
+// offsets, and collects reloc slots. Pass 2 patches `rel32` branch/call
+// targets and RIP-relative `.rodata` / `.data` references using the same
+// section alignment as the ELF emitter.
+
+import { IsaSpec } from "./isa_spec.gr"
+import { Item, Program, Section, FindSection } from "./ir.gr"
+import { EncodeX86 } from "./x86.gr"
+import {
+    AlignUp, AppendBytes, AppendUtf8, PadTo, PatchU32, PushU64
+} from "./bytes.gr"
+
+struct LabelLoc {
+    name: String
+    section: String
+    offset: Int
+}
+
+struct SectionReloc {
+    section: String
+    offset: Int
+    kind: String
+    target: String
+}
+
+struct SectionPass {
+    bytes: [u8]
+    labels: [LabelLoc]
+    relocs: [SectionReloc]
+    ok: Bool
+    err: String
+}
+
+struct Assembled {
+    text: [u8]
+    rodata: [u8]
+    data: [u8]
+    entry_off: Int
+    ok: Bool
+    err: String
+}
+
+query EmptyBytes() -> [u8] {
+    let bytes: [u8] = []
+    return bytes
+}
+
+query EmptyLabels() -> [LabelLoc] {
+    let labels: [LabelLoc] = []
+    return labels
+}
+
+query EmptyRelocs() -> [SectionReloc] {
+    let relocs: [SectionReloc] = []
+    return relocs
+}
+
+query AssembledFail(err: String) -> Assembled {
+    return Assembled {
+        text: EmptyBytes(),
+        rodata: EmptyBytes(),
+        data: EmptyBytes(),
+        entry_off: 0,
+        ok: false,
+        err: err
+    }
+}
+
+query SectionPassFail(err: String) -> SectionPass {
+    return SectionPass {
+        bytes: EmptyBytes(),
+        labels: EmptyLabels(),
+        relocs: EmptyRelocs(),
+        ok: false,
+        err: err
+    }
+}
+
+query FindLabel(labels: [LabelLoc], name: String) -> LabelLoc {
+    for lab in labels {
+        if lab.name == name {
+            return lab
+        }
+    }
+    return LabelLoc { name: "", section: "", offset: 0 }
+}
+
+query SectionBase(name: String, text_len: Int, rodata_len: Int) -> Int {
+    if name == ".text" {
+        return 0
+    }
+    let rodata_base = AlignUp(n: text_len, align: 16)
+    if name == ".rodata" {
+        return rodata_base
+    }
+    return AlignUp(n: rodata_base + rodata_len, align: 8)
+}
+
+query LabelVa(labels: [LabelLoc], name: String, text_len: Int, rodata_len: Int) -> Int {
+    let lab = FindLabel(labels: labels, name: name)
+    if lab.name == "" {
+        return -1
+    }
+    return SectionBase(name: lab.section, text_len: text_len, rodata_len: rodata_len) + lab.offset
+}
+
+query AssembleSection(spec: IsaSpec, section: String, items: [Item], labels: [LabelLoc], relocs: [SectionReloc]) -> SectionPass {
+    let mut bytes: [u8] = []
+    let mut labs = labels
+    let mut rels = relocs
+    for item in items {
+        match item {
+            Item::Label(name) => {
+                labs = labs.push(LabelLoc { name: name, section: section, offset: bytes.len() })
+            },
+            Item::Insn { mnemonic, operands } => {
+                let enc = EncodeX86(spec: spec, mnemonic: mnemonic, operands: operands)
+                if !enc.ok {
+                    return SectionPassFail(err: enc.err)
+                }
+                for reloc in enc.relocs {
+                    rels = rels.push(SectionReloc {
+                        section: section,
+                        offset: bytes.len() + reloc.offset,
+                        kind: reloc.kind,
+                        target: reloc.target
+                    })
+                }
+                bytes = AppendBytes(buf: bytes, more: enc.bytes)
+            },
+            Item::Bytes(raw) => {
+                bytes = AppendBytes(buf: bytes, more: raw)
+            },
+            Item::Ascii(text) => {
+                bytes = AppendUtf8(buf: bytes, text: text)
+            },
+            Item::Quad(v) => {
+                bytes = PushU64(buf: bytes, v: v)
+            },
+            Item::Align(align) => {
+                bytes = PadTo(buf: bytes, align: align)
+            }
+        }
+    }
+    return SectionPass { bytes: bytes, labels: labs, relocs: rels, ok: true, err: "" }
+}
+
+query PatchRelocs(text: [u8], rodata: [u8], data: [u8], labels: [LabelLoc], relocs: [SectionReloc]) -> Assembled {
+    let mut text_bytes = text
+    let mut rodata_bytes = rodata
+    let mut data_bytes = data
+    for reloc in relocs {
+        let target = LabelVa(labels: labels, name: reloc.target, text_len: text.len(), rodata_len: rodata.len())
+        if target < 0 {
+            return AssembledFail(err: "undefined label '" + reloc.target + "'")
+        }
+        let at = SectionBase(name: reloc.section, text_len: text.len(), rodata_len: rodata.len()) + reloc.offset
+        let disp = target - (at + 4)
+        if reloc.section == ".text" {
+            text_bytes = PatchU32(buf: text_bytes, offset: reloc.offset, v: disp)
+        } else if reloc.section == ".rodata" {
+            rodata_bytes = PatchU32(buf: rodata_bytes, offset: reloc.offset, v: disp)
+        } else {
+            data_bytes = PatchU32(buf: data_bytes, offset: reloc.offset, v: disp)
+        }
+    }
+    return Assembled {
+        text: text_bytes,
+        rodata: rodata_bytes,
+        data: data_bytes,
+        entry_off: 0,
+        ok: true,
+        err: ""
+    }
+}
+
+query AssembleProgram(spec: IsaSpec, prog: Program) -> Assembled {
+    if spec.arch != "x86_64" {
+        return AssembledFail(err: "assembler currently encodes x86_64 only")
+    }
+
+    let mut labels = EmptyLabels()
+    let mut relocs = EmptyRelocs()
+
+    let text_sec = FindSection(prog: prog, name: ".text")
+    let text_pass = AssembleSection(spec: spec, section: ".text", items: text_sec.items, labels: labels, relocs: relocs)
+    if !text_pass.ok {
+        return AssembledFail(err: text_pass.err)
+    }
+    labels = text_pass.labels
+    relocs = text_pass.relocs
+
+    let rodata_sec = FindSection(prog: prog, name: ".rodata")
+    let rodata_pass = AssembleSection(spec: spec, section: ".rodata", items: rodata_sec.items, labels: labels, relocs: relocs)
+    if !rodata_pass.ok {
+        return AssembledFail(err: rodata_pass.err)
+    }
+    labels = rodata_pass.labels
+    relocs = rodata_pass.relocs
+
+    let data_sec = FindSection(prog: prog, name: ".data")
+    let data_pass = AssembleSection(spec: spec, section: ".data", items: data_sec.items, labels: labels, relocs: relocs)
+    if !data_pass.ok {
+        return AssembledFail(err: data_pass.err)
+    }
+    labels = data_pass.labels
+    relocs = data_pass.relocs
+
+    let patched = PatchRelocs(
+        text: text_pass.bytes,
+        rodata: rodata_pass.bytes,
+        data: data_pass.bytes,
+        labels: labels,
+        relocs: relocs
+    )
+    if !patched.ok {
+        return patched
+    }
+
+    let entry = FindLabel(labels: labels, name: prog.entry)
+    if entry.name == "" {
+        return AssembledFail(err: "undefined entry label '" + prog.entry + "'")
+    }
+    if entry.section != ".text" {
+        return AssembledFail(err: "entry label '" + prog.entry + "' must be in .text")
+    }
+
+    return Assembled {
+        text: patched.text,
+        rodata: patched.rodata,
+        data: patched.data,
+        entry_off: entry.offset,
+        ok: true,
+        err: ""
+    }
+}

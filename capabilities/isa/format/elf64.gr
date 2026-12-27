@@ -1,0 +1,88 @@
+// Reusable static Linux ELF64 emitter.
+//
+// Layout: ELF header, one RWX PT_LOAD, then `.text`, `.rodata`, and `.data`
+// concatenated with the same alignment the assembler uses for RIP-relative
+// relocations. Returns a `Bytes` image.
+
+import {
+    AppendBytes, ListU8ToBytes, PadTo, PushU8, PushU16, PushU32, PushU64
+} from "../bytes.gr"
+
+query Elf64Base() -> Int {
+    return 4194304
+}
+
+query Elf64LoadOff() -> Int {
+    return 120
+}
+
+query EmitElf64Header(buf: [u8], entry: Int, phoff: Int) -> [u8] {
+    let mut out = buf
+    out = PushU8(buf: out, v: 127)
+    out = PushU8(buf: out, v: 69)
+    out = PushU8(buf: out, v: 76)
+    out = PushU8(buf: out, v: 70)
+    out = PushU8(buf: out, v: 2)
+    out = PushU8(buf: out, v: 1)
+    out = PushU8(buf: out, v: 1)
+    out = PushU8(buf: out, v: 0)
+    let mut pad = 0
+    while pad < 8 {
+        out = PushU8(buf: out, v: 0)
+        pad = pad + 1
+    }
+    out = PushU16(buf: out, v: 2)
+    out = PushU16(buf: out, v: 62)
+    out = PushU32(buf: out, v: 1)
+    out = PushU64(buf: out, v: entry)
+    out = PushU64(buf: out, v: phoff)
+    out = PushU64(buf: out, v: 0)
+    out = PushU32(buf: out, v: 0)
+    out = PushU16(buf: out, v: 64)
+    out = PushU16(buf: out, v: 56)
+    out = PushU16(buf: out, v: 1)
+    out = PushU16(buf: out, v: 0)
+    out = PushU16(buf: out, v: 0)
+    out = PushU16(buf: out, v: 0)
+    return out
+}
+
+query EmitElf64Phdr(buf: [u8], file_size: Int) -> [u8] {
+    let mut out = buf
+    let base = Elf64Base()
+    out = PushU32(buf: out, v: 1)
+    out = PushU32(buf: out, v: 7)
+    out = PushU64(buf: out, v: 0)
+    out = PushU64(buf: out, v: base)
+    out = PushU64(buf: out, v: base)
+    out = PushU64(buf: out, v: file_size)
+    out = PushU64(buf: out, v: file_size)
+    out = PushU64(buf: out, v: 4096)
+    return out
+}
+
+query ConcatSections(text: [u8], rodata: [u8], data: [u8]) -> [u8] {
+    let mut payload: [u8] = []
+    payload = AppendBytes(buf: payload, more: text)
+    payload = PadTo(buf: payload, align: 16)
+    payload = AppendBytes(buf: payload, more: rodata)
+    payload = PadTo(buf: payload, align: 8)
+    payload = AppendBytes(buf: payload, more: data)
+    return payload
+}
+
+query EmitStaticElf64(text: [u8], rodata: [u8], data: [u8], entry_off: Int) -> Bytes {
+    if text.len() == 0 {
+        return bytes.empty()
+    }
+    let payload = ConcatSections(text: text, rodata: rodata, data: data)
+    let load_off = Elf64LoadOff()
+    let file_size = load_off + payload.len()
+    let entry = Elf64Base() + load_off + entry_off
+
+    let mut out: [u8] = []
+    out = EmitElf64Header(buf: out, entry: entry, phoff: 64)
+    out = EmitElf64Phdr(buf: out, file_size: file_size)
+    out = AppendBytes(buf: out, more: payload)
+    return ListU8ToBytes(buf: out)
+}

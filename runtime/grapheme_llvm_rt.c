@@ -956,6 +956,130 @@ GrLlList *gr_rt_list_set(GrLlList *list, int64_t idx, const void *elem_ptr) {
     return list;
 }
 
+/* ── Bytes (COW list of u8) ────────────────────────────────────────────── */
+
+GrLlList *gr_rt_bytes_empty(void) {
+    return gr_rt_list_new(1, 0, NULL);
+}
+
+GrLlList *gr_rt_bytes_from_utf8(const GrLlStr *s) {
+    if (!s || s->byte_len == 0) {
+        return gr_rt_bytes_empty();
+    }
+    return gr_rt_list_new(1, (int64_t)s->byte_len, s->data);
+}
+
+bool gr_rt_bytes_from_list(const GrLlList *xs, GrLlList **out) {
+    GrLlList *bytes = gr_rt_bytes_empty();
+    if (!xs) {
+        *out = bytes;
+        return true;
+    }
+    for (size_t i = 0; i < xs->len; i++) {
+        int64_t v = 0;
+        memcpy(&v, xs->data + i * xs->elem_size, xs->elem_size < sizeof(v) ? xs->elem_size : sizeof(v));
+        if (v < 0 || v > 255) {
+            gr_rt_list_release(bytes);
+            *out = NULL;
+            return false;
+        }
+        uint8_t b = (uint8_t)v;
+        bytes = gr_rt_list_push(bytes, &b);
+    }
+    *out = bytes;
+    return true;
+}
+
+int64_t gr_rt_bytes_len(const GrLlList *b) {
+    return gr_rt_list_len(b);
+}
+
+bool gr_rt_bytes_is_empty(const GrLlList *b) {
+    return gr_rt_list_is_empty(b);
+}
+
+bool gr_rt_bytes_get(const GrLlList *b, int64_t idx, int64_t *out_byte) {
+    const void *p = gr_rt_list_get_ptr(b, idx);
+    if (!p) return false;
+    *out_byte = (int64_t)(*(const uint8_t *)p);
+    return true;
+}
+
+GrLlList *gr_rt_bytes_slice(const GrLlList *b, int64_t start, int64_t end) {
+    int64_t n = gr_rt_bytes_len(b);
+    if (start < 0) start = 0;
+    if (end < 0) end = 0;
+    if (start > n) start = n;
+    if (end > n) end = n;
+    if (end < start) end = start;
+    GrLlList *out = gr_rt_bytes_empty();
+    for (int64_t i = start; i < end; i++) {
+        uint8_t v = 0;
+        const void *p = gr_rt_list_get_ptr(b, i);
+        if (p) v = *(const uint8_t *)p;
+        out = gr_rt_list_push(out, &v);
+    }
+    return out;
+}
+
+GrLlList *gr_rt_bytes_concat(const GrLlList *a, const GrLlList *b) {
+    GrLlList *out = gr_rt_bytes_empty();
+    int64_t na = gr_rt_bytes_len(a);
+    int64_t nb = gr_rt_bytes_len(b);
+    for (int64_t i = 0; i < na; i++) {
+        uint8_t v = 0;
+        const void *p = gr_rt_list_get_ptr(a, i);
+        if (p) v = *(const uint8_t *)p;
+        out = gr_rt_list_push(out, &v);
+    }
+    for (int64_t i = 0; i < nb; i++) {
+        uint8_t v = 0;
+        const void *p = gr_rt_list_get_ptr(b, i);
+        if (p) v = *(const uint8_t *)p;
+        out = gr_rt_list_push(out, &v);
+    }
+    return out;
+}
+
+static bool gr_ll_bytes_are_utf8(const uint8_t *data, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        uint8_t c = data[i];
+        size_t need = 0;
+        if (c <= 0x7F) {
+            i += 1;
+            continue;
+        } else if ((c & 0xE0) == 0xC0) {
+            need = 1;
+            if (c < 0xC2) return false;
+        } else if ((c & 0xF0) == 0xE0) {
+            need = 2;
+        } else if ((c & 0xF8) == 0xF0) {
+            need = 3;
+            if (c > 0xF4) return false;
+        } else {
+            return false;
+        }
+        if (i + need >= n) return false;
+        for (size_t k = 1; k <= need; k++) {
+            if ((data[i + k] & 0xC0) != 0x80) return false;
+        }
+        i += need + 1;
+    }
+    return true;
+}
+
+bool gr_rt_bytes_to_utf8(const GrLlList *b, GrLlStr **out) {
+    int64_t n = gr_rt_bytes_len(b);
+    const uint8_t *data = (b && b->data) ? b->data : (const uint8_t *)"";
+    if (!gr_ll_bytes_are_utf8(data, n > 0 ? (size_t)n : 0)) {
+        *out = NULL;
+        return false;
+    }
+    *out = gr_rt_str_from_len((const char *)data, n);
+    return true;
+}
+
 /* ── Unboxed Deterministic COW Map<K, V> & Set<K> ──────────────────────── */
 
 /*
