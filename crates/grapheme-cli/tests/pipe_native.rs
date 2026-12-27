@@ -104,19 +104,16 @@ query Main() -> Int {
     )
     .expect("write main.gr");
 
+    let engine = GraphemeEngine::builder().build();
+    let compilation = engine
+        .compile_file_for_eval(&src_path)
+        .expect("VM should compile imported pipe chain");
+    let vm = engine
+        .eval_statement_op(&compilation, "Main", &json!({}))
+        .expect("VM should evaluate imported pipe chain");
+    assert_eq!(vm, json!(6));
+
     let bin = env!("CARGO_BIN_EXE_grapheme");
-    let run_vm = Command::new(bin)
-        .arg("run")
-        .arg(&src_path)
-        .output()
-        .expect("run imported pipe program");
-    assert!(
-        run_vm.status.success(),
-        "VM imported pipe run failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&run_vm.stdout),
-        String::from_utf8_lossy(&run_vm.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&run_vm.stdout).trim(), "6");
 
     let native_path = tmp_dir.join("pipe_import_bin");
     let build = Command::new(bin)
