@@ -426,7 +426,10 @@ query check_isa(input: JsonValue) -> IsaVerifyOutput {
                 let key = num.to_string()
                 if seen_nums.has(key) {
                     let prev = seen_nums.get(key) ?? ""
-                    diags = PushDiag(diags: diags, code: "ISA004", message: "duplicate register number " + key + " in class '" + class_name + "' (" + prev + " and " + reg + ")")
+                    let aarch64_sp_alias = arch == "aarch64" && num == 31 && ((prev == "sp" && reg == "xzr") || (prev == "xzr" && reg == "sp"))
+                    if !aarch64_sp_alias {
+                        diags = PushDiag(diags: diags, code: "ISA004", message: "duplicate register number " + key + " in class '" + class_name + "' (" + prev + " and " + reg + ")")
+                    }
                 } else {
                     seen_nums = seen_nums.set(key, reg)
                 }

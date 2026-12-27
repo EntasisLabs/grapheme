@@ -448,7 +448,7 @@ fn encode_x86_64_call_mem_elf64_and_maybe_execute() {
 #[test]
 fn isa_syntax_and_aarch64_target_emit_ext_ir() {
     let dir = temp_dir("a64_ext_ir");
-    let target = dir.join("aarch64.gr");
+    let target = dir.join("target_aarch64.gr");
     fs::copy(isa_dir().join("targets/aarch64.gr"), &target).unwrap();
 
     let doc = compile_ext_ir(&target);
@@ -470,7 +470,7 @@ fn check_isa_accepts_aarch64_and_rejects_malformed_definitions() {
     let dir = temp_dir("a64_check");
     copy_isa_runtime(&dir);
 
-    let valid_src = dir.join("aarch64.gr");
+    let valid_src = dir.join("target_aarch64.gr");
     fs::copy(isa_dir().join("targets/aarch64.gr"), &valid_src).unwrap();
     let valid_ir = compile_ext_ir(&valid_src);
 
@@ -621,7 +621,7 @@ fn assert_text_prefix(elf: &[u8], words: &[&str]) {
 fn encode_aarch64_hello_elf64_and_maybe_execute() {
     let dir = temp_dir("a64_elf");
     copy_isa_runtime(&dir);
-    let target = dir.join("aarch64.gr");
+    let target = dir.join("target_aarch64.gr");
     fs::copy(isa_dir().join("targets/aarch64.gr"), &target).unwrap();
     let ir = compile_ext_ir(&target);
 
@@ -651,7 +651,7 @@ fn encode_aarch64_hello_elf64_and_maybe_execute() {
 fn encode_aarch64_sum_loop_elf64_and_maybe_execute() {
     let dir = temp_dir("a64_sum");
     copy_isa_runtime(&dir);
-    let target = dir.join("aarch64.gr");
+    let target = dir.join("target_aarch64.gr");
     fs::copy(isa_dir().join("targets/aarch64.gr"), &target).unwrap();
     let ir = compile_ext_ir(&target);
 
@@ -676,7 +676,7 @@ fn encode_aarch64_sum_loop_elf64_and_maybe_execute() {
 fn encode_aarch64_call_mem_elf64_and_maybe_execute() {
     let dir = temp_dir("a64_call");
     copy_isa_runtime(&dir);
-    let target = dir.join("aarch64.gr");
+    let target = dir.join("target_aarch64.gr");
     fs::copy(isa_dir().join("targets/aarch64.gr"), &target).unwrap();
     let ir = compile_ext_ir(&target);
 
@@ -702,7 +702,7 @@ fn encode_aarch64_call_mem_elf64_and_maybe_execute() {
 fn encode_aarch64_instruction_words_match_gnu_as() {
     let dir = temp_dir("a64_words");
     copy_isa_runtime(&dir);
-    let target = dir.join("aarch64.gr");
+    let target = dir.join("target_aarch64.gr");
     fs::copy(isa_dir().join("targets/aarch64.gr"), &target).unwrap();
     let ir = compile_ext_ir(&target);
 
