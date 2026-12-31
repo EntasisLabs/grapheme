@@ -1281,6 +1281,7 @@ mod tests {
             span: None,
             throws: vec![],
             return_on: vec![],
+            body: None,
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![MirInst::Call {

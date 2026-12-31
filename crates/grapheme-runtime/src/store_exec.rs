@@ -604,7 +604,8 @@ fn scan(
         return false;
     };
     let function = &functions[idx];
-    if function.loop_config.is_some()
+    if function.body.is_some()
+        || function.loop_config.is_some()
         || function.retry_config.is_some()
         || function.timeout_config.is_some()
     {

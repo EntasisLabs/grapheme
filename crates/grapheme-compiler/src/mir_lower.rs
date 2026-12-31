@@ -120,6 +120,11 @@ pub fn lower_from_hir(hir: &HirProgram) -> MirProgram {
                 }),
                 throws: def.throws.iter().map(type_ref_label).collect(),
                 return_on: def.return_on.clone(),
+                body: if !def.statements.is_empty() && def.pipelines.is_empty() {
+                    serde_json::to_value(&def.statements).ok()
+                } else {
+                    None
+                },
             }
         })
         .collect();

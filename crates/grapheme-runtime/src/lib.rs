@@ -24,6 +24,7 @@ pub mod runtime;
 #[cfg(feature = "stage-b")]
 pub mod stage_b;
 pub mod state;
+mod stmt_exec;
 mod store_exec;
 pub mod store_session;
 mod store_value;

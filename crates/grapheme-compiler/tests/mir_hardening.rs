@@ -47,6 +47,7 @@ fn make_program(
             span: None,
             throws: Vec::new(),
             return_on: return_on.into_iter().map(str::to_string).collect(),
+            body: None,
         }],
         capabilities: Vec::new(),
         stores: Vec::new(),
