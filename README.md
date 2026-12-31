@@ -8,7 +8,7 @@
 
 Write programs in `.gr`, compile them into verified MIR artifacts, and execute them under explicit, fail-closed capability policies — across the interpreter, native C99/LLVM backends, sandboxed WASI/WASIX modules, Stage B AOT containers, and the browser.
 
-Grapheme **0.16.0** is the current workspace release. Core stays renderer-free and domain-agnostic. Reactive UI (`state`, `view`, `style`, `theme`, `glyph`) compiles to portable View IR. Relational schemas compile to Data IR (`grapheme-data/1`). Domain syntax from mounted capabilities compiles to Extension IR (`grapheme-ext/1`). External packages such as [`serve`](https://github.com/EntasisLabs/grapheme-ui/tree/main/capabilities/serve) and [`grapheme-ui`](https://github.com/EntasisLabs/grapheme-ui) mount through `grapheme.capability/v1`.
+Grapheme **0.16.1** is the current workspace release. Core stays renderer-free and domain-agnostic. Reactive UI (`state`, `view`, `style`, `theme`, `glyph`) compiles to portable View IR. Relational schemas compile to Data IR (`grapheme-data/1`). Domain syntax from mounted capabilities compiles to Extension IR (`grapheme-ext/1`). External packages such as [`serve`](https://github.com/EntasisLabs/grapheme-ui/tree/main/capabilities/serve) and [`grapheme-ui`](https://github.com/EntasisLabs/grapheme-ui) mount through `grapheme.capability/v1`.
 
 ## Install
 
@@ -60,9 +60,9 @@ GRAPHEME_ALLOWED_HTTP_DOMAINS=example.com \
 
 ## Core language and toolchain
 
-Grapheme 0.16.0 is a typed language with several execution targets and a self-hosted compiler written in Grapheme itself.
+Grapheme 0.16.1 is a typed language with several execution targets and a self-hosted compiler written in Grapheme itself.
 
-| Surface | What 0.16.0 ships |
+| Surface | What 0.16.1 ships |
 | --- | --- |
 | **Typed language** | Statement bodies (`let`, `throws`, `fail`, `?`), `None` / `T?` / `??`, `Map` / `Set`, `Char` / `Bytes`, payload enums, tuples, exhaustive `match`, ownership/`ref`, generics, contracts/`sign`, bounded `while` / `loop` / `for`, `proof` / `test` / `assert`. |
 | **`std::` library** | First-party `.gr` modules imported as `"std::strings"`, `"std::lists"`, `"std::maps"`, `"std::encode"`, `"std::url"`, `"std::json"`, `"std::http"`, `"std::io"`, `"std::sql"`, `"std::csv"`, `"std::yaml"`, `"std::html"`. Canonical sources live in [`stdlib/`](stdlib/). |
@@ -451,7 +451,7 @@ The default `grapheme` CLI stays headless. Build with `cargo build -p grapheme-c
 
 - **Start here:** [docs/README.md](docs/README.md) · [Why Grapheme](docs/why-grapheme.md) · [Quickstart](docs/quickstart.md) · [Language Tour](docs/language-tour.md) · [Stdlib](stdlib/README.md)
 - **Specs and guides:** [Language and UI Spec](docs/SPEC.md) · [External Capabilities and Packages](docs/capabilities.md) · [Playbooks](docs/playbooks.md) · [Tutorials](docs/tutorials/README.md)
-- **0.16.0 design RFCs:** [RFC-0018 Data IR](docs/internal/rfc/rfc-0018-data-ir-v1.md) · [RFC-0019 stdlib](docs/internal/rfc/rfc-0019-grapheme-stdlib-v1.md) · [RFC-0021 syntax extensions](docs/internal/rfc/rfc-0021-syntax-extensions-v1.md)
+- **0.16.1 design RFCs:** [RFC-0018 Data IR](docs/internal/rfc/rfc-0018-data-ir-v1.md) · [RFC-0019 stdlib](docs/internal/rfc/rfc-0019-grapheme-stdlib-v1.md) · [RFC-0021 syntax extensions](docs/internal/rfc/rfc-0021-syntax-extensions-v1.md)
 - **Embedders and operators:** [SDK Guide](docs/internal/sdk.md) · [SDK Feature Flags](docs/internal/sdk-feature-flags.md) · [Runtime Policy](docs/internal/runtime-policy.md) · [CLI](docs/internal/cli.md) · [LSP Quickstart](docs/internal/lsp/quickstart.md) · [Troubleshooting](docs/internal/troubleshooting.md)
 
 ## Website (`grapheme-lang.org`)

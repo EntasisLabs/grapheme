@@ -2232,10 +2232,10 @@ dependencies = [
 
 [[package]]
 name = "grapheme-aot-container"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
- "grapheme-artifact 0.16.0",
- "grapheme-stdlib 0.16.0",
+ "grapheme-artifact 0.16.1",
+ "grapheme-stdlib 0.16.1",
  "serde",
  "serde_json",
 ]
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "grapheme-artifact"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "hex",
  "serde",
@@ -2266,15 +2266,15 @@ dependencies = [
 
 [[package]]
 name = "grapheme-cli"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "flate2",
  "grapheme-aot-container",
- "grapheme-artifact 0.16.0",
- "grapheme-compiler 0.16.0",
- "grapheme-runtime 0.16.0",
- "grapheme-sdk 0.16.0",
- "grapheme-stdlib 0.16.0",
+ "grapheme-artifact 0.16.1",
+ "grapheme-compiler 0.16.1",
+ "grapheme-runtime 0.16.1",
+ "grapheme-sdk 0.16.1",
+ "grapheme-stdlib 0.16.1",
  "grapheme-ui",
  "hex",
  "serde",
@@ -2304,11 +2304,11 @@ dependencies = [
 
 [[package]]
 name = "grapheme-compiler"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "grapheme-aot-container",
- "grapheme-artifact 0.16.0",
- "grapheme-signatures 0.16.0",
+ "grapheme-artifact 0.16.1",
+ "grapheme-signatures 0.16.1",
  "pest",
  "pest_derive",
  "serde",
@@ -2318,11 +2318,11 @@ dependencies = [
 
 [[package]]
 name = "grapheme-lsp"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
- "grapheme-compiler 0.16.0",
- "grapheme-runtime 0.16.0",
- "grapheme-signatures 0.16.0",
+ "grapheme-compiler 0.16.1",
+ "grapheme-runtime 0.16.1",
+ "grapheme-signatures 0.16.1",
  "tokio",
  "toml",
  "tower-lsp",
@@ -2345,12 +2345,12 @@ dependencies = [
 
 [[package]]
 name = "grapheme-runtime"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "grapheme-aot-container",
- "grapheme-artifact 0.16.0",
- "grapheme-signatures 0.16.0",
- "grapheme-stdlib 0.16.0",
+ "grapheme-artifact 0.16.1",
+ "grapheme-signatures 0.16.1",
+ "grapheme-stdlib 0.16.1",
  "hex",
  "serde",
  "serde_json",
@@ -2380,14 +2380,14 @@ dependencies = [
 
 [[package]]
 name = "grapheme-sdk"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "grapheme-aot-container",
- "grapheme-artifact 0.16.0",
- "grapheme-compiler 0.16.0",
- "grapheme-runtime 0.16.0",
- "grapheme-signatures 0.16.0",
- "grapheme-stdlib 0.16.0",
+ "grapheme-artifact 0.16.1",
+ "grapheme-compiler 0.16.1",
+ "grapheme-runtime 0.16.1",
+ "grapheme-signatures 0.16.1",
+ "grapheme-stdlib 0.16.1",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2402,7 +2402,7 @@ checksum = "dc820687f981b139ba1eb52317dd4d0cb572adccbf63cc9c053ba9b6a490653f"
 
 [[package]]
 name = "grapheme-signatures"
-version = "0.16.0"
+version = "0.16.1"
 
 [[package]]
 name = "grapheme-stdlib"
@@ -2415,12 +2415,12 @@ dependencies = [
 
 [[package]]
 name = "grapheme-stdlib"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "csv",
  "ehttp",
- "grapheme-artifact 0.16.0",
- "grapheme-signatures 0.16.0",
+ "grapheme-artifact 0.16.1",
+ "grapheme-signatures 0.16.1",
  "html-to-markdown-rs",
  "lettre",
  "polars",
@@ -2464,12 +2464,12 @@ dependencies = [
 
 [[package]]
 name = "grapheme-wasm"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
- "grapheme-artifact 0.16.0",
- "grapheme-compiler 0.16.0",
- "grapheme-runtime 0.16.0",
- "grapheme-stdlib 0.16.0",
+ "grapheme-artifact 0.16.1",
+ "grapheme-compiler 0.16.1",
+ "grapheme-runtime 0.16.1",
+ "grapheme-stdlib 0.16.1",
  "serde",
  "serde_json",
 ]
@@ -4236,7 +4236,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8845,7 +8845,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

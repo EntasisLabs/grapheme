@@ -7,18 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-31
+
+Every publishable workspace crate is **0.16.1**. Intra-workspace dependency requirements match. The VS Code extension is **0.16.1** (not published to a marketplace).
+
+This hotfix makes statement-body `return` values reach pipeline callers on the VM. Tag `v0.16.1` after merge to publish the patched crates, CLI, LSP, and VS Code extension.
+
 ### Added
 
 - **ISA aarch64 target.** `capabilities/isa` now describes Linux aarch64 (`targets/aarch64.gr`), encodes a compiler subset through a table-driven 32-bit bitfield encoder, patches branch and PC-relative relocations, and emits `EM_AARCH64` static ELF64 images alongside the existing x86_64 path.
 
 ### Fixed
 
+- **Statement-body `return` values on the VM.** A `query` or other callable with a statement body now publishes its `return` value to `$current`. Pipeline callers therefore receive that value, including tuples returned after capability calls, instead of the last capability result or the previous pipeline state. Early `return` from `if` / `match` is included. The typed store fast path falls back to the interpreter for statement-body functions.
 - **Expression-level `|>` on the self-hosted native path.** The self-hosted desugarer now walks every expression, statement, and declaration position, reports invalid pipes as compile errors, and keeps free-function signatures separate from method signatures so a method cannot overwrite a free function of the same name. Native LLVM/C/MIR builds therefore match VM value-threading for `lhs |> Fn(...)`. Associated calls such as `lhs |> Type::Assoc(...)` resolve through the exact `Owner::Method` signature.
 
 ### Changed
 
 - **ISA builder programs use `|>`.** Straight-line IR builder chains in `capabilities/isa` are written as expression pipes. `check_isa` is architecture-generic: register bounds follow `arch`, ABI conventions include `aapcs64`, and aarch64 encodings are validated as 32-bit bitfields.
 - **aarch64 encoder hardening.** The aarch64 encoder now fails on unknown registers, mismatched operands, out-of-range immediates, illegal `sp`/`xzr` slots, and out-of-range relocations. `add`/`sub`/`mul`/`and`/`orr`/`eor`/`lsl`/`lsr` use the real three-operand forms, and `check_isa` requires each aarch64 opcode to equal the encoding with variable fields zeroed. SP forms for `add`/`sub`/`cmp`/`mov` come from declared ISA encodings, `cmp sp, reg` is supported, and `check_isa` requires `sp` and `xzr` to be register 31.
+
+### Crate versions
+
+| Crate | Version |
+| --- | --- |
+| `grapheme-signatures` | 0.16.1 |
+| `grapheme-stdlib` | 0.16.1 |
+| `grapheme-aot-container` | 0.16.1 |
+| `grapheme-runtime` | 0.16.1 |
+| `grapheme-compiler` | 0.16.1 |
+| `grapheme-sdk` | 0.16.1 |
+| `grapheme-wasm` | 0.16.1 |
+| `grapheme-lsp` | 0.16.1 |
+| `grapheme-cli` | 0.16.1 |
+| `grapheme-artifact` | 0.16.1 |
 
 ## [0.16.0] - 2026-12-26
 

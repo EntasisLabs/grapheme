@@ -699,6 +699,11 @@ pub struct MirFunction {
     /// RFC-0009 `on param | ...` provenance anchors for returned references / `ref struct`s.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_on: Vec<String>,
+    /// Serialized statement body for VM execution. Pipeline functions omit this.
+    /// Ownership CFG MIR remains on `blocks` for verification and native backends;
+    /// the interpreter uses this body so `return` values reach the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<JsonValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

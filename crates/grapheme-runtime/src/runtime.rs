@@ -479,7 +479,10 @@ impl RuntimeEngine {
     ///
     /// When fuel is unset this is a single cell load.
     #[inline(always)]
-    fn charge_fuel(&self, span: Option<grapheme_artifact::MirSpan>) -> Result<(), GraphemeError> {
+    pub(crate) fn charge_fuel(
+        &self,
+        span: Option<grapheme_artifact::MirSpan>,
+    ) -> Result<(), GraphemeError> {
         if !self.fuel_on.get() {
             return Ok(());
         }
@@ -1107,6 +1110,29 @@ impl RuntimeEngine {
             }
             loop_frame.apply_iteration_input(state, iteration);
             let iteration_index = loop_frame.iteration_index(iteration);
+            if function.body.is_some() {
+                if let Some(result) = self.execute_statement_body(
+                    functions,
+                    function_index,
+                    module_registry,
+                    function_idx,
+                    host,
+                    state,
+                    step_index,
+                    remaining_steps,
+                    call_depth,
+                    max_call_depth,
+                    &mut loop_frame.locals,
+                    iteration_index,
+                )? {
+                    return Ok(Some(result));
+                }
+                loop_frame.record_iteration(state);
+                if loop_frame.until_satisfied(state) {
+                    break;
+                }
+                continue;
+            }
             for block in &function.blocks {
                 for inst in &block.instructions {
                     let base_context = StepContext {
@@ -1631,8 +1657,167 @@ impl RuntimeEngine {
         Ok(None)
     }
 
+    /// Dispatch a statement-body capability call and publish its result to `$current`.
     #[allow(clippy::too_many_arguments)]
-    fn invoke_target(
+    pub(crate) fn call_capability_value(
+        &self,
+        module_registry: &ModuleRegistry,
+        host: &mut dyn CapabilityHost,
+        state: &mut AgentState,
+        step_index: &mut usize,
+        remaining_steps: &mut Option<usize>,
+        module: Option<&str>,
+        op: &str,
+        args: JsonValue,
+        context: StepContext,
+    ) -> Result<Result<JsonValue, ExecutionResult>, GraphemeError> {
+        if !consume_step_budget(remaining_steps) {
+            return Ok(Err(fail_execution(
+                state,
+                *step_index,
+                &Capability::from_module_op("runtime", "step_budget"),
+                "STEP_BUDGET_EXCEEDED",
+                "runtime step budget exhausted".to_string(),
+                ExecutionOutcome::FatalFailure,
+                context,
+            )));
+        }
+
+        let capability = match module {
+            Some(module) => Capability::from_module_op(module, op),
+            None => Capability::from_bare_op(op),
+        };
+
+        if !self.options.capability_policy.is_allowed(&capability) {
+            let message = format!("capability '{}' denied by runtime policy", capability.0);
+            host.refuse_call(module, op, &args, &message);
+            return Ok(Err(fail_execution(
+                state,
+                *step_index,
+                &capability,
+                "CAPABILITY_DENIED",
+                message,
+                ExecutionOutcome::FatalFailure,
+                context,
+            )));
+        }
+
+        let resolved = module_registry
+            .resolve_call(module, op, &capability.0)
+            .ok_or_else(|| {
+                GraphemeError::RuntimeError(format!(
+                    "module/op not registered for capability '{}': module={:?}, op={}",
+                    capability.0, module, op
+                ))
+            })?;
+
+        if module == Some("core") && op == "assert" {
+            let ok = args
+                .get("condition")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            if !ok {
+                let message = args
+                    .get("message")
+                    .and_then(JsonValue::as_str)
+                    .map(|m| format!("assertion failed: {m}"))
+                    .unwrap_or_else(|| "assertion failed".to_string());
+                return Ok(Err(fail_execution(
+                    state,
+                    *step_index,
+                    &capability,
+                    "ASSERTION_FAILED",
+                    message,
+                    ExecutionOutcome::FatalFailure,
+                    context,
+                )));
+            }
+            return Ok(Ok(JsonValue::Null));
+        }
+
+        if let Err(err) = self.options.policy_guard.check(&resolved, &args) {
+            let message = err.to_string();
+            host.refuse_call(module, op, &args, &message);
+            return Ok(Err(fail_execution(
+                state,
+                *step_index,
+                &capability,
+                "POLICY_DENIED",
+                message,
+                ExecutionOutcome::FatalFailure,
+                context,
+            )));
+        }
+
+        let output = match resolved.abi {
+            ModuleAbi::MirV1 => {
+                let call = CapabilityCall {
+                    module: module.map(str::to_string),
+                    op: op.to_string(),
+                    capability: capability.0.clone(),
+                    arg_count: args.as_object().map(|m| m.len() as u16).unwrap_or(0),
+                    args: args.clone(),
+                    step_index: *step_index,
+                };
+                match host.call(&call) {
+                    Ok(output) => output,
+                    Err(HostCallError::Retryable(message)) => {
+                        return Ok(Err(fail_execution(
+                            state,
+                            *step_index,
+                            &capability,
+                            "RETRYABLE",
+                            message,
+                            ExecutionOutcome::RetryableFailure,
+                            context,
+                        )));
+                    }
+                    Err(HostCallError::Fatal(message)) => {
+                        return Ok(Err(fail_execution(
+                            state,
+                            *step_index,
+                            &capability,
+                            "FATAL",
+                            message,
+                            ExecutionOutcome::FatalFailure,
+                            context,
+                        )));
+                    }
+                }
+            }
+            ModuleAbi::WasixV1 | ModuleAbi::WasixWitV15 => {
+                #[cfg(feature = "wasix-runtime")]
+                {
+                    let path = resolved.wasm_path.as_deref().ok_or_else(|| {
+                        GraphemeError::RuntimeError(format!(
+                            "module '{}' requires wasm binding for op '{}'",
+                            resolved.module_id, resolved.op
+                        ))
+                    })?;
+                    self.wasix_backend.execute_call(path, &resolved, &args)?
+                }
+
+                #[cfg(not(feature = "wasix-runtime"))]
+                {
+                    return Err(GraphemeError::RuntimeError(
+                        "runtime built without wasix-runtime feature".to_string(),
+                    ));
+                }
+            }
+        };
+
+        state.advance_in_place_with_context(
+            *step_index,
+            capability.0.clone(),
+            output.clone(),
+            context,
+        );
+        *step_index += 1;
+        Ok(Ok(output))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn invoke_target(
         &self,
         functions: &[MirFunction],
         function_index: &HashMap<String, usize>,
@@ -1961,7 +2146,7 @@ fn resolve_call_max_depth(
     Ok(value as usize)
 }
 
-fn fail_execution(
+pub(crate) fn fail_execution(
     state: &mut AgentState,
     step_index: usize,
     capability: &Capability,
@@ -2043,7 +2228,7 @@ fn args_with_pipeline_input(
     JsonValue::Object(merged)
 }
 
-fn consume_step_budget(remaining_steps: &mut Option<usize>) -> bool {
+pub(crate) fn consume_step_budget(remaining_steps: &mut Option<usize>) -> bool {
     let Some(remaining) = remaining_steps.as_mut() else {
         return true;
     };
@@ -2640,6 +2825,7 @@ mod tests {
             span: None,
             throws: vec![],
             return_on: vec![],
+            body: None,
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -2718,6 +2904,7 @@ mod tests {
                 span: None,
                 throws: vec![],
                 return_on: vec![],
+                body: None,
                 blocks: vec![MirBlock {
                     id: 0,
                     instructions: vec![],
@@ -3508,6 +3695,7 @@ mod tests {
             span: None,
             throws: vec![],
             return_on: vec![],
+            body: None,
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -3652,6 +3840,7 @@ mod tests {
             span: None,
             throws: vec![],
             return_on: vec![],
+            body: None,
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],
@@ -3758,6 +3947,7 @@ mod tests {
             span: None,
             throws: vec![],
             return_on: vec![],
+            body: None,
             blocks: vec![MirBlock {
                 id: 0,
                 instructions: vec![instruction],

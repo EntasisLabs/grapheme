@@ -536,6 +536,7 @@ query Pipeline(a: String) -> String {
             span: None,
             throws: vec![],
             return_on: vec![],
+            body: None,
         }],
         capabilities: vec![],
         stores: vec![],
